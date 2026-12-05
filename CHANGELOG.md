@@ -14,6 +14,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `setup()` waits at most 1 second per attempt for a table lock and retries until its 120-second
+  deadline, then raises `MigrationError`. It used to wait without bound behind an open
+  transaction, with every later statement on that table queued behind it.
 - `AsyncOpenPostgresCheckpointer(...)` raises `TypeError` at construction when given a single
   `AsyncConnection`, which upstream's saver accepts. It failed on the first operation before.
 
