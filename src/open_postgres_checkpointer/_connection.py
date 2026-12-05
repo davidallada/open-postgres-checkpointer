@@ -160,13 +160,12 @@ async def open_pool(
     resolved_min = (
         (4 if max_size is None else min(4, max_size)) if min_size is None else min_size
     )
-    pool_ref: list[AsyncConnectionPool[AsyncConnection[Any]]] = []
     sweep_task: asyncio.Task[None] | None = None
     if "check" not in extra_pool:
 
         async def _sweep() -> None:
             with suppress(Exception):
-                await pool_ref[0].check()
+                await pool.check()
 
         async def _default_check(conn: AsyncConnection[Any]) -> None:
             nonlocal sweep_task
@@ -178,11 +177,7 @@ async def open_pool(
                 # pops and sleeps on each dead connection sequentially (1+2+4+8s, or
                 # PoolTimeout on larger pools). One background pool.check() drains the
                 # remaining dead sockets during the first backoff sleep.
-                if (
-                    pool_ref
-                    and not pool_ref[0].closed
-                    and (sweep_task is None or sweep_task.done())
-                ):
+                if not pool.closed and (sweep_task is None or sweep_task.done()):
                     sweep_task = asyncio.create_task(_sweep())
                 raise
 
@@ -198,7 +193,6 @@ async def open_pool(
         open=False,
         **extra_pool,
     )
-    pool_ref.append(pool)
     conn_cls: type[AsyncConnection[Any]] = extra_pool.get(
         "connection_class", AsyncConnection
     )
