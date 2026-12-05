@@ -28,7 +28,7 @@ def test_a_call_racing_loop_close_raises_checkpointer_error(
     coro = work()
     try:
         with pytest.raises(CheckpointerError, match="is closed"):
-            _run_on(loop, coro)
+            _run_on(loop, coro, _LoopGate())
         assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
     finally:
         loop.close()
@@ -44,7 +44,7 @@ def test_a_call_after_gate_closing_raises_without_submitting() -> None:
     coro = work()
     try:
         with pytest.raises(CheckpointerError, match="is closed"):
-            _run_on(loop, coro, gate=gate)
+            _run_on(loop, coro, gate)
         assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
     finally:
         loop.close()

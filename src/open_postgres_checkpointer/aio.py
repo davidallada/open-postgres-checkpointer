@@ -469,11 +469,6 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             yield saver
 
     @property
-    def _patching_off(self) -> bool:
-        """Whether ``rehydrate`` turned patching off in the database."""
-        return self._codec_state.patching_off
-
-    @property
     def _full_copies(self) -> bool:
         """Whether puts write only upstream's rows: by choice, or since `rehydrate`."""
         return self.full_copies_only or self._codec_state.patching_off
@@ -693,7 +688,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # No per-(thread, ns) gate: LangGraph chains a run's puts itself; concurrent runs meet
         # the fence in PUT_SQL.
         try:
-            stored = await self._store(params, values, pre_encoded)
+            stored = await self._store(params, pre_encoded)
         except ForeignKeyViolation:
             # A base was deleted (a prune, another process) after this writer last saw
             # it; the deferred key refused the patch at commit and nothing was written,
@@ -711,7 +706,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     (v, _patch.Encoded(v.typ, v.raw, None)) for v in values
                 ]
                 ready_bases = {}
-            stored = await self._store(params, values, retry_encoded)
+            stored = await self._store(params, retry_encoded)
 
         # 5. Only now, after the commit, do new full copies become bases (the base cache holds
         # only bases the database has): a base the database never stored would make every
@@ -799,7 +794,6 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     async def _store(
         self,
         params: dict[str, Any],
-        values: Sequence[_Value],
         encoded: list[tuple[_Value, _patch.Encoded]],
     ) -> list[tuple[_Value, _patch.Encoded]]:
         """Write one put; returns each value the statement inserted.
@@ -808,8 +802,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # written again as upstream's rows.
         while True:
             to_write = (
-                [(v, _patch.Encoded(v.typ, v.raw, None)) for v in values]
-                if not values or self._full_copies
+                [(v, _patch.Encoded(v.typ, v.raw, None)) for v, _ in encoded]
+                if self._full_copies
                 else encoded
             )
             patched = [(v, e) for v, e in to_write if e.base_version is not None]
@@ -1572,11 +1566,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 value_rows[key] = _patch.Encoded(row_typ, row_blob or b"", r[15])
             else:
                 checkpoint_rows.append(r)
-        if len(checkpoint_rows) > 1:
-            checkpoint_rows.sort(key=lambda r: r[0])
         # A value several checkpoints name is decoded once and kept for the page, which
         # holds one loaded object per name anyway. A single-row read has no duplicates.
         if len(checkpoint_rows) > 1:
+            checkpoint_rows.sort(key=lambda r: r[0])
             times_named = Counter(
                 (r[1], r[2], channel, version)
                 for r in checkpoint_rows
