@@ -73,7 +73,8 @@ ping on every checkout) or `pool_kwargs={"check": None}` (to disable checkout ch
 
 ## References
 
-- `src/open_postgres_checkpointer/aio.py` (`_merge_conn_kwargs`, `_socket_needs_check`, `_check_connection_fast`, `from_conn_string`)
+- `src/open_postgres_checkpointer/_connection.py` (`merge_conn_kwargs`, `socket_needs_check`, `check_connection_fast`, `open_pool`)
+- `src/open_postgres_checkpointer/aio.py` (`from_conn_string`) and `src/open_postgres_checkpointer/rehydrate.py` (`rehydrate`)
 - `tests/test_from_conn_string.py`
 - `tests/integration/test_setup_and_pool.py`
 - [Adopting the saver](../adoption.md#what-you-need)

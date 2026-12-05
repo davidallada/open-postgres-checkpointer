@@ -362,34 +362,34 @@ def test_socket_needs_check_on_idle_readable_closed_and_select_fallback(
     import socket
     import types
 
-    from open_postgres_checkpointer import aio
+    from open_postgres_checkpointer import _connection
 
     left, right = socket.socketpair()
     try:
-        assert not aio._socket_needs_check(left.fileno())
+        assert not _connection.socket_needs_check(left.fileno())
 
         # Unread data (e.g. Postgres FATAL or TLS ticket) triggers a check.
         right.sendall(b"x")
-        assert aio._socket_needs_check(left.fileno())
+        assert _connection.socket_needs_check(left.fileno())
         assert left.recv(1) == b"x"
-        assert not aio._socket_needs_check(left.fileno())
+        assert not _connection.socket_needs_check(left.fileno())
 
         # Windows fallback (no select.poll) behaves identically.
         select_only = types.SimpleNamespace(select=select.select)
-        monkeypatch.setattr(aio, "select", select_only)
-        assert not aio._socket_needs_check(left.fileno())
+        monkeypatch.setattr(_connection, "select", select_only)
+        assert not _connection.socket_needs_check(left.fileno())
 
         # Peer close (EOF) triggers a check on both paths.
         right.close()
-        assert aio._socket_needs_check(left.fileno())
+        assert _connection.socket_needs_check(left.fileno())
         monkeypatch.undo()
-        assert aio._socket_needs_check(left.fileno())
+        assert _connection.socket_needs_check(left.fileno())
     finally:
         left.close()
         right.close()
 
     # Invalid/closed fd returns True rather than leaking OSError/ValueError.
-    assert aio._socket_needs_check(-1)
+    assert _connection.socket_needs_check(-1)
 
 
 async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
@@ -399,7 +399,7 @@ async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
 
     from psycopg_pool import AsyncConnectionPool
 
-    from open_postgres_checkpointer import aio
+    from open_postgres_checkpointer import _connection
 
     calls = 0
 
@@ -424,22 +424,26 @@ async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
         conn = cast("AsyncConnection[Any]", _FakeConn())
 
         # Healthy idle socket: 0 calls to check_connection.
-        await aio._check_connection_fast(conn)
+        await _connection.check_connection_fast(conn)
         assert calls == 0
 
         # Closed/broken/negative fd or readable socket: delegates to check_connection.
         conn_closed = _FakeConn()
         conn_closed.closed = True
-        await aio._check_connection_fast(cast("AsyncConnection[Any]", conn_closed))
+        await _connection.check_connection_fast(
+            cast("AsyncConnection[Any]", conn_closed)
+        )
         assert calls == 1
 
         conn_broken = _FakeConn()
         conn_broken.broken = True
-        await aio._check_connection_fast(cast("AsyncConnection[Any]", conn_broken))
+        await _connection.check_connection_fast(
+            cast("AsyncConnection[Any]", conn_broken)
+        )
         assert calls == 2
 
         right.close()
-        await aio._check_connection_fast(conn)
+        await _connection.check_connection_fast(conn)
         assert calls == 3
     finally:
         left.close()
@@ -449,7 +453,7 @@ async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
 async def test_from_conn_string_default_check_and_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from open_postgres_checkpointer import aio
+    from open_postgres_checkpointer import _connection
 
     recorded_checks: list[Any] = []
 
@@ -476,8 +480,10 @@ async def test_from_conn_string_default_check_and_override(
     async def _fake_connect(*_args: Any, **_kwargs: Any) -> _DummyConn:
         return _DummyConn()
 
-    monkeypatch.setattr(aio, "AsyncConnectionPool", _DummyPool)
-    monkeypatch.setattr(aio.AsyncConnection, "connect", staticmethod(_fake_connect))
+    monkeypatch.setattr(_connection, "AsyncConnectionPool", _DummyPool)
+    monkeypatch.setattr(
+        _connection.AsyncConnection, "connect", staticmethod(_fake_connect)
+    )
 
     async def _custom_check(_conn: Any) -> None:
         pass
@@ -501,13 +507,13 @@ async def test_from_conn_string_default_check_and_override(
 def test_merge_conn_kwargs_defaults_and_precedence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from open_postgres_checkpointer import aio
+    from open_postgres_checkpointer import _connection
 
     monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
     monkeypatch.delenv("PGAPPNAME", raising=False)
 
     # Plain URI gets all defaults.
-    assert aio._merge_conn_kwargs("postgresql://h/db", {}) == {
+    assert _connection.merge_conn_kwargs("postgresql://h/db", {}) == {
         "prepare_threshold": 0,
         "keepalives": 1,
         "keepalives_idle": 30,
@@ -519,7 +525,7 @@ def test_merge_conn_kwargs_defaults_and_precedence(
     }
 
     # Parameters already in the URI are not overridden by defaults.
-    uri_merged = aio._merge_conn_kwargs(
+    uri_merged = _connection.merge_conn_kwargs(
         "postgresql://h/db?connect_timeout=3&application_name=from-uri&keepalives_idle=60",
         {},
     )
@@ -531,22 +537,22 @@ def test_merge_conn_kwargs_defaults_and_precedence(
     assert uri_merged["keepalives_count"] == 3
 
     # Disabling keepalives via URI or conn_kwargs suppresses keepalives_* defaults.
-    assert "keepalives_idle" not in aio._merge_conn_kwargs(
+    assert "keepalives_idle" not in _connection.merge_conn_kwargs(
         "postgresql://h/db?keepalives=0", {}
     )
-    disabled = aio._merge_conn_kwargs("postgresql://h/db", {"keepalives": 0})
+    disabled = _connection.merge_conn_kwargs("postgresql://h/db", {"keepalives": 0})
     assert disabled["keepalives"] == 0
     assert "keepalives_idle" not in disabled
 
     # PGCONNECT_TIMEOUT and PGAPPNAME env vars are respected.
     monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
     monkeypatch.setenv("PGAPPNAME", "from-env")
-    env_merged = aio._merge_conn_kwargs("postgresql://h/db", {})
+    env_merged = _connection.merge_conn_kwargs("postgresql://h/db", {})
     assert "connect_timeout" not in env_merged
     assert "application_name" not in env_merged
 
     # Explicit conn_kwargs win over both defaults and env vars, and invalid URIs don't crash.
-    override = aio._merge_conn_kwargs(
+    override = _connection.merge_conn_kwargs(
         "not a valid :// uri",
         {"connect_timeout": 2, "application_name": "from-kwarg"},
     )
