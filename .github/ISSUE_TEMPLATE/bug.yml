@@ -57,7 +57,7 @@ body:
     attributes:
       label: LangGraph & psycopg versions
       description: "`langgraph`, `langgraph-checkpoint`, and `psycopg` versions."
-      placeholder: "langgraph 1.x, psycopg 3.2.x"
+      placeholder: "langgraph 1.x, psycopg 3.3.x"
     validations:
       required: false
 

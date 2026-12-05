@@ -4,7 +4,7 @@ A drop-in LangGraph PostgreSQL checkpointer that stores changed channel values a
 patches on upstream's own tables — with lock-free connection pooling, concurrent-run fencing,
 `DeltaChannel` pruning, thread listing, and idle-thread expiry.
 
-**Status:** `1.0.0rc1` is a release candidate; see the [Quickstart](quickstart.md) to install it.
+**Status:** `1.0.0rc2` is a release candidate; see the [Quickstart](quickstart.md) to install it.
 
 ## Why switch from `langgraph-checkpoint-postgres`?
 
