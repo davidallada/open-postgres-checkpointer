@@ -13,11 +13,17 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
 - A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
   and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
-  `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. An async application that shares
-  its own `AsyncConnectionPool(DB_URI, min_size=..., max_size=..., kwargs={"autocommit": True})`
-  passes it to `AsyncOpenPostgresCheckpointer(pool)` and closes the saver's codec thread with
-  `async with AsyncOpenPostgresCheckpointer(pool) as saver:` or `await saver.aclose()` (leaving
-  the pool open).
+  `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`
+  installs a zero-RTT socket-readability check on checkout (falling back to
+  `AsyncConnectionPool.check_connection` on EOF/RST/activity and sweeping remaining dead sockets
+  on failure, so a Postgres restart does not fail the next turn; [ADR-0041](adr/0041-default-pool-connection-check.md)).
+  Pass `pool_kwargs={"check": AsyncConnectionPool.check_connection}` to ping on every checkout
+  (for silent network blackholes) or `pool_kwargs={"check": None}` to disable it. An async
+  application that shares its own
+  `AsyncConnectionPool(DB_URI, min_size=..., max_size=..., kwargs={"autocommit": True})`
+  configures `check` on that pool directly, passes it to `AsyncOpenPostgresCheckpointer(pool)` and
+  closes the saver's codec thread with `async with AsyncOpenPostgresCheckpointer(pool) as saver:`
+  or `await saver.aclose()` (leaving the pool open).
 
 ## The one-way door
 

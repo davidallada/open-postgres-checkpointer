@@ -77,9 +77,10 @@ import asyncio
 import json
 import logging
 import random
+import select
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
@@ -217,6 +218,38 @@ class SweepReport:
 
 #: Pool parameters that ``from_conn_string`` manages itself and refuses in ``pool_kwargs``.
 _RESERVED_POOL_KWARGS: Final = frozenset({"open", "kwargs", "min_size", "max_size"})
+
+
+def _socket_needs_check(fd: int) -> bool:
+    """Return True if ``fd`` has unread bytes, EOF, hangup, or error ready."""
+    try:
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            # POLLERR, POLLHUP and POLLNVAL are always reported by poll(2).
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([fd], [], [fd], 0)
+        return bool(readable or errored)
+    except (OSError, ValueError):
+        return True
+
+
+async def _check_connection_fast(conn: AsyncConnection[Any]) -> None:
+    """Zero-RTT pool checkout check on a healthy idle socket.
+
+    An idle autocommit Postgres connection has no unread bytes. When Postgres restarts,
+    terminates the backend, or resets TCP, the socket becomes immediately readable,
+    hung up, or errored; only then do we delegate to
+    ``AsyncConnectionPool.check_connection`` (which consumes any benign notice/TLS ticket
+    or raises on a dead connection so the pool discards and replaces it).
+    """
+    if (
+        conn.closed
+        or conn.broken
+        or (fd := conn.fileno()) < 0
+        or _socket_needs_check(fd)
+    ):
+        await AsyncConnectionPool.check_connection(conn)
 
 
 @dataclass(slots=True)
@@ -423,7 +456,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         ``min_size`` and ``max_size`` size the pool (defaulting to a fixed pool of 4, or
         ``min(4, max_size)`` when only ``max_size < 4`` is given). ``pool_kwargs`` are
         forwarded to ``AsyncConnectionPool`` (refusing ``open``, ``kwargs``, ``min_size``
-        and ``max_size``). ``conn_kwargs`` are forwarded to each connection (and the
+        and ``max_size``). Unless ``pool_kwargs`` specifies ``check``, the pool installs
+        a zero-RTT socket-readability check on checkout that falls back to
+        ``AsyncConnectionPool.check_connection`` on EOF/RST/activity (and sweeps other
+        dead pooled sockets on failure); pass ``pool_kwargs={"check": None}`` to disable
+        it or ``pool_kwargs={"check": AsyncConnectionPool.check_connection}`` to ping on
+        every checkout. ``conn_kwargs`` are forwarded to each connection (and the
         startup probe), keeping ``prepare_threshold=0`` by default and requiring
         ``autocommit=True``.
 
@@ -458,6 +496,34 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             if min_size is None
             else min_size
         )
+        pool_ref: list[AsyncConnectionPool[AsyncConnection[Any]]] = []
+        sweep_task: asyncio.Task[None] | None = None
+        if "check" not in extra_pool:
+
+            async def _sweep() -> None:
+                with suppress(Exception):
+                    await pool_ref[0].check()
+
+            async def _default_check(conn: AsyncConnection[Any]) -> None:
+                nonlocal sweep_task
+                try:
+                    await _check_connection_fast(conn)
+                except Exception:
+                    # A Postgres restart kills every idle connection in the pool at once.
+                    # Without sweeping the remaining idle slots, psycopg_pool's backoff loop
+                    # pops and sleeps on each dead connection sequentially (1+2+4+8s, or
+                    # PoolTimeout on larger pools). One background pool.check() drains the
+                    # remaining dead sockets during the first backoff sleep.
+                    if (
+                        pool_ref
+                        and not pool_ref[0].closed
+                        and (sweep_task is None or sweep_task.done())
+                    ):
+                        sweep_task = asyncio.create_task(_sweep())
+                    raise
+
+            extra_pool["check"] = _default_check
+
         # Construct with open=False before the probe so invalid sizes/kwargs fail at once
         # without touching the network.
         pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
@@ -468,6 +534,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             open=False,
             **extra_pool,
         )
+        pool_ref.append(pool)
         async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs):
             pass
         async with (
@@ -479,7 +546,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 base_cache_bytes=base_cache_bytes,
             ) as saver,
         ):
-            yield saver
+            try:
+                yield saver
+            finally:
+                if sweep_task is not None and not sweep_task.done():
+                    sweep_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await sweep_task
 
     @property
     def _patching_off(self) -> bool:
