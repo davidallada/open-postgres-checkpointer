@@ -124,6 +124,47 @@ async def test_setup_on_an_upstream_database_adds_only_our_own_tables(
     assert {r[0] for r in after["columns"]} - {r[0] for r in before["columns"]} == _OURS
 
 
+_INSERT_BLOB: LiteralString = """INSERT INTO checkpoint_blobs
+    (thread_id, checkpoint_ns, channel, version, type) VALUES (%s, '', 'c', '1', 'empty')"""
+
+
+async def test_setup_waiting_on_an_open_writer_lets_later_writers_through(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    """Adopting in place, setup() adds foreign keys to checkpoint_blobs: that waits for
+    every open transaction that wrote to it, and later writers queue behind the wait."""
+    uri = upstream_written_db.uri
+    async with (
+        await AsyncConnection.connect(uri) as open_writer,
+        await AsyncConnection.connect(uri, autocommit=True) as later_writer,
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+    ):
+        await open_writer.execute(_INSERT_BLOB, ("open",))
+        setup = asyncio.create_task(saver.setup())
+        await asyncio.sleep(0.5)  # setup() reaches the foreign keys and waits
+
+        await later_writer.execute("SET lock_timeout = '3s'")
+        await later_writer.execute(_INSERT_BLOB, ("later",))
+
+        await open_writer.rollback()
+        await setup
+
+
+async def test_setup_gives_up_on_a_writer_that_never_ends(
+    upstream_written_db: UpstreamWrittenDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_migrations, "_LOCK_WAIT_S", 0.3)
+    uri = upstream_written_db.uri
+    async with (
+        await AsyncConnection.connect(uri) as open_writer,
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+    ):
+        await open_writer.execute(_INSERT_BLOB, ("open",))
+
+        with pytest.raises(MigrationError, match="open transaction"):
+            await saver.setup()
+
+
 async def test_upstreams_setup_after_ours_changes_nothing_and_upstream_still_works(
     db: str,
 ) -> None:

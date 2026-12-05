@@ -21,6 +21,7 @@ from psycopg.errors import (
     DuplicateObject,
     DuplicateTable,
     InternalError_,
+    LockNotAvailable,
     UndefinedTable,
     UniqueViolation,
 )
@@ -211,6 +212,28 @@ _RACE_ERRORS: Final = (
 )
 
 
+# A migration statement waiting for a table lock makes every later statement on that table
+# wait behind it, so each waits this long at most and the pass is retried after a pause that
+# lets the queue drain (ADR-0043). SET LOCAL, in the statement's own transaction: nothing
+# to reset on a pooled connection.
+_SET_DDL_LOCK_TIMEOUT: Final[LiteralString] = "SET LOCAL lock_timeout = '1s'"
+_LOCK_BUSY_PAUSE_S: Final = 2.0
+
+
+async def _apply(
+    conn: AsyncConnection[Any], statement: LiteralString, *, concurrent: bool
+) -> None:
+    """Run one migration statement, waiting only briefly for a table lock."""
+    if concurrent:
+        # CREATE INDEX CONCURRENTLY cannot run in a transaction, blocks no writer, and
+        # must outwait the transactions older than it: a limit would only fail the build.
+        await conn.execute(statement)
+        return
+    async with conn.transaction():
+        await conn.execute(_SET_DDL_LOCK_TIMEOUT)
+        await conn.execute(statement)
+
+
 async def _recorded_head(
     conn: AsyncConnection[Any],
     ledger: Literal["checkpoint_migrations", "opc_migrations"],
@@ -305,8 +328,9 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
 
     The saver's ``setup()`` calls it. It holds an advisory lock while it applies, so
     concurrent ``setup()`` calls of this saver run one at a time, and it retries a pass
-    that collides with upstream's ``setup()``. It raises ``MigrationError`` when a ledger
-    is ahead of this saver, or when the lock wait or the retries pass ``_LOCK_WAIT_S``.
+    that collides with upstream's ``setup()`` or finds a table locked. It raises
+    ``MigrationError`` when a ledger is ahead of this saver, or when the lock wait or the
+    retries pass ``_LOCK_WAIT_S``.
 
     ``conn`` must be in autocommit: ``CREATE INDEX CONCURRENTLY`` cannot run in a
     transaction block.
@@ -369,7 +393,9 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     index = _CONCURRENT_INDEXES.get(version)
                     if index is not None:
                         await _drop_if_invalid(conn, index)
-                    await conn.execute(MIGRATIONS[version])
+                    await _apply(
+                        conn, MIGRATIONS[version], concurrent=index is not None
+                    )
                     await conn.execute(
                         "INSERT INTO checkpoint_migrations (v) VALUES (%s)", (version,)
                     )
@@ -383,11 +409,24 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                             index,
                             required_def_substr=_OPC_INDEX_REQUIRED_DEF.get(version),
                         )
-                    await conn.execute(OPC_MIGRATIONS[version])
+                    await _apply(
+                        conn, OPC_MIGRATIONS[version], concurrent=index is not None
+                    )
                     await conn.execute(
                         "INSERT INTO opc_migrations (v) VALUES (%s)", (version,)
                     )
                 break
+            except LockNotAvailable as exc:
+                if time.monotonic() >= deadline:
+                    msg = (
+                        f"setup() could not lock a table within its {_LOCK_WAIT_S:.0f}s "
+                        "deadline (lock wait included): an open transaction that read or "
+                        "wrote the table holds it. pg_stat_activity lists it (state "
+                        "'idle in transaction', oldest xact_start). Calling setup() "
+                        "again completes it once that transaction has ended."
+                    )
+                    raise MigrationError(msg) from exc
+                await asyncio.sleep(_LOCK_BUSY_PAUSE_S)
             except _RACE_ERRORS as exc:
                 if time.monotonic() >= deadline:
                     msg = (

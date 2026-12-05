@@ -500,8 +500,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         Raises:
             MigrationError: a ledger is ahead of the heads this saver knows, or setup()
-                timed out waiting for the migration lock or colliding with upstream's
-                setup().
+                timed out waiting for the migration lock, colliding with upstream's
+                setup(), or waiting for a table an open transaction holds.
         """
         self._check_open()
         # Not _connection: its ledger check refuses a database that is behind, which is

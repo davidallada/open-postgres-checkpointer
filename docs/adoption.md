@@ -229,6 +229,13 @@ The saver takes two Postgres advisory locks:
   target run one at a time. Postgres keeps one-key and two-key advisory locks apart, so the two
   never meet.
 
+`setup()` also needs table locks on a database it has migrations to apply to: creating our side
+table adds foreign keys to `checkpoint_blobs`. Each such statement waits at most 1 second for its
+lock, so statements arriving behind it are not held up for longer, and is retried after 2 seconds
+until the same 120-second deadline. A transaction left open on the table for that long makes
+`setup()` raise `MigrationError`; calling it again continues
+([ADR-0043](adr/0043-migration-lock-timeout.md)).
+
 An application that takes the same keys serializes against the saver: holding the migration key
 makes a `setup()` with migrations to apply wait and then fail; holding a copy key makes each
 copy whose target hashes to it wait. Two targets whose `hashtext` collide only make their
