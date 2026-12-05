@@ -20,7 +20,8 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   along with TCP keepalives (`keepalives=1`, `keepalives_idle=30`, `keepalives_interval=10`,
   `keepalives_count=3`), `connect_timeout=10`, and `application_name="open-postgres-checkpointer"`
   when not already set in the connection string, `conn_kwargs`, or `PGCONNECT_TIMEOUT` /
-  `PGAPPNAME`.
+  `PGAPPNAME`. A value set only in a `pg_service.conf` entry is not seen and loses to these
+  defaults: repeat it in `conn_kwargs`.
   Pass `pool_kwargs={"check": AsyncConnectionPool.check_connection}` to ping on every checkout
   (for stricter immediate verification) or `pool_kwargs={"check": None}` to disable it. An async
   application that owns its pool, to share it or to keep it open past one saver, gets the same
@@ -137,6 +138,26 @@ on PostgreSQL 16, run before the first release.
 
 The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#numbers)
 and the [design notes](design/README.md).
+
+## Behind a connection pooler
+
+The saver is tested against PostgreSQL directly, not through PgBouncer or another pooler. What
+follows is what its code and psycopg's documentation imply for one:
+
+- **Pool once.** Where the pooler already keeps the server connections, pass the saver a
+  `psycopg_pool.AsyncNullConnectionPool(DB_URI, kwargs={"autocommit": True}, open=False)`, which
+  opens a connection per operation and keeps none. `setup()` and a put and read on one are tested
+  against PostgreSQL.
+- **Prepared statements.** `from_conn_string` and `open_pool` set `prepare_threshold=0`, as
+  upstream's `from_conn_string` does, which prepares each statement on first use. In transaction
+  mode that needs PgBouncer 1.22 or newer with `max_prepared_statements` above 0 and a libpq from
+  PostgreSQL 17 or newer
+  ([psycopg](https://www.psycopg.org/psycopg3/docs/advanced/prepare.html#using-prepared-statements-with-pgbouncer));
+  otherwise pass `conn_kwargs={"prepare_threshold": None}`.
+- **Run `setup()` on a direct connection.** Its migration lock is a session lock
+  ([Advisory locks](#advisory-locks)), and in transaction mode the unlock can reach another
+  server connection than the one holding it. Session mode keeps one server connection per client
+  and has neither constraint.
 
 ## Supported versions
 
