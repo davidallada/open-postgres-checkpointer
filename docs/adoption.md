@@ -24,9 +24,9 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   defaults: repeat it in `conn_kwargs`.
   Pass `pool_kwargs={"check": AsyncConnectionPool.check_connection}` to ping on every checkout
   (for stricter immediate verification) or `pool_kwargs={"check": None}` to disable it. An async
-  application that owns its pool, to share it or to keep it open past one saver, gets the same
-  pool from `open_pool`, which takes the same `min_size`, `max_size`, `pool_kwargs` and
-  `conn_kwargs`:
+  application that wants to own its checkpointer pool's lifecycle — for example in a web framework
+  lifespan or across multiple savers — gets the same pool from `open_pool`, which takes the same
+  `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs`:
 
     ```python
     from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, open_pool
@@ -37,7 +37,12 @@ the same database, without migrating data. The way back is [Rolling back](rollba
     ```
 
   Closing the saver (`async with`, or `await saver.aclose()`) stops its codec thread and leaves
-  the pool open. A pool built directly with
+  the pool open. Keep this pool dedicated to checkpointer traffic: its connections run with
+  `autocommit=True`, `prepare_threshold=0` (preparing every statement on first use), and
+  `application_name="open-postgres-checkpointer"`. Sharing it with general application queries
+  would make statements outside an explicit `async with conn.transaction():` commit on their own,
+  prepare ad-hoc SQL on first execution, and mask app queries under the checkpointer's
+  `application_name`. A pool built directly with
   `AsyncConnectionPool(DB_URI, kwargs={"autocommit": True}, open=False)` works too, with none of
   the defaults above.
 
@@ -83,6 +88,79 @@ with OpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     graph = builder.compile(checkpointer=saver)
     graph.invoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
+
+## In a web service
+
+Keep **one checkpointer pool and one saver per process**, opened at startup and closed on
+shutdown. Opening a fresh pool per request throws away warm prepared plans (costing 1–1.5 ms per
+`put` on `DeltaChannel` graphs; see [Known limits](#known-limits)) and discards the in-memory
+base cache. Size the pool with your worker count in mind: 4 Uvicorn workers with `max_size=20`
+can hold up to 80 connections to PostgreSQL (and default `min_size=4` holds 16 idle connections
+across 4 workers).
+
+### FastAPI / ASGI lifespan (async)
+
+```python
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, open_pool
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with (
+        open_pool(DB_URI, max_size=20) as pool,
+        AsyncOpenPostgresCheckpointer(pool) as saver,
+    ):
+        await saver.setup()
+        app.state.graph = builder.compile(checkpointer=saver)
+        yield  # serves requests here; closes saver codec thread first, then pool
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.post("/threads/{thread_id}/turn")
+async def turn(thread_id: str, request: Request, inputs: dict):
+    config = {"configurable": {"thread_id": thread_id}}
+    return await request.app.state.graph.ainvoke(inputs, config)
+```
+
+Calling `await saver.setup()` at startup is safe across rolling replicas: concurrent boots are
+serialized by the migration lock, and on an already-current database `setup()` only reads the two
+migration ledgers.
+
+### Sync frameworks with separate startup/shutdown hooks (Flask, Django, Celery)
+
+Because `OpenPostgresCheckpointer` is constructed only through `from_conn_string`, frameworks
+that expose separate startup and shutdown hooks (rather than one enclosing `with` block) can hold
+it open with `contextlib.ExitStack`:
+
+```python
+from contextlib import ExitStack
+
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+_stack = ExitStack()
+saver: OpenPostgresCheckpointer | None = None
+
+
+def on_worker_start() -> None:
+    global saver
+    saver = _stack.enter_context(
+        OpenPostgresCheckpointer.from_conn_string(DB_URI, max_size=8)
+    )
+    saver.setup()
+
+
+def on_worker_shutdown() -> None:
+    _stack.close()
+```
+
+Create the sync saver **after** process fork (for example in a Gunicorn `post_fork` or Celery
+`worker_process_init` hook), never in a pre-fork master process: a saver created before `fork()`
+refuses calls in child processes with `CheckpointerError`.
 
 ## Behaviour that differs from upstream's saver
 
@@ -198,6 +276,14 @@ ships, and an integration
 test builds a database at the migration versions they record, runs the current `setup()` on it
 and checks every read against the values recorded when the rows were written. Those files are
 never regenerated to match the code; a new format adds files beside them.
+
+**Python API stability.** From 1.0.0 on, the public Python API is everything listed in
+`open_postgres_checkpointer.__all__` together with `open_postgres_checkpointer.rehydrate`
+(`rehydrate`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`) and the `opc-rehydrate` CLI. Everything in
+`_`-prefixed modules (`_connection`, `_sql`, `_patch`, `_migrations`, `_errors`) and any
+`_`-prefixed attribute is internal and may change in any release. Public breaking changes happen
+only in a major release; deprecations emit `DeprecationWarning` for at least one minor release
+before removal.
 
 A later 1.x release may add migrations of its own. A saver checks both ledgers on its first
 operation and raises `MigrationError` when either records a version newer than it knows, so an

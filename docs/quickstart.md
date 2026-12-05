@@ -5,7 +5,7 @@
 ```bash
 pip install --pre "open-postgres-checkpointer[binary]"
 # or
-uv add "open-postgres-checkpointer[binary]>=1.0.0rc1"
+uv add "open-postgres-checkpointer[binary]>=1.0.0rc2"
 ```
 
 `[binary]` installs psycopg's bundled `libpq`. If the machine already has PostgreSQL's `libpq`

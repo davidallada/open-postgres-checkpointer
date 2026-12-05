@@ -11,7 +11,7 @@
 
 [Documentation](https://davidallada.github.io/open-postgres-checkpointer/) · [Why & How It Works](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/how-it-works.md) · [Quickstart](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/quickstart.md) · [Benchmarks](#benchmarks) · [Changelog](https://github.com/davidallada/open-postgres-checkpointer/blob/main/CHANGELOG.md)
 
-> **Status:** `1.0.0rc1` is a release candidate. Tested against upstream's `langgraph-checkpoint-conformance` suite. Please report bugs or edge cases in [GitHub Issues](https://github.com/davidallada/open-postgres-checkpointer/issues).
+> **Status:** `1.0.0rc2` is a release candidate. Tested against upstream's `langgraph-checkpoint-conformance` suite. Please report bugs or edge cases in [GitHub Issues](https://github.com/davidallada/open-postgres-checkpointer/issues).
 
 ---
 
@@ -43,7 +43,7 @@ pip install --pre "open-postgres-checkpointer[binary]"
 Or with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add "open-postgres-checkpointer[binary]>=1.0.0rc1"
+uv add "open-postgres-checkpointer[binary]>=1.0.0rc2"
 ```
 
 - `[binary]` installs psycopg's bundled `libpq`. If your environment already provides PostgreSQL's `libpq`, you can install bare `open-postgres-checkpointer` (or `[c]` for psycopg's C extension). Importing without a `libpq` backend raises `ImportError: no pq wrapper available`.
@@ -64,7 +64,7 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     result = await graph.ainvoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
 
-To own the pool yourself (to share it, or keep it open past one saver), open it with `open_pool(DB_URI)`, which applies the same defaults, and pass it to `async with AsyncOpenPostgresCheckpointer(pool) as saver:`. Any `psycopg_pool.AsyncConnectionPool` configured with `kwargs={"autocommit": True}` works too. Upstream's single-connection and `pipe` constructors are [not supported](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/compatibility.md#constructors).
+To own the checkpointer pool's lifecycle yourself (for example in a FastAPI `lifespan` or across multiple savers), open a dedicated pool with `open_pool(DB_URI)`, which applies the same defaults, and pass it to `async with AsyncOpenPostgresCheckpointer(pool) as saver:` (see [In a web service](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#in-a-web-service)). Any `psycopg_pool.AsyncConnectionPool` configured with `kwargs={"autocommit": True}` works too. Upstream's single-connection and `pipe` constructors are [not supported](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/compatibility.md#constructors).
 
 ### Sync
 
