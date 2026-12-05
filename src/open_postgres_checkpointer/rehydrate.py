@@ -432,9 +432,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     handler.setFormatter(logging.Formatter("rehydrate: %(message)s"))
     _log.addHandler(handler)
     try:
-        report = asyncio.run(
-            rehydrate(args.conninfo, batch_bytes=args.batch_bytes, dry_run=args.dry_run)
-        )
+        with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
+            report = runner.run(
+                rehydrate(
+                    args.conninfo, batch_bytes=args.batch_bytes, dry_run=args.dry_run
+                )
+            )
     except (CheckpointerError, psycopg.Error) as e:
         sys.stderr.write(f"rehydrate: {e}\n")
         sys.exit(1)

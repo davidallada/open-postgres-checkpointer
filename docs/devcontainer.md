@@ -31,9 +31,8 @@ Git over SSH works from both, through your host's SSH agent — see [SSH](#ssh).
    named volume (`open-postgres-checkpointer-venv-${devcontainerId}`), because a venv shared
    with the host points at an interpreter that exists on only one side: host `uv`
    deletes and rebuilds it for host Python, container `uv` then does the same in
-   reverse, and you pay a full resync on every switch. The agentic-CLI state
-   directories and `~/.ssh` are per-worktree named volumes too — no token or
-   transcript leaks back onto the host — and the uv cache is one `uv-cache` volume
+   reverse, and you pay a full resync on every switch. `~/.ssh` is a per-worktree
+   named volume too, and the uv cache is one `uv-cache` volume
    shared by every worktree of every project (uv supports concurrent access), as is
    the pre-commit store, one `pre-commit-cache` volume at `~/.cache/pre-commit`
    (pre-commit locks the store while it clones repos and builds hook envs). Never run

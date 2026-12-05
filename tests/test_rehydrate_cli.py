@@ -34,6 +34,29 @@ def test_cli_reports_a_database_error_without_a_traceback(
     assert capsys.readouterr().err.startswith("rehydrate: boom")
 
 
+def test_cli_runs_on_the_loop_psycopg_needs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows the default loop is one psycopg's async connections refuse."""
+    made: list[asyncio.AbstractEventLoop] = []
+    ran_on: list[asyncio.AbstractEventLoop] = []
+
+    def factory() -> asyncio.AbstractEventLoop:
+        made.append(asyncio.new_event_loop())
+        return made[-1]
+
+    async def records_its_loop(
+        *_args: object, **_kwargs: object
+    ) -> rehydrate_module.RehydrateReport:
+        ran_on.append(asyncio.get_running_loop())
+        return rehydrate_module.RehydrateReport()
+
+    monkeypatch.setattr(rehydrate_module._connection, "new_event_loop", factory)
+    monkeypatch.setattr(rehydrate_module, "rehydrate", records_its_loop)
+
+    rehydrate_module.main(["dbname=x"])
+
+    assert ran_on == made
+
+
 def test_cli_interrupted_exits_130_with_a_resume_note(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

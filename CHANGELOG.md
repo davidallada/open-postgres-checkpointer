@@ -12,6 +12,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   same autocommit connections, checkout check and connection defaults, passed to
   `AsyncOpenPostgresCheckpointer(pool)`.
 
+### Fixed
+
+- `opc-rehydrate` runs on a selector event loop on Windows, as the sync saver does. It used the
+  default loop, which psycopg's async connections refuse there. Not tested on Windows.
+
 ### Changed
 
 - `AsyncOpenPostgresCheckpointer(...)` raises `TypeError` at construction when given a single

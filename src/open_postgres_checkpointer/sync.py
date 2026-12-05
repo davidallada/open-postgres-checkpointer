@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import threading
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
@@ -22,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from open_postgres_checkpointer import aio as _aio
+from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer.aio import (
     DEFAULT_BASE_CACHE_BYTES,
@@ -127,7 +127,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         the internal `AsyncConnectionPool`'s event loop and must be an async callable.
         """
         creator_pid = os.getpid()
-        loop = _new_event_loop()
+        loop = new_event_loop()
         gate = _LoopGate()
         thread = threading.Thread(
             target=loop.run_forever, name="opc-sync-loop", daemon=True
@@ -286,13 +286,6 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     def get_next_version(self, current: str | None, channel: None) -> str:
         """[`AsyncOpenPostgresCheckpointer.get_next_version`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.get_next_version]."""
         return self._saver.get_next_version(current, channel)
-
-
-def _new_event_loop() -> asyncio.AbstractEventLoop:
-    """Create the background event loop; psycopg async requires SelectorEventLoop on Windows."""
-    if sys.platform == "win32":
-        return asyncio.SelectorEventLoop()
-    return asyncio.new_event_loop()
 
 
 class _LoopGate:

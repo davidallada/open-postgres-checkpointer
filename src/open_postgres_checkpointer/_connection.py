@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import select
+import sys
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, Final
 
@@ -62,6 +63,14 @@ def merge_conn_kwargs(
     ):
         defaults["application_name"] = DEFAULT_APPLICATION_NAME
     return {**defaults, **extra_conn, "autocommit": True}
+
+
+def new_event_loop() -> asyncio.AbstractEventLoop:
+    """A new event loop psycopg's async connections run on: a selector loop on Windows,
+    where the default proactor loop refuses them."""
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop()
+    return asyncio.new_event_loop()
 
 
 def socket_needs_check(fd: int) -> bool:
