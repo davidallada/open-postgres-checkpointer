@@ -1,4 +1,4 @@
-# ADR-0041 — Default zero-RTT pool checkout check in `from_conn_string`
+# ADR-0041 — Default zero-RTT pool checkout check and connection defaults in `from_conn_string`
 
 - **Status:** Accepted
 - **Date:** 2026-12-05
@@ -35,9 +35,14 @@ only when the socket is closed, broken, invalid, or signals activity. When a che
 schedules one background `pool.check()` sweep so remaining dead idle connections are replaced
 during the first backoff sleep instead of stalling sequentially.
 
+`from_conn_string()` will also set default libpq connection parameters when not already specified
+in `conn_string`, `conn_kwargs`, or the corresponding libpq environment variables
+(`PGCONNECT_TIMEOUT`, `PGAPPNAME`): TCP keepalives (`keepalives=1`, `keepalives_idle=30`,
+`keepalives_interval=10`, `keepalives_count=3`, skipped when `keepalives` is explicitly disabled),
+`connect_timeout=10`, and `application_name="open-postgres-checkpointer"`.
+
 Callers may override this with `pool_kwargs={"check": AsyncConnectionPool.check_connection}` (to
-ping on every checkout, e.g. across silent NAT/firewall blackholes) or
-`pool_kwargs={"check": None}` (to disable checkout checks).
+ping on every checkout) or `pool_kwargs={"check": None}` (to disable checkout checks).
 
 ## Alternatives considered
 
@@ -57,13 +62,18 @@ ping on every checkout, e.g. across silent NAT/firewall blackholes) or
   slot in the pool.
 - Benign unsolicited server frames (such as TLS 1.3 `NewSessionTicket` or `NoticeResponse`) trigger
   one `check_connection` pass to consume them, then return to zero-RTT checkouts.
-- Silent network blackholes (where a firewall drops packets with neither FIN nor RST) are not
-  visible to `poll(0)` until TCP keepalives fire; deployments behind silent-drop NATs can opt into
-  `pool_kwargs={"check": AsyncConnectionPool.check_connection}` or libpq keepalive `conn_kwargs`.
+- Silent network blackholes (where a firewall drops packets with neither FIN nor RST) are bounded
+  by the default TCP keepalive probes (`30s` idle, `3 × 10s` probes) rather than the OS default
+  (2 hours on Linux), after which the kernel flags the socket and `poll(0)` catches it with zero
+  extra round trips. Deployments that need immediate per-checkout verification can still opt into
+  `pool_kwargs={"check": AsyncConnectionPool.check_connection}`.
+- Default `connect_timeout=10` prevents startup probes and background pool reconnects from hanging
+  indefinitely on unreachable hosts, and default `application_name="open-postgres-checkpointer"`
+  identifies saver sessions in `pg_stat_activity`, `pg_locks`, and `rehydrate` warnings.
 
 ## References
 
-- `src/open_postgres_checkpointer/aio.py` (`_socket_needs_check`, `_check_connection_fast`, `from_conn_string`)
+- `src/open_postgres_checkpointer/aio.py` (`_merge_conn_kwargs`, `_socket_needs_check`, `_check_connection_fast`, `from_conn_string`)
 - `tests/test_from_conn_string.py`
 - `tests/integration/test_setup_and_pool.py`
 - [Adopting the saver](../adoption.md#what-you-need)

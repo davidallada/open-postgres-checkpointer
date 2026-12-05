@@ -595,7 +595,10 @@ async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps
             assert await second.aget_tuple(_CONFIG) is not None
 
 
-async def test_from_conn_string_forwards_pool_and_conn_options(db: str) -> None:
+async def test_from_conn_string_forwards_pool_and_conn_options(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PGAPPNAME", raising=False)
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db,
         min_size=1,
@@ -610,12 +613,16 @@ async def test_from_conn_string_forwards_pool_and_conn_options(db: str) -> None:
             cur = await conn.execute("SHOW application_name")
             assert await cur.fetchone() == ("opc-pool-test",)
 
-    # max_size < 4 without min_size auto-caps min_size instead of raising ValueError.
+    # max_size < 4 without min_size auto-caps min_size instead of raising ValueError,
+    # and default application_name applies when unset by URI/conn_kwargs/PGAPPNAME.
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, max_size=2
     ) as small_saver:
         assert small_saver.pool.min_size == 2
         assert small_saver.pool.max_size == 2
+        async with small_saver.pool.connection() as conn:
+            cur = await conn.execute("SHOW application_name")
+            assert await cur.fetchone() == ("open-postgres-checkpointer",)
 
 
 async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_else(

@@ -16,9 +16,13 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`
   installs a zero-RTT socket-readability check on checkout (falling back to
   `AsyncConnectionPool.check_connection` on EOF/RST/activity and sweeping remaining dead sockets
-  on failure, so a Postgres restart does not fail the next turn; [ADR-0041](adr/0041-default-pool-connection-check.md)).
+  on failure, so a Postgres restart does not fail the next turn; [ADR-0041](adr/0041-default-pool-connection-check.md)),
+  along with TCP keepalives (`keepalives=1`, `keepalives_idle=30`, `keepalives_interval=10`,
+  `keepalives_count=3`), `connect_timeout=10`, and `application_name="open-postgres-checkpointer"`
+  when not already set in the connection string, `conn_kwargs`, or `PGCONNECT_TIMEOUT` /
+  `PGAPPNAME`.
   Pass `pool_kwargs={"check": AsyncConnectionPool.check_connection}` to ping on every checkout
-  (for silent network blackholes) or `pool_kwargs={"check": None}` to disable it. An async
+  (for stricter immediate verification) or `pool_kwargs={"check": None}` to disable it. An async
   application that shares its own
   `AsyncConnectionPool(DB_URI, min_size=..., max_size=..., kwargs={"autocommit": True})`
   configures `check` on that pool directly, passes it to `AsyncOpenPostgresCheckpointer(pool)` and

@@ -496,3 +496,60 @@ async def test_from_conn_string_default_check_and_override(
     assert callable(recorded_checks[0])
     assert recorded_checks[1] is None
     assert recorded_checks[2] is _custom_check
+
+
+def test_merge_conn_kwargs_defaults_and_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from open_postgres_checkpointer import aio
+
+    monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+    monkeypatch.delenv("PGAPPNAME", raising=False)
+
+    # Plain URI gets all defaults.
+    assert aio._merge_conn_kwargs("postgresql://h/db", {}) == {
+        "prepare_threshold": 0,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+        "connect_timeout": 10,
+        "application_name": "open-postgres-checkpointer",
+        "autocommit": True,
+    }
+
+    # Parameters already in the URI are not overridden by defaults.
+    uri_merged = aio._merge_conn_kwargs(
+        "postgresql://h/db?connect_timeout=3&application_name=from-uri&keepalives_idle=60",
+        {},
+    )
+    assert "connect_timeout" not in uri_merged
+    assert "application_name" not in uri_merged
+    assert "keepalives_idle" not in uri_merged
+    assert uri_merged["keepalives"] == 1
+    assert uri_merged["keepalives_interval"] == 10
+    assert uri_merged["keepalives_count"] == 3
+
+    # Disabling keepalives via URI or conn_kwargs suppresses keepalives_* defaults.
+    assert "keepalives_idle" not in aio._merge_conn_kwargs(
+        "postgresql://h/db?keepalives=0", {}
+    )
+    disabled = aio._merge_conn_kwargs("postgresql://h/db", {"keepalives": 0})
+    assert disabled["keepalives"] == 0
+    assert "keepalives_idle" not in disabled
+
+    # PGCONNECT_TIMEOUT and PGAPPNAME env vars are respected.
+    monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
+    monkeypatch.setenv("PGAPPNAME", "from-env")
+    env_merged = aio._merge_conn_kwargs("postgresql://h/db", {})
+    assert "connect_timeout" not in env_merged
+    assert "application_name" not in env_merged
+
+    # Explicit conn_kwargs win over both defaults and env vars, and invalid URIs don't crash.
+    override = aio._merge_conn_kwargs(
+        "not a valid :// uri",
+        {"connect_timeout": 2, "application_name": "from-kwarg"},
+    )
+    assert override["connect_timeout"] == 2
+    assert override["application_name"] == "from-kwarg"
+    assert override["autocommit"] is True

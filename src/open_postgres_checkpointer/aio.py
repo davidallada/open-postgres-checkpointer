@@ -76,6 +76,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import select
 from collections import Counter
@@ -98,7 +99,13 @@ from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
 )
 from psycopg import AsyncConnection
-from psycopg.errors import ForeignKeyViolation, SerializationFailure, UniqueViolation
+from psycopg.conninfo import conninfo_to_dict
+from psycopg.errors import (
+    ForeignKeyViolation,
+    ProgrammingError,
+    SerializationFailure,
+    UniqueViolation,
+)
 from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4, Int8
@@ -218,6 +225,48 @@ class SweepReport:
 
 #: Pool parameters that ``from_conn_string`` manages itself and refuses in ``pool_kwargs``.
 _RESERVED_POOL_KWARGS: Final = frozenset({"open", "kwargs", "min_size", "max_size"})
+#: Default libpq TCP keepalive parameters applied by ``from_conn_string`` unless overridden.
+_DEFAULT_KEEPALIVES: Final[dict[str, int]] = {
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+}
+_DEFAULT_CONNECT_TIMEOUT: Final = 10
+_DEFAULT_APPLICATION_NAME: Final = "open-postgres-checkpointer"
+
+
+def _merge_conn_kwargs(
+    conn_string: str, extra_conn: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Merge ``from_conn_string``'s default connection kwargs with caller overrides.
+
+    Respects parameters already present in ``conn_string`` (URI or keyword/value),
+    ``extra_conn``, and libpq env vars (``PGCONNECT_TIMEOUT``, ``PGAPPNAME``).
+    """
+    try:
+        uri_params = conninfo_to_dict(conn_string)
+    except ProgrammingError:
+        uri_params = {}
+    defaults: dict[str, Any] = {"prepare_threshold": 0}
+    keepalives_setting = extra_conn.get("keepalives", uri_params.get("keepalives"))
+    if str(keepalives_setting).lower() not in {"0", "false"}:
+        for key, value in _DEFAULT_KEEPALIVES.items():
+            if key not in uri_params and key not in extra_conn:
+                defaults[key] = value
+    if (
+        "connect_timeout" not in uri_params
+        and "connect_timeout" not in extra_conn
+        and "PGCONNECT_TIMEOUT" not in os.environ
+    ):
+        defaults["connect_timeout"] = _DEFAULT_CONNECT_TIMEOUT
+    if (
+        "application_name" not in uri_params
+        and "application_name" not in extra_conn
+        and "PGAPPNAME" not in os.environ
+    ):
+        defaults["application_name"] = _DEFAULT_APPLICATION_NAME
+    return {**defaults, **extra_conn, "autocommit": True}
 
 
 def _socket_needs_check(fd: int) -> bool:
@@ -462,8 +511,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         dead pooled sockets on failure); pass ``pool_kwargs={"check": None}`` to disable
         it or ``pool_kwargs={"check": AsyncConnectionPool.check_connection}`` to ping on
         every checkout. ``conn_kwargs`` are forwarded to each connection (and the
-        startup probe), keeping ``prepare_threshold=0`` by default and requiring
-        ``autocommit=True``.
+        startup probe), keeping ``prepare_threshold=0``, TCP keepalives
+        (``keepalives=1``, ``keepalives_idle=30``, ``keepalives_interval=10``,
+        ``keepalives_count=3``), ``connect_timeout=10``, and
+        ``application_name="open-postgres-checkpointer"`` by default (respecting values
+        already set in ``conn_string``, ``conn_kwargs``, or ``PGCONNECT_TIMEOUT`` /
+        ``PGAPPNAME``), and requiring ``autocommit=True``.
 
         Opens and closes one connection first, so a bad ``conn_string`` raises psycopg's
         ``OperationalError`` at once, not the pool's ``PoolTimeout`` on the first operation.
@@ -485,12 +538,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             )
             raise PoolConfigError(msg)
         # prepare_threshold=0, as upstream's: every statement text is constant, so
-        # preparing on first use pays off.
-        merged_conn_kwargs: dict[str, Any] = {
-            "prepare_threshold": 0,
-            **extra_conn,
-            "autocommit": True,
-        }
+        # preparing on first use pays off; keepalives, connect_timeout and
+        # application_name apply only when unset in conn_string, conn_kwargs and env.
+        merged_conn_kwargs = _merge_conn_kwargs(conn_string, extra_conn)
         resolved_min = (
             (4 if max_size is None else min(4, max_size))
             if min_size is None
