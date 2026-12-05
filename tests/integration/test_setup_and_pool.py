@@ -15,7 +15,7 @@ from psycopg.errors import InternalError_, UniqueViolation
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolClosed
 
-from open_postgres_checkpointer import _migrations
+from open_postgres_checkpointer import _migrations, open_pool
 from open_postgres_checkpointer._errors import (
     CheckpointerError,
     MigrationError,
@@ -593,6 +593,17 @@ async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps
         # The external pool remains healthy and usable by another saver.
         async with AsyncOpenPostgresCheckpointer(pool) as second:
             assert await second.aget_tuple(_CONFIG) is not None
+
+
+async def test_open_pool_outlives_the_saver_it_was_passed_to(db: str) -> None:
+    async with open_pool(db) as pool:
+        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+            await saver.aput(_CONFIG, empty_checkpoint(), {}, {})
+
+        assert not pool.closed
+        async with AsyncOpenPostgresCheckpointer(pool) as second:
+            assert await second.aget_tuple(_CONFIG) is not None
+    assert pool.closed
 
 
 async def test_from_conn_string_forwards_pool_and_conn_options(

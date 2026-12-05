@@ -125,6 +125,11 @@ async def open_pool(
     rather than ``PoolTimeout``, and installs a default checkout check (unless
     ``pool_kwargs`` specifies ``check``) that sweeps remaining dead idle sockets in the
     background on failure.
+
+    This is the pool ``from_conn_string`` builds. An application that owns its pool, to
+    share it or to outlive one saver, opens it here and passes it to
+    [`AsyncOpenPostgresCheckpointer`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer];
+    the pool closes when this block exits, not when the saver does.
     """
     extra_pool: dict[str, Any] = dict(pool_kwargs or {})
     reserved = RESERVED_POOL_KWARGS.intersection(extra_pool)
