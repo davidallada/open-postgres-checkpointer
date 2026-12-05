@@ -3,17 +3,16 @@
 ## Install
 
 ```bash
-pip install --pre "open-postgres-checkpointer[binary]"
+pip install "open-postgres-checkpointer[binary]"
 # or
-uv add "open-postgres-checkpointer[binary]>=1.0.0rc2"
+uv add "open-postgres-checkpointer[binary]"
 ```
 
 `[binary]` installs psycopg's bundled `libpq`. If the machine already has PostgreSQL's `libpq`
 installed, you can install bare `open-postgres-checkpointer` (or `[c]` for psycopg's C extension);
 importing the saver with no `libpq` available fails with `ImportError: no pq wrapper available`.
 
-`--pre` (or a pre-release version in the requirement) is needed while only release candidates
-are published. To install the current source instead:
+To install the current source instead:
 
 ```bash
 uv add "open-postgres-checkpointer @ git+https://github.com/davidallada/open-postgres-checkpointer"

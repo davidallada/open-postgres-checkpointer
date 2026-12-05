@@ -8,7 +8,7 @@ authors = [{ name = "David Allada", email = "davidanilallada@gmail.com" }]
 requires-python = ">=3.11"
 keywords = ["langgraph", "langchain", "checkpointer", "checkpoint", "postgres", "postgresql", "zstd"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
