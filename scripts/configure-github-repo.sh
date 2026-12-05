@@ -257,7 +257,7 @@ JSON
 )
 upsert_ruleset "protect-release-tags" "${PROTECT_TAGS_JSON}"
 
-# 6. Protected environments for TestPyPI and PyPI: v* tags only + maintainer approval gate.
+# 6. Protected environment for PyPI: v* tags only + maintainer approval gate.
 ENV_JSON=$(cat <<JSON
 {
   "reviewers": [
@@ -271,7 +271,7 @@ ENV_JSON=$(cat <<JSON
 JSON
 )
 
-for ENV_NAME in testpypi pypi; do
+for ENV_NAME in pypi; do
   if [[ "${DRY_RUN}" == "true" ]]; then
     echo "[dry-run] PUT repos/${REPO}/environments/${ENV_NAME} (reviewer=${MAINTAINER}, v* tags only)"
     continue
@@ -290,6 +290,6 @@ done
 
 echo ""
 echo "Done. Remaining external steps (outside GitHub):"
-echo "  1. Register Trusted Publishers on PyPI and TestPyPI for ${REPO}:"
-echo "     workflow: release.yml, environments: pypi / testpypi"
+echo "  1. Register a Trusted Publisher on PyPI for ${REPO}:"
+echo "     workflow: release.yml, environment: pypi"
 echo "  2. Trigger docs.yml once (or push to main) to publish ${HOMEPAGE}"

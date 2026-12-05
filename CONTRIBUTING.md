@@ -130,19 +130,15 @@ The workflow then:
    3.11–3.14) on the tagged commit. Nothing is attested or published unless it passes.
 3. **attest** — generates GitHub SLSA build provenance attestations (`actions/attest-build-provenance`)
    for the wheel and sdist, verifiable via `gh attestation verify`.
-4. **publish-testpypi** — pre-releases only (`a`, `b` or `rc` versions): uploads to
-   TestPyPI through trusted publishing (with automatic PEP 740 digital attestations), in
-   the `testpypi` environment.
-5. **publish-pypi** — every tag, pre-releases included: uploads to PyPI through trusted
-   publishing (with automatic PEP 740 digital attestations), in the `pypi` environment,
-   after TestPyPI succeeded when it ran.
-6. **github-release** — creates the GitHub Release for the tag with the sdist, the wheel,
+4. **publish-pypi** — every tag, pre-releases included: uploads to PyPI through trusted
+   publishing (with automatic PEP 740 digital attestations), in the `pypi` environment.
+5. **github-release** — creates the GitHub Release for the tag with the sdist, the wheel,
    `SHA256SUMS`, and the CHANGELOG section, marked a pre-release for `a`, `b` and `rc`
    versions.
 
-No job holds an API token: (Test)PyPI trusts the workflow through OIDC. That needs, once,
-a trusted publisher on PyPI and on TestPyPI for this repository, workflow `release.yml`
-and environment `pypi` / `testpypi` respectively, and those two environments on GitHub.
+No job holds an API token: PyPI trusts the workflow through OIDC. That needs, once, a
+trusted publisher on PyPI for this repository, workflow `release.yml` and environment
+`pypi`, and that environment on GitHub.
 A version on PyPI cannot be uploaded again, so a failed build means a new version, not a
 re-push of the same tag with different files.
 
