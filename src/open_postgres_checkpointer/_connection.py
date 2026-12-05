@@ -1,0 +1,199 @@
+"""Connection pool setup, libpq defaults, and zero-RTT checkout health checks."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import select
+from contextlib import asynccontextmanager, suppress
+from typing import TYPE_CHECKING, Any, Final
+
+from psycopg import AsyncConnection
+from psycopg.conninfo import conninfo_to_dict
+from psycopg.errors import ProgrammingError
+from psycopg_pool import AsyncConnectionPool
+
+from open_postgres_checkpointer._errors import PoolConfigError
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Mapping
+
+#: Pool parameters that ``open_pool`` manages itself and refuses in ``pool_kwargs``.
+RESERVED_POOL_KWARGS: Final = frozenset({"open", "kwargs", "min_size", "max_size"})
+#: Default libpq TCP keepalive parameters applied unless overridden.
+DEFAULT_KEEPALIVES: Final[dict[str, int]] = {
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+}
+DEFAULT_CONNECT_TIMEOUT: Final = 10
+DEFAULT_APPLICATION_NAME: Final = "open-postgres-checkpointer"
+
+
+def merge_conn_kwargs(
+    conn_string: str, extra_conn: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Merge default connection kwargs with caller overrides.
+
+    Respects parameters already present in ``conn_string`` (URI or keyword/value),
+    ``extra_conn``, and libpq env vars (``PGCONNECT_TIMEOUT``, ``PGAPPNAME``).
+    """
+    try:
+        uri_params = conninfo_to_dict(conn_string)
+    except ProgrammingError:
+        uri_params = {}
+    defaults: dict[str, Any] = {"prepare_threshold": 0}
+    keepalives_setting = extra_conn.get("keepalives", uri_params.get("keepalives"))
+    if str(keepalives_setting).lower() not in {"0", "false"}:
+        for key, value in DEFAULT_KEEPALIVES.items():
+            if key not in uri_params and key not in extra_conn:
+                defaults[key] = value
+    if (
+        "connect_timeout" not in uri_params
+        and "connect_timeout" not in extra_conn
+        and "PGCONNECT_TIMEOUT" not in os.environ
+    ):
+        defaults["connect_timeout"] = DEFAULT_CONNECT_TIMEOUT
+    if (
+        "application_name" not in uri_params
+        and "application_name" not in extra_conn
+        and "PGAPPNAME" not in os.environ
+    ):
+        defaults["application_name"] = DEFAULT_APPLICATION_NAME
+    return {**defaults, **extra_conn, "autocommit": True}
+
+
+def socket_needs_check(fd: int) -> bool:
+    """Return True if ``fd`` has unread bytes, EOF, hangup, or error ready."""
+    try:
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            # POLLERR, POLLHUP and POLLNVAL are always reported by poll(2).
+            return bool(poller.poll(0))
+        readable, _, errored = select.select([fd], [], [fd], 0)
+        return bool(readable or errored)
+    except (OSError, ValueError):
+        return True
+
+
+async def check_connection_fast(conn: AsyncConnection[Any]) -> None:
+    """Zero-RTT pool checkout check on a healthy idle socket.
+
+    An idle autocommit Postgres connection has no unread bytes. When Postgres restarts,
+    terminates the backend, or resets TCP, the socket becomes immediately readable,
+    hung up, or errored; only then do we delegate to
+    ``AsyncConnectionPool.check_connection`` (which consumes any benign notice/TLS ticket
+    or raises on a dead connection so the pool discards and replaces it).
+    """
+    if (
+        conn.closed
+        or conn.broken
+        or (fd := conn.fileno()) < 0
+        or socket_needs_check(fd)
+    ):
+        await AsyncConnectionPool.check_connection(conn)
+
+
+def require_autocommit(conn: AsyncConnection[Any]) -> None:
+    """Raise ``PoolConfigError`` unless ``conn`` is in autocommit mode."""
+    if not conn.autocommit:
+        msg = (
+            "the pool handed out a connection that is not in autocommit mode. Build the "
+            'pool with kwargs={"autocommit": True}: setup() runs CREATE INDEX CONCURRENTLY '
+            "(upstream's migrations and ours), which cannot run in a transaction block, and "
+            "every other operation either commits one statement on its own or opens its own "
+            "transaction, which must be a real one, not a savepoint in an implicit one."
+        )
+        raise PoolConfigError(msg)
+
+
+@asynccontextmanager
+async def open_pool(
+    conn_string: str,
+    *,
+    min_size: int | None = None,
+    max_size: int | None = None,
+    pool_kwargs: Mapping[str, Any] | None = None,
+    conn_kwargs: Mapping[str, Any] | None = None,
+) -> AsyncGenerator[AsyncConnectionPool[AsyncConnection[Any]]]:
+    """Open a validated autocommit ``AsyncConnectionPool`` with a zero-RTT checkout check.
+
+    Validates ``pool_kwargs`` and ``conn_kwargs``, opens and closes a startup probe
+    connection so an unreachable ``conn_string`` raises ``OperationalError`` immediately
+    rather than ``PoolTimeout``, and installs a default checkout check (unless
+    ``pool_kwargs`` specifies ``check``) that sweeps remaining dead idle sockets in the
+    background on failure.
+
+    This is the pool ``from_conn_string`` builds. An application that owns its pool, to
+    share it or to outlive one saver, opens it here and passes it to
+    [`AsyncOpenPostgresCheckpointer`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer];
+    the pool closes when this block exits, not when the saver does.
+    """
+    extra_pool: dict[str, Any] = dict(pool_kwargs or {})
+    reserved = RESERVED_POOL_KWARGS.intersection(extra_pool)
+    if reserved:
+        names = ", ".join(sorted(reserved))
+        msg = f"pool_kwargs cannot set reserved parameter(s): {names}"
+        raise ValueError(msg)
+    extra_conn: dict[str, Any] = dict(conn_kwargs or {})
+    if "autocommit" in extra_conn and not extra_conn["autocommit"]:
+        msg = (
+            "conn_kwargs cannot set autocommit=False: every connection used by this "
+            "saver must be in autocommit mode."
+        )
+        raise PoolConfigError(msg)
+    merged_conn_kwargs = merge_conn_kwargs(conn_string, extra_conn)
+    resolved_min = (
+        (4 if max_size is None else min(4, max_size)) if min_size is None else min_size
+    )
+    pool_ref: list[AsyncConnectionPool[AsyncConnection[Any]]] = []
+    sweep_task: asyncio.Task[None] | None = None
+    if "check" not in extra_pool:
+
+        async def _sweep() -> None:
+            with suppress(Exception):
+                await pool_ref[0].check()
+
+        async def _default_check(conn: AsyncConnection[Any]) -> None:
+            nonlocal sweep_task
+            try:
+                await check_connection_fast(conn)
+            except Exception:
+                # A Postgres restart kills every idle connection in the pool at once.
+                # Without sweeping the remaining idle slots, psycopg_pool's backoff loop
+                # pops and sleeps on each dead connection sequentially (1+2+4+8s, or
+                # PoolTimeout on larger pools). One background pool.check() drains the
+                # remaining dead sockets during the first backoff sleep.
+                if (
+                    pool_ref
+                    and not pool_ref[0].closed
+                    and (sweep_task is None or sweep_task.done())
+                ):
+                    sweep_task = asyncio.create_task(_sweep())
+                raise
+
+        extra_pool["check"] = _default_check
+
+    # Construct with open=False before the probe so invalid sizes/kwargs fail at once
+    # without touching the network.
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        conn_string,
+        min_size=resolved_min,
+        max_size=max_size,
+        kwargs=merged_conn_kwargs,
+        open=False,
+        **extra_pool,
+    )
+    pool_ref.append(pool)
+    async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs):
+        pass
+    async with pool:
+        try:
+            yield pool
+        finally:
+            if sweep_task is not None and not sweep_task.done():
+                sweep_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sweep_task
