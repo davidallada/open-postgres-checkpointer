@@ -143,14 +143,14 @@ async def test_with_allowlist_clones_share_patching_off_and_migrations_checked()
             "AsyncOpenPostgresCheckpointer",
             saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
         )
-        assert not saver._patching_off
-        assert not clone_a._patching_off
-        assert not clone_b._patching_off
+        assert not saver._codec_state.patching_off
+        assert not clone_a._codec_state.patching_off
+        assert not clone_b._codec_state.patching_off
 
         clone_a._turn_patching_off()
-        assert saver._patching_off
+        assert saver._codec_state.patching_off
         assert saver._full_copies
-        assert clone_b._patching_off
+        assert clone_b._codec_state.patching_off
         assert clone_b._full_copies
 
         saver._codec_state.migrations_checked = True

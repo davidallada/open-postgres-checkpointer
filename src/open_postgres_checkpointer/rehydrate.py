@@ -123,12 +123,10 @@ async def _scan(
     ``last_key``. With ``last_key`` None, the scan starts at the first row.
     """
     async with conn.cursor(binary=True, row_factory=dict_row) as cur:
-        if last_key is None:
-            await cur.execute(_sql.rehydrate_scan_sql(query, None), (_SCAN_ROWS,))
-        else:
-            await cur.execute(
-                _sql.rehydrate_scan_sql(query, after_sql), (*last_key, _SCAN_ROWS)
-            )
+        await cur.execute(
+            query.format(after="TRUE" if last_key is None else after_sql),
+            (*(last_key or ()), _SCAN_ROWS),
+        )
         return await cur.fetchall()
 
 

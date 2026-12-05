@@ -328,16 +328,20 @@ def select_sql(where: LiteralString) -> LiteralString:
     One statement, so the values come from the same snapshot as the checkpoints that name
     them.
     """
-    return _read_sql(f"""
+    return _read_sql(_page_sql(where))
+
+
+def _page_sql(where: LiteralString) -> LiteralString:
+    return f"""
     SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint,
            metadata
     FROM checkpoints
     WHERE {where}
     ORDER BY {ORDER}
-    LIMIT %(limit)s""")  # noqa: S608 -- interpolates this module's ORDER and callers' fixed predicates
+    LIMIT %(limit)s"""  # noqa: S608 -- interpolates this module's ORDER and callers' fixed predicates
 
 
-def _read_sql(page: LiteralString) -> LiteralString:
+def _read_sql(page: LiteralString, *, skip: bool = False) -> LiteralString:
     """The statement `select_sql` describes, over the checkpoint rows ``page`` selects.
 
     ``page`` is a SELECT that returns ``thread_id``, ``checkpoint_ns``, ``checkpoint_id``,
@@ -345,7 +349,33 @@ def _read_sql(page: LiteralString) -> LiteralString:
     checkpoint row carries its head generation, its channel versions, its pending writes
     and (before format v4) its pending sends. Text goes into the writes' ``bytea`` arrays
     through ``convert_to``: a ``::bytea`` cast would read backslashes in it as escapes.
+
+    ``skip`` is for a ``page`` of one checkpoint: a base fetched only as a patch's base
+    comes back with a NULL ``blob`` when ``%(skip_channels)s``/``%(skip_versions)s`` name
+    it (the caller holds it in ``BaseCache``), which saves detoasting and sending it while
+    still checking that the row exists and reading its type.
     """
+    # With one checkpoint each channel is in `vals` once, so a patch's base is never also
+    # a named value of that channel: UNION ALL loses nothing and keeps the flag exact.
+    union: LiteralString = "UNION ALL" if skip else "UNION"
+    named: LiteralString = ", FALSE AS is_base_only" if skip else ""
+    base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
+    skip_cte: LiteralString = (
+        """,
+skip AS MATERIALIZED (
+    SELECT * FROM unnest(%(skip_channels)s::text[], %(skip_versions)s::text[])
+        AS s(channel, version)
+)"""
+        if skip
+        else ""
+    )
+    blob: LiteralString = (
+        """CASE WHEN k.is_base_only AND EXISTS (
+        SELECT 1 FROM skip s WHERE s.channel = k.channel AND s.version = k.version
+    ) THEN NULL::bytea ELSE bl.blob END"""
+        if skip
+        else "bl.blob"
+    )
     return f"""
 WITH page AS MATERIALIZED ({page}
 ),
@@ -368,11 +398,11 @@ vals AS MATERIALIZED (
 -- every value to fetch: the named values and their bases, each once. A base is a full
 -- copy, so it names no base of its own: one step finds them all.
 wanted AS (
-    SELECT thread_id, checkpoint_ns, channel, version, base_version FROM vals
-    UNION
-    SELECT thread_id, checkpoint_ns, channel, base_version, NULL FROM vals
+    SELECT thread_id, checkpoint_ns, channel, version, base_version{named} FROM vals
+    {union}
+    SELECT thread_id, checkpoint_ns, channel, base_version, NULL{base_only} FROM vals
     WHERE base_version IS NOT NULL
-)
+){skip_cte}
 -- 1. one row per checkpoint of the page. Numbered here, not in `page`: a window there
 -- would run before LIMIT, over every matching row
 SELECT row_number() OVER (ORDER BY {ORDER}) AS n,
@@ -403,7 +433,7 @@ FROM page p
 UNION ALL
 -- 2. one row per wanted value, with n NULL
 SELECT NULL, k.thread_id, k.checkpoint_ns, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    bl.channel, bl.version, bl.type, bl.blob, k.base_version
+    bl.channel, bl.version, bl.type, {blob}, k.base_version
 FROM wanted k
 -- a primary-key probe per key whatever the estimates: jsonb_each_text is guessed at 100
 -- rows a checkpoint, which can otherwise plan a scan of the whole table
@@ -446,101 +476,14 @@ SELECT_BY_KEYS_SQL = _read_sql("""
         LIMIT 1
     ) c""")
 
-GET_LATEST_SQL = select_sql(
+_LATEST: LiteralString = (
     "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
 )
-GET_BY_ID_SQL = select_sql(
-    "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
-    + " AND checkpoint_id = %(checkpoint_id)s"
-)
-
-
-def _read_skip_sql(where: LiteralString) -> LiteralString:
-    """Single-checkpoint read (`LIMIT 1`) that omits ``blob`` (returns ``NULL``) for
-    patch-only base rows already held in ``BaseCache``, avoiding TOAST detoasting and
-    network transfer while still verifying base row existence and type."""
-    return f"""
-WITH page AS MATERIALIZED (
-    SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint,
-           metadata
-    FROM checkpoints
-    WHERE {where}
-    ORDER BY {ORDER}
-    LIMIT %(limit)s
-),
-keys AS (
-    SELECT DISTINCT p.thread_id, p.checkpoint_ns, v.key AS channel, v.value AS version
-    FROM page p CROSS JOIN LATERAL jsonb_each_text(p.checkpoint -> 'channel_versions') v
-),
-vals AS MATERIALIZED (
-    SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
-    FROM keys k
-    LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
-        WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
-          AND channel = k.channel AND version = k.version
-        LIMIT 1
-    ) s ON TRUE
-),
--- On a 1-row read, each channel appears once in `vals`, so a patch's base is never
--- also a direct value of that same channel.
-wanted AS (
-    SELECT thread_id, checkpoint_ns, channel, version, base_version,
-           FALSE AS is_base_only FROM vals
-    UNION ALL
-    SELECT thread_id, checkpoint_ns, channel, base_version, NULL,
-           TRUE AS is_base_only FROM vals
-    WHERE base_version IS NOT NULL
-),
-skip AS MATERIALIZED (
-    SELECT * FROM unnest(%(skip_channels)s::text[], %(skip_versions)s::text[])
-        AS s(channel, version)
-)
-SELECT row_number() OVER (ORDER BY {ORDER}) AS n,
-    p.thread_id, p.checkpoint_ns, p.checkpoint_id, p.parent_checkpoint_id,
-    p.checkpoint, p.metadata,
-    (SELECT h.seq FROM opc_thread_head h WHERE h.thread_id = p.thread_id) AS head_seq,
-    (SELECT array_agg(array[v.key, v.value])
-     FROM jsonb_each_text(p.checkpoint -> 'channel_versions') v) AS versions,
-    (SELECT array_agg(array[convert_to(w.task_id, 'UTF8'), convert_to(w.channel, 'UTF8'),
-                            convert_to(w.type, 'UTF8'), w.blob,
-                            convert_to(w.task_path, 'UTF8'), convert_to(w.idx::text, 'UTF8')])
-     FROM checkpoint_writes w
-     WHERE w.thread_id = p.thread_id AND w.checkpoint_ns = p.checkpoint_ns
-       AND w.checkpoint_id = p.checkpoint_id) AS pending_writes,
-    (SELECT array_agg(array[convert_to(w.type, 'UTF8'), w.blob]
-                      ORDER BY w.task_path, w.task_id, w.idx)
-     FROM checkpoint_writes w
-     WHERE (p.checkpoint ->> 'v')::int < 4
-       AND w.thread_id = p.thread_id AND w.checkpoint_ns = p.checkpoint_ns
-       AND w.checkpoint_id = p.parent_checkpoint_id AND w.channel = '{TASKS}') AS pending_sends,
-    NULL::text AS channel, NULL::text AS version, NULL::text AS type, NULL::bytea AS blob,
-    NULL::text AS base_version
-FROM page p
-UNION ALL
-SELECT NULL, k.thread_id, k.checkpoint_ns, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    bl.channel, bl.version, bl.type,
-    CASE WHEN k.is_base_only AND EXISTS (
-        SELECT 1 FROM skip s WHERE s.channel = k.channel AND s.version = k.version
-    ) THEN NULL::bytea ELSE bl.blob END,
-    k.base_version
-FROM wanted k
-CROSS JOIN LATERAL (
-    SELECT channel, version, type, blob FROM checkpoint_blobs
-    WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
-      AND channel = k.channel AND version = k.version
-    LIMIT 1
-) bl
-"""  # noqa: S608 -- interpolates upstream's TASKS, this module's ORDER and callers' fixed predicates
-
-
-GET_LATEST_SKIP_SQL = _read_skip_sql(
-    "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
-)
-GET_BY_ID_SKIP_SQL = _read_skip_sql(
-    "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
-    + " AND checkpoint_id = %(checkpoint_id)s"
-)
+_BY_ID: LiteralString = _LATEST + " AND checkpoint_id = %(checkpoint_id)s"
+GET_LATEST_SQL = select_sql(_LATEST)
+GET_BY_ID_SQL = select_sql(_BY_ID)
+GET_LATEST_SKIP_SQL = _read_sql(_page_sql(_LATEST), skip=True)
+GET_BY_ID_SKIP_SQL = _read_sql(_page_sql(_BY_ID), skip=True)
 # The keyset cursor: the rows after (`after_id`, `after_thread`, `after_ns`) in `ORDER`.
 # The plain bound lets an index range scan stop at the cursor; the row comparison breaks
 # ties between threads and namespaces that share a checkpoint id.
@@ -942,14 +885,6 @@ SELECT count(*) AS deleted FROM gone
 
 
 # ── rehydrate (rehydrate.py) ────────────────────────────────────────────────────────────
-
-
-def rehydrate_scan_sql(
-    template: LiteralString, after_sql: LiteralString | None
-) -> LiteralString:
-    """Build a ``rehydrate`` scan query for the first page (``after_sql is None``) or a
-    continuation past the last key."""
-    return template.format(after="TRUE" if after_sql is None else after_sql)
 
 
 # Patches in key order, with the first 18 bytes (the largest zstd frame header) and the
