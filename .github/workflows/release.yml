@@ -1,9 +1,9 @@
 name: release
 
-# A pushed `v*` tag on a commit of main runs CI on it, builds the sdist and wheel once, publishes them through PyPI trusted
-# publishing (pre-releases to TestPyPI first), then opens the GitHub Release. The
-# `testpypi` and `pypi` environments and their trusted publishers are configured on
-# GitHub and (Test)PyPI, not here (CONTRIBUTING.md, "Release process").
+# A pushed `v*` tag on a commit of main runs CI on it, builds the sdist and wheel once,
+# publishes them through PyPI trusted publishing, then opens the GitHub Release. The `pypi`
+# environment and its trusted publisher are configured on GitHub and PyPI, not here
+# (CONTRIBUTING.md, "Release process").
 on:
   push:
     tags: ["v*"]
@@ -138,37 +138,9 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
 
-  publish-testpypi:
-    # Pre-releases go to TestPyPI first, so a broken upload stops before PyPI.
-    if: needs.build.outputs.prerelease == 'true'
-    needs: [build, ci, attest]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 15
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/open-postgres-checkpointer
-    permissions:
-      id-token: write  # trusted publishing + automatic PEP 740 attestations
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-
   publish-pypi:
-    # Every tag, pre-releases included; after TestPyPI when that ran, at once when skipped.
-    if: >-
-      ${{
-        needs.build.result == 'success' &&
-        needs.ci.result == 'success' &&
-        needs.attest.result == 'success' &&
-        (needs.publish-testpypi.result == 'success' || needs.publish-testpypi.result == 'skipped')
-      }}
-    needs: [build, ci, attest, publish-testpypi]
+    # Every tag, pre-releases included.
+    needs: [build, ci, attest]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     environment:
