@@ -663,9 +663,12 @@ async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_el
 async def _terminate_app_backends(db: str, app_name: str) -> int:
     """Terminate every Postgres backend tagged with ``app_name`` (simulates a restart)."""
     async with await AsyncConnection.connect(db, autocommit=True) as admin:
+        # The timeout makes Postgres wait until each backend has exited. Without it the
+        # call returns once the signal is sent, up to a millisecond before the client
+        # socket shows it, and a checkout inside that gap passes the socket check.
         cur = await admin.execute(
             """SELECT count(*) FROM (
-                   SELECT pg_terminate_backend(pid)
+                   SELECT pg_terminate_backend(pid, 10000)
                    FROM pg_stat_activity
                    WHERE datname = current_database()
                      AND application_name = %s
