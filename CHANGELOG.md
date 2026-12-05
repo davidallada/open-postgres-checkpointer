@@ -6,20 +6,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-05
+
+First stable release.
+
 ### Added
 
-- `open_pool`, the pool `from_conn_string` builds, for an application that owns its pool: the
-  same autocommit connections, checkout check and connection defaults, passed to
-  `AsyncOpenPostgresCheckpointer(pool)`.
+- `open_pool`, the pool `from_conn_string` builds, for an application that owns its checkpointer
+  pool's lifecycle: the same autocommit connections, checkout check and connection defaults, passed
+  to `AsyncOpenPostgresCheckpointer(pool)`.
 - `rehydrate()` accepts `conn_kwargs` (for example `{"prepare_threshold": None}` behind an older
   PgBouncer) and defaults `conn_string=""` to honor `PG*` environment variables / `.pgpass`.
 - `AsyncOpenPostgresCheckpointer` emits a `ResourceWarning` if garbage-collected without being
   closed via `async with` or `await saver.aclose()`.
+- Web-service integration recipes (FastAPI `lifespan` and sync `contextlib.ExitStack`) and Python
+  API stability policy in `docs/adoption.md`.
+- Windows unit-test coverage in CI (`windows-2025`).
 
 ### Fixed
 
 - `opc-rehydrate` runs on a selector event loop on Windows, as the sync saver does. It used the
-  default loop, which psycopg's async connections refuse there. Not tested on Windows.
+  default loop, which psycopg's async connections refuse there.
 - `open_pool`'s startup connectivity probe now honors `pool_kwargs["connection_class"]` instead
   of always connecting with `psycopg.AsyncConnection`.
 
@@ -153,6 +160,7 @@ Found by review before the first release; no published version had them.
   transaction that locks the thread's head row first and deletes in a snapshot taken after the
   lock, at one more round trip per thread.
 
-[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.0.0rc2...HEAD
+[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.0.0rc2...v1.0.0
 [1.0.0rc2]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.0.0rc1...v1.0.0rc2
 [1.0.0rc1]: https://github.com/davidallada/open-postgres-checkpointer/releases/tag/v1.0.0rc1

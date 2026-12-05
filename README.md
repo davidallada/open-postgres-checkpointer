@@ -1,7 +1,7 @@
 # Open Postgres Checkpointer
 
 [![CI](https://github.com/davidallada/open-postgres-checkpointer/actions/workflows/ci.yml/badge.svg)](https://github.com/davidallada/open-postgres-checkpointer/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/open-postgres-checkpointer?include_prereleases)](https://pypi.org/project/open-postgres-checkpointer/)
+[![PyPI](https://img.shields.io/pypi/v/open-postgres-checkpointer)](https://pypi.org/project/open-postgres-checkpointer/)
 [![Python 3.11–3.14](https://img.shields.io/pypi/pyversions/open-postgres-checkpointer)](https://pypi.org/project/open-postgres-checkpointer/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/davidallada/open-postgres-checkpointer/blob/main/LICENSE)
 [![Typed](https://img.shields.io/badge/typing-typed-blue.svg)](https://packaging.python.org/en/latest/specifications/py-typed-data/)
@@ -11,7 +11,7 @@
 
 [Documentation](https://davidallada.github.io/open-postgres-checkpointer/) · [Why & How It Works](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/how-it-works.md) · [Quickstart](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/quickstart.md) · [Benchmarks](#benchmarks) · [Changelog](https://github.com/davidallada/open-postgres-checkpointer/blob/main/CHANGELOG.md)
 
-> **Status:** `1.0.0rc2` is a release candidate. Tested against upstream's `langgraph-checkpoint-conformance` suite. Please report bugs or edge cases in [GitHub Issues](https://github.com/davidallada/open-postgres-checkpointer/issues).
+> **Status:** `1.0.0` is stable. Tested against upstream's `langgraph-checkpoint-conformance` suite. Please report bugs or edge cases in [GitHub Issues](https://github.com/davidallada/open-postgres-checkpointer/issues).
 
 ---
 
@@ -37,17 +37,16 @@ For turn-by-turn diagrams of how upstream stores checkpoints and how each optimi
 ## Installation
 
 ```bash
-pip install --pre "open-postgres-checkpointer[binary]"
+pip install "open-postgres-checkpointer[binary]"
 ```
 
 Or with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add "open-postgres-checkpointer[binary]>=1.0.0rc2"
+uv add "open-postgres-checkpointer[binary]"
 ```
 
 - `[binary]` installs psycopg's bundled `libpq`. If your environment already provides PostgreSQL's `libpq`, you can install bare `open-postgres-checkpointer` (or `[c]` for psycopg's C extension). Importing without a `libpq` backend raises `ImportError: no pq wrapper available`.
-- `--pre` is required while only release candidates are published.
 
 ---
 
