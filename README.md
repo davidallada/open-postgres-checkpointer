@@ -64,7 +64,7 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     result = await graph.ainvoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
 
-You can also pass an existing `psycopg_pool.AsyncConnectionPool` configured with `kwargs={"autocommit": True}` directly to `async with AsyncOpenPostgresCheckpointer(pool) as saver:`.
+You can also pass an existing `psycopg_pool.AsyncConnectionPool` configured with `kwargs={"autocommit": True}` directly to `async with AsyncOpenPostgresCheckpointer(pool) as saver:`. Upstream's single-connection and `pipe` constructors are [not supported](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/compatibility.md#constructors).
 
 ### Sync
 

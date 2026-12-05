@@ -6,6 +6,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `AsyncOpenPostgresCheckpointer(...)` raises `TypeError` at construction when given a single
+  `AsyncConnection`, which upstream's saver accepts. It failed on the first operation before.
+
 ## [1.0.0rc2] - 2026-12-05
 
 ### Changed

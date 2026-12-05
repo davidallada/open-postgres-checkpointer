@@ -27,6 +27,18 @@ head rows ([ADR-0022](adr/0022-head-rows-every-mode.md)). A rewrite may need sev
 the patched rows used; `rehydrate --dry-run` reports it first
 ([ADR-0010](adr/0010-rollback-disk.md)). The procedure is in [Rolling back](rollback.md).
 
+## Constructors
+
+The promise covers the tables and `from_conn_string`, not upstream's constructors
+([ADR-0042](adr/0042-pool-only-constructors.md)):
+
+| Upstream accepts | This saver |
+| --- | --- |
+| `AsyncPostgresSaver(pool)` | `AsyncOpenPostgresCheckpointer(pool)`; the pool's connections must be in autocommit mode |
+| `AsyncPostgresSaver(conn)`, one `AsyncConnection` | `TypeError`. Use `from_conn_string(conn_string, max_size=1)` |
+| `pipe=` | Not accepted; a put is already one statement |
+| `PostgresSaver(conn)` or `PostgresSaver(pool)` | `OpenPostgresCheckpointer.from_conn_string(conn_string)` only; it opens its own pool |
+
 ## Versions
 
 The saver targets `langgraph-checkpoint-postgres` 3.2.0. It runs upstream's own migration list

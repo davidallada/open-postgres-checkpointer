@@ -316,6 +316,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
     Args:
         pool: `psycopg_pool.AsyncConnectionPool` handing out autocommit connections.
+            A single `AsyncConnection`, which upstream's saver takes, raises `TypeError`
+            ([ADR-0042](adr/0042-pool-only-constructors.md)).
         serde: Optional checkpoint serializer (defaults to LangGraph's `JsonPlusSerializer`).
         full_copies_only: When True, write only plain `langgraph-checkpoint-postgres` rows
             (useful during rolling deploys) while still reading patches.
@@ -331,6 +333,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         full_copies_only: bool = False,
         base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
     ) -> None:
+        # Upstream's saver also takes one connection, so a swapped class name reaches here.
+        if isinstance(pool, AsyncConnection):
+            msg = (
+                "pool must be a psycopg_pool.AsyncConnectionPool, not an AsyncConnection: "
+                "each operation takes its own connection from it. For a single "
+                "connection, use from_conn_string(conn_string, max_size=1)."
+            )
+            raise TypeError(msg)
         super().__init__(serde=serde)
         self.pool = pool
         self.full_copies_only = full_copies_only
