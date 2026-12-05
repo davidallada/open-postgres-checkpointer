@@ -2,8 +2,8 @@
 name = "open-postgres-checkpointer"
 description = "A LangGraph Postgres checkpointer that stores changed values as small patches on upstream's own tables."
 readme = "README.md"
-license = "MIT"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "David Allada", email = "davidanilallada@gmail.com" }]
 requires-python = ">=3.11"
 keywords = ["langgraph", "langchain", "checkpointer", "checkpoint", "postgres", "postgresql", "zstd"]
@@ -69,6 +69,7 @@ include = [
     "/CHANGELOG.md",
     "/pyproject.toml",
     "/LICENSE",
+    "/NOTICE",
     "/THIRD_PARTY_NOTICES.md",
 ]
 

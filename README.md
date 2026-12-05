@@ -3,7 +3,7 @@
 [![CI](https://github.com/davidallada/open-postgres-checkpointer/actions/workflows/ci.yml/badge.svg)](https://github.com/davidallada/open-postgres-checkpointer/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/open-postgres-checkpointer?include_prereleases)](https://pypi.org/project/open-postgres-checkpointer/)
 [![Python 3.11–3.14](https://img.shields.io/pypi/pyversions/open-postgres-checkpointer)](https://pypi.org/project/open-postgres-checkpointer/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/davidallada/open-postgres-checkpointer/blob/main/LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/davidallada/open-postgres-checkpointer/blob/main/LICENSE)
 [![Typed](https://img.shields.io/badge/typing-typed-blue.svg)](https://packaging.python.org/en/latest/specifications/py-typed-data/)
 [![Docs](https://img.shields.io/badge/docs-mkdocs-blue.svg)](https://davidallada.github.io/open-postgres-checkpointer/)
 
@@ -224,6 +224,8 @@ just docs        # strict MkDocs build
 
 See [CONTRIBUTING.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/CONTRIBUTING.md), [CODE_OF_CONDUCT.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/CODE_OF_CONDUCT.md), and [SECURITY.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/SECURITY.md).
 
-## License
+## License & Attribution
 
-[MIT](https://github.com/davidallada/open-postgres-checkpointer/blob/main/LICENSE) — see [THIRD_PARTY_NOTICES.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/THIRD_PARTY_NOTICES.md) for vendored upstream schema migrations.
+Licensed under the [Apache License, Version 2.0](https://github.com/davidallada/open-postgres-checkpointer/blob/main/LICENSE) — see [NOTICE](https://github.com/davidallada/open-postgres-checkpointer/blob/main/NOTICE) and [THIRD_PARTY_NOTICES.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/THIRD_PARTY_NOTICES.md) for attribution and vendored upstream schema migrations.
+
+*PostgreSQL and Postgres are registered trademarks of the PostgreSQL Community Association of Canada (PGCAC). LangGraph and LangChain are trademarks of LangChain, Inc. Open Postgres Checkpointer is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the PostgreSQL Global Development Group, PGCAC, or LangChain, Inc.*
