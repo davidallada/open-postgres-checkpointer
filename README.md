@@ -64,7 +64,7 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     result = await graph.ainvoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
 
-To own the checkpointer pool's lifecycle yourself (for example in a FastAPI `lifespan` or across multiple savers), open a dedicated pool with `open_pool(DB_URI)`, which applies the same defaults, and pass it to `async with AsyncOpenPostgresCheckpointer(pool) as saver:` (see [In a web service](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#in-a-web-service)). Any `psycopg_pool.AsyncConnectionPool` configured with `kwargs={"autocommit": True}` works too. Upstream's single-connection and `pipe` constructors are [not supported](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/compatibility.md#constructors).
+To own the checkpointer pool's lifecycle yourself (for example in a FastAPI `lifespan` or across multiple savers), use `async with open_pool(DB_URI) as pool, AsyncOpenPostgresCheckpointer(pool) as saver:`; `open_pool` applies the same defaults (see [In a web service](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#in-a-web-service)). Any `psycopg_pool.AsyncConnectionPool` configured with `kwargs={"autocommit": True}` works too. Upstream's single-connection and `pipe` constructors are [not supported](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/compatibility.md#constructors).
 
 ### Sync
 

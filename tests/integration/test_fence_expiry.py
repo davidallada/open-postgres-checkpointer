@@ -499,7 +499,7 @@ async def test_a_fenced_put_while_patching_is_off_raises_after_the_full_copy_ret
     with pytest.raises(ThreadConflictError):
         await _put(saver, read, "03", big)
 
-    assert saver._patching_off
+    assert saver._codec_state.patching_off
     assert await _root_ids(db, "t") == ["01", "02"]
 
 

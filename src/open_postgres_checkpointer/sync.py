@@ -15,7 +15,7 @@ import asyncio
 import os
 import threading
 from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, contextmanager, suppress
 from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -77,13 +77,12 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self,
         saver: AsyncOpenPostgresCheckpointer,
         loop: asyncio.AbstractEventLoop,
-        *,
-        _gate: _LoopGate | None = None,
+        gate: _LoopGate,
     ) -> None:
         super().__init__(serde=saver.serde)
         self._saver = saver
         self._loop = loop
-        self._gate = _gate
+        self._gate = gate
         self._pid = os.getpid()
 
     def with_allowlist(
@@ -99,7 +98,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         clone = type(self)(
             cast("AsyncOpenPostgresCheckpointer", async_clone),
             self._loop,
-            _gate=self._gate,
+            self._gate,
         )
         clone._pid = self._pid  # a clone made in a forked child must still refuse
         return clone
@@ -147,17 +146,17 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # The stack holds the async block open between two calls on the loop: one
             # enters it now, the other exits it when this block exits.
             stack = AsyncExitStack()
-            saver = _run_on(loop, stack.enter_async_context(async_block))
+            saver = _run_on(loop, stack.enter_async_context(async_block), gate)
             try:
-                yield cls(saver, loop, _gate=gate)
+                yield cls(saver, loop, gate)
             finally:
                 # Close the exit stack first so pool/codec teardown errors propagate
                 # directly to the caller instead of being swallowed by shutdown_asyncgens.
                 if os.getpid() == creator_pid:
                     try:
-                        _run_on(loop, stack.aclose())
+                        _run_on(loop, stack.aclose(), gate)
                     finally:
-                        _run_on(loop, loop.shutdown_asyncgens())
+                        _run_on(loop, loop.shutdown_asyncgens(), gate)
         finally:
             # a forked child has neither the loop's thread nor the parent's pool to tear down
             if os.getpid() == creator_pid:
@@ -174,7 +173,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # the loop's thread did not survive fork, and the pool's sockets are the parent's
             msg = "this OpenPostgresCheckpointer was created before a fork: create it after fork"
             raise CheckpointerError(msg)
-        return _run_on(self._loop, coro, gate=self._gate)
+        return _run_on(self._loop, coro, self._gate)
 
     def _iterate(self, agen: AsyncIterator[_T]) -> Iterator[_T]:
         """Pull ``agen`` from the loop a page at a time (one cross-thread hop per page).
@@ -301,13 +300,12 @@ class _LoopGate:
 def _run_on(
     loop: asyncio.AbstractEventLoop,
     coro: Coroutine[Any, Any, _T],
-    *,
-    gate: _LoopGate | None = None,
+    gate: _LoopGate,
 ) -> _T:
     """Run ``coro`` on ``loop``, which runs in another thread, and wait for its result."""
     msg = "this OpenPostgresCheckpointer is closed: use it inside its from_conn_string block"
-    with gate.lock if gate is not None else nullcontext():
-        if (gate is not None and gate.closing) or loop.is_closed():
+    with gate.lock:
+        if gate.closing or loop.is_closed():
             coro.close()  # else Python warns that it was never awaited
             raise CheckpointerError(msg)
         try:
