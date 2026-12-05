@@ -11,19 +11,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `open_pool`, the pool `from_conn_string` builds, for an application that owns its pool: the
   same autocommit connections, checkout check and connection defaults, passed to
   `AsyncOpenPostgresCheckpointer(pool)`.
+- `rehydrate()` accepts `conn_kwargs` (for example `{"prepare_threshold": None}` behind an older
+  PgBouncer) and defaults `conn_string=""` to honor `PG*` environment variables / `.pgpass`.
+- `AsyncOpenPostgresCheckpointer` emits a `ResourceWarning` if garbage-collected without being
+  closed via `async with` or `await saver.aclose()`.
 
 ### Fixed
 
 - `opc-rehydrate` runs on a selector event loop on Windows, as the sync saver does. It used the
   default loop, which psycopg's async connections refuse there. Not tested on Windows.
+- `open_pool`'s startup connectivity probe now honors `pool_kwargs["connection_class"]` instead
+  of always connecting with `psycopg.AsyncConnection`.
 
 ### Changed
 
-- `setup()` waits at most 1 second per attempt for a table lock and retries until its 120-second
-  deadline, then raises `MigrationError`. It used to wait without bound behind an open
-  transaction, with every later statement on that table queued behind it.
+- `opc-rehydrate` makes its positional `conninfo` argument optional (defaulting to `""` for `PG*`
+  environment variables or `.pgpass`, avoiding credentials in process arguments).
+- `setup()` waits at most 1 second per attempt for a table lock, logs a `WARNING` on each retry,
+  and retries until its 120-second deadline, then raises `MigrationError`. It used to wait without
+  bound behind an open transaction, with every later statement on that table queued behind it.
 - `AsyncOpenPostgresCheckpointer(...)` raises `TypeError` at construction when given a single
-  `AsyncConnection`, which upstream's saver accepts. It failed on the first operation before.
+  `AsyncConnection`, a sync `Connection`, or a sync `ConnectionPool`. It failed on the first
+  operation before.
 
 ## [1.0.0rc2] - 2026-12-05
 

@@ -983,8 +983,8 @@ async def _sweeper_held_before_its_lock(
         },
         open=False,
     )
-    async with pool, barrier(db) as held:
-        yield AsyncOpenPostgresCheckpointer(pool), held
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver, barrier(db) as held:
+        yield saver, held
 
 
 @_KEY_SHARE_WRITERS

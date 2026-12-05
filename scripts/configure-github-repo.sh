@@ -13,7 +13,7 @@
 # Options:
 #   --repo OWNER/REPO     Target GitHub repo (default: davidallada/open-postgres-checkpointer)
 #   --maintainer USER     GitHub username required to approve releases (default: davidallada)
-#   --ci-runner RUNNER    Value for Actions variable CI_RUNNER (default: ubuntu-latest)
+#   --ci-runner RUNNER    Value for Actions variable CI_RUNNER (default: ubuntu-24.04)
 #   --homepage URL        Repository website URL (default: https://<owner>.github.io/<repo>/)
 #   --dry-run             Print planned changes without modifying GitHub
 #   -h, --help            Show this help
@@ -22,7 +22,7 @@ set -euo pipefail
 
 REPO="davidallada/open-postgres-checkpointer"
 MAINTAINER="davidallada"
-CI_RUNNER="ubuntu-latest"
+CI_RUNNER="ubuntu-24.04"
 HOMEPAGE=""
 DRY_RUN=false
 

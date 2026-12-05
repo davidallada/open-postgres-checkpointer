@@ -11,6 +11,7 @@ upstream's ledger.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString
@@ -218,6 +219,7 @@ _RACE_ERRORS: Final = (
 # to reset on a pooled connection.
 _SET_DDL_LOCK_TIMEOUT: Final[LiteralString] = "SET LOCAL lock_timeout = '1s'"
 _LOCK_BUSY_PAUSE_S: Final = 2.0
+_log = logging.getLogger(__name__)
 
 
 async def _apply(
@@ -426,6 +428,11 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                         "again completes it once that transaction has ended."
                     )
                     raise MigrationError(msg) from exc
+                _log.warning(
+                    "setup() could not acquire a table lock within 1s; retrying in %.0fs (%.0fs remaining before MigrationError)",
+                    _LOCK_BUSY_PAUSE_S,
+                    max(0.0, deadline - time.monotonic()),
+                )
                 await asyncio.sleep(_LOCK_BUSY_PAUSE_S)
             except _RACE_ERRORS as exc:
                 if time.monotonic() >= deadline:

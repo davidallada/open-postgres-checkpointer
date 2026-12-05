@@ -35,12 +35,12 @@ async def test_a_before_that_is_no_thread_info_config_is_refused_by_name(
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
         "", open=False
     )
-    saver = AsyncOpenPostgresCheckpointer(pool)
-    with pytest.raises(ValueError, match=r"before must be a ThreadInfo\.config"):
-        await anext(alist_threads(saver, before=before))
-    # Even with limit=0, bad `before` validation still runs before short-circuiting.
-    with pytest.raises(ValueError, match=r"before must be a ThreadInfo\.config"):
-        await anext(alist_threads(saver, before=before, limit=0))
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match=r"before must be a ThreadInfo\.config"):
+            await anext(alist_threads(saver, before=before))
+        # Even with limit=0, bad `before` validation still runs before short-circuiting.
+        with pytest.raises(ValueError, match=r"before must be a ThreadInfo\.config"):
+            await anext(alist_threads(saver, before=before, limit=0))
 
 
 async def test_before_accepts_empty_string_thread_id_and_limit_zero_short_circuits() -> (
@@ -49,20 +49,24 @@ async def test_before_accepts_empty_string_thread_id_and_limit_zero_short_circui
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
         "", open=False
     )
-    saver = AsyncOpenPostgresCheckpointer(pool)
-    # Empty thread_id is valid TEXT NOT NULL; limit=0 returns without touching the pool.
-    before: RunnableConfig = {"configurable": {"thread_id": "", "checkpoint_id": "c"}}
-    assert [t async for t in alist_threads(saver, before=before, limit=0)] == []
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        # Empty thread_id is valid TEXT NOT NULL; limit=0 returns without touching the pool.
+        before: RunnableConfig = {
+            "configurable": {"thread_id": "", "checkpoint_id": "c"}
+        }
+        assert [t async for t in alist_threads(saver, before=before, limit=0)] == []
 
 
 async def test_bad_before_error_does_not_leak_configurable_values() -> None:
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
         "", open=False
     )
-    saver = AsyncOpenPostgresCheckpointer(pool)
-    before: RunnableConfig = {
-        "configurable": {"thread_id": "t", "api_token": "super-secret-value"}
-    }
-    with pytest.raises(ValueError, match=r"before must be a ThreadInfo\.config") as exc:
-        await anext(alist_threads(saver, before=before))
-    assert "super-secret-value" not in str(exc.value)
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        before: RunnableConfig = {
+            "configurable": {"thread_id": "t", "api_token": "super-secret-value"}
+        }
+        with pytest.raises(
+            ValueError, match=r"before must be a ThreadInfo\.config"
+        ) as exc:
+            await anext(alist_threads(saver, before=before))
+        assert "super-secret-value" not in str(exc.value)

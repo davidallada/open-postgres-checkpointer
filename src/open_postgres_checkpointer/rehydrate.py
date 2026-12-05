@@ -24,7 +24,8 @@ they take now and as plain rows, read from each zstd frame's header (a rewrite c
 several times the disk the patches took). On the command line:
 
 ```bash
-python -m open_postgres_checkpointer.rehydrate CONNINFO [--dry-run] [--batch-bytes N]
+opc-rehydrate [--dry-run] [--batch-bytes N] [CONNINFO]
+# or: python -m open_postgres_checkpointer.rehydrate [--dry-run] [--batch-bytes N] [CONNINFO]
 ```
 
 The switch stays on afterwards: patches cannot be turned back on for a rehydrated database.
@@ -49,7 +50,7 @@ from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_head
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from psycopg.rows import DictRow
 
@@ -284,7 +285,11 @@ class _Pass(NamedTuple):
 
 
 async def rehydrate(
-    conn_string: str, *, batch_bytes: int = DEFAULT_BATCH_BYTES, dry_run: bool = False
+    conn_string: str = "",
+    *,
+    batch_bytes: int = DEFAULT_BATCH_BYTES,
+    dry_run: bool = False,
+    conn_kwargs: Mapping[str, Any] | None = None,
 ) -> RehydrateReport:
     """Rewrite every row of this saver's format on `conn_string` as plain
     `langgraph-checkpoint-postgres` rows (see module docstring for the four steps).
@@ -292,9 +297,13 @@ async def rehydrate(
     Resumable: safe to re-run after an interruption.
 
     Args:
-        conn_string: libpq connection string or URI.
+        conn_string: libpq connection string or URI (default `""`, using `PG*`
+            environment variables or `.pgpass`).
         batch_bytes: Maximum decoded bytes rewritten per batch (default 64 MiB).
         dry_run: When True, report rows and bytes to rewrite without modifying the database.
+        conn_kwargs: Extra keyword arguments passed to `psycopg.AsyncConnection.connect`
+            (for example `{"prepare_threshold": None}` behind an older PgBouncer).
+            `autocommit=False` is refused with `PoolConfigError`.
 
     Returns:
         A [`RehydrateReport`][open_postgres_checkpointer.rehydrate.RehydrateReport]
@@ -302,15 +311,15 @@ async def rehydrate(
 
     Raises:
         ValueError: `batch_bytes` is less than 1.
+        PoolConfigError: `conn_kwargs` sets `autocommit=False`.
         CheckpointerError: rows in this saver's format remain after all passes finish.
     """
     if batch_bytes < 1:
         msg = f"batch_bytes must be at least 1; got {batch_bytes!r}"
         raise ValueError(msg)
+    merged_conn_kwargs = _connection.merge_conn_kwargs(conn_string, conn_kwargs or {})
     report = RehydrateReport()
-    async with await AsyncConnection.connect(
-        conn_string, **_connection.merge_conn_kwargs(conn_string, {})
-    ) as conn:
+    async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
         await check_head(conn)
 
         # 1. Turn patching off. 2. Wait out the transactions that started before.
@@ -403,9 +412,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument(
         "conninfo",
+        nargs="?",
+        default="",
         help=(
-            "a libpq connection string or URI (pass '' or omit credentials to use "
-            "PG* environment variables or .pgpass)"
+            "a libpq connection string or URI; omit to use PG* environment variables "
+            "or .pgpass (avoids putting credentials in process arguments)"
         ),
     )
     parser.add_argument(

@@ -115,8 +115,8 @@ async def saver_with_cursor(
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
         uri, kwargs={"autocommit": True}, configure=configure, open=False
     )
-    async with pool:
-        yield AsyncOpenPostgresCheckpointer(pool)
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        yield saver
 
 
 @asynccontextmanager
