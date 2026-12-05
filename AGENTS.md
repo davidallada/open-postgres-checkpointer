@@ -20,7 +20,8 @@ anything.** A new decision gets a new ADR; a changed one is superseded, never re
 
 A Python library. The importable package is `open_postgres_checkpointer`.
 Versions, dependencies, and tool config are declared in `pyproject.toml` — read it
-there, never hardcode version numbers in prose or code.
+there, never hardcode version numbers in prose or code. The exceptions are the holds
+below and citations of the upstream version a behaviour was checked against.
 
 ## Compatibility promise ([docs/compatibility.md](docs/compatibility.md))
 

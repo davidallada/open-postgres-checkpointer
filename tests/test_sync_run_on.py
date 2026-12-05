@@ -9,7 +9,8 @@ import sys
 import pytest
 
 from open_postgres_checkpointer import CheckpointerError
-from open_postgres_checkpointer.sync import _LoopGate, _new_event_loop, _run_on
+from open_postgres_checkpointer._connection import new_event_loop
+from open_postgres_checkpointer.sync import _LoopGate, _run_on
 
 
 def test_a_call_racing_loop_close_raises_checkpointer_error(
@@ -56,7 +57,7 @@ def test_new_event_loop_uses_selector_loop_on_windows(
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(asyncio, "SelectorEventLoop", lambda: sentinel)
 
-    assert _new_event_loop() is sentinel
+    assert new_event_loop() is sentinel
 
 
 def test_new_event_loop_uses_default_loop_off_windows(
@@ -66,4 +67,4 @@ def test_new_event_loop_uses_default_loop_off_windows(
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(asyncio, "new_event_loop", lambda: sentinel)
 
-    assert _new_event_loop() is sentinel
+    assert new_event_loop() is sentinel

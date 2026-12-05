@@ -35,5 +35,6 @@ def test_rehydrate_import_does_not_eagerly_load_langgraph_checkpoint_base() -> N
         check=False,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
