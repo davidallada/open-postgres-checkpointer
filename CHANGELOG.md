@@ -6,6 +6,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `open_pool`, the pool `from_conn_string` builds, for an application that owns its pool: the
+  same autocommit connections, checkout check and connection defaults, passed to
+  `AsyncOpenPostgresCheckpointer(pool)`.
+
 ### Changed
 
 - `AsyncOpenPostgresCheckpointer(...)` raises `TypeError` at construction when given a single

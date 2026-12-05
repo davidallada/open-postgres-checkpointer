@@ -353,3 +353,209 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
         assert len(tuples) == 1
         assert observed_keep == [{("t1", "", "uncached", "1")}]
         assert {ch for (_, _, ch), _ in primed} == {"patched", "uncached"}
+
+
+def test_socket_needs_check_on_idle_readable_closed_and_select_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import select
+    import socket
+    import types
+
+    from open_postgres_checkpointer import _connection
+
+    left, right = socket.socketpair()
+    try:
+        assert not _connection.socket_needs_check(left.fileno())
+
+        # Unread data (e.g. Postgres FATAL or TLS ticket) triggers a check.
+        right.sendall(b"x")
+        assert _connection.socket_needs_check(left.fileno())
+        assert left.recv(1) == b"x"
+        assert not _connection.socket_needs_check(left.fileno())
+
+        # Windows fallback (no select.poll) behaves identically.
+        select_only = types.SimpleNamespace(select=select.select)
+        monkeypatch.setattr(_connection, "select", select_only)
+        assert not _connection.socket_needs_check(left.fileno())
+
+        # Peer close (EOF) triggers a check on both paths.
+        right.close()
+        assert _connection.socket_needs_check(left.fileno())
+        monkeypatch.undo()
+        assert _connection.socket_needs_check(left.fileno())
+    finally:
+        left.close()
+        right.close()
+
+    # Invalid/closed fd returns True rather than leaking OSError/ValueError.
+    assert _connection.socket_needs_check(-1)
+
+
+async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from psycopg_pool import AsyncConnectionPool
+
+    from open_postgres_checkpointer import _connection
+
+    calls = 0
+
+    async def spy_check(_conn: Any) -> None:
+        nonlocal calls
+        calls += 1
+
+    monkeypatch.setattr(
+        AsyncConnectionPool, "check_connection", staticmethod(spy_check)
+    )
+
+    left, right = socket.socketpair()
+    try:
+
+        class _FakeConn:
+            closed = False
+            broken = False
+
+            def fileno(self) -> int:
+                return left.fileno()
+
+        conn = cast("AsyncConnection[Any]", _FakeConn())
+
+        # Healthy idle socket: 0 calls to check_connection.
+        await _connection.check_connection_fast(conn)
+        assert calls == 0
+
+        # Closed/broken/negative fd or readable socket: delegates to check_connection.
+        conn_closed = _FakeConn()
+        conn_closed.closed = True
+        await _connection.check_connection_fast(
+            cast("AsyncConnection[Any]", conn_closed)
+        )
+        assert calls == 1
+
+        conn_broken = _FakeConn()
+        conn_broken.broken = True
+        await _connection.check_connection_fast(
+            cast("AsyncConnection[Any]", conn_broken)
+        )
+        assert calls == 2
+
+        right.close()
+        await _connection.check_connection_fast(conn)
+        assert calls == 3
+    finally:
+        left.close()
+        right.close()
+
+
+async def test_from_conn_string_default_check_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from open_postgres_checkpointer import _connection
+
+    recorded_checks: list[Any] = []
+
+    class _DummyPool:
+        closed = False
+        name = "dummy"
+
+        def __init__(self, *_args: Any, **kwargs: Any) -> None:
+            recorded_checks.append(kwargs.get("check"))
+
+        async def __aenter__(self) -> _DummyPool:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            self.closed = True
+
+    class _DummyConn:
+        async def __aenter__(self) -> _DummyConn:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            pass
+
+    async def _fake_connect(*_args: Any, **_kwargs: Any) -> _DummyConn:
+        return _DummyConn()
+
+    monkeypatch.setattr(_connection, "AsyncConnectionPool", _DummyPool)
+    monkeypatch.setattr(
+        _connection.AsyncConnection, "connect", staticmethod(_fake_connect)
+    )
+
+    async def _custom_check(_conn: Any) -> None:
+        pass
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string("postgresql://x"):
+        pass
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        "postgresql://x", pool_kwargs={"check": None}
+    ):
+        pass
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        "postgresql://x", pool_kwargs={"check": _custom_check}
+    ):
+        pass
+
+    assert callable(recorded_checks[0])
+    assert recorded_checks[1] is None
+    assert recorded_checks[2] is _custom_check
+
+
+def test_merge_conn_kwargs_defaults_and_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from open_postgres_checkpointer import _connection
+
+    monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+    monkeypatch.delenv("PGAPPNAME", raising=False)
+
+    # Plain URI gets all defaults.
+    assert _connection.merge_conn_kwargs("postgresql://h/db", {}) == {
+        "prepare_threshold": 0,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+        "connect_timeout": 10,
+        "application_name": "open-postgres-checkpointer",
+        "autocommit": True,
+    }
+
+    # Parameters already in the URI are not overridden by defaults.
+    uri_merged = _connection.merge_conn_kwargs(
+        "postgresql://h/db?connect_timeout=3&application_name=from-uri&keepalives_idle=60",
+        {},
+    )
+    assert "connect_timeout" not in uri_merged
+    assert "application_name" not in uri_merged
+    assert "keepalives_idle" not in uri_merged
+    assert uri_merged["keepalives"] == 1
+    assert uri_merged["keepalives_interval"] == 10
+    assert uri_merged["keepalives_count"] == 3
+
+    # Disabling keepalives via URI or conn_kwargs suppresses keepalives_* defaults.
+    assert "keepalives_idle" not in _connection.merge_conn_kwargs(
+        "postgresql://h/db?keepalives=0", {}
+    )
+    disabled = _connection.merge_conn_kwargs("postgresql://h/db", {"keepalives": 0})
+    assert disabled["keepalives"] == 0
+    assert "keepalives_idle" not in disabled
+
+    # PGCONNECT_TIMEOUT and PGAPPNAME env vars are respected.
+    monkeypatch.setenv("PGCONNECT_TIMEOUT", "5")
+    monkeypatch.setenv("PGAPPNAME", "from-env")
+    env_merged = _connection.merge_conn_kwargs("postgresql://h/db", {})
+    assert "connect_timeout" not in env_merged
+    assert "application_name" not in env_merged
+
+    # Explicit conn_kwargs win over both defaults and env vars, and invalid URIs don't crash.
+    override = _connection.merge_conn_kwargs(
+        "not a valid :// uri",
+        {"connect_timeout": 2, "application_name": "from-kwarg"},
+    )
+    assert override["connect_timeout"] == 2
+    assert override["application_name"] == "from-kwarg"
+    assert override["autocommit"] is True

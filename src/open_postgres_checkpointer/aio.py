@@ -97,16 +97,19 @@ from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
 )
 from psycopg import AsyncConnection
-from psycopg.errors import ForeignKeyViolation, SerializationFailure, UniqueViolation
+from psycopg.errors import (
+    ForeignKeyViolation,
+    SerializationFailure,
+    UniqueViolation,
+)
 from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4, Int8
 from psycopg_pool import AsyncConnectionPool, PoolClosed
 
-from open_postgres_checkpointer import _patch, _sql
+from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import (
     CheckpointerError,
-    PoolConfigError,
     ThreadConflictError,
 )
 from open_postgres_checkpointer._migrations import check_head, migrate
@@ -213,10 +216,6 @@ class SweepReport:
     tries them again."""
     more: bool
     """Whether more idle threads were found than the call's ``max_threads``."""
-
-
-#: Pool parameters that ``from_conn_string`` manages itself and refuses in ``pool_kwargs``.
-_RESERVED_POOL_KWARGS: Final = frozenset({"open", "kwargs", "min_size", "max_size"})
 
 
 @dataclass(slots=True)
@@ -433,9 +432,18 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         ``min_size`` and ``max_size`` size the pool (defaulting to a fixed pool of 4, or
         ``min(4, max_size)`` when only ``max_size < 4`` is given). ``pool_kwargs`` are
         forwarded to ``AsyncConnectionPool`` (refusing ``open``, ``kwargs``, ``min_size``
-        and ``max_size``). ``conn_kwargs`` are forwarded to each connection (and the
-        startup probe), keeping ``prepare_threshold=0`` by default and requiring
-        ``autocommit=True``.
+        and ``max_size``). Unless ``pool_kwargs`` specifies ``check``, the pool installs
+        a zero-RTT socket-readability check on checkout that falls back to
+        ``AsyncConnectionPool.check_connection`` on EOF/RST/activity (and sweeps other
+        dead pooled sockets on failure); pass ``pool_kwargs={"check": None}`` to disable
+        it or ``pool_kwargs={"check": AsyncConnectionPool.check_connection}`` to ping on
+        every checkout. ``conn_kwargs`` are forwarded to each connection (and the
+        startup probe), keeping ``prepare_threshold=0``, TCP keepalives
+        (``keepalives=1``, ``keepalives_idle=30``, ``keepalives_interval=10``,
+        ``keepalives_count=3``), ``connect_timeout=10``, and
+        ``application_name="open-postgres-checkpointer"`` by default (respecting values
+        already set in ``conn_string``, ``conn_kwargs``, or ``PGCONNECT_TIMEOUT`` /
+        ``PGAPPNAME``), and requiring ``autocommit=True``.
 
         Opens and closes one connection first, so a bad ``conn_string`` raises psycopg's
         ``OperationalError`` at once, not the pool's ``PoolTimeout`` on the first operation.
@@ -443,45 +451,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if base_cache_bytes < 0:
             msg = f"base_cache_bytes must be non-negative; got {base_cache_bytes!r}"
             raise ValueError(msg)
-        extra_pool: dict[str, Any] = dict(pool_kwargs or {})
-        reserved = _RESERVED_POOL_KWARGS.intersection(extra_pool)
-        if reserved:
-            names = ", ".join(sorted(reserved))
-            msg = f"pool_kwargs cannot set reserved parameter(s): {names}"
-            raise ValueError(msg)
-        extra_conn: dict[str, Any] = dict(conn_kwargs or {})
-        if "autocommit" in extra_conn and not extra_conn["autocommit"]:
-            msg = (
-                "conn_kwargs cannot set autocommit=False: every connection used by this "
-                "saver must be in autocommit mode."
-            )
-            raise PoolConfigError(msg)
-        # prepare_threshold=0, as upstream's: every statement text is constant, so
-        # preparing on first use pays off.
-        merged_conn_kwargs: dict[str, Any] = {
-            "prepare_threshold": 0,
-            **extra_conn,
-            "autocommit": True,
-        }
-        resolved_min = (
-            (4 if max_size is None else min(4, max_size))
-            if min_size is None
-            else min_size
-        )
-        # Construct with open=False before the probe so invalid sizes/kwargs fail at once
-        # without touching the network.
-        pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
-            conn_string,
-            min_size=resolved_min,
-            max_size=max_size,
-            kwargs=merged_conn_kwargs,
-            open=False,
-            **extra_pool,
-        )
-        async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs):
-            pass
         async with (
-            pool,
+            _connection.open_pool(
+                conn_string,
+                min_size=min_size,
+                max_size=max_size,
+                pool_kwargs=pool_kwargs,
+                conn_kwargs=conn_kwargs,
+            ) as pool,
             cls(
                 pool,
                 serde=serde,
@@ -530,7 +507,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # Not _connection: its ledger check refuses a database that is behind, which is
         # the database this method is for.
         async with self.pool.connection() as conn:
-            _require_autocommit(conn)
+            _connection.require_autocommit(conn)
             await migrate(conn)
         self._codec_state.migrations_checked = True
 
@@ -539,7 +516,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         """A pooled autocommit connection; the saver's first one also checks the ledgers."""
         self._check_open()
         async with self.pool.connection() as conn:
-            _require_autocommit(conn)
+            _connection.require_autocommit(conn)
             if not self._codec_state.migrations_checked:
                 await check_head(conn)
                 self._codec_state.migrations_checked = True
@@ -1913,16 +1890,3 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         next_v = current_v + 1
         next_h = random.random()  # noqa: S311 -- a tie-breaker, not a secret
         return f"{next_v:032}.{next_h:016}"
-
-
-def _require_autocommit(conn: AsyncConnection[Any]) -> None:
-    """Raise ``PoolConfigError`` unless ``conn`` is in autocommit mode."""
-    if not conn.autocommit:
-        msg = (
-            "the pool handed out a connection that is not in autocommit mode. Build the "
-            'pool with kwargs={"autocommit": True}: setup() runs CREATE INDEX CONCURRENTLY '
-            "(upstream's migrations and ours), which cannot run in a transaction block, and "
-            "every other operation either commits one statement on its own or opens its own "
-            "transaction, which must be a real one, not a savepoint in an implicit one."
-        )
-        raise PoolConfigError(msg)

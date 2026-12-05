@@ -13,11 +13,32 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
 - A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
   and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
-  `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. An async application that shares
-  its own `AsyncConnectionPool(DB_URI, min_size=..., max_size=..., kwargs={"autocommit": True})`
-  passes it to `AsyncOpenPostgresCheckpointer(pool)` and closes the saver's codec thread with
-  `async with AsyncOpenPostgresCheckpointer(pool) as saver:` or `await saver.aclose()` (leaving
-  the pool open).
+  `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`
+  installs a zero-RTT socket-readability check on checkout (falling back to
+  `AsyncConnectionPool.check_connection` on EOF/RST/activity and sweeping remaining dead sockets
+  on failure, so a Postgres restart does not fail the next turn; [ADR-0041](adr/0041-default-pool-connection-check.md)),
+  along with TCP keepalives (`keepalives=1`, `keepalives_idle=30`, `keepalives_interval=10`,
+  `keepalives_count=3`), `connect_timeout=10`, and `application_name="open-postgres-checkpointer"`
+  when not already set in the connection string, `conn_kwargs`, or `PGCONNECT_TIMEOUT` /
+  `PGAPPNAME`.
+  Pass `pool_kwargs={"check": AsyncConnectionPool.check_connection}` to ping on every checkout
+  (for stricter immediate verification) or `pool_kwargs={"check": None}` to disable it. An async
+  application that owns its pool, to share it or to keep it open past one saver, gets the same
+  pool from `open_pool`, which takes the same `min_size`, `max_size`, `pool_kwargs` and
+  `conn_kwargs`:
+
+    ```python
+    from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, open_pool
+
+    async with open_pool(DB_URI, max_size=20) as pool:
+        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+            ...
+    ```
+
+  Closing the saver (`async with`, or `await saver.aclose()`) stops its codec thread and leaves
+  the pool open. A pool built directly with
+  `AsyncConnectionPool(DB_URI, kwargs={"autocommit": True}, open=False)` works too, with none of
+  the defaults above.
 
 ## The one-way door
 

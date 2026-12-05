@@ -44,7 +44,7 @@ import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 
-from open_postgres_checkpointer import _patch, _sql
+from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_head
 
@@ -308,7 +308,9 @@ async def rehydrate(
         msg = f"batch_bytes must be at least 1; got {batch_bytes!r}"
         raise ValueError(msg)
     report = RehydrateReport()
-    async with await AsyncConnection.connect(conn_string, autocommit=True) as conn:
+    async with await AsyncConnection.connect(
+        conn_string, **_connection.merge_conn_kwargs(conn_string, {})
+    ) as conn:
         await check_head(conn)
 
         # 1. Turn patching off. 2. Wait out the transactions that started before.

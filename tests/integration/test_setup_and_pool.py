@@ -15,7 +15,7 @@ from psycopg.errors import InternalError_, UniqueViolation
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolClosed
 
-from open_postgres_checkpointer import _migrations
+from open_postgres_checkpointer import _migrations, open_pool
 from open_postgres_checkpointer._errors import (
     CheckpointerError,
     MigrationError,
@@ -602,7 +602,21 @@ async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps
             assert await second.aget_tuple(_CONFIG) is not None
 
 
-async def test_from_conn_string_forwards_pool_and_conn_options(db: str) -> None:
+async def test_open_pool_outlives_the_saver_it_was_passed_to(db: str) -> None:
+    async with open_pool(db) as pool:
+        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+            await saver.aput(_CONFIG, empty_checkpoint(), {}, {})
+
+        assert not pool.closed
+        async with AsyncOpenPostgresCheckpointer(pool) as second:
+            assert await second.aget_tuple(_CONFIG) is not None
+    assert pool.closed
+
+
+async def test_from_conn_string_forwards_pool_and_conn_options(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PGAPPNAME", raising=False)
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db,
         min_size=1,
@@ -617,12 +631,16 @@ async def test_from_conn_string_forwards_pool_and_conn_options(db: str) -> None:
             cur = await conn.execute("SHOW application_name")
             assert await cur.fetchone() == ("opc-pool-test",)
 
-    # max_size < 4 without min_size auto-caps min_size instead of raising ValueError.
+    # max_size < 4 without min_size auto-caps min_size instead of raising ValueError,
+    # and default application_name applies when unset by URI/conn_kwargs/PGAPPNAME.
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, max_size=2
     ) as small_saver:
         assert small_saver.pool.min_size == 2
         assert small_saver.pool.max_size == 2
+        async with small_saver.pool.connection() as conn:
+            cur = await conn.execute("SHOW application_name")
+            assert await cur.fetchone() == ("open-postgres-checkpointer",)
 
 
 async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_else(
@@ -647,3 +665,108 @@ async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_el
     gone = {"seed-plain", "ours-gone"}
     expected = {k: n for k, n in before.items() if k[1] not in gone}
     assert await _rows_per_thread(uri) == expected
+
+
+async def _terminate_app_backends(db: str, app_name: str) -> int:
+    """Terminate every Postgres backend tagged with ``app_name`` (simulates a restart)."""
+    async with await AsyncConnection.connect(db, autocommit=True) as admin:
+        cur = await admin.execute(
+            """SELECT count(*) FROM (
+                   SELECT pg_terminate_backend(pid)
+                   FROM pg_stat_activity
+                   WHERE datname = current_database()
+                     AND application_name = %s
+                     AND pid <> pg_backend_pid()
+               ) t""",
+            (app_name,),
+        )
+        row = await cur.fetchone()
+    return 0 if row is None else int(row[0])
+
+
+async def test_from_conn_string_recovers_after_all_pooled_backends_terminated(
+    db: str,
+) -> None:
+    """Killing every idle pooled backend (as a Postgres restart does) never fails the
+    next turn, and background sweeping keeps recovery fast even on a multi-conn pool."""
+    import time
+
+    from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+    app_name = "opc-restart-test-async"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db,
+        min_size=4,
+        max_size=4,
+        conn_kwargs={"application_name": app_name},
+    ) as saver:
+        await saver.pool.wait()
+        await saver.aput(_CONFIG, empty_checkpoint(), {}, {})
+        killed = await _terminate_app_backends(db, app_name)
+        assert killed == 4
+
+        t0 = time.monotonic()
+        loaded = await saver.aget_tuple(_CONFIG)
+        elapsed = time.monotonic() - t0
+        assert loaded is not None
+        # Without the background pool.check() sweep, draining 4 dead connections sleeps
+        # 1 + 2 + 4 + 8 ≈ 15s; with it, recovery finishes on the first ~1s wakeup.
+        assert elapsed < 5.0
+        await saver.aput(loaded.config, empty_checkpoint(), {}, {})
+
+    # Sync saver inherits the same default check via AsyncOpenPostgresCheckpointer.
+    sync_app = "opc-restart-test-sync"
+    with OpenPostgresCheckpointer.from_conn_string(
+        db,
+        min_size=2,
+        max_size=2,
+        conn_kwargs={"application_name": sync_app},
+    ) as sync_saver:
+        sync_saver.put(_CONFIG, empty_checkpoint(), {}, {})
+        assert await _terminate_app_backends(db, sync_app) == 2
+        assert sync_saver.get_tuple(_CONFIG) is not None
+
+
+async def test_from_conn_string_healthy_checkouts_skip_ping_and_check_none_disables(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Healthy idle sockets pay 0 network pings on checkout; passing check=None disables
+    the default check so a terminated backend fails the next operation as psycopg_pool
+    does by default."""
+    from psycopg import OperationalError
+
+    pings = 0
+    real_check = AsyncConnectionPool.check_connection
+
+    async def spy_check(conn: AsyncConnection[Any]) -> None:
+        nonlocal pings
+        pings += 1
+        await real_check(conn)
+
+    monkeypatch.setattr(
+        AsyncConnectionPool, "check_connection", staticmethod(spy_check)
+    )
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, min_size=1, max_size=1
+    ) as saver:
+        await saver.pool.wait()
+        await saver.aput(_CONFIG, empty_checkpoint(), {}, {})
+        pings = 0
+        for _ in range(5):
+            assert await saver.aget_tuple(_CONFIG) is not None
+        assert pings == 0
+
+    app_name = "opc-nocheck-test"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db,
+        min_size=1,
+        max_size=1,
+        pool_kwargs={"check": None},
+        conn_kwargs={"application_name": app_name},
+    ) as saver:
+        await saver.pool.wait()
+        await saver.aput(_CONFIG, empty_checkpoint(), {}, {})
+        assert await _terminate_app_backends(db, app_name) == 1
+        with pytest.raises(OperationalError):
+            await saver.aget_tuple(_CONFIG)

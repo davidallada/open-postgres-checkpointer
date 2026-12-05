@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from open_postgres_checkpointer.__version__ import __version__
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer._connection import open_pool
     from open_postgres_checkpointer._errors import (
         CheckpointerError,
         MigrationError,
@@ -53,6 +54,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ThreadInfo": ("open_postgres_checkpointer.listing", "ThreadInfo"),
     "alist_threads": ("open_postgres_checkpointer.listing", "alist_threads"),
     "list_threads": ("open_postgres_checkpointer.listing", "list_threads"),
+    "open_pool": ("open_postgres_checkpointer._connection", "open_pool"),
 }
 
 __all__ = [
@@ -68,6 +70,7 @@ __all__ = [
     "__version__",
     "alist_threads",
     "list_threads",
+    "open_pool",
 ]
 
 
