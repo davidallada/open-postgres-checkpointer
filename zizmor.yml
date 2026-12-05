@@ -1,0 +1,9 @@
+# zizmor config for auditing GitHub Actions workflows in this repo.
+#
+# unpinned-uses requires commit-SHA pins for every action, including GitHub's
+# own, matching this repository's supply-chain policy (`uses: owner/repo@<sha>  # vX.Y.Z`).
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin

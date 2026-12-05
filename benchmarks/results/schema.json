@@ -1,0 +1,419 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/davidallada/open-postgres-checkpointer/benchmarks/results/schema.json",
+  "title": "Benchmark results ledger record",
+  "description": "One record of benchmarks/results/. Every record is one of three shapes: a `run` (one harness execution), a `latency_cell` (a timing, which MUST carry at least 10 samples and a spread), or a `value_cell` (one value with no samples and no spread: an exact count, or a single observation that its unit marks as a time or a rate). The 10-sample floor is enforced here, in the schema, not only in the writer: a latency record short of it matches no branch and is rejected by `just bench-check` without a database.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/run"
+    },
+    {
+      "$ref": "#/$defs/latency_cell"
+    },
+    {
+      "$ref": "#/$defs/value_cell"
+    }
+  ],
+  "$defs": {
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "harness",
+        "exit_code",
+        "timed_out",
+        "duration_s",
+        "cmd",
+        "verdict",
+        "failure",
+        "stdout_path",
+        "cells",
+        "checkpoints",
+        "server",
+        "host",
+        "versions",
+        "commit",
+        "ts"
+      ],
+      "properties": {
+        "kind": {
+          "const": "run"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "duration_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cmd": {
+          "type": "string"
+        },
+        "verdict": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "TIMEOUT"
+          ]
+        },
+        "failure": {
+          "type": "string"
+        },
+        "stdout_path": {
+          "type": "string",
+          "description": "Basename of the captured stdout+stderr next to this record."
+        },
+        "cells": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "checkpoints": {
+          "description": "Checkpoints the server started while this harness ran, timed (checkpoint_timeout) and requested (WAL volume or a command); null when the counters could not be read, or when other harnesses wrote to the same server at once (`run_all.py --jobs`), so the count was not this harness's. One in one arm's timed window and not another's is IO the arms did not share. Also null when a counter went backwards (the server's statistics were reset mid-run).",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "timed",
+                "requested"
+              ],
+              "properties": {
+                "timed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "requested": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          ]
+        },
+        "server": {
+          "$ref": "#/$defs/server"
+        },
+        "host": {
+          "$ref": "#/$defs/host"
+        },
+        "versions": {
+          "$ref": "#/$defs/versions"
+        },
+        "commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "ts": {
+          "type": "string"
+        }
+      }
+    },
+    "latency_cell": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A timing. `value` is the median of `samples`; `samples` MUST hold at least 10 observations.",
+      "required": [
+        "kind",
+        "harness",
+        "arm",
+        "workload",
+        "n",
+        "metric",
+        "value",
+        "unit",
+        "samples",
+        "stats",
+        "server",
+        "host",
+        "versions",
+        "commit",
+        "ts"
+      ],
+      "properties": {
+        "kind": {
+          "const": "cell"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "arm": {
+          "type": "string"
+        },
+        "workload": {
+          "type": "string"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metric": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string"
+        },
+        "samples": {
+          "type": "array",
+          "minItems": 10,
+          "items": {
+            "type": "number"
+          }
+        },
+        "stats": {
+          "$ref": "#/$defs/stats"
+        },
+        "server": {
+          "$ref": "#/$defs/server"
+        },
+        "host": {
+          "$ref": "#/$defs/host"
+        },
+        "versions": {
+          "$ref": "#/$defs/versions"
+        },
+        "commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "ts": {
+          "type": "string"
+        }
+      }
+    },
+    "value_cell": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One value, no samples and no spread. The unit says which kind: bytes, count, KB, buffers and bool are exact counts; ms, turns/s, threads/s and rows/s are a single observation of a time or a rate, one run's figure and not a latency measurement, which needs a latency_cell's samples.",
+      "required": [
+        "kind",
+        "harness",
+        "arm",
+        "workload",
+        "n",
+        "metric",
+        "value",
+        "unit",
+        "samples",
+        "stats",
+        "server",
+        "host",
+        "versions",
+        "commit",
+        "ts"
+      ],
+      "properties": {
+        "kind": {
+          "const": "cell"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "arm": {
+          "type": "string"
+        },
+        "workload": {
+          "type": "string"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metric": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "unit": {
+          "enum": [
+            "bytes",
+            "count",
+            "KB",
+            "buffers",
+            "bool",
+            "ms",
+            "turns/s",
+            "threads/s",
+            "rows/s"
+          ]
+        },
+        "samples": {
+          "type": "array",
+          "const": []
+        },
+        "stats": {
+          "type": "null"
+        },
+        "server": {
+          "$ref": "#/$defs/server"
+        },
+        "host": {
+          "$ref": "#/$defs/host"
+        },
+        "versions": {
+          "$ref": "#/$defs/versions"
+        },
+        "commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "ts": {
+          "type": "string"
+        }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "p50",
+        "p95",
+        "p99",
+        "median_ci95"
+      ],
+      "properties": {
+        "p50": {
+          "type": "number"
+        },
+        "p95": {
+          "type": "number"
+        },
+        "p99": {
+          "type": "number"
+        },
+        "median_ci95": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "number"
+          },
+          "description": "Distribution-free 95% interval for the median, [lo, hi]: the order statistics at the binomial ranks of every sample timed, which can be more than the cell stores."
+        }
+      }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provenance",
+        "image_digest",
+        "settings",
+        "settings_missing",
+        "error"
+      ],
+      "properties": {
+        "provenance": {
+          "type": "string",
+          "description": "Where the server came from: an external DATABASE_URI, or a throwaway testcontainer."
+        },
+        "image_digest": {
+          "type": "string"
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "_facts.py's TRACKED_SETTINGS, verbatim from pg_settings."
+        },
+        "settings_missing": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "What a reader needs in front of the number to judge it. The raw /proc/loadavg and PSI samples are stored once per run in <harness>.context.json and _env.json, not repeated on every row.",
+      "required": [
+        "nproc",
+        "mem_total_kb",
+        "load_per_core_peak",
+        "io_full_peak",
+        "contended",
+        "note"
+      ],
+      "properties": {
+        "nproc": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mem_total_kb": {
+          "type": "integer"
+        },
+        "load_per_core_peak": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Peak 1-minute load average divided by core count, over the samples taken at the suite's start and at this record's moment; a run record also samples every 10 s while its harness runs (a cell carries only the samples from before its harness started). Null where /proc/loadavg is unreadable."
+        },
+        "io_full_peak": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Peak PSI io 'full avg10' (percent) over the same samples; null where the kernel lacks /proc/pressure."
+        },
+        "contended": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "True => the TIMINGS in this record are NOT a valid performance measurement. Null => load was not measured (no /proc/loadavg), which is not a clean host either. Exact counts are unaffected (stored bytes do not care about load); a value_cell in ms or a rate is a timing. Judge a run by its run record: a cell's verdict predates its harness."
+        },
+        "note": {
+          "type": "string",
+          "description": "Free text from OPC_BENCH_NOTE — what else the machine was doing."
+        }
+      }
+    },
+    "versions": {
+      "type": "object",
+      "required": [
+        "python"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Python plus _facts.KEY_DEPENDENCIES. The full installed set is written once per run as _env.json rather than repeated in every row."
+    },
+    "commit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha",
+        "short_sha",
+        "dirty"
+      ],
+      "properties": {
+        "sha": {
+          "type": "string"
+        },
+        "short_sha": {
+          "type": "string"
+        },
+        "dirty": {
+          "type": "boolean",
+          "description": "True => the working tree carried uncommitted changes; the record is not reproducible from the sha alone."
+        }
+      }
+    }
+  }
+}

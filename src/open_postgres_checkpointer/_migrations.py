@@ -1,0 +1,437 @@
+"""Upstream's own migration list, run verbatim, then ours, each in its own ledger.
+
+Both savers agree on what ``checkpoint_migrations`` records, so a database upstream set up
+is adopted in place: our ``setup()`` on it adds only our own tables, which upstream never
+reads. A new upstream migration must be copied here before this saver accepts a database
+that carries it; a unit test compares this list with the installed
+upstream package's. Our own tables are recorded in ``opc_migrations``, never in
+upstream's ledger.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString
+
+from psycopg import sql
+from psycopg.errors import (
+    DeadlockDetected,
+    DuplicateObject,
+    DuplicateTable,
+    InternalError_,
+    UndefinedTable,
+    UniqueViolation,
+)
+from psycopg.rows import tuple_row
+
+from open_postgres_checkpointer._errors import MigrationError
+
+if TYPE_CHECKING:
+    from psycopg import AsyncConnection
+
+# Copied from `langgraph/checkpoint/postgres/base.py:46-94` in
+# langgraph-checkpoint-postgres 3.2.0 (MIT, Copyright (c) 2024 LangChain, Inc.; see
+# THIRD_PARTY_NOTICES.md). The position in the list is the version number.
+MIGRATIONS: Final = (
+    """CREATE TABLE IF NOT EXISTS checkpoint_migrations (
+    v INTEGER PRIMARY KEY
+);""",
+    """CREATE TABLE IF NOT EXISTS checkpoints (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    parent_checkpoint_id TEXT,
+    type TEXT,
+    checkpoint JSONB NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}',
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id)
+);""",
+    """CREATE TABLE IF NOT EXISTS checkpoint_blobs (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL,
+    version TEXT NOT NULL,
+    type TEXT NOT NULL,
+    blob BYTEA,
+    PRIMARY KEY (thread_id, checkpoint_ns, channel, version)
+);""",
+    """CREATE TABLE IF NOT EXISTS checkpoint_writes (
+    thread_id TEXT NOT NULL,
+    checkpoint_ns TEXT NOT NULL DEFAULT '',
+    checkpoint_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    type TEXT,
+    blob BYTEA NOT NULL,
+    PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
+);""",
+    "ALTER TABLE checkpoint_blobs ALTER COLUMN blob DROP not null;",
+    # NOTE: this is a no-op migration to ensure that the versions in the migrations table are correct.
+    # This is necessary due to an empty migration previously added to the list.
+    "SELECT 1;",
+    """
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS checkpoints_thread_id_idx ON checkpoints(thread_id);
+    """,
+    """
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS checkpoint_blobs_thread_id_idx ON checkpoint_blobs(thread_id);
+    """,
+    """
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS checkpoint_writes_thread_id_idx ON checkpoint_writes(thread_id);
+    """,
+    """ALTER TABLE checkpoint_writes ADD COLUMN IF NOT EXISTS task_path TEXT NOT NULL DEFAULT '';""",
+)
+#: The newest version of upstream's that this saver knows. A database whose
+#: ``checkpoint_migrations`` records a higher one is refused.
+HEAD: Final = len(MIGRATIONS) - 1
+
+
+def _concurrent_indexes(migrations: tuple[LiteralString, ...]) -> dict[int, str]:
+    """Map each version holding a ``CREATE INDEX CONCURRENTLY`` to its index name."""
+    return {
+        version: match[1]
+        for version, statement in enumerate(migrations)
+        if (
+            match := re.search(
+                r"CREATE INDEX CONCURRENTLY IF NOT EXISTS\s+(\w+)", statement
+            )
+        )
+    }
+
+
+# Upstream's CREATE INDEX CONCURRENTLY versions (6-8) and their index names. An interrupted
+# build leaves an invalid index that IF NOT EXISTS would then keep, so migrate() drops it
+# first (_drop_if_invalid).
+_CONCURRENT_INDEXES: Final = _concurrent_indexes(MIGRATIONS)
+
+#: Root checkpoints newest first (with thread_id tie-breaker, ADR-0040), which thread
+#: listing walks (``listing.py``); partial, so subgraph puts do not maintain it.
+#: ``rehydrate`` leaves it: upstream's saver never uses it.
+ROOT_LATEST_INDEX_SQL: Final[LiteralString] = """CREATE INDEX CONCURRENTLY IF NOT EXISTS
+    opc_checkpoints_root_latest ON checkpoints (checkpoint_id DESC, thread_id DESC)
+    WHERE checkpoint_ns = ''"""
+#: Substring present in ``pg_get_indexdef`` once migration 8's index is in place.
+_ROOT_LATEST_V8_DEF_SUBSTR: Final = "(checkpoint_id DESC, thread_id DESC)"
+
+# Ours, in the same shape: the position is the version, recorded in `opc_migrations`.
+# Each statement autocommits before its version's ledger row, so every one must be
+# idempotent, as upstream's are: a setup() stopped between the two re-runs it instead of
+# failing on the object it already made.
+OPC_MIGRATIONS: Final[tuple[LiteralString, ...]] = (
+    "CREATE TABLE IF NOT EXISTS opc_migrations (v INTEGER PRIMARY KEY)",
+    # Version 1: side table naming each patch's base row.
+    """CREATE TABLE IF NOT EXISTS opc_blob_patch (
+    thread_id     text NOT NULL,
+    checkpoint_ns text NOT NULL,
+    channel       text NOT NULL,
+    version       text NOT NULL,
+    base_version  text NOT NULL CHECK (base_version <> version),
+    PRIMARY KEY (thread_id, checkpoint_ns, channel, version),
+    -- the patch's own row: deleting it (upstream's delete or prune) drops this row with it
+    FOREIGN KEY (thread_id, checkpoint_ns, channel, version)
+        REFERENCES checkpoint_blobs ON DELETE CASCADE,
+    -- the base row: no delete of a base that a patch still needs; checked
+    -- at commit so one DELETE can take a base together with its patches
+    FOREIGN KEY (thread_id, checkpoint_ns, channel, base_version)
+        REFERENCES checkpoint_blobs (thread_id, checkpoint_ns, channel, version)
+        DEFERRABLE INITIALLY DEFERRED
+)""",
+    # serves the base key's check on every delete from checkpoint_blobs
+    """CREATE INDEX IF NOT EXISTS opc_blob_patch_base
+    ON opc_blob_patch (thread_id, checkpoint_ns, channel, base_version)""",
+    # rehydrate's switch: while it holds a row, every put writes only upstream's rows
+    """CREATE TABLE IF NOT EXISTS opc_patching_off (
+    only_row boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+    since    timestamptz NOT NULL DEFAULT now()
+)""",
+    # The fence and expiry: one global
+    # sequence, so a deleted, re-created or copied thread never gets an old generation back
+    "CREATE SEQUENCE IF NOT EXISTS opc_head_seq",
+    # no index but the key, so every head move is a HOT update (ADR-0024)
+    """CREATE TABLE IF NOT EXISTS opc_thread_head (
+    thread_id  text PRIMARY KEY,
+    head_id    text,                -- the root namespace's head; NULL for a row put_writes made
+                                    -- or a thread with no root checkpoint
+    seq        bigint NOT NULL,     -- generation: nextval on every head move; 0 = not ours yet
+    touched_at timestamptz NOT NULL DEFAULT now()
+) WITH (fillfactor = 70)""",
+    # A row per thread already here (ADR-0020), its head the newest root
+    # checkpoint as upstream orders them: the sweep keeps a thread that has a root
+    # checkpoint newer than its head for one more idle_for, so a NULL head would delay it.
+    """INSERT INTO opc_thread_head (thread_id, head_id, seq)
+SELECT t.thread_id,
+       (SELECT max(c.checkpoint_id) FROM checkpoints c
+        WHERE c.thread_id = t.thread_id AND c.checkpoint_ns = ''),
+       0
+FROM (SELECT thread_id FROM checkpoints
+      UNION SELECT thread_id FROM checkpoint_blobs
+      UNION SELECT thread_id FROM checkpoint_writes) t
+ON CONFLICT (thread_id) DO NOTHING""",
+    # Version 7 built a one-column listing index, which version 8 replaces. It is a
+    # no-op now so a database below 7 builds the index once (in 8), not twice; a database
+    # already at 7 never re-runs it and gets the new shape from 8.
+    "SELECT 1",
+    # Version 8 (ADR-0040): two-column listing index with thread_id DESC tie-breaker.
+    # migrate() drops an invalid index or the older v7 shape (via pg_get_indexdef) before
+    # running this statement, keeping an already-valid v8 index intact on retry.
+    ROOT_LATEST_INDEX_SQL,
+)
+#: The newest version of ours that this saver knows. A database whose ``opc_migrations``
+#: records a higher one is refused.
+OPC_HEAD: Final = len(OPC_MIGRATIONS) - 1
+_OPC_CONCURRENT_INDEXES: Final = _concurrent_indexes(OPC_MIGRATIONS)
+#: Versions that replace an existing concurrent index's key definition: if the current
+#: index definition lacks this substring, migrate() drops and rebuilds it.
+_OPC_INDEX_REQUIRED_DEF: Final[dict[int, str]] = {
+    8: _ROOT_LATEST_V8_DEF_SUBSTR,
+}
+
+# Serialises our own concurrent setup() calls (replicas booting together would otherwise
+# race on CREATE TABLE IF NOT EXISTS and on the ledger's primary key). Upstream's setup()
+# does not take it. ASCII "opgc".
+_LOCK_KEY: Final = 0x6F70_6763
+# The sleep between two tries for the lock, and between two passes after a race.
+_LOCK_POLL_S: Final = 0.1
+# A transaction-scoped lock could not leak, but CREATE INDEX CONCURRENTLY (upstream's
+# versions 6-8 and our version 8) cannot run in a transaction, so migrate() takes a session
+# lock and bounds its wait instead: a leaked or wedged holder fails setup() loudly rather
+# than spinning forever. The same deadline also ends the retries after a race.
+_LOCK_WAIT_S: Final = 120.0
+#: What a migration statement raises when upstream's setup() creates the same object at
+#: the same moment: a duplicate name (three ways), index builds deadlocking, or "tuple
+#: concurrently updated" when we drop as invalid an index upstream is still building.
+_RACE_ERRORS: Final = (
+    UniqueViolation,
+    DuplicateTable,
+    DuplicateObject,
+    InternalError_,
+    DeadlockDetected,
+)
+
+
+async def _recorded_head(
+    conn: AsyncConnection[Any],
+    ledger: Literal["checkpoint_migrations", "opc_migrations"],
+) -> int | None:
+    """The highest version recorded in ``ledger``; -1 when empty, None if the table is missing."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        try:
+            await cur.execute(f"SELECT max(v) FROM {ledger}")  # noqa: S608 -- a fixed table name
+        except UndefinedTable:
+            return None
+        row = await cur.fetchone()
+    max_version = None if row is None else row[0]
+    # max() over no rows is NULL
+    return -1 if max_version is None else int(max_version)
+
+
+def _require_ledger(
+    head: int | None,
+    ledger: Literal["checkpoint_migrations", "opc_migrations"],
+) -> int:
+    if head is None:
+        msg = (
+            f"{ledger} does not exist: this database was never set up by this saver. "
+            "Call the saver's setup() once (it runs langgraph-checkpoint-postgres's "
+            "migrations, then adds this saver's tables)."
+        )
+        raise MigrationError(msg)
+    return head
+
+
+def _refuse_newer(upstream_head: int, opc_head: int) -> None:
+    """Raise ``MigrationError`` when either ledger is ahead of the heads this saver knows.
+
+    A newer saver (upstream's or ours) migrated the database, and its tables may differ
+    from the ones this saver writes.
+    """
+    if upstream_head > HEAD:
+        msg = (
+            f"checkpoint_migrations records version {upstream_head}, but this saver knows "
+            f"upstream's migrations only up to {HEAD}. A newer langgraph-checkpoint-postgres "
+            "migrated this database; its tables may differ from the ones this saver "
+            "writes. Upgrade open-postgres-checkpointer before using it here."
+        )
+        raise MigrationError(msg)
+    if opc_head > OPC_HEAD:
+        msg = (
+            f"opc_migrations records version {opc_head}, but this saver knows its own "
+            f"migrations only up to {OPC_HEAD}: a newer open-postgres-checkpointer set "
+            "this database up. Upgrade before using it here."
+        )
+        raise MigrationError(msg)
+
+
+async def _drop_if_invalid(
+    conn: AsyncConnection[Any],
+    index: str,
+    *,
+    required_def_substr: str | None = None,
+) -> None:
+    """Drop ``index`` if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
+    if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it.
+
+    The migration that follows then builds the expected index, instead of keeping an
+    invalid or outdated index because of ``IF NOT EXISTS``.
+    """
+    # tuple_row: on a pool built with dict_row the row would never unpack positionally
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(
+            """SELECT NOT indisvalid, pg_get_indexdef(indexrelid)
+               FROM pg_index
+               WHERE indexrelid = to_regclass(%s)""",
+            (index,),
+        )
+        # no row when the index does not exist
+        row = await cur.fetchone()
+    if row is None:
+        return
+    is_invalid, indexdef = bool(row[0]), str(row[1])
+    stale_shape = (
+        required_def_substr is not None and required_def_substr not in indexdef
+    )
+    if is_invalid or stale_shape:
+        await conn.execute(
+            sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(
+                sql.Identifier(index)
+            )
+        )
+
+
+async def migrate(conn: AsyncConnection[Any]) -> None:
+    """Apply upstream's migrations past its recorded head, as its ``setup()`` does, then ours.
+
+    The saver's ``setup()`` calls it. It holds an advisory lock while it applies, so
+    concurrent ``setup()`` calls of this saver run one at a time, and it retries a pass
+    that collides with upstream's ``setup()``. It raises ``MigrationError`` when a ledger
+    is ahead of this saver, or when the lock wait or the retries pass ``_LOCK_WAIT_S``.
+
+    ``conn`` must be in autocommit: ``CREATE INDEX CONCURRENTLY`` cannot run in a
+    transaction block.
+    """
+    # 1. Current already: return before any DDL or lock, so a role without CREATE on the
+    #    schema can call setup() at boot. A missing ledger falls through to create it.
+    upstream_head = await _recorded_head(conn, "checkpoint_migrations")
+    opc_head = await _recorded_head(conn, "opc_migrations")
+    _refuse_newer(
+        -1 if upstream_head is None else upstream_head,
+        -1 if opc_head is None else opc_head,
+    )
+    if (upstream_head, opc_head) == (HEAD, OPC_HEAD):
+        return
+    # 2. Take the lock. Polled, not pg_advisory_lock: a session blocked in that statement
+    #    holds an open transaction, and CREATE INDEX CONCURRENTLY waits for it, so the
+    #    holder and the waiters deadlock.
+    deadline = time.monotonic() + _LOCK_WAIT_S
+    # Inside the try: a cancellation landing once the server granted the lock must still
+    # unlock, or the pooled connection keeps it. Unlocking a lock not held only returns false.
+    exiting_normally = False
+    try:
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            while True:
+                await cur.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))
+                got_lock = await cur.fetchone() == (True,)
+                if got_lock:
+                    break
+                if time.monotonic() >= deadline:
+                    msg = (
+                        f"setup() waited {_LOCK_WAIT_S:.0f}s for the migration lock "
+                        f"(advisory lock {_LOCK_KEY}) and another session still holds "
+                        "it: another setup() is running, or a session holding it is "
+                        "stuck. pg_locks lists the holder (locktype advisory, objid "
+                        f"{_LOCK_KEY})."
+                    )
+                    raise MigrationError(msg)
+                await asyncio.sleep(_LOCK_POLL_S)
+        # 3. Apply, in passes retried until the deadline: our lock does not exclude
+        #    upstream's setup(), whose IF NOT EXISTS is not race-safe and whose ledger
+        #    INSERT is not idempotent; our CREATE INDEX CONCURRENTLY beside its own can
+        #    also deadlock (ours is the victim and leaves no invalid index). Upstream's
+        #    setup() always finishes, so retrying until the deadline converges; each pass
+        #    re-reads the heads before applying.
+        while True:
+            try:
+                # 3a. Create both ledgers if missing, then read their heads.
+                await conn.execute(MIGRATIONS[0])
+                await conn.execute(OPC_MIGRATIONS[0])
+                upstream_head = _require_ledger(
+                    await _recorded_head(conn, "checkpoint_migrations"),
+                    "checkpoint_migrations",
+                )
+                opc_head = _require_ledger(
+                    await _recorded_head(conn, "opc_migrations"), "opc_migrations"
+                )
+                _refuse_newer(upstream_head, opc_head)
+                # 3b. Upstream's versions past its head, each recorded after it runs.
+                for version in range(upstream_head + 1, len(MIGRATIONS)):
+                    index = _CONCURRENT_INDEXES.get(version)
+                    if index is not None:
+                        await _drop_if_invalid(conn, index)
+                    await conn.execute(MIGRATIONS[version])
+                    await conn.execute(
+                        "INSERT INTO checkpoint_migrations (v) VALUES (%s)", (version,)
+                    )
+                # 3c. Ours, after upstream's: the side table's keys reference
+                #     checkpoint_blobs.
+                for version in range(opc_head + 1, len(OPC_MIGRATIONS)):
+                    index = _OPC_CONCURRENT_INDEXES.get(version)
+                    if index is not None:
+                        await _drop_if_invalid(
+                            conn,
+                            index,
+                            required_def_substr=_OPC_INDEX_REQUIRED_DEF.get(version),
+                        )
+                    await conn.execute(OPC_MIGRATIONS[version])
+                    await conn.execute(
+                        "INSERT INTO opc_migrations (v) VALUES (%s)", (version,)
+                    )
+                break
+            except _RACE_ERRORS as exc:
+                if time.monotonic() >= deadline:
+                    msg = (
+                        "setup() was still colliding with another process creating "
+                        "the same schema, most likely upstream's setup() running at "
+                        f"the same moment, when its {_LOCK_WAIT_S:.0f}s deadline (lock "
+                        "wait included) ran out. Calling setup() again completes it "
+                        "once that process has finished."
+                    )
+                    raise MigrationError(msg) from exc
+                await asyncio.sleep(_LOCK_POLL_S)
+        exiting_normally = True
+    finally:
+        if not conn.closed:
+            try:
+                await conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+            except BaseException:
+                # Kill the libpq session directly so a pooled connection can never carry a
+                # leaked advisory lock back into the pool (even with close_returns=True).
+                conn.pgconn.finish()
+                if exiting_normally:
+                    raise
+
+
+async def check_head(conn: AsyncConnection[Any]) -> None:
+    """Refuse a database whose recorded heads are not exactly HEAD and OPC_HEAD.
+
+    The saver calls it on its first connection, and ``rehydrate`` before it starts. It
+    only reads the two ledgers and raises ``MigrationError`` when one is missing, behind
+    or ahead; ``setup()`` (``migrate``) fixes a missing or behind one.
+    """
+    upstream_head = _require_ledger(
+        await _recorded_head(conn, "checkpoint_migrations"), "checkpoint_migrations"
+    )
+    opc_head = _require_ledger(
+        await _recorded_head(conn, "opc_migrations"), "opc_migrations"
+    )
+    _refuse_newer(upstream_head, opc_head)
+    if upstream_head < HEAD or opc_head < OPC_HEAD:
+        up_label = "no versions" if upstream_head < 0 else f"version {upstream_head}"
+        opc_label = "no versions" if opc_head < 0 else f"version {opc_head}"
+        msg = (
+            f"checkpoint_migrations records {up_label} (this saver's head is {HEAD}) "
+            f"and opc_migrations records {opc_label} (head {OPC_HEAD}): the database is "
+            "behind. Call the saver's setup() once to apply the remaining migrations."
+        )
+        raise MigrationError(msg)

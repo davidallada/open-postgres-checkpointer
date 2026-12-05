@@ -1,0 +1,460 @@
+"""Patch storage: zstd full copies, zstd patches against a full copy, and the writer's bases.
+
+A stored value is one of:
+
+- the serde's own bytes under the serde's own type, as upstream writes it (values below
+  :data:`MIN_COMPRESS_BYTES`, values zstd does not shrink, and everything in full-copies mode);
+- a full copy compressed by the saver, type ``opc:zstd:<serde type>``;
+- a patch (values of :data:`MIN_PATCH_BYTES` and up), type ``opc:zstd-patch:<serde type>``:
+  the value compressed with its base's bytes as a zstd prefix, and read back with them as
+  one. ``opc_blob_patch`` names the base, which is always a full copy
+  (one of the two kinds above), so a read applies at most one patch per value.
+
+Every frame carries zstd's content checksum, so a patch applied to any bytes other than its
+base's fails the checksum instead of returning a wrong value.
+"""
+
+from __future__ import annotations
+
+import sys
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, NamedTuple, cast
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
+from open_postgres_checkpointer._errors import PatchError
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
+    from collections.abc import Set as AbstractSet
+
+#: Below this a zstd frame costs more than it saves; such a value stays in upstream's form.
+MIN_COMPRESS_BYTES: Final = 256
+#: Below this a value is never patched: its side row and index cost more than the patch
+#: saves.
+MIN_PATCH_BYTES: Final = 1024
+#: Bounds a patch two ways. A patch is kept only when it is at most this fraction of its
+#: base's stored size. A base may be at most 1 / this (4 times) the value's size
+#: (:func:`max_base_len`), since every read of the value decodes the whole base.
+PATCH_FRACTION: Final = 0.25
+#: Every type tag of ours starts with this; upstream's never do.
+OUR_PREFIX: Final = "opc:"
+#: The type tag of a patch and of a full copy the saver compressed: this prefix, then the
+#: serde's own type.
+PATCH_PREFIX: Final = OUR_PREFIX + "zstd-patch:"
+FULL_PREFIX: Final = OUR_PREFIX + "zstd:"
+#: The largest window a patch is made with and read back with; a base and value that
+#: together exceed it are stored as a full copy.
+_WINDOW_LOG: Final = 28
+WINDOW: Final = 1 << _WINDOW_LOG
+#: The zstd level of every full copy and patch.
+_LEVEL: Final = 3
+#: Options for every saver-compressed full copy and pending write.
+_FULL_OPTIONS: Final[dict[int, int]] = {
+    zstd.CompressionParameter.compression_level: _LEVEL,
+    zstd.CompressionParameter.checksum_flag: 1,
+}
+#: Precomputed patch compression options keyed by window_log (10.._WINDOW_LOG).
+_PATCH_OPTIONS: Final[dict[int, dict[int, int]]] = {
+    w: {
+        zstd.CompressionParameter.compression_level: _LEVEL,
+        zstd.CompressionParameter.strategy: zstd.Strategy.dfast,
+        zstd.CompressionParameter.window_log: w,
+        zstd.CompressionParameter.enable_long_distance_matching: 1,
+        zstd.CompressionParameter.hash_log: 17,
+        zstd.CompressionParameter.chain_log: 17,
+        zstd.CompressionParameter.checksum_flag: 1,
+    }
+    for w in range(10, _WINDOW_LOG + 1)
+}
+#: Options for every patch decompression.
+_DECODE_PATCH_OPTIONS: Final[dict[int, int]] = {
+    zstd.DecompressionParameter.window_log_max: _WINDOW_LOG,
+}
+
+
+def compress(raw: bytes) -> bytes:
+    """A full copy: one zstd frame with its content size and checksum."""
+    return zstd.compress(raw, options=_FULL_OPTIONS)
+
+
+def max_base_len(raw_len: int) -> int:
+    """The largest base a value of ``raw_len`` bytes is patched against: one that fits
+    zstd's window with the value and is at most ``1 / PATCH_FRACTION`` times the value."""
+    return min(WINDOW - raw_len, int(raw_len / PATCH_FRACTION))
+
+
+def make_patch(base: bytes | Base, raw: bytes) -> bytes | None:
+    """``raw`` compressed against ``base``; None when the two do not fit zstd's window."""
+    if isinstance(base, Base):
+        prefix = base.prefix.as_prefix
+        base_len = base.raw_len
+    else:
+        prefix = zstd.ZstdDict(base, is_raw=True).as_prefix
+        base_len = len(base)
+    window_needed = base_len + len(raw)
+    if window_needed > WINDOW:
+        return None
+    # The base is a prefix, not a dictionary: at this strategy zstd loads only the last
+    # 2^24 - 2 bytes of a dictionary, so a larger base's head would go unmatched.
+    # Long-distance matching finds the base anywhere in the window, so small fixed tables
+    # suffice. One-shot compress records the content size in the frame.
+    # Note: libzstd clears ZSTD_CCtx_refPrefix after FLUSH_FRAME, so a prefix compressor
+    # cannot be reused across frames.
+    return zstd.compress(
+        raw,
+        # the smallest window that holds base and value; zstd's minimum is 2^10
+        options=_PATCH_OPTIONS[max(10, (window_needed - 1).bit_length())],
+        zstd_dict=prefix,
+    )
+
+
+def frame_len(head: bytes) -> int:
+    """A frame's decompressed size, read from its header (every frame of ours records it).
+
+    Raises :class:`PatchError` when ``head`` is no frame header or records no size.
+    """
+    try:
+        # the stub types it int, but a streamed frame (never ours) records no size
+        size = cast("int | None", zstd.get_frame_info(head).decompressed_size)
+    except zstd.ZstdError as e:
+        msg = f"a stored value has no zstd frame header ({e})"
+        raise PatchError(msg) from e
+    if size is None:
+        msg = "a stored zstd frame records no content size, so this saver did not write it"
+        raise PatchError(msg)
+    return size
+
+
+def full_len(typ: str, blob: bytes) -> int:
+    """The serde's byte count for a stored full copy, read without decompressing it."""
+    if typ.startswith(FULL_PREFIX):
+        return frame_len(blob)
+    return len(blob)
+
+
+def decode(
+    typ: str, blob: bytes, base: zstd.ZstdDict | None, where: str
+) -> tuple[str, bytes]:
+    """The serde's ``(type, bytes)`` for a stored value; ``base`` holds a patch's base's bytes.
+
+    ``where`` names the value in an error. Raises :class:`PatchError` when a patch has no
+    base or does not apply to the base's bytes, or a full copy does not decompress.
+    """
+    if typ.startswith(PATCH_PREFIX):
+        if base is None:
+            msg = f"{where} is a patch, but its base row was not found"
+            raise PatchError(msg)
+        # decoding with the base as a prefix also reads patches made against it as a
+        # raw-content dictionary, without copying the base again
+        try:
+            raw = zstd.decompress(
+                blob,
+                zstd_dict=base.as_prefix,
+                options=_DECODE_PATCH_OPTIONS,
+            )
+        except zstd.ZstdError as e:
+            msg = f"{where}: the patch does not apply to its base ({e})"
+            raise PatchError(msg) from e
+        return typ[len(PATCH_PREFIX) :], raw
+    if typ.startswith(FULL_PREFIX):
+        try:
+            raw = zstd.decompress(blob)
+        except zstd.ZstdError as e:
+            msg = f"{where}: the stored full copy does not decompress ({e})"
+            raise PatchError(msg) from e
+        return typ[len(FULL_PREFIX) :], raw
+    if typ.startswith(OUR_PREFIX):
+        msg = f"{where}: unrecognized stored encoding {typ!r}"
+        raise PatchError(msg)
+    return typ, blob
+
+
+class StaleCachedBaseError(Exception):
+    """Raised internally by :meth:`Stored.raw` when a wire-skipped cached base fails
+    zstd's content checksum, signalling the caller to drop it and re-fetch from Postgres."""
+
+
+#: (thread_id, checkpoint_ns, channel, version): one stored value's key.
+Key = tuple[str, str, str, str]
+
+
+class Stored:
+    """The stored rows one read fetched.
+
+    ``rows`` maps a key to its stored row; the row's ``base_version`` is set only for a
+    patch, and the base's own row must be among ``rows``. Each base the patches name
+    is decompressed once per read and held as one zstd dictionary, which also gives the
+    base's own bytes. Other values stay decoded only when in ``keep``, so a page holds the
+    stored bytes of its values and decoded only those in ``keep``.
+    """
+
+    def __init__(
+        self,
+        rows: dict[Key, Encoded],
+        *,
+        keep: Collection[Key] = (),
+        cached_bases: Mapping[Key, Base] | None = None,
+        skipped_bases: AbstractSet[Key] | None = None,
+    ) -> None:
+        self.rows = rows
+        self._keep = keep
+        self._cached_bases: Mapping[Key, Base] = cached_bases or {}
+        self._skipped_bases: AbstractSet[Key] = skipped_bases or frozenset()
+        # the serde's (type, bytes) of each key in keep, once decoded
+        self._decoded: dict[Key, tuple[str, bytes]] = {}
+        # each base a patch names; its dictionary is built on first use
+        self._dicts: dict[Key, zstd.ZstdDict | None] = {
+            (*key[:3], row.base_version): None
+            for key, row in rows.items()
+            if row.base_version is not None
+        }
+        # tracks raw base byte lengths so as_base() avoids copying ZstdDict.dict_content
+        self._base_lens: dict[Key, int] = {}
+
+    def base_key(self, key: Key) -> Key:
+        """The full copy ``key``'s value rests on: its base for a patch, else itself."""
+        base_version = self.rows[key].base_version
+        return key if base_version is None else (*key[:3], base_version)
+
+    def raw(self, key: Key) -> tuple[str, bytes]:
+        """The serde's ``(type, bytes)`` for ``key``. Kept for the next call when ``key``
+        is in ``keep``."""
+        if (cached := self._decoded.get(key)) is not None:
+            return cached
+        typ, blob, base_version = self.rows[key]
+        if not typ.startswith(PATCH_PREFIX):
+            if key in self._dicts:
+                if (base_dict := self._dicts[key]) is not None:
+                    # A patch on this page already built the dictionary; reuse its bytes
+                    # rather than decompressing the blob a second time.
+                    decoded = typ.removeprefix(FULL_PREFIX), base_dict.dict_content
+                else:
+                    # First use of this base: decode once and populate the dictionary
+                    # directly from raw so an unkept base never copies via dict_content.
+                    decoded = decode(typ, blob, None, _where(key))
+                    _, raw = decoded
+                    self._dicts[key] = zstd.ZstdDict(raw, is_raw=True)
+                    self._base_lens[key] = len(raw)
+            else:
+                decoded = decode(typ, blob, None, _where(key))
+        else:
+            if base_version is None:
+                msg = (
+                    f"{_where(key)} is a patch, but opc_blob_patch names no base for it"
+                )
+                raise PatchError(msg)
+            base_key = (*key[:3], base_version)
+            base_row = self.rows.get(base_key)
+            if base_row is None:
+                # base row was not fetched; decode raises PatchError
+                decoded = decode(typ, blob, None, _where(key))
+            elif base_row.typ.startswith(PATCH_PREFIX):
+                msg = f"{_where(key)} is a patch whose base is itself a patch"
+                raise PatchError(msg)
+            elif (
+                self._dicts[base_key] is None
+                and (cached_base := self._cached_bases.get(base_key)) is not None
+            ):
+                # Warm BaseCache hit: decode directly against the cached ZstdDict,
+                # skipping decompression of the base blob and a throwaway ZstdDict copy.
+                # Every patch carries a zstd checksum; if the cached base ever went stale
+                # (e.g., reused synthetic version after an external delete), fall back to
+                # the database's own base row (or trigger a re-fetch when wire-skipped)
+                # so a stale cache never returns a wrong value.
+                try:
+                    decoded = decode(typ, blob, cached_base.prefix, _where(key))
+                except PatchError:
+                    if base_key in self._skipped_bases:
+                        raise StaleCachedBaseError(base_key) from None
+                    decoded = decode(typ, blob, self._dict(base_key), _where(key))
+            elif base_key in self._skipped_bases:
+                raise StaleCachedBaseError(base_key)
+            else:
+                decoded = decode(typ, blob, self._dict(base_key), _where(key))
+        if key in self._keep:
+            self._decoded[key] = decoded
+        return decoded
+
+    def _dict(self, key: Key) -> zstd.ZstdDict:
+        """The zstd dictionary holding base ``key``'s bytes, decompressed on first use."""
+        if (cached := self._dicts[key]) is not None:
+            return cached
+        typ, blob, _ = self.rows[key]
+        decoded = decode(typ, blob, None, _where(key))
+        if key in self._keep:
+            self._decoded[key] = decoded
+        _, raw = decoded
+        base_dict = zstd.ZstdDict(raw, is_raw=True)
+        self._dicts[key] = base_dict
+        self._base_lens[key] = len(raw)
+        return base_dict
+
+    def as_base(self, key: Key, bound: int) -> Base | None:
+        """Build a :class:`Base` for full copy ``key`` if its size fits ``bound``, reusing
+        an already-built dictionary when a patch on this read used it."""
+        stored_len = len(self.rows[key].blob)
+        if (existing := self._dicts.get(key)) is not None:
+            raw_len = self._base_lens[key]
+            if not MIN_COMPRESS_BYTES <= raw_len <= bound:
+                return None
+            return Base(key[3], existing, raw_len, stored_len)
+        _, raw = self.raw(key)
+        if not MIN_COMPRESS_BYTES <= len(raw) <= bound:
+            return None
+        return Base.from_raw(key[3], raw, stored_len)
+
+
+def _where(key: Key) -> str:
+    """How an error message names the value stored at ``key``."""
+    thread_id, checkpoint_ns, channel, version = key
+    return (
+        f"stored value (thread_id={thread_id!r}, checkpoint_ns={checkpoint_ns!r}, "
+        f"channel={channel!r}, version={version!r})"
+    )
+
+
+class Encoded(NamedTuple):
+    """A value's stored row: what :func:`encode` makes and a read gets back. A NamedTuple
+    so callers can unpack it positionally."""
+
+    typ: str
+    """The serde's type, prefixed with ``FULL_PREFIX`` for a compressed full copy or
+    ``PATCH_PREFIX`` for a patch."""
+    blob: bytes
+    base_version: str | None
+    """The version of the full copy a patch applies to; None for anything else."""
+
+
+def encode(typ: str, raw: bytes, base: Base | None, version: str) -> Encoded:
+    """How to store the serde's ``(typ, raw)`` at ``version``. The first that applies:
+
+    1. under :data:`MIN_COMPRESS_BYTES`: ``(typ, raw)`` as is, as upstream stores it;
+    2. a patch against ``base``, when a base is given, passes the checks below, and the
+       patch is at most :data:`PATCH_FRACTION` of the base's stored size;
+    3. a compressed full copy, when that is smaller than ``raw``;
+    4. ``(typ, raw)`` as is.
+    """
+    if len(raw) < MIN_COMPRESS_BYTES:
+        return Encoded(typ, raw, None)
+    if (
+        base is not None
+        and len(raw) >= MIN_PATCH_BYTES
+        # a version patched against itself would be a row whose base is the row
+        and base.version != version
+        # A value far smaller than its base (a summary, a trimmed window) patches to
+        # almost nothing, but every read of it would decode the whole base, and the base
+        # would stay stored.
+        and base.raw_len <= max_base_len(len(raw))
+    ):
+        patch = make_patch(base, raw)
+        if patch is not None and len(patch) <= PATCH_FRACTION * base.stored_len:
+            return Encoded(PATCH_PREFIX + typ, patch, base.version)
+    full = compress(raw)
+    # an encrypting serde's output does not compress; upstream's form is then smaller
+    if len(full) < len(raw):
+        return Encoded(FULL_PREFIX + typ, full, None)
+    return Encoded(typ, raw, None)
+
+
+@dataclass(frozen=True, slots=True)
+class Base:
+    """A full copy the writer patches against: its version, raw-prefix ``ZstdDict``, serde
+    byte count and stored size.
+
+    Holding the ``ZstdDict`` directly avoids copying the base bytes into a new dictionary
+    on every patched ``aput`` while keeping resident size at 1x ``raw_len``.
+    """
+
+    version: str
+    prefix: zstd.ZstdDict
+    raw_len: int
+    stored_len: int
+    """The length of the stored blob, compressed or not."""
+
+    @classmethod
+    def from_raw(cls, version: str, raw: bytes, stored_len: int) -> Base:
+        """Build a :class:`Base` from raw serde bytes (call on the codec thread)."""
+        return cls(version, zstd.ZstdDict(raw, is_raw=True), len(raw), stored_len)
+
+
+#: A channel of one thread and namespace: ``(thread_id, checkpoint_ns, channel)``.
+ChannelKey = tuple[str, str, str]
+
+
+class BaseCache:
+    """The latest full copy per ``(thread_id, checkpoint_ns, channel)``, bounded by bytes.
+
+    Holds base bytes (via raw-prefix ``ZstdDict``) only, never compressors. ``held`` counts
+    the bytes held; when it passes ``bound``, the least recently used bases go first.
+    Neither a base larger than ``bound`` (so ``bound`` is a real limit) nor one below
+    :data:`MIN_COMPRESS_BYTES` is held at all. Used from the event loop only.
+    """
+
+    def __init__(self, bound: int) -> None:
+        if bound < 0:
+            msg = f"base_cache_bytes must be non-negative; got {bound!r}"
+            raise ValueError(msg)
+        self.bound = bound
+        self.held = 0
+        self._bases: OrderedDict[ChannelKey, Base] = OrderedDict()
+        # O(1) lookup of cached bases per (thread_id, checkpoint_ns) for warm reads.
+        self._by_scope: dict[tuple[str, str], dict[str, Base]] = {}
+
+    def get(self, key: ChannelKey) -> Base | None:
+        """The base held for ``key``, now the most recently used; None when none is held."""
+        base = self._bases.get(key)
+        if base is not None:
+            self._bases.move_to_end(key)
+        return base
+
+    def scope_bases(self, thread_id: str, checkpoint_ns: str) -> dict[str, Base]:
+        """Snapshot of cached ``{channel: Base}`` for ``(thread_id, checkpoint_ns)``."""
+        scoped = self._by_scope.get((thread_id, checkpoint_ns))
+        return dict(scoped) if scoped else {}
+
+    def put(self, key: ChannelKey, base: Base) -> None:
+        """Hold ``base`` for ``key``. It replaces the old base even when it is not held."""
+        self.drop(key)
+        # zstd refuses a prefix under 8 bytes, and a patch on a tiny base is never kept
+        if not MIN_COMPRESS_BYTES <= base.raw_len <= self.bound:
+            return
+        self._bases[key] = base
+        self._by_scope.setdefault((key[0], key[1]), {})[key[2]] = base
+        self.held += base.raw_len
+        while self.held > self.bound:
+            old_key, old = self._bases.popitem(last=False)
+            self._remove_scope_key(old_key)
+            self.held -= old.raw_len
+
+    def drop(self, key: ChannelKey) -> None:
+        """Forget the base held for ``key``, if any."""
+        old = self._bases.pop(key, None)
+        if old is not None:
+            self._remove_scope_key(key)
+            self.held -= old.raw_len
+
+    def _remove_scope_key(self, key: ChannelKey) -> None:
+        scope = (key[0], key[1])
+        scoped = self._by_scope.get(scope)
+        if scoped is not None:
+            scoped.pop(key[2], None)
+            if not scoped:
+                del self._by_scope[scope]
+
+    def drop_threads(self, thread_ids: AbstractSet[str]) -> None:
+        """Forget every base held for a thread in ``thread_ids``."""
+        if not thread_ids:
+            return
+        for key in [k for k in self._bases if k[0] in thread_ids]:
+            self.drop(key)
+
+    def clear(self) -> None:
+        """Forget every base."""
+        self._bases.clear()
+        self._by_scope.clear()
+        self.held = 0

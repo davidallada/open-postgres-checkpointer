@@ -1,0 +1,134 @@
+{
+  "name": "Open Postgres Checkpointer",
+  // 3-<python>-trixie: image major and Debian release pinned (a bare
+  // python:<ver> tag floats across both), still receiving patch rebuilds.
+  "image": "mcr.microsoft.com/devcontainers/python:3-3.13-trixie",
+  "init": true,
+
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+
+  "initializeCommand": ".devcontainer/initialize",
+
+  // SSH: the host's agent, never its key files — anything in here (including
+  // bypass-mode agents) can sign with the host key but not copy it. VS Code
+  // forwards its own agent on top; this one serves the CLI / `devcontainer exec`.
+  // Unset on the host → /dev/null and post-create.sh warns.
+  // -v, not a "mounts" entry: Docker Desktop shares a host Unix socket only
+  // through -v; --mount type=bind fails with "bind source path does not exist:
+  // /socket_mnt/..." unless another running container already holds the socket.
+  "runArgs": ["-v", "${localEnv:SSH_AUTH_SOCK:/dev/null}:/ssh-agent.sock"],
+
+  "mounts": [
+    // Container-owned ~/.ssh so known_hosts is writable and survives rebuilds.
+    "source=open-postgres-checkpointer-ssh-${devcontainerId},target=/home/vscode/.ssh,type=volume",
+    // Hosts the host already trusts, read-only, as a second trust file.
+    // Staged by .devcontainer/initialize into .known_hosts.host so Git Bash / MSYS
+    // (where both HOME and USERPROFILE are set) never produces a concatenated path.
+    "source=${localWorkspaceFolder}/.devcontainer/.known_hosts.host,target=/home/vscode/.ssh/known_hosts.host,type=bind,readonly",
+    // GitHub's published host keys, pinned in the repo (api.github.com/meta
+    // ssh_keys), so github.com is verified with no trust-on-first-use.
+    "source=${localWorkspaceFolder}/.devcontainer/ssh_known_hosts,target=/etc/ssh/ssh_known_hosts,type=bind,readonly",
+    // Not ~/.gitconfig itself: that file is often only an [include]/[includeIf]
+    // shim pointing at paths this container cannot see, which leaves git in here
+    // with no user.email. .devcontainer/initialize writes a flattened copy of the
+    // host's effective global config to this path first — see that script.
+    "source=${localWorkspaceFolder}/.devcontainer/.gitconfig.host,target=/home/vscode/.gitconfig.host,type=bind,readonly",
+    // One uv cache volume shared by every project's container: uv supports concurrent
+    // readers/writers and mixed uv versions on one cache (uv docs, "Cache safety").
+    "source=uv-cache,target=/home/vscode/.cache/uv,type=volume",
+    // One pre-commit store shared the same way. pre-commit flocks $PRE_COMMIT_HOME/.lock
+    // around clones and env installs, and keys Python hook envs by interpreter, so
+    // concurrent containers and mixed Pythons are safe. NEVER run `pre-commit gc` or
+    // `pre-commit clean` in a container: gc deletes repos whose configs it cannot see
+    // (other projects' workspaces) and clean wipes the whole store, unlocked.
+    "source=pre-commit-cache,target=/home/vscode/.cache/pre-commit,type=volume",
+    // The venv is container-only. Shared through the bind mount, host uv sees a
+    // symlink to an interpreter that does not exist on the host, deletes the venv
+    // and rebuilds it for host Python; container uv then does the same in reverse.
+    "source=open-postgres-checkpointer-venv-${devcontainerId},target=${containerWorkspaceFolder}/.venv,type=volume",
+    // Git worktree support. Both sources are produced on the host by
+    // .devcontainer/initialize, which is where the full explanation lives.
+    // In a worktree, .git is a file pointing at the parent repo's
+    // .git/worktrees/<name> — outside this mount — so git inside the container
+    // cannot resolve it and onCreateCommand exits 128. These two mounts are
+    // unconditional because mounts cannot branch on host state; in a normal
+    // checkout they resolve to the repository's own .git and are a no-op.
+    "source=${localWorkspaceFolder}/.devcontainer/.gitcommon,target=/gitcommon,type=bind",
+    "source=${localWorkspaceFolder}/.devcontainer/.gitentry,target=/workspaces/${localWorkspaceFolderBasename}/.git,type=bind"
+  ],
+
+  "features": {
+    // The host's Docker socket is root on the host for anything in here, agents
+    // included. Accepted risk: see "Docker socket" in docs/devcontainer.md.
+    // dockerDashComposeVersion none: `docker compose` still comes from apt
+    // (docker-compose-plugin); this only skips the standalone binary's GitHub-release
+    // download, whose unchecked .sha256 fetch fails the build when that download flakes.
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": { "moby": false, "dockerDashComposeVersion": "none" },
+    // Pinned: the option defaults to `latest`. Keep it equal to every setup-uv
+    // `version:` in .github/workflows; nothing bumps them automatically.
+    "ghcr.io/va-h/devcontainers-features/uv:1": { "version": "0.13.10", "shellautocompletion": true },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+
+  "remoteUser": "vscode",
+  // The CLI's default, stated so it is not silently flipped: the container user is
+  // re-numbered to the host uid/gid, which is what keeps files written in here
+  // owned by you on the bind mount (and .git writable — see post-create.sh).
+  "updateRemoteUserUID": true,
+
+  "containerEnv": {
+    "UV_LINK_MODE": "copy",
+    // Never fall back to the image's /usr/local/bin/python: .python-version alone
+    // decides which (uv-managed) interpreter the venv is built on. Container-scoped,
+    // not [tool.uv], so CI keeps its setup-python matrix.
+    "UV_PYTHON_PREFERENCE": "only-managed",
+    "SHELL": "/usr/bin/zsh",
+    // containerEnv, not remoteEnv: `docker exec` and agent processes must see it.
+    "SSH_AUTH_SOCK": "/ssh-agent.sock"
+  },
+  "remoteEnv": {
+    // uv tool shims and the `uv python install --default` python/python3 symlinks
+    // live here; the image only adds it to PATH from an interactive rc file, which
+    // lifecycle hooks and `devcontainer exec` never source. remoteEnv, not
+    // containerEnv: only remoteEnv may reference ${containerEnv:PATH}.
+    "PATH": "/home/vscode/.local/bin:${containerEnv:PATH}",
+    "LOCAL_WORKSPACE_FOLDER": "${localWorkspaceFolder}"
+  },
+
+  "onCreateCommand": "sudo chown vscode:vscode /workspaces /home/vscode/.ssh /home/vscode/.cache /home/vscode/.cache/uv /home/vscode/.cache/pre-commit \"${containerWorkspaceFolder}/.venv\" && .devcontainer/post-create.sh",
+  "postStartCommand": ".devcontainer/post-start.sh",
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.debugpy",
+        "detachhead.basedpyright",
+        "charliermarsh.ruff",
+        "tamasfe.even-better-toml",
+        "mikestead.dotenv",
+        "ms-azuretools.vscode-docker",
+        "eamodio.gitlens"
+      ],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "zsh",
+        "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python",
+        "python.testing.pytestEnabled": true,
+        // basedpyright's extension is the language server; Pylance would be a second one.
+        "python.languageServer": "None",
+        "basedpyright.analysis.diagnosticMode": "openFilesOnly",
+        "ruff.configurationPreference": "filesystemFirst",
+        "[python]": {
+          "editor.defaultFormatter": "charliermarsh.ruff",
+          "editor.formatOnSave": true,
+          "editor.codeActionsOnSave": {
+            "source.fixAll.ruff": "explicit",
+            "source.organizeImports.ruff": "explicit"
+          }
+        },
+        "[toml]": { "editor.defaultFormatter": "tamasfe.even-better-toml" }
+      }
+    }
+  }
+}

@@ -1,0 +1,70 @@
+name: pg-version-matrix
+
+on:
+  schedule:
+    # Weekly sweep of the supported majors. ci.yml runs the suite on postgres:16 on each
+    # push and pull request; this is the slow probe. Sundays 03:00, plus manual dispatch.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # Serialise a manual dispatch against a running sweep so they don't double-book a
+  # self-hosted runner; don't cancel an in-flight run.
+  group: pg-version-matrix-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # Blocks packages listed as known malware (OSV) before uv installs them.
+  UV_MALWARE_CHECK: "1"
+
+jobs:
+  matrix:
+    # `a && '' || b` always yields b ('' is falsy), so test the negation instead.
+    name: postgres ${{ matrix.pg }}${{ !matrix.required && ' (non-blocking)' || '' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    permissions:
+      contents: read  # actions/checkout
+    # 15 and 16 are what upstream tests (ADR-0006); 17 and 18 run as early warning
+    # and do not fail the workflow.
+    continue-on-error: ${{ !matrix.required }}
+    strategy:
+      # One version breaking must not hide the others: report every cell.
+      fail-fast: false
+      matrix:
+        include:
+          - {pg: "15", required: true}
+          - {pg: "16", required: true}
+          - {pg: "17", required: false}
+          - {pg: "18", required: false}
+    env:
+      # Read by the postgres_uri fixture (tests/integration/conftest.py) and asserted
+      # by the smoke test, so a cell proves it ran on the server it asked for.
+      OPC_POSTGRES_VERSION: ${{ matrix.pg }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to Docker Hub
+        # Authenticated pulls lift the anonymous rate limit; skipped without secrets.
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+      # --frozen: install from lock without re-resolving (a custom mirror index
+      # would otherwise rewrite the lock's index URLs and trip a --locked check).
+      # Only the test group; --no-sync below keeps `uv run` from re-adding the default `dev` group.
+      - run: uv sync --frozen --no-default-groups --group test
+      - name: Integration suite on PostgreSQL ${{ matrix.pg }}
+        run: uv run --no-sync pytest tests/integration -m integration --maxfail=1 -q

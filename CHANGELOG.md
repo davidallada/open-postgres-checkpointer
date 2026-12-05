@@ -1,0 +1,122 @@
+# Changelog
+
+All notable changes to this project are documented here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres
+to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0rc1] - 2026-12-05
+
+The first public release, a release candidate.
+
+### Added
+
+- `AsyncOpenPostgresCheckpointer`, a LangGraph `BaseCheckpointSaver` on the tables of
+  `langgraph-checkpoint-postgres` 3.2.0: it reads every row upstream's saver wrote, so it adopts
+  an existing database without migrating data. It is tested against upstream's conformance suite.
+- `OpenPostgresCheckpointer`, the sync saver, which runs the async saver on an event loop in a
+  thread it owns.
+- Patch storage: a changed value of 1 KB and up is stored as a zstd patch against an earlier
+  full copy, and values of 256 B and up as compressed full copies, with zstd checksums on every
+  frame. A bounded cache of recent full copies (`base_cache_bytes`, 64 MiB by default) supplies
+  the bases.
+- Compressed pending writes in `checkpoint_writes`.
+- `full_copies_only=True`, a mode that writes only rows upstream's saver can read, for rolling
+  out beside it.
+- Thread listing: `alist_threads` and `list_threads` page through threads newest first, filtered
+  on the latest root checkpoint's metadata.
+- Lifecycle: `acopy_thread` / `copy_thread`, `aprune` / `prune` with `keep_last`, and
+  `adelete_for_runs` / `delete_for_runs`.
+- A fence and expiry: a run whose thread another run moved on gets `ThreadConflictError` instead
+  of overwriting it, and `asweep_expired` / `sweep_expired` deletes threads idle for a given time.
+- `rehydrate` (`opc-rehydrate` / `python -m open_postgres_checkpointer.rehydrate`), the rollback:
+  it rewrites every row of ours as upstream's, in resumable batches, while savers keep running.
+- Convenience extras (`open-postgres-checkpointer[binary]` and `open-postgres-checkpointer[c]`)
+  for psycopg's libpq backends.
+- `docs/how-it-works.md` launch guide with turn-by-turn diagrams and optimization breakdown.
+- Support for Python 3.11 to 3.14.
+
+### Changed
+
+- Performance: wire-skip cached base blobs on warm `aget_tuple` reads, reuse cached `ZstdDict`
+  prefixes, use direct JSONB key extraction in `BASES_SQL`, switch hot reads to `tuple_row`,
+  and eliminate redundant copies/allocations across `aio.py`, `_patch.py`, and `rehydrate.py`.
+- A page of checkpoints decompresses a value they share once, and each patch base once, instead
+  of once per checkpoint that names it.
+- `rehydrate` logs a warning every 10 s naming the sessions its wait for older transactions is
+  held by, and its command line reports an error as one line with exit code 1.
+
+### Fixed
+
+Found by review before the first release; no published version had them.
+
+- The fence admitted a run that had read a thread before upstream's `adelete_thread` deleted it,
+  writing its next checkpoint onto the deleted thread, because upstream's delete leaves the head
+  row. A fenced `put` forward from the head or from the read now also needs its parent to still
+  exist, which also refuses a run going on from a checkpoint `adelete_for_runs` deleted.
+- `OpenPostgresCheckpointer.with_allowlist` now reaches the async saver it drives. The base class's
+  clone set only the wrapper's `serde`, which no call reads, so under strict msgpack a sync graph
+  read its allowlisted state types back as plain dicts.
+- `setup()` interrupted between one of this saver's schema statements and its ledger row (each
+  statement autocommits) left a database every later `setup()` failed on after 120 s of retries.
+  Its statements are now idempotent, as upstream's are, so the next `setup()` completes it,
+  including on a database an earlier build left that way.
+- `asweep_expired` could leave rows behind for good: writes still uncommitted when it deleted
+  their thread, and the subgraph checkpoints a run swept under went on writing, had no head row
+  for any later sweep to find. A write now holds its thread's head row so the sweep skips the
+  thread, and a subgraph put gives its thread a head row as a write does.
+- A `put` without a token that waited on `asweep_expired` deleting its thread was written with no
+  head row, so its checkpoint was never swept; it now gives the thread a new head row.
+- `get_tuple` and list pages read the whole `opc_blob_patch` side table to find a page's patch
+  rows once it grew; each lookup is now a primary-key probe, so a read's cost follows the
+  thread's size, not the database's.
+- `acopy_thread` / `copy_thread` on a pool built with `row_factory=dict_row`, as upstream's saver
+  builds its own, committed the copy and then raised "wrote nothing".
+- `asweep_expired` never expired a thread whose newest root checkpoint sorts above its head
+  (upstream's saver wrote it last during a rolling deploy, puts without a token committed out of
+  id order, or a put came from a host with a lagging clock). The sweep now moves the head to
+  that checkpoint, keeping its generation, and sweeps the thread one `idle_for` later.
+- `adelete_thread` and `aprune(strategy="delete")` racing an in-flight `put` or `put_writes` left
+  that writer's rows behind with no head row, never swept. They now lock the threads' head rows
+  first and delete in the same transaction.
+- `setup()` on an already-migrated database ran DDL and took the migration lock, so an
+  application role without `CREATE` on the schema could not call it. It now only reads the two
+  ledgers. A `setup()` cancelled while taking the migration lock no longer leaves the lock held
+  on a pooled connection, and `setup()` rebuilds an upstream index that an interrupted
+  `CREATE INDEX CONCURRENTLY` left invalid.
+- The sync `OpenPostgresCheckpointer` hung forever in a process forked after it was created
+  (gunicorn `--preload`, celery prefork); it now raises `CheckpointerError`. Used after its
+  `from_conn_string` block it raises `CheckpointerError` instead of asyncio's "Event loop is
+  closed", and an interrupted call (Ctrl-C) cancels its statement instead of letting it commit.
+- `from_conn_string` raised a `PoolTimeout` after 30 s for a bad connection string; it now raises
+  psycopg's `OperationalError` at once.
+- `rehydrate` run by a role without `pg_read_all_stats` did not wait for other roles'
+  transactions that began before it turned patching off. It also fetched a base once per patch
+  instead of once per batch, and its documented Python call did not run as written.
+- A damaged compressed full copy, a zstd frame this saver did not write, and a patch with no
+  side row raised a version-dependent `ZstdError`, a `TypeError` or a misleading message; each
+  now raises `PatchError` naming the stored value.
+- After `rehydrate` turned patching off, a running saver could keep up to `base_cache_bytes` of
+  bases it would never read again; the cache is now emptied. Pruning or sweeping many threads
+  scanned the whole base cache once per thread on the event loop; it is now one pass.
+- `asweep_expired` with `max_threads` below 1 reported `more=True` forever; it raises
+  `ValueError`. Writes on a saver whose `from_conn_string` block has exited raise `PoolClosed`,
+  as reads do. A head token whose generation is outside bigint range is treated as absent, as
+  documented.
+- `alist` / `list` with a thread but no `checkpoint_ns`, or with no config, re-read and re-sorted
+  the rest of the thread or table on every 100-row page. It now reads the matching keys once
+  and loads each page by primary-key probe; results and order are unchanged, and the
+  namespace-scoped listing `get_state_history` uses is unaffected.
+- `alist_threads` / `list_threads` raise a clear `ValueError` when `before` is not a
+  `ThreadInfo.config`, instead of a bare `KeyError`; their documentation no longer promises
+  that no thread is listed twice (a thread whose newest root checkpoint is deleted while the
+  caller pages can be listed again).
+- The API reference showed raw `:meth:` / `:class:` markup and no field descriptions.
+- `asweep_expired` could leave a write or subgraph checkpoint behind with no head row when it
+  committed just as the sweep started on its thread. Each thread is now swept in one
+  transaction that locks the thread's head row first and deletes in a snapshot taken after the
+  lock, at one more round trip per thread.
+
+[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.0.0rc1...HEAD
+[1.0.0rc1]: https://github.com/davidallada/open-postgres-checkpointer/releases/tag/v1.0.0rc1

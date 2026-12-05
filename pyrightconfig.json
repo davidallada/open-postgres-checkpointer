@@ -1,0 +1,20 @@
+{
+  "typeCheckingMode": "strict",
+  "pythonVersion": "3.11",
+  "venvPath": ".",
+  "venv": ".venv",
+  "extraPaths": ["src"],
+  "include": ["src/open_postgres_checkpointer", "tests"],
+  "exclude": ["**/__pycache__", "**/.venv"],
+  "reportMissingTypeStubs": "none",
+  "reportUnnecessaryTypeIgnoreComment": "error",
+  "reportUnusedCallResult": "none",
+  "reportImplicitStringConcatenation": "warning",
+  "executionEnvironments": [
+    {
+      "root": "tests",
+      "reportPrivateUsage": "none",
+      "reportUnusedFunction": "none"
+    }
+  ]
+}

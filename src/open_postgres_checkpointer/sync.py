@@ -1,0 +1,342 @@
+"""The sync saver: the async saver, driven on its own event loop.
+
+There is one implementation. ``OpenPostgresCheckpointer`` owns an event loop running in a
+daemon thread, builds an ``AsyncOpenPostgresCheckpointer`` and its pool on that loop, and
+hands every call to it. Each caller's thread blocks until its call is done. All of the
+saver's work runs on that one loop and the async saver's codec thread, as under an async
+application. So the base cache, the fence and the patching rules are the async saver's own,
+and calls from several threads run concurrently up to the pool's size. Nothing in the saver
+orders them: the fence in the database refuses a stale put, as it does for async callers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import threading
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
+from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+
+from open_postgres_checkpointer import aio as _aio
+from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer.aio import (
+    DEFAULT_BASE_CACHE_BYTES,
+    AsyncOpenPostgresCheckpointer,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import (
+        AsyncIterator,
+        Collection,
+        Coroutine,
+        Generator,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
+    from datetime import timedelta
+    from typing import Self
+
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.base import (
+        ChannelVersions,
+        Checkpoint,
+        CheckpointMetadata,
+        CheckpointTuple,
+        DeltaChannelHistory,
+    )
+    from langgraph.checkpoint.serde.base import SerializerProtocol
+
+    from open_postgres_checkpointer.aio import SweepReport
+
+_T = TypeVar("_T")
+_DONE: Final = object()
+
+
+class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
+    """The synchronous saver:
+    [`AsyncOpenPostgresCheckpointer`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer]'s
+    behaviour, called from plain threads. Build it with
+    [`from_conn_string`][open_postgres_checkpointer.OpenPostgresCheckpointer.from_conn_string].
+    The constructor is internal: it needs a loop running in its own thread, which only
+    ``from_conn_string`` provides.
+
+    Use it from code that has no running event loop of its own, as upstream's
+    ``PostgresSaver``. Its async methods are the base class's, which raise
+    ``NotImplementedError``; an async application uses the async saver. Use it inside its
+    ``from_conn_string`` block and in the process that created it: a call after the block
+    exits, or in a child forked after it was created, raises
+    [`CheckpointerError`][open_postgres_checkpointer.CheckpointerError].
+    """
+
+    def __init__(
+        self,
+        saver: AsyncOpenPostgresCheckpointer,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        _gate: _LoopGate | None = None,
+    ) -> None:
+        super().__init__(serde=saver.serde)
+        self._saver = saver
+        self._loop = loop
+        self._gate = _gate
+        self._pid = os.getpid()
+
+    def with_allowlist(
+        self, extra_allowlist: Collection[tuple[str, ...]]
+    ) -> BaseCheckpointSaver[str]:
+        """[`AsyncOpenPostgresCheckpointer.with_allowlist`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.with_allowlist]."""
+        # The base class's clone sets only this wrapper's serde, which no call reads:
+        # every call runs on the async saver, so clone the async saver instead.
+        async_clone = self._saver.with_allowlist(extra_allowlist)
+        if async_clone is self._saver:
+            return self
+        # typed as the base class, but the base class's clone is a copy.copy of the async saver
+        clone = type(self)(
+            cast("AsyncOpenPostgresCheckpointer", async_clone),
+            self._loop,
+            _gate=self._gate,
+        )
+        clone._pid = self._pid  # a clone made in a forked child must still refuse
+        return clone
+
+    @classmethod
+    @contextmanager
+    def from_conn_string(
+        cls,
+        conn_string: str,
+        *,
+        serde: SerializerProtocol | None = None,
+        full_copies_only: bool = False,
+        base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
+        min_size: int | None = None,
+        max_size: int | None = None,
+        pool_kwargs: Mapping[str, Any] | None = None,
+        conn_kwargs: Mapping[str, Any] | None = None,
+    ) -> Generator[Self]:
+        """Open a sync saver backed by a pool of autocommit connections to `conn_string`;
+        the pool and internal event-loop thread are closed on exit.
+
+        Arguments match
+        [`AsyncOpenPostgresCheckpointer.from_conn_string`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.from_conn_string].
+        Any callback in `pool_kwargs` (such as `check`, `configure`, or `reset`) runs on
+        the internal `AsyncConnectionPool`'s event loop and must be an async callable.
+        """
+        creator_pid = os.getpid()
+        loop = _new_event_loop()
+        gate = _LoopGate()
+        thread = threading.Thread(
+            target=loop.run_forever, name="opc-sync-loop", daemon=True
+        )
+        thread.start()
+        try:
+            async_block = AsyncOpenPostgresCheckpointer.from_conn_string(
+                conn_string,
+                serde=serde,
+                full_copies_only=full_copies_only,
+                base_cache_bytes=base_cache_bytes,
+                min_size=min_size,
+                max_size=max_size,
+                pool_kwargs=pool_kwargs,
+                conn_kwargs=conn_kwargs,
+            )
+            # The stack holds the async block open between two calls on the loop: one
+            # enters it now, the other exits it when this block exits.
+            stack = AsyncExitStack()
+            saver = _run_on(loop, stack.enter_async_context(async_block))
+            try:
+                yield cls(saver, loop, _gate=gate)
+            finally:
+                # Close the exit stack first so pool/codec teardown errors propagate
+                # directly to the caller instead of being swallowed by shutdown_asyncgens.
+                if os.getpid() == creator_pid:
+                    try:
+                        _run_on(loop, stack.aclose())
+                    finally:
+                        _run_on(loop, loop.shutdown_asyncgens())
+        finally:
+            # a forked child has neither the loop's thread nor the parent's pool to tear down
+            if os.getpid() == creator_pid:
+                with gate.lock:
+                    gate.closing = True
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join()
+                loop.close()
+
+    def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Run ``coro`` on the saver's loop and wait for its result; refuse in a forked child."""
+        if os.getpid() != self._pid:
+            coro.close()  # else Python warns that it was never awaited
+            # the loop's thread did not survive fork, and the pool's sockets are the parent's
+            msg = "this OpenPostgresCheckpointer was created before a fork: create it after fork"
+            raise CheckpointerError(msg)
+        return _run_on(self._loop, coro, gate=self._gate)
+
+    def _iterate(self, agen: AsyncIterator[_T]) -> Iterator[_T]:
+        """Pull ``agen`` from the loop a page at a time (one cross-thread hop per page).
+        An iterator the caller stops early closes ``agen`` before returning, so its
+        connection is back in the pool; when cyclic GC finalizes it on the loop's own
+        thread, waiting would deadlock, so the close is only scheduled there."""
+        exhausted = False
+        try:
+            while not exhausted:
+                # Read _LIST_PAGE_SIZE dynamically so tests monkeypatching it stay aligned.
+                page, exhausted = self._run(_next_page(agen, _aio._LIST_PAGE_SIZE))  # pyright: ignore[reportPrivateUsage]
+                yield from page
+        finally:
+            if (
+                not exhausted
+                and isinstance(agen, AsyncGenerator)
+                and os.getpid() == self._pid
+                and self._loop.is_running()
+            ):
+                try:
+                    on_loop = asyncio.get_running_loop() is self._loop
+                except RuntimeError:  # no loop running on this thread
+                    on_loop = False
+                if on_loop:
+                    asyncio.run_coroutine_threadsafe(agen.aclose(), self._loop)
+                else:
+                    with suppress(CheckpointerError, RuntimeError):
+                        self._run(agen.aclose())
+
+    def setup(self) -> None:
+        """[`AsyncOpenPostgresCheckpointer.setup`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.setup]."""
+        self._run(self._saver.setup())
+
+    def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        """[`AsyncOpenPostgresCheckpointer.aget_tuple`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aget_tuple]."""
+        return self._run(self._saver.aget_tuple(config))
+
+    def list(
+        self,
+        config: RunnableConfig | None,
+        *,
+        filter: dict[str, Any] | None = None,  # noqa: A002 -- the base class's name
+        before: RunnableConfig | None = None,
+        limit: int | None = None,
+    ) -> Iterator[CheckpointTuple]:
+        """[`AsyncOpenPostgresCheckpointer.alist`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.alist]."""
+        return self._iterate(
+            self._saver.alist(config, filter=filter, before=before, limit=limit)
+        )
+
+    def put(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        """[`AsyncOpenPostgresCheckpointer.aput`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput]."""
+        return self._run(self._saver.aput(config, checkpoint, metadata, new_versions))
+
+    def put_writes(
+        self,
+        config: RunnableConfig,
+        writes: Sequence[tuple[str, Any]],
+        task_id: str,
+        task_path: str = "",
+    ) -> None:
+        """[`AsyncOpenPostgresCheckpointer.aput_writes`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput_writes]."""
+        self._run(self._saver.aput_writes(config, writes, task_id, task_path))
+
+    def delete_thread(self, thread_id: str) -> None:
+        """[`AsyncOpenPostgresCheckpointer.adelete_thread`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.adelete_thread]."""
+        self._run(self._saver.adelete_thread(thread_id))
+
+    def prune(
+        self,
+        thread_ids: Sequence[str],
+        *,
+        strategy: str = "keep_latest",
+        keep_last: int | None = None,
+    ) -> None:
+        """[`AsyncOpenPostgresCheckpointer.aprune`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aprune]."""
+        self._run(
+            self._saver.aprune(thread_ids, strategy=strategy, keep_last=keep_last)
+        )
+
+    def delete_for_runs(self, run_ids: Sequence[str]) -> None:
+        """[`AsyncOpenPostgresCheckpointer.adelete_for_runs`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.adelete_for_runs]."""
+        self._run(self._saver.adelete_for_runs(run_ids))
+
+    def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+        """[`AsyncOpenPostgresCheckpointer.acopy_thread`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.acopy_thread]."""
+        self._run(self._saver.acopy_thread(source_thread_id, target_thread_id))
+
+    def get_delta_channel_history(
+        self, *, config: RunnableConfig, channels: Sequence[str]
+    ) -> Mapping[str, DeltaChannelHistory]:
+        """[`AsyncOpenPostgresCheckpointer.aget_delta_channel_history`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aget_delta_channel_history]."""
+        return self._run(
+            self._saver.aget_delta_channel_history(config=config, channels=channels)
+        )
+
+    def sweep_expired(
+        self, idle_for: timedelta, *, max_threads: int = 100
+    ) -> SweepReport:
+        """[`AsyncOpenPostgresCheckpointer.asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]."""
+        return self._run(self._saver.asweep_expired(idle_for, max_threads=max_threads))
+
+    def get_next_version(self, current: str | None, channel: None) -> str:
+        """[`AsyncOpenPostgresCheckpointer.get_next_version`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.get_next_version]."""
+        return self._saver.get_next_version(current, channel)
+
+
+def _new_event_loop() -> asyncio.AbstractEventLoop:
+    """Create the background event loop; psycopg async requires SelectorEventLoop on Windows."""
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop()
+    return asyncio.new_event_loop()
+
+
+class _LoopGate:
+    """Serialises submitting coroutines to the sync saver's loop against stopping it."""
+
+    __slots__ = ("closing", "lock")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.closing = False
+
+
+def _run_on(
+    loop: asyncio.AbstractEventLoop,
+    coro: Coroutine[Any, Any, _T],
+    *,
+    gate: _LoopGate | None = None,
+) -> _T:
+    """Run ``coro`` on ``loop``, which runs in another thread, and wait for its result."""
+    msg = "this OpenPostgresCheckpointer is closed: use it inside its from_conn_string block"
+    with gate.lock if gate is not None else nullcontext():
+        if (gate is not None and gate.closing) or loop.is_closed():
+            coro.close()  # else Python warns that it was never awaited
+            raise CheckpointerError(msg)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as e:  # the loop closed after the check above
+            coro.close()
+            raise CheckpointerError(msg) from e
+    try:
+        return future.result()
+    except BaseException:
+        # an interrupted caller (Ctrl-C) must not leave its statement running to commit
+        future.cancel()
+        raise
+
+
+async def _next_page(agen: AsyncIterator[_T], size: int) -> tuple[list[_T], bool]:
+    """Pull up to ``size`` items from ``agen`` in one hop to the event loop without
+    prefetching past ``size``."""
+    page: list[_T] = []
+    for _ in range(size):
+        item = await anext(agen, _DONE)
+        if item is _DONE:
+            return page, True
+        page.append(cast("_T", item))
+    return page, False

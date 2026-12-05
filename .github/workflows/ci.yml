@@ -1,0 +1,251 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_call:  # release.yml runs this on the tagged commit before publishing
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # Blocks packages listed as known malware (OSV) before uv installs them.
+  UV_MALWARE_CHECK: "1"
+
+jobs:
+  test:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read  # actions/checkout
+    strategy:
+      fail-fast: false
+      matrix:
+        # requires-python is >=3.11; 3.14 takes the stdlib compression.zstd path, the
+        # others backports.zstd.
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to Docker Hub
+        # Authenticated pulls lift the anonymous rate limit (100 pulls / 6h
+        # per IP, trivially exhausted by a self-hosted runner pool) to 10k/6h.
+        # Skipped when secrets are unavailable (e.g. Dependabot PRs) — falls
+        # back to anonymous pulls.
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+          # Sets UV_PYTHON; without it uv follows .python-version and every leg runs that.
+          python-version: ${{ matrix.python-version }}
+      # The lock check, ruff and the ledger check give the same result on every
+      # interpreter (universal lock, ruff targets py311, the ledger is JSON), so they
+      # run on one leg.
+      - name: Check uv.lock is in sync with pyproject.toml
+        # Clear any custom runner index so this freshness check resolves against
+        # pypi.org — the index the lock records — instead of failing on an index-URL rewrite.
+        if: matrix.python-version == '3.11'
+        run: uv lock --check
+        env:
+          UV_DEFAULT_INDEX: ""
+      # --frozen installs the pinned versions without re-resolving, so a custom
+      # mirror index never triggers a lockfile source-URL rewrite.
+      - run: uv sync --frozen
+      - if: matrix.python-version == '3.11'
+        run: uv run --no-sync ruff check .
+      - if: matrix.python-version == '3.11'
+        run: uv run --no-sync ruff format --check .
+      - name: Type check
+        # pyrightconfig.json pins pythonVersion 3.11, so the result is the same on every
+        # leg; on 3.14 the 3.11 branch's backports.zstd is not installed and cannot resolve.
+        if: matrix.python-version == '3.13'
+        run: uv run --no-sync basedpyright
+      # On 3.13 the coverage step below runs the unit tier, so it is the unit gate there.
+      - if: matrix.python-version != '3.13'
+        run: uv run --no-sync pytest -q
+      - name: Benchmark ledger schema
+        # Re-validates every committed record under benchmarks/results/ against
+        # results/schema.json. Runs no benchmark and needs no database.
+        if: matrix.python-version == '3.11'
+        run: uv run --no-sync python benchmarks/run_all.py --validate-ledger
+      - name: Integration tests (Python 3.14 stdlib compression.zstd)
+        # 3.14 is the only matrix leg exercising stdlib compression.zstd instead of
+        # backports.zstd; run the integration suite against real Postgres here too.
+        if: matrix.python-version == '3.14'
+        run: uv run --no-sync pytest tests/integration -m integration -q
+      - name: Coverage (primary Python, gated)
+        # The pyproject ``fail_under`` threshold gates this step; only run on
+        # the default interpreter to avoid duplicate coverage churn. Includes the
+        # integration tier: the saver is exercised only against real Postgres, and
+        # upstream's conformance suite is the core gate.
+        if: matrix.python-version == '3.13'
+        run: |
+          uv run --no-sync coverage run -m pytest -m "integration or not integration"
+          uv run --no-sync coverage report
+
+  build:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read  # actions/checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+      - name: Build sdist and wheel
+        # Pin SOURCE_DATE_EPOCH to the commit timestamp so builds are byte-for-byte reproducible.
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" uv build --no-sources
+      - name: Check expected artifacts and package hygiene
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*-py3-none-any.whl)
+          sdists=(dist/*.tar.gz)
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ]; then
+            echo "::error::expected 1 py3-none-any wheel and 1 sdist in dist/"
+            ls -la dist/
+            exit 1
+          fi
+          uvx check-wheel-contents "${wheels[@]}"
+          uvx twine check --strict "${wheels[@]}" "${sdists[@]}"
+      - name: Upload built distributions
+        # Distinct name from release.yml's `dist` artifact so workflow_call never collides.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ci-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-dist:
+    needs: build
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      # No checkout here so imports can only resolve from the installed artifact.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ci-dist
+          path: dist/
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+          python-version: ${{ matrix.python-version }}
+      - name: Smoke-test wheel install (Sync + Async)
+        env:
+          MATRIX_PYTHON: ${{ matrix.python-version }}
+        run: |
+          uv venv .venv-wheel
+          uv pip install --python .venv-wheel/bin/python dist/*-py3-none-any.whl "psycopg[binary]"
+          .venv-wheel/bin/python - <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          from langgraph.checkpoint.base import BaseCheckpointSaver
+
+          import open_postgres_checkpointer as opc
+          from open_postgres_checkpointer import (
+              AsyncOpenPostgresCheckpointer,
+              OpenPostgresCheckpointer,
+              _patch,
+              aio,
+              alist_threads,
+              list_threads,
+              rehydrate,
+              sync,
+          )
+
+          expected_py = tuple(map(int, os.environ["MATRIX_PYTHON"].split(".")))
+          assert sys.version_info[:2] == expected_py, (sys.version_info[:2], expected_py)
+
+          pkg_dir = pathlib.Path(opc.__file__).resolve().parent
+          assert "site-packages" in pkg_dir.parts, pkg_dir
+          assert (pkg_dir / "py.typed").is_file()
+          for mod in (aio, sync, rehydrate):
+              assert pathlib.Path(mod.__file__).resolve().is_relative_to(pkg_dir), mod.__file__
+          for name in opc.__all__:
+              assert hasattr(opc, name), name
+
+          assert issubclass(AsyncOpenPostgresCheckpointer, BaseCheckpointSaver)
+          assert issubclass(OpenPostgresCheckpointer, BaseCheckpointSaver)
+          assert callable(AsyncOpenPostgresCheckpointer.from_conn_string)
+          assert callable(OpenPostgresCheckpointer.from_conn_string)
+          assert callable(alist_threads) and callable(list_threads)
+
+          expected_zstd = "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
+          assert _patch.zstd.__name__ == expected_zstd, _patch.zstd.__name__
+
+          base_bytes = b"hello world " * 200
+          raw_bytes = base_bytes + b"tail"
+          full = _patch.compress(base_bytes)
+          assert _patch.decode(_patch.FULL_PREFIX + "msgpack", full, None, "smoke") == ("msgpack", base_bytes)
+          patch = _patch.make_patch(base_bytes, raw_bytes)
+          assert patch is not None
+          base_dict = _patch.zstd.ZstdDict(base_bytes, is_raw=True)
+          assert _patch.decode(_patch.PATCH_PREFIX + "msgpack", patch, base_dict, "smoke") == ("msgpack", raw_bytes)
+          PY
+          .venv-wheel/bin/python -m open_postgres_checkpointer.rehydrate --help > /dev/null
+      - name: Smoke-test sdist install
+        if: matrix.python-version == '3.11'
+        run: |
+          uv venv .venv-sdist
+          uv pip install --python .venv-sdist/bin/python dist/*.tar.gz "psycopg[binary]"
+          .venv-sdist/bin/python - <<'PY'
+          import pathlib
+
+          import open_postgres_checkpointer as opc
+          from open_postgres_checkpointer import (
+              AsyncOpenPostgresCheckpointer,
+              OpenPostgresCheckpointer,
+          )
+
+          pkg_dir = pathlib.Path(opc.__file__).resolve().parent
+          assert "site-packages" in pkg_dir.parts, pkg_dir
+          assert (pkg_dir / "py.typed").is_file()
+          assert callable(AsyncOpenPostgresCheckpointer.from_conn_string)
+          assert callable(OpenPostgresCheckpointer.from_conn_string)
+          PY
+
+  ci-success:
+    # Single stable check name for branch protection across matrix and job changes.
+    name: CI Success
+    if: always()
+    needs: [test, build, verify-dist]
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check all required jobs succeeded
+        if: >-
+          needs.test.result != 'success' ||
+          needs.build.result != 'success' ||
+          needs.verify-dist.result != 'success'
+        run: |
+          echo "::error::one or more required CI jobs did not succeed"
+          exit 1
+      - name: All required jobs passed
+        run: echo "All required CI jobs passed."

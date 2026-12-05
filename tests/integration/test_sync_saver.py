@@ -1,0 +1,390 @@
+"""The sync saver (docs/architecture.md §9) passes the async saver's scenarios through its own methods.
+
+Upstream's conformance suite and the lifecycle property (``test_lifecycle_property.py``,
+parametrized ``sync``) run through :class:`~._sync.AsAsync`. The tests here cover what only
+the sync path has: a sync graph, calls from many threads at once, the sync listing, and the
+loop's thread ending with the saver.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import gc
+import os
+import signal
+import threading
+import warnings
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    CheckpointerError,
+    OpenPostgresCheckpointer,
+    SweepReport,
+    ThreadConflictError,
+    alist_threads,
+    list_threads,
+)
+
+from ._lifecycle import META, big_graph, config, counts, read_back
+from ._sync import AsAsync
+from .conftest import assert_conformance
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from langchain_core.runnables import RunnableConfig
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def saver(db: str) -> Iterator[OpenPostgresCheckpointer]:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        yield saver
+
+
+def _put(
+    saver: OpenPostgresCheckpointer, conf: RunnableConfig, checkpoint_id: str
+) -> None:
+    cp = empty_checkpoint()
+    cp["id"] = checkpoint_id
+    saver.put(conf, cp, META, {})
+
+
+async def test_the_sync_saver_passes_conformance(db: str, full_copies: bool) -> None:
+    async def sync_saver():
+        with OpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=full_copies
+        ) as saver:
+            yield AsAsync(saver)
+
+    # every capability detected: one AsAsync does not override would otherwise pass
+    await assert_conformance("OpenPostgresCheckpointer", sync_saver)
+
+
+def _sync_turns(saver: OpenPostgresCheckpointer, *, delta: bool) -> None:
+    """Six turns of a sync graph on thread ``t``, as ``_lifecycle.run_turns`` runs them.
+    Each turn's head reads back as the state the graph returned, not only as the async
+    saver reads the same rows."""
+    app = big_graph(delta=delta).compile(checkpointer=saver)
+    for turn in range(6):
+        out = app.invoke(
+            {"messages": [{"role": "user", "content": f"turn-{turn}-" + "u" * 300}]},
+            config("t"),
+        )
+        assert app.get_state(config("t")).values == out
+
+
+async def test_a_sync_graph_on_plain_channels_stores_patches(
+    saver: OpenPostgresCheckpointer, db: str
+) -> None:
+    # on the DeltaChannel graph only `notes` is a stored value, too small to patch
+    _sync_turns(saver, delta=False)
+
+    assert (await counts(db, "t"))["opc_blob_patch"] > 0
+
+
+async def test_a_sync_graph_on_delta_channels_reads_back_as_through_the_async_saver(
+    saver: OpenPostgresCheckpointer, db: str
+) -> None:
+    _sync_turns(saver, delta=True)
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
+        expected = await read_back(async_saver, "t")
+
+    assert await read_back(AsAsync(saver), "t") == expected
+
+
+def test_puts_from_many_threads_on_one_read_admit_exactly_one(
+    saver: OpenPostgresCheckpointer,
+) -> None:
+    _put(saver, config("t"), "01")
+    read = saver.get_tuple(config("t"))
+    assert read is not None
+
+    def put(i: int) -> str:
+        try:
+            _put(saver, read.config, f"a{i}")
+        except ThreadConflictError:
+            return "refused"
+        return "admitted"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(put, range(8)))
+
+    assert sorted(outcomes) == ["admitted"] + ["refused"] * 7
+
+
+async def test_list_threads_lists_as_alist_threads_does(
+    saver: OpenPostgresCheckpointer, db: str
+) -> None:
+    for thread, tag in (("a", "keep"), ("b", "drop"), ("c", "keep"), ("d", "keep")):
+        cp = empty_checkpoint()
+        cp["id"] = f"0{thread}"
+        saver.put(config(thread), cp, cast("Any", {**META, "tag": tag}), {})
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
+        expected = [t async for t in alist_threads(async_saver, limit=2)]
+        expected_filtered = [
+            t async for t in alist_threads(async_saver, filter={"tag": "keep"}, limit=1)
+        ]
+        expected_page2 = [
+            t
+            async for t in alist_threads(
+                async_saver, filter={"tag": "keep"}, before=expected_filtered[-1].config
+            )
+        ]
+
+    assert list(list_threads(saver, limit=2)) == expected
+    page1 = list(list_threads(saver, filter={"tag": "keep"}, limit=1))
+    assert page1 == expected_filtered
+    assert (
+        list(list_threads(saver, filter={"tag": "keep"}, before=page1[-1].config))
+        == expected_page2
+    )
+
+
+def test_sweep_expired_deletes_an_idle_thread(saver: OpenPostgresCheckpointer) -> None:
+    _put(saver, config("t"), "01")
+
+    report = saver.sweep_expired(timedelta(0))
+
+    assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
+    assert saver.get_tuple(config("t")) is None
+
+
+def test_leaving_from_conn_string_ends_the_loop_thread(db: str) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        saver.get_tuple(config("t"))
+
+    assert "opc-sync-loop" not in {t.name for t in threading.enumerate()}
+
+
+@dataclasses.dataclass
+class _Payload:
+    text: str
+
+
+def test_with_allowlist_reaches_the_async_saver(fresh_db: str) -> None:
+    """LangGraph's compile() calls with_allowlist; under strict msgpack the sync saver must
+    decode an allowlisted type with the clone's serde, as upstream's PostgresSaver does."""
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    allow = {(_Payload.__module__, _Payload.__qualname__)}
+    with OpenPostgresCheckpointer.from_conn_string(fresh_db, serde=strict) as base:
+        base.setup()
+        saver = base.with_allowlist(allow)
+        cp = empty_checkpoint()
+        cp["channel_values"] = {"v": _Payload("hello")}
+        cp["channel_versions"] = {"v": "00000000000000000000000000000001.0"}
+        saver.put(config("t"), cp, {}, dict(cp["channel_versions"]))
+        got = saver.get_tuple(config("t"))
+
+    assert got is not None
+    assert got.checkpoint["channel_values"]["v"] == _Payload("hello")
+
+
+def test_sync_with_allowlist_returns_self_when_serde_unchanged(
+    saver: OpenPostgresCheckpointer,
+) -> None:
+    # Default JsonPlusSerializer already allows everything, so with_allowlist is a no-op.
+    assert saver.with_allowlist({(_Payload.__module__, _Payload.__qualname__)}) is saver
+
+
+def test_a_saver_used_after_its_block_says_it_is_closed(db: str) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        pass
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(CheckpointerError, match="closed"):
+            saver.get_tuple(config("t"))
+        with pytest.raises(CheckpointerError, match="closed"):
+            next(saver.list(None))
+        with pytest.raises(CheckpointerError, match="closed"):
+            next(list_threads(saver))
+        gc.collect()
+
+    assert [str(w.message) for w in caught] == []
+
+
+def test_sync_from_conn_string_configures_pool_size(db: str) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(
+        db, min_size=1, max_size=8, conn_kwargs={"application_name": "opc-sync-test"}
+    ) as saver:
+        assert saver._saver.pool.min_size == 1
+        assert saver._saver.pool.max_size == 8
+        _put(saver, config("t"), "01")
+        assert saver.get_tuple(config("t")) is not None
+
+
+def test_early_break_from_sync_iterators_leaves_no_warnings(db: str) -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            for i in range(5):
+                _put(saver, config(f"t{i}"), f"0{i}")
+            # Break out of both iterators after the first item inside the block.
+            assert next(saver.list(None)) is not None
+            assert next(list_threads(saver)) is not None
+            # Also leave an un-exhausted iterator referenced across block exit.
+            held_list = saver.list(None)
+            assert next(held_list) is not None
+            held_threads = list_threads(saver)
+            assert next(held_threads) is not None
+        del held_list, held_threads
+        gc.collect()
+
+    assert [str(w.message) for w in caught] == []
+
+
+def test_sync_list_batches_cross_thread_hops_by_page(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for i in range(25):
+            _put(saver, config("t"), f"{i:04}")
+        monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 10)
+        hops = 0
+        real_run = saver._run
+
+        def count_run(coro: object) -> object:
+            nonlocal hops
+            hops += 1
+            return real_run(coro)  # pyright: ignore[reportArgumentType, reportUnknownVariableType]
+
+        monkeypatch.setattr(saver, "_run", count_run)
+        got = list(saver.list(config("t")))
+
+    assert len(got) == 25
+    # 25 items at page size 10 = 3 page hops (10, 10, 5), not 26 per-item hops.
+    assert hops == 3
+
+
+def test_cyclic_gc_of_abandoned_sync_iterator_on_loop_thread_never_deadlocks(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If cyclic GC finalizes an abandoned list() iterator on opc-sync-loop, the finalizer
+    must not block waiting on the loop itself."""
+    # one item per page, so the first next() leaves the async generator unfinished
+    monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for i in range(5):
+            _put(saver, config("t"), f"{i:04}")
+        it = saver.list(config("t"))
+        assert next(it) is not None
+        alive = weakref.ref(it)
+        # Put the generator in a reference cycle so only a collection frees it, and keep
+        # automatic GC off so that collection is the loop thread's, not this thread's.
+        cycle: list[Any] = [it]
+        cycle.append(cycle)
+        gc.disable()
+        try:
+            del it, cycle
+            assert alive() is not None
+
+            async def collect_on_loop() -> None:
+                gc.collect()
+
+            future = asyncio.run_coroutine_threadsafe(collect_on_loop(), saver._loop)
+            future.result(timeout=5)
+        finally:
+            gc.enable()
+        assert alive() is None
+        # Subsequent saver calls still succeed cleanly.
+        assert saver.get_tuple(config("t")) is not None
+
+
+@pytest.mark.skipif(
+    not hasattr(signal, "pthread_kill"), reason="POSIX pthread_kill required"
+)
+def test_an_interrupted_call_cancels_its_work_on_the_loop(
+    saver: OpenPostgresCheckpointer,
+) -> None:
+    cancelled = threading.Event()
+
+    async def blocked() -> None:
+        # Stands in for a statement in flight when the caller's thread is interrupted.
+        # The pause lets that thread reach its wait first so SIGINT hits inside the cancel handler.
+        await asyncio.sleep(0.5)
+        signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGINT)
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    with pytest.raises(KeyboardInterrupt):
+        saver._run(blocked())
+
+    assert cancelled.wait(timeout=10)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
+def test_a_forked_child_gets_an_error_instead_of_hanging(fresh_db: str) -> None:
+    """The loop's thread does not survive fork (gunicorn --preload, celery prefork). The
+    child's calls, through the saver and through a clone compile() makes in the child,
+    must fail loudly; the alarm turns a regression into a failure instead of a hang."""
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    allow = {(_Payload.__module__, _Payload.__qualname__)}
+    with OpenPostgresCheckpointer.from_conn_string(fresh_db, serde=strict) as saver:
+        saver.setup()
+        saver.get_tuple(config("t"))
+        with warnings.catch_warnings():
+            # Python 3.12+ warns that forking a process with threads may deadlock the child
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:  # the child: never return into pytest
+            code = 3
+            try:
+                signal.alarm(
+                    10
+                )  # its default action kills the child: a hang shows as SIGALRM
+                clone = saver.with_allowlist(allow)
+                assert clone is not saver
+                for target in (saver, clone):
+                    with pytest.raises(CheckpointerError, match="fork"):
+                        target.get_tuple(config("t"))
+                code = 0
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
+def test_a_forked_child_leaving_the_block_does_not_hang(fresh_db: str) -> None:
+    """A child that leaves the from_conn_string block it inherited must not wait on a loop
+    thread that did not survive fork; the parent's saver keeps working."""
+    cm = OpenPostgresCheckpointer.from_conn_string(fresh_db)
+    saver = cm.__enter__()
+    saver.setup()
+    with warnings.catch_warnings():
+        # Python 3.12+ warns that forking a process with threads may deadlock the child
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:  # the child: never return into pytest
+        code = 3
+        try:
+            signal.alarm(
+                10
+            )  # its default action kills the child: a hang shows as SIGALRM
+            cm.__exit__(None, None, None)
+            code = 0
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    try:
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert saver.get_tuple(config("t")) is None
+    finally:
+        cm.__exit__(None, None, None)

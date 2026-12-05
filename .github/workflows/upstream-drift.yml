@@ -1,0 +1,107 @@
+name: upstream-drift
+
+on:
+  schedule:
+    # Weekly probe: does the newest upstream still behave the way the committed corpus
+    # and the conformance rig expect? Mondays 03:00, plus manual dispatch. Never on
+    # push or pull_request: a job that re-resolves dependencies is flaky by design.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-drift-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # Blocks packages listed as known malware (OSV) before uv installs them.
+  UV_MALWARE_CHECK: "1"
+
+jobs:
+  drift:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read  # actions/checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to Docker Hub
+        # Authenticated pulls lift the anonymous rate limit; skipped without secrets.
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+      # Install from the lock, then lift upstream to its newest releases, past the lock
+      # and past pyproject's pins: this job exists to see the next release before the
+      # pins move. The venv is throwaway; nothing is committed.
+      - id: sync
+        run: uv sync --frozen --all-groups
+      # -P, not --upgrade: --upgrade lifts every installed package, and once moved psycopg
+      # past the locked psycopg-binary, which breaks import. psycopg[binary] moves the pair.
+      - id: upgrade
+        name: Upgrade upstream to its newest releases
+        run: >
+          uv pip install
+          -P langgraph -P langgraph-checkpoint -P langgraph-checkpoint-postgres
+          -P psycopg -P psycopg-binary
+          langgraph langgraph-checkpoint langgraph-checkpoint-postgres 'psycopg[binary]'
+      - id: versions
+        name: Record the resolved versions
+        run: >
+          uv run --no-sync python -c
+          "import importlib.metadata as m;
+          [print(p, m.version(p)) for p in ('langgraph', 'langgraph-checkpoint', 'langgraph-checkpoint-postgres', 'psycopg', 'psycopg-binary')]"
+      - id: imports
+        name: Import the upgraded stack
+        run: uv run --no-sync python -c "import psycopg, langgraph.checkpoint.postgres.aio, open_postgres_checkpointer"
+      # Unit-level guards: the vendored migrations must equal upstream's list, the base
+      # class's call contract and metadata normalizer must be the ones the saver codes
+      # against, and LangGraph must still order its saver calls as recorded.
+      - id: unit
+        name: Migrations, upstream contract and write ordering against the newest upstream
+        run: uv run --no-sync pytest -q tests/test_migrations.py tests/contract tests/ordering
+      # Upstream's own behaviour: the corpus must still round-trip through its
+      # serializer, its saver must still write rows shaped like the corpus, and must
+      # still pass the conformance suite on our rig.
+      - id: upstream
+        name: Corpus, corpus regeneration and upstream baseline conformance against the newest upstream
+        run: >
+          uv run --no-sync pytest -m integration -q
+          tests/integration/test_upstream_corpus.py
+          tests/integration/test_corpus_regenerates.py
+          tests/integration/test_conformance_baseline.py
+      # Our saver on the newest upstream: what a fresh install of this package resolves.
+      - id: ours
+        name: Our saver against the newest upstream
+        run: >
+          uv run --no-sync pytest -m integration -q
+          tests/integration/test_conformance.py
+          tests/integration/test_our_corpus.py
+          tests/integration/test_read_upstream_written.py
+      - name: Name an install failure
+        if: failure() && (steps.sync.outcome == 'failure' || steps.upgrade.outcome == 'failure' || steps.versions.outcome == 'failure' || steps.imports.outcome == 'failure')
+        run: |
+          echo "::error::INSTALL FAILURE, not upstream drift - the throwaway environment did not install or import (see the failed step). No test ran against the newest upstream; fix the job before reading anything into it."
+          exit 0
+      - name: Name upstream drift
+        if: failure() && (steps.unit.outcome == 'failure' || steps.upstream.outcome == 'failure')
+        run: |
+          echo "::error::UPSTREAM DRIFT - the newest langgraph / langgraph-checkpoint / langgraph-checkpoint-postgres changed behaviour this repo relies on (see 'Record the resolved versions'). A migrations failure means upstream added or changed a migration: vendor it in src/open_postgres_checkpointer/_migrations.py. A contract failure means the base class's call contract or metadata normalizer moved. An ordering failure means LangGraph now orders saver calls differently (docs/design/write-ordering.md). A corpus failure means the stored bytes changed: recapture with tests/corpus/generate.py, keeping old bodies load-only. A regeneration failure means upstream now writes differently shaped rows. A baseline conformance failure means the rig or upstream's contract moved. Move the pins in pyproject.toml deliberately, with evidence, never as a side effect."
+          exit 0
+      - name: Name a saver failure
+        if: failure() && steps.ours.outcome == 'failure'
+        run: |
+          echo "::error::SAVER BREAKS ON THE NEWEST UPSTREAM - this package's saver fails its own conformance, corpus or upstream-read tests against the versions in 'Record the resolved versions'. A fresh install of this package resolves those versions today."
+          exit 0

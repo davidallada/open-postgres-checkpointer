@@ -1,0 +1,177 @@
+[project]
+name = "open-postgres-checkpointer"
+description = "A LangGraph Postgres checkpointer that stores changed values as small patches on upstream's own tables."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "David Allada", email = "davidanilallada@gmail.com" }]
+requires-python = ">=3.11"
+keywords = ["langgraph", "langchain", "checkpointer", "checkpoint", "postgres", "postgresql", "zstd"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    # BaseCheckpointSaver, the serde and the delta-channel history contract this saver
+    # implements; 4.3.1 is the version its behaviour is checked against.
+    "langgraph-checkpoint>=4.3.1,<5",
+    # >=3.3.6: older psycopg waits through asyncio.wait_for, which on Python 3.11 can
+    # drop a cancellation.
+    "psycopg>=3.3.6",
+    "psycopg-pool>=3.2",
+    # Patches and saver-compressed full copies: the standard library's compression.zstd
+    # on 3.14+, its backport before. Its API passes a base as a prefix, which a patch of
+    # a base above ~16.78 MB needs.
+    "backports.zstd>=1.8.0; python_version < '3.14'",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+# Convenience extras for psycopg's libpq backend: bundled binary wheel or C extension.
+binary = ["psycopg[binary]>=3.3.6"]
+c = ["psycopg[c]>=3.3.6"]
+
+[project.scripts]
+opc-rehydrate = "open_postgres_checkpointer.rehydrate:main"
+
+[project.urls]
+Homepage = "https://github.com/davidallada/open-postgres-checkpointer"
+Documentation = "https://davidallada.github.io/open-postgres-checkpointer/"
+Source = "https://github.com/davidallada/open-postgres-checkpointer"
+Issues = "https://github.com/davidallada/open-postgres-checkpointer/issues"
+Changelog = "https://github.com/davidallada/open-postgres-checkpointer/blob/main/CHANGELOG.md"
+
+
+[build-system]
+# >=1.27: PEP 639 license-files as globs (1.26) with core metadata 2.4, which carries
+# License-Expression and License-Files, as the default (1.27).
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/open_postgres_checkpointer/__version__.py"
+
+[tool.hatch.build.targets.sdist]
+# Anchored to the root: a bare "README.md" also matches every nested README.
+include = [
+    "/src/open_postgres_checkpointer",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+]
+
+[dependency-groups]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    { include-group = "type" },
+    "pre-commit>=4",
+]
+test = [
+    # >=9: [tool.pytest] below is pytest 9's native-TOML table; older pytest ignores it.
+    "pytest>=9",
+    # >=0.24: [tool.pytest] sets asyncio_default_fixture_loop_scope, which older
+    # versions do not define — and strict = true turns an unknown key into a
+    # collection-time error, not a warning.
+    "pytest-asyncio>=0.24",
+    # Shuffles test order per run (with a reproducible seed printed in the header),
+    # so a test that only passes because an earlier one left state behind fails
+    # here instead of mysteriously in someone else's branch.
+    "pytest-randomly>=3.15",
+    "coverage[toml]>=7.6",
+    "testcontainers>=4",
+    # Upstream as the baseline and the benchmarks' arms: its saver, the conformance suite
+    # that proves the test rig, and the graphs the corpus and benchmarks drive.
+    # >=1.2.20: the corpus was captured there (Interrupt gained response_schema in 1.2.14).
+    "langgraph-checkpoint-postgres==3.2.0",
+    "langgraph-checkpoint-conformance==0.0.2",
+    "langgraph>=1.2.20",
+    "langchain-core>=1",
+    # Imported directly by tests and benchmarks. >=3.3.6: older psycopg waits through
+    # asyncio.wait_for, which on Python 3.11 can drop a cancellation.
+    "psycopg[binary]>=3.3.6",
+]
+lint = [
+    "ruff>=0.11",
+    "codespell>=2.3",
+]
+type = [
+    "basedpyright>=1.20",
+]
+docs = [
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.26",
+]
+
+[tool.uv]
+# Floor uv so every environment resolves the same uv.lock and can install CPython 3.14.
+required-version = ">=0.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+# Markdown snippets are illustrative fragments; ruff must not reformat them.
+extend-exclude = [
+    "*.md",
+]
+
+[tool.ruff.lint]
+select = [
+    "F", "E", "W", "I", "UP", "B", "SIM", "C4", "RUF", "S",
+    "A", "PT", "RET", "PTH", "FA", "TC", "ARG", "T20",
+]
+ignore = [
+    "E501",   # line length handled by the formatter
+    "RET504", # unnecessary assignment before return
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106", "S311", "ARG", "B011"]
+
+
+[tool.ruff.lint.isort]
+known-first-party = ["open_postgres_checkpointer"]
+
+[tool.pytest]
+testpaths = ["tests"]
+# strict: unknown config keys and markers, non-strict xfails and duplicate
+# parametrize ids all fail. no:legacypath drops the py.path `tmpdir` fixtures.
+strict = true
+addopts = [
+    "--import-mode=importlib",
+    "-p",
+    "no:legacypath",
+    "-ra",
+    "-m",
+    "not integration",
+]
+filterwarnings = [
+    "error",
+]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: requires docker/containers (deselected by default)",
+]
+
+[tool.coverage.run]
+source = ["src/open_postgres_checkpointer"]
+# Branch coverage: an `if` whose else-path no test takes counts against the total.
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+sort = "-Cover"
+fail_under = 80

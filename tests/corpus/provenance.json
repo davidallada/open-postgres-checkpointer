@@ -1,0 +1,62 @@
+{
+  "checkpoint_schema_envelope_v": 4,
+  "generated_utc": "2026-11-10T03:13:59.692312+00:00",
+  "generator": "tests/corpus/generate.py",
+  "langchain_core": "1.7.6",
+  "langgraph": "1.2.20",
+  "postgres_server": "16.15 (Debian 16.15-1.pgdg13+2)",
+  "psycopg": "3.3.8",
+  "scenarios": {
+    "chat": [
+      {
+        "desc": "plain add_messages chat, 20 turns",
+        "thread": "chat-01"
+      }
+    ],
+    "deltachannel": [
+      {
+        "desc": "DeltaChannel, default cadence (no snapshot blobs)",
+        "thread": "delta-01"
+      },
+      {
+        "desc": "DeltaChannel with snapshot_frequency=1 (snapshot blobs)",
+        "thread": "delta-02"
+      }
+    ],
+    "non_list_state": [
+      {
+        "desc": "dict channels, R-2 case",
+        "thread": "non-list-01"
+      }
+    ],
+    "pending_writes": [
+      {
+        "desc": "INTERRUPT special channel pending write",
+        "thread": "pending-interrupt-01"
+      },
+      {
+        "desc": "ERROR special channel pending write",
+        "thread": "pending-error-01"
+      }
+    ],
+    "pregel_tasks": [
+      {
+        "desc": "Send fan-out -> __pregel_tasks channel writes",
+        "thread": "pregel-tasks-01"
+      }
+    ],
+    "toast_value": [
+      {
+        "desc": "8 KiB message body -> TOASTed bytea",
+        "thread": "toast-01"
+      }
+    ],
+    "update_state": [
+      {
+        "desc": "interrupt -> update_state(as_node) fork -> resume",
+        "thread": "update-01"
+      }
+    ]
+  },
+  "upstream_checkpoint_postgres": "3.1.3"
+}

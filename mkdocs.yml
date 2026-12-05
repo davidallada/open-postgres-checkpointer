@@ -1,0 +1,64 @@
+site_name: Open Postgres Checkpointer
+site_url: https://davidallada.github.io/open-postgres-checkpointer/
+repo_url: https://github.com/davidallada/open-postgres-checkpointer
+repo_name: davidallada/open-postgres-checkpointer
+edit_uri: edit/main/docs/
+copyright: Copyright &copy; 2026 David Allada
+docs_dir: docs
+theme:
+  name: material
+  palette:
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.instant
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+markdown_extensions:
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          options:
+            show_root_heading: true
+            show_signature_annotations: true
+            separate_signature: true
+            merge_init_into_class: true
+
+nav:
+  - Home: index.md
+  - How it works: how-it-works.md
+  - Guides:
+      - Quickstart: quickstart.md
+      - Adopting the saver: adoption.md
+      - Rolling back: rollback.md
+  - Architecture:
+      - Overview: architecture.md
+      - Compatibility: compatibility.md
+      - Diagrams: diagrams/README.md
+      - Design notes: design/README.md
+      - Decisions: adr/README.md
+  - API Reference: api-reference.md
+  - Contributing:
+      - Dev Container: devcontainer.md

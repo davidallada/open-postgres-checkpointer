@@ -1,0 +1,44 @@
+name: audit
+
+# Scan uv.lock against the OSV vulnerability database. A pinned lockfile rots
+# into known-CVE territory over time with no signal; the daily cron surfaces
+# newly-disclosed advisories without needing a code change. ``uv audit`` reads
+# uv.lock directly — no sync, no interpreter needed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # Blocks packages listed as known malware (OSV) before uv installs them.
+  UV_MALWARE_CHECK: "1"
+
+jobs:
+  audit:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read  # actions/checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+      # --no-dev: only gate on vulnerabilities reachable in shipped deps.
+      # --frozen, not --locked: ci.yml already gates lock freshness, and re-locking
+      # here fails (--locked) or rewrites uv.lock under the runner's mirror index.
+      - run: uv audit --preview-features audit-command --frozen --no-dev

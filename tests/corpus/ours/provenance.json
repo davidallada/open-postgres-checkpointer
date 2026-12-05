@@ -1,0 +1,30 @@
+{
+  "generated_utc": "2026-11-15T22:47:02.106390+00:00",
+  "generator": "tests/corpus/ours/generate.py",
+  "langchain_core": "1.8.0",
+  "langgraph": "1.2.20",
+  "langgraph_checkpoint": "4.3.1",
+  "open_postgres_checkpointer": "0.1.0",
+  "postgres_server": "16.16 (Debian 16.16-1.pgdg13+1)",
+  "psycopg": "3.3.8",
+  "scenarios": {
+    "chat": [
+      {
+        "desc": "plain add_messages chat: full copies, patches, writes",
+        "thread": "ours-chat"
+      }
+    ],
+    "delta": [
+      {
+        "desc": "DeltaChannel chat: compressed deltas, no messages blob",
+        "thread": "ours-delta"
+      }
+    ],
+    "subgraph": [
+      {
+        "desc": "a compiled subgraph node: its own checkpoint_ns",
+        "thread": "ours-subgraph"
+      }
+    ]
+  }
+}

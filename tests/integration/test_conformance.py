@@ -1,0 +1,27 @@
+"""Upstream's conformance suite passes unmodified against our saver, with patches on (the
+default) and in full-copies mode: every capability the saver overrides, not only the base
+ones.
+
+The same harness as ``test_conformance_baseline.py``, which proves the rig on upstream's
+own saver; only the saver differs.
+"""
+
+import pytest
+
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+
+from .conftest import assert_conformance
+
+pytestmark = pytest.mark.integration
+
+
+async def test_our_saver_passes_conformance(db: str, full_copies: bool) -> None:
+    async def our_saver():
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=full_copies
+        ) as saver:
+            yield saver
+
+    await assert_conformance(
+        f"AsyncOpenPostgresCheckpointer, full_copies_only={full_copies}", our_saver
+    )

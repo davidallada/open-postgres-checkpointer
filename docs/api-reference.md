@@ -1,0 +1,10 @@
+# API Reference
+
+::: open_postgres_checkpointer
+
+::: open_postgres_checkpointer.rehydrate
+    options:
+      members:
+        - rehydrate
+        - RehydrateReport
+        - DEFAULT_BATCH_BYTES

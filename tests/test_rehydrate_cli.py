@@ -1,0 +1,130 @@
+"""The rehydrate command line reports failures as one line, not a traceback."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import psycopg
+import pytest
+
+from open_postgres_checkpointer import _patch
+from open_postgres_checkpointer import rehydrate as rehydrate_module
+
+
+def _fails_with(error: BaseException) -> object:
+    async def rehydrate(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    return rehydrate
+
+
+def test_cli_reports_a_database_error_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        rehydrate_module, "rehydrate", _fails_with(psycopg.OperationalError("boom"))
+    )
+
+    with pytest.raises(SystemExit) as raised:
+        rehydrate_module.main(["dbname=x"])
+
+    assert raised.value.code == 1
+    assert capsys.readouterr().err.startswith("rehydrate: boom")
+
+
+def test_cli_interrupted_exits_130_with_a_resume_note(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(rehydrate_module, "rehydrate", _fails_with(KeyboardInterrupt()))
+
+    with pytest.raises(SystemExit) as raised:
+        rehydrate_module.main(["dbname=x"])
+
+    assert raised.value.code == 130
+    assert "running rehydrate again" in capsys.readouterr().err
+
+
+def test_cli_prints_wait_warnings_to_stderr(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def warns(
+        *_args: object, **_kwargs: object
+    ) -> rehydrate_module.RehydrateReport:
+        rehydrate_module._log.warning("waiting on pid %d", 42)
+        return rehydrate_module.RehydrateReport()
+
+    monkeypatch.setattr(rehydrate_module, "rehydrate", warns)
+
+    rehydrate_module.main(["dbname=x"])
+
+    captured = capsys.readouterr()
+    assert "rehydrate: waiting on pid 42" in captured.err
+
+
+def test_rehydrate_drains_scanned_buffer_without_rescanning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = b"x" * 16_384
+    enc = _patch.encode("msgpack", raw, None, version="v1")
+    head = enc.blob[:18]
+    all_rows = [
+        {
+            "thread_id": "t",
+            "checkpoint_ns": "",
+            "channel": "ch",
+            "version": f"v{i:04d}",
+            "stored": len(enc.blob),
+            "head": head,
+            "base_version": None,
+            "base_type": None,
+            "base_stored": None,
+            "base_head": None,
+        }
+        for i in range(6)
+    ]
+
+    scan_calls = 0
+
+    async def fake_scan(
+        _conn: Any, query: Any, _after_sql: Any, last_key: Any
+    ) -> list[dict[str, Any]]:
+        nonlocal scan_calls
+        scan_calls += 1
+        if query != rehydrate_module._sql.REHYDRATE_FULL_COPIES_SQL:
+            return []
+        if last_key is None:
+            return list(all_rows)
+        idx = int(last_key[3][1:]) + 1
+        return list(all_rows[idx:])
+
+    class _FakeConn:
+        async def __aenter__(self) -> _FakeConn:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def execute(self, *_a: Any) -> Any:
+            cur = MagicMock()
+            cur.fetchone = AsyncMock(return_value=(0, 0))
+            return cur
+
+    monkeypatch.setattr(rehydrate_module, "_scan", fake_scan)
+    monkeypatch.setattr(rehydrate_module, "_rewrite", AsyncMock())
+    monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", AsyncMock())
+    monkeypatch.setattr(rehydrate_module, "check_head", AsyncMock())
+    monkeypatch.setattr(
+        rehydrate_module.AsyncConnection, "connect", AsyncMock(return_value=_FakeConn())
+    )
+
+    report = asyncio.run(
+        rehydrate_module.rehydrate("postgresql://fake", batch_bytes=32_768)
+    )
+
+    assert report.batches == 3
+    assert report.full_copies == 6
+    assert report.rewritten_bytes == 6 * 16_384
+    # 1 empty patches scan + 2 full_copies scans (initial page + trailing empty) + 1 empty writes scan
+    assert scan_calls == 4

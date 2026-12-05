@@ -1,0 +1,60 @@
+"""Errors this package raises on purpose, so a caller can tell them from a database failure."""
+
+from __future__ import annotations
+
+
+class CheckpointerError(Exception):
+    """Base class for every error this package raises deliberately."""
+
+
+class MigrationError(CheckpointerError):
+    """The schema is not at this saver's heads, or `setup()` could not bring it there.
+
+    Raised when either migration ledger (`langgraph-checkpoint-postgres`'s
+    `checkpoint_migrations` or this saver's `opc_migrations`) is missing, behind this
+    saver's head, or ahead of it. Ahead means a newer `langgraph-checkpoint-postgres` or
+    `open-postgres-checkpointer` migrated the database: its tables may no longer be the
+    ones this saver writes, so it refuses instead of guessing.
+
+    `setup()` also raises it when its deadline runs out while waiting for the migration
+    lock or while colliding with a concurrent `setup()` creating the same schema. Neither
+    is a schema mismatch: call `setup()` again once the other session finishes.
+    """
+
+
+class PoolConfigError(CheckpointerError):
+    """The connection pool hands out connections this saver cannot use.
+
+    Every pooled connection must be in autocommit mode, for two reasons:
+
+    - `setup()` runs `CREATE INDEX CONCURRENTLY` (both `langgraph-checkpoint-postgres`
+      migrations and ours), which cannot run inside a transaction block.
+    - Every other operation either commits one statement on its own or opens its own
+      transaction. That transaction must be a real one, not a savepoint inside an
+      implicit one.
+    """
+
+
+class PatchError(CheckpointerError):
+    """A stored patch or saver-compressed full copy cannot be turned back into its value.
+
+    A patch's side row or base row is missing, its base is itself a patch, or the base
+    holds bytes other than the ones the patch was made against (zstd's content checksum
+    fails); or a full copy's zstd frame is damaged. The foreign key on ``opc_blob_patch``
+    makes a missing base impossible for rows this saver wrote; seeing this means the
+    tables were changed outside the saver.
+    """
+
+
+class ThreadConflictError(CheckpointerError):
+    """Another writer moved the thread's head since this run read it; the put wrote nothing.
+
+    Raised from ``aput`` (``put`` on the sync saver) when a run that read the thread
+    through this saver tries to save a checkpoint that does not continue from the thread's
+    current head (two runs racing on one thread, or a run continuing after the thread was
+    deleted or expired). The saver does not retry it: the same put is refused again. Under
+    LangGraph's default ``durability="async"`` the run's nodes have already run when this
+    surfaces, so their side effects happened and are lost from the thread;
+    ``durability="sync"`` stops the run at the refused put. The application decides
+    whether to read the thread again and re-run on top of the winner.
+    """

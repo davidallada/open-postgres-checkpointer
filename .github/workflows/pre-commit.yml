@@ -1,0 +1,47 @@
+name: pre-commit
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: pre-commit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # Blocks packages listed as known malware (OSV) before uv installs them.
+  UV_MALWARE_CHECK: "1"
+
+jobs:
+  pre-commit:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read  # actions/checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the gitleaks-history step scans every commit, not just the tip
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          version: "0.13.10"
+      # --frozen so a stale uv.lock fails here instead of being silently resolved
+      # (and possibly rewritten) mid-run, matching ci.yml's lock discipline.
+      - run: uv run --frozen pre-commit run --all-files --show-diff-on-failure
+        env:
+          # The gitleaks hook is `language: golang`: installing it builds gitleaks from
+          # source, pulling Go modules on every cold runner. Its staged-only scan finds
+          # nothing on a clean checkout anyway; the history scan below covers CI.
+          SKIP: gitleaks
+      # The manual-stage gitleaks-history hook's scan, run from the prebuilt,
+      # digest-pinned image in .github/gitleaks.Dockerfile (Dependabot bumps it).
+      - name: gitleaks (every commit)
+        run: |
+          image=$(sed -n 's/^FROM //p' .github/gitleaks.Dockerfile)
+          docker run --rm --network none -v "$PWD:/repo" "$image" \
+            git --redact --verbose /repo

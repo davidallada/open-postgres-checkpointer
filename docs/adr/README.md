@@ -1,0 +1,98 @@
+# Architecture Decision Records
+
+This directory holds **Architecture Decision Records (ADRs)** — short, dated, append-only records of material decisions made about the project, its workflow, or its architecture.
+
+## Why ADRs
+
+When a project compounds over months, decisions get lost. People forget *why* something was structured a certain way, then accidentally undo a deliberate choice. ADRs are a cheap, durable record of:
+
+- **What** was decided.
+- **Why** it was decided (context, alternatives considered, tradeoffs).
+- **When** it was decided.
+- **Whether it's still in effect** (Accepted / Superseded / Deprecated).
+
+When a future PR challenges a past decision, the ADR is what we read first. If the decision is wrong now, we **supersede** it with a new ADR — we don't rewrite the old one.
+
+Numbers carry the labels defined in [Labels on numbers](../design/README.md#labels-on-numbers).
+
+## When to write an ADR
+
+Write one when the decision:
+
+- Constrains future work in a non-obvious way.
+- Closes a question that someone might reasonably re-open later.
+- Picks one of several plausible alternatives.
+- Affects multiple modules or the workflow itself.
+
+You do **NOT** need an ADR for: typical implementation choices that follow established patterns, single-file refactors, dependency bumps, or anything obviously revisitable inside a single PR.
+
+## Naming + numbering
+
+```
+docs/adr/NNNN-short-kebab-slug.md
+```
+
+- `NNNN` — zero-padded sequence number, allocated in PR order. The next number is one greater than the highest existing.
+- `short-kebab-slug` — 3–6 words.
+
+## Status lifecycle
+
+- **Proposed** — drafted in a PR, not yet merged. The PR is the discussion.
+- **Accepted** — merged. The decision is in effect.
+- **Superseded by ADR-NNNN** — replaced by a later ADR; the new one explains what changed and why. The old one stays in the repo unchanged.
+- **Deprecated** — no longer in effect, and not directly superseded (e.g., the constraint that motivated the decision no longer exists).
+
+ADRs are **append-only**: once accepted, the text doesn't change — only the status header may change when a later ADR supersedes it.
+
+To supersede an ADR: write a new one. In the new ADR's metadata header, set `Supersedes: ADR-NNNN`. In a follow-up commit on the same PR, update the OLD ADR's status header to `Superseded by ADR-MMMM` — but make no other changes to the old text.
+
+## Template
+
+Copy [`template.md`](template.md) and fill in the sections. Keep ADRs **short** — 1 page is the target, 2 pages the cap. If the explanation is longer, the decision is probably too big for one ADR.
+
+## Index
+
+Numbers 0001–0003 are unused: they recorded how the project itself was set up, not decisions about
+the software. Numbers 0004–0036 keep the numbering the decisions had when they were made; 0037–0039
+record three earlier decisions that had no number. The design and its current state are in
+[architecture.md](../architecture.md) and [compatibility.md](../compatibility.md).
+
+| # | Title | Status |
+|---|---|---|
+| [0004](0004-paged-messages.md) | Paged messages for the `add_messages` reducer | Superseded by [ADR-0025](0025-thread-listing-only.md) |
+| [0005](0005-acceptance-bars.md) | Acceptance bars for speed, disk and memory | Accepted (amended by [ADR-0030](0030-large-thread-put-bar-pool.md), [ADR-0035](0035-concurrency-bar.md)) |
+| [0006](0006-postgres-matrix.md) | PostgreSQL versions | Accepted |
+| [0007](0007-python-versions.md) | Python versions | Accepted |
+| [0008](0008-patch-placement.md) | Patch placement in upstream's blob table | Accepted |
+| [0009](0009-rolling-deploys.md) | Rolling deploys through full-copies mode | Accepted |
+| [0010](0010-rollback-disk.md) | Disk needed by `rehydrate` | Accepted |
+| [0011](0011-allocator-settings.md) | The saver leaves allocator settings alone | Accepted |
+| [0012](0012-delete-for-runs-not-erasure.md) | `delete_for_runs` is not an erasure guarantee | Accepted |
+| [0013](0013-lifecycle-keeps-delta-chains.md) | Lifecycle on `DeltaChannel` threads keeps each chain | Accepted |
+| [0014](0014-thinning.md) | Thinning keeps the newest N and each run's newest | Accepted |
+| [0015](0015-copy-thread-destination.md) | `copy_thread` refuses a destination that has rows | Accepted |
+| [0016](0016-no-run-id-index.md) | No index on the run id | Accepted |
+| [0017](0017-fence-scope.md) | Fence scope and what the loser sees | Accepted |
+| [0018](0018-fence-token.md) | The fence token | Accepted |
+| [0019](0019-expiry-model.md) | Expiry by inactivity on the database clock | Accepted |
+| [0020](0020-head-rows-for-upstream-threads.md) | Head rows for threads only upstream wrote | Accepted |
+| [0021](0021-rehydrate-keeps-head-rows.md) | `rehydrate` leaves head rows in place | Accepted |
+| [0022](0022-head-rows-every-mode.md) | Head rows are written in every mode | Accepted |
+| [0023](0023-expiry-under-live-run.md) | A thread that expires under a live run is deleted | Accepted |
+| [0024](0024-no-head-time-index.md) | No index on the head row's last-write time | Accepted |
+| [0025](0025-thread-listing-only.md) | Convenience reads: thread listing only | Accepted |
+| [0026](0026-channel-history-deferred.md) | History of one channel, deferred until measured | Superseded by [ADR-0034](0034-channel-history-to-build.md) |
+| [0027](0027-listing-shape.md) | Thread listing is a function taking the saver | Accepted |
+| [0028](0028-listing-filter-order.md) | Listing's filter and order | Accepted |
+| [0029](0029-listing-index.md) | The listing index | Superseded by [ADR-0040](0040-listing-index-tie-breaker.md) |
+| [0030](0030-large-thread-put-bar-pool.md) | The large-thread `put` bar is judged on one saver | Accepted |
+| [0031](0031-patch-floor.md) | A floor below which values are never patched | Accepted |
+| [0032](0032-base-cache-default.md) | The base cache stays at 64 MiB | Accepted |
+| [0033](0033-cross-namespace-bases.md) | Cross-namespace bases, deferred | Accepted |
+| [0034](0034-channel-history-to-build.md) | History of one channel, to be built | Accepted (not yet implemented) |
+| [0035](0035-concurrency-bar.md) | The concurrency bar compares with upstream | Accepted |
+| [0036](0036-compressed-pending-writes.md) | Compressed pending writes | Accepted |
+| [0037](0037-patches-on-by-default.md) | Patch storage is on by default; rollback is a command | Accepted |
+| [0038](0038-deferred-serde-compression-async-commit.md) | Deferred: compression as a serde wrapper, `synchronous_commit = off` | Accepted |
+| [0039](0039-out-of-scope.md) | Out of scope: element decomposition, projection, run leases, relay, blob cache | Accepted |
+| [0040](0040-listing-index-tie-breaker.md) | Include `thread_id` in the listing index | Accepted |

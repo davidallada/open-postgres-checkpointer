@@ -1,0 +1,208 @@
+# Adopting the saver
+
+How to move an application from upstream's `langgraph-checkpoint-postgres` saver to this one on
+the same database, without migrating data. The way back is [Rolling back](rollback.md).
+
+## What you need
+
+- The Python, PostgreSQL and `psycopg` versions in [Supported versions](#supported-versions).
+- A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0,
+  or an empty one. The saver checks upstream's migration ledger on its first operation and raises
+  `MigrationError` unless `setup()` has brought it to the head this saver knows.
+- Every pooled connection in autocommit mode. `from_conn_string` sets that up; a pool you build
+  yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
+- A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
+  and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
+  `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. An async application that shares
+  its own `AsyncConnectionPool(DB_URI, min_size=..., max_size=..., kwargs={"autocommit": True})`
+  passes it to `AsyncOpenPostgresCheckpointer(pool)` and closes the saver's codec thread with
+  `async with AsyncOpenPostgresCheckpointer(pool) as saver:` or `await saver.aclose()` (leaving
+  the pool open).
+
+## The one-way door
+
+The saver reads every row upstream's saver wrote. Upstream's saver cannot read a thread once this
+saver has stored a patch or a compressed copy in it: it raises on our type tags rather than
+return partial state. So the rollout below keeps every row upstream-readable until no copy of
+upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back after that.
+
+## Rolling out
+
+1. **Run `setup()` once, from one process.** It applies upstream's migrations and ours (our
+   tables are `opc_migrations`, `opc_blob_patch`, `opc_patching_off` and `opc_thread_head`, the
+   sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
+   row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
+   `UniqueViolation`; ours retries for up to 120 seconds, then raises `MigrationError`. Run
+   `setup()` again on whichever failed.
+2. **Deploy with `full_copies_only=True` everywhere.** In that mode every row the saver writes is
+   upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
+3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
+   stores changed values as patches, and a thread it writes is ours to read.
+
+The async saver:
+
+```python
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+
+async with AsyncOpenPostgresCheckpointer.from_conn_string(DB_URI, full_copies_only=True) as saver:
+    await saver.setup()
+    graph = builder.compile(checkpointer=saver)
+    await graph.ainvoke(inputs, {"configurable": {"thread_id": "t1"}})
+```
+
+The sync saver, for code with no event loop of its own (it runs the async saver on a loop in
+a thread it owns):
+
+```python
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+with OpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
+    saver.setup()
+    graph = builder.compile(checkpointer=saver)
+    graph.invoke(inputs, {"configurable": {"thread_id": "t1"}})
+```
+
+## Behaviour that differs from upstream's saver
+
+- **Two runs on one thread.** When a second run moves a thread on after a run read it, the
+  first run's next `put` raises `ThreadConflictError` and writes nothing. The saver does not
+  retry it; the application decides whether to read the thread again and re-run. Under the
+  default `durability="async"`, the refused run's nodes have all run by the time the error
+  surfaces; with `durability="sync"`, no node runs after the refused put.
+- **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
+  `sweep_expired` on the sync saver) on a schedule: it deletes whole threads no put of ours
+  touched for `idle_for`, on the database's clock. Make `idle_for` longer than your longest run;
+  a run whose thread was swept gets `ThreadConflictError` at its next put. Each call deletes at
+  most `max_threads` (100 by default) threads and returns a `SweepReport`; call it again while
+  `report.more` is true. Threads counted in `report.failed` are tried again on the next call.
+
+  ```python
+  while (await saver.asweep_expired(idle_for)).more:
+      pass
+  ```
+- **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
+  does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
+  latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
+  `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
+- **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
+  `list_threads` for the sync saver) pages through threads newest first by their latest root
+  checkpoint, filtered on its metadata.
+- **Memory.** Each saver keeps recent full copies to patch against, bounded by
+  `base_cache_bytes` (64 MiB by default). Values under 256 bytes are stored as upstream stores
+  them; values under 1 KiB are compressed but never patched.
+
+## Known limits
+
+Figures below come from the benchmark cases in
+[benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md)
+on PostgreSQL 16, run before the first release.
+
+- On a `DeltaChannel` graph, where upstream's `put` is already cheap, ours pays about 1–1.5 ms
+  more per `put` on a new connection, planning its larger statement; on a pool that stays open it
+  is 0.72–1.16× upstream's. Keep the saver's pool open across runs, not one per request.
+- At 8 concurrent threads on one saver, the plain graph's `put` p50 is 3.6–5.2× its
+  single-thread p50, below upstream's at the same concurrency. The time is spent
+  waiting for the event loop of the process running the graphs, not in the saver
+  ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
+  processes should shorten it (not measured).
+- A value larger than `base_cache_bytes` is stored as full copies: no base that size is held.
+  Raising the bound lets such a value patch up to about 128 MB, past which a value and
+  its base no longer fit zstd's window; set it per saver for threads of 64–128 MB values.
+- With a 16, 64 and 256 MiB base cache, 50 threads of about 1 MB on one saver grew RSS by 28 MB,
+  64 MB and 40 MB, against upstream's 26 MB: inside the bar of 2× the cache bound plus upstream's
+  growth.
+- A subgraph call stores its whole input, and its first value, as full copies each call
+  (an open follow-up).
+
+The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#numbers)
+and the [design notes](design/README.md).
+
+## Supported versions
+
+| | Supported |
+|---|---|
+| Python | 3.11, 3.12, 3.13, 3.14 (CI runs the unit suite on each; the integration suite runs on 3.13 and 3.14) |
+| PostgreSQL | 15 and 16, required in the weekly integration matrix; 17 and 18 run in that matrix as early warning, without failing it |
+| `langgraph-checkpoint` | 4.3.1 up to, not including, 5 |
+| `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 (not a dependency: the saver carries its migrations) |
+| `psycopg` | 3.3.6 or newer (older versions can hang when a task is cancelled on Python 3.11) |
+| `psycopg-pool` | 3.2 or newer |
+
+## Storage format and versioning
+
+What the saver stores beside upstream's rows:
+
+- **Type tags.** In the `type` column of `checkpoint_blobs` and `checkpoint_writes`, a value of
+  ours is tagged `opc:zstd:<serde type>`, a full copy the saver compressed (one zstd frame with
+  its content size and checksum), or, in `checkpoint_blobs` only, `opc:zstd-patch:<serde type>`,
+  a patch: the value compressed with its base's bytes as a zstd prefix. Upstream's tags never
+  start with `opc:`. Values under 256 bytes, values zstd does not shrink, and every value written
+  in full-copies mode keep the serde's own type and bytes, as upstream writes them. A value of
+  1 KiB and up is stored as a patch when the saver holds a base for it and the patch is at most a
+  quarter of the base's stored size. Pending writes are compressed by the same rule, never patched.
+- **Tables.** `opc_blob_patch` names each patch's base, which is always a full copy, so a read
+  applies at most one patch (index `opc_blob_patch_base`). `opc_patching_off` holds `rehydrate`'s
+  switch. `opc_thread_head` and the sequence `opc_head_seq` hold each thread's head and
+  generation, for `ThreadConflictError` and expiry. The partial index
+  `opc_checkpoints_root_latest` on `checkpoints` serves thread listing.
+- **Migration ledger.** Our tables come from our own migrations, recorded in `opc_migrations`
+  (version 8 in this release). Upstream's ledger, `checkpoint_migrations`, records only
+  upstream's migrations.
+
+**What a version promises.** From 1.0.0 on, the stored format (the type tags, the frames and
+`opc_blob_patch`) changes only in a major release, and every release reads what an earlier one
+stored. `tests/corpus/ours/` guards that: it holds rows this saver wrote in the format 1.0.0rc1
+ships, and an integration
+test builds a database at the migration versions they record, runs the current `setup()` on it
+and checks every read against the values recorded when the rows were written. Those files are
+never regenerated to match the code; a new format adds files beside them.
+
+A later 1.x release may add migrations of its own. A saver checks both ledgers on its first
+operation and raises `MigrationError` when either records a version newer than it knows, so an
+earlier release refuses a database that a later release's `setup()` has migrated instead of
+writing into tables it does not know. It also raises when the database is behind, until
+`setup()` brings it to its head. A saver checks once, so a process already running when the
+ledger moves keeps running.
+
+**Mixed versions during a rolling deploy.** A release that adds a migration: run its `setup()`
+once, from one process, then replace the replicas; until a replica is replaced, a restart of it
+raises `MigrationError`. Whenever replicas that cannot read our rows are still running
+(upstream's saver, or a release of ours that does not know a newer format), deploy the new one
+with `full_copies_only=True` first. In that mode every row it writes is upstream's, which every
+version reads; drop the flag once no such replica is left.
+
+## Advisory locks
+
+The saver takes two Postgres advisory locks:
+
+- **Migrations.** When a ledger is missing or behind, `setup()` takes the session lock on the
+  single key `1869637475` (`0x6F706763`, ASCII `opgc`) with `pg_try_advisory_lock`, so
+  concurrent `setup()` calls of ours run one at a time. It polls for up to 120 seconds, then
+  raises `MigrationError` naming the key; `pg_locks` shows the holder (`locktype` advisory,
+  `objid` 1869637475). It releases the lock when it finishes. Upstream's `setup()` does not take
+  it. On a database already at its head `setup()` only reads the two ledgers: no lock and no
+  DDL, so a role without `CREATE` on the schema can call it.
+- **Copies.** `acopy_thread` / `copy_thread` takes the transaction lock on the key pair
+  `(1869636468, hashtext(target_thread_id))` (`1869636468` is ASCII `opct`), so copies to one
+  target run one at a time. Postgres keeps one-key and two-key advisory locks apart, so the two
+  never meet.
+
+An application that takes the same keys serializes against the saver: holding the migration key
+makes a `setup()` with migrations to apply wait and then fail; holding a copy key makes each
+copy whose target hashes to it wait. Two targets whose `hashtext` collide only make their
+copies take turns. The locks never decide what is written: each copy checks in its own
+statement that its target holds no rows and refuses otherwise, and the primary keys refuse a
+duplicate row.
+
+## When upstream adds a migration
+
+The saver carries upstream's migrations as of `langgraph-checkpoint-postgres` 3.2.0 (version 9 in
+`checkpoint_migrations`) and refuses a database whose ledger records a newer version, raising
+`MigrationError`: a newer upstream's tables may differ from the ones this saver writes. So:
+
+- Upgrading `langgraph-checkpoint-postgres` in an application changes nothing in the database
+  until its `setup()` runs.
+- Once a newer upstream's `setup()` has applied a new migration, this saver stops at its next
+  check, at a saver's first operation.
+- Using that database needs a release of this package that carries the new migration. Until one
+  is out, do not run a newer upstream's `setup()` on a database this saver uses.

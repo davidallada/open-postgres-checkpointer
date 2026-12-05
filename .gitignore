@@ -1,0 +1,67 @@
+# Byte-compiled / optimized
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Docs build output (`mkdocs build`) — generated, and large enough that a stray
+# `git add -A` after building sweeps in dozens of files
+site/
+
+# Test / coverage / type / lint caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.ruff_cache/
+.mypy_cache/
+.basedpyright/
+.hypothesis/
+
+# Environments
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Docker secrets-as-files (real secrets stay local; .example is committed)
+secrets/*
+!secrets/*.example
+
+# Logs
+*.log
+
+# A benchmark run's raw per-cell records stay local; the committed ledger is the
+# reproducible result (`_env.json`, context, `<harness>.json`, `<harness>.out`).
+benchmarks/results/**/*.cells.jsonl
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Misc caches / notebooks
+.cache/
+.ipynb_checkpoints/
+
+# Editor / OS
+.vscode/*.local
+.idea/
+.DS_Store
+*.swp
+
+# Agentic CLI local state
+.claude/
+.agents/
+.codex/
+.aider*
+
+# A CLAUDE.local.md suppresses Claude Code's AGENTS.md fallback
+CLAUDE.local.md

@@ -1,0 +1,37 @@
+# Compatibility promise
+
+Two-way compatibility with upstream's `langgraph-checkpoint-postgres` saver is given up on purpose
+([ADR-0037](adr/0037-patches-on-by-default.md)). The promise is:
+
+- **Adopt in place.** The saver reads every row upstream's saver wrote. Pointing it at an existing
+  database needs no data migration. `tests/integration/test_read_upstream_written.py` checks it
+  against rows upstream's own saver wrote (`tests/corpus/`).
+- **Upstream cannot read what we write.** Once this saver has written to a thread, upstream's saver
+  must not be used on that thread. A rolling deploy avoids that window with full-copies mode
+  ([ADR-0009](adr/0009-rolling-deploys.md)).
+- **That failure must be loud.** A patch must never look to upstream like a missing channel. Our
+  rows carry type tags that upstream's serde does not know, so upstream raises instead of returning
+  partial state (see [patch placement](design/patch-placement.md) and
+  [ADR-0008](adr/0008-patch-placement.md)).
+- **Roll back with a command.** `rehydrate` rewrites every patch, every saver-compressed full copy
+  and every saver-compressed pending write as a plain upstream row, and removes the side rows
+  naming them. It runs in batches bounded by bytes and can be resumed. It sets the row in
+  `opc_patching_off` that tells any saver of ours still running to stop writing patches, so a stale
+  saver cannot undo the rollback. It leaves the thread head rows, which upstream never reads
+  ([ADR-0021](adr/0021-rehydrate-keeps-head-rows.md)). After it finishes, upstream's saver reads the
+  database again.
+
+Dropping our tables, and the listing index on `checkpoints` (`opc_checkpoints_root_latest`), is a
+separate manual step, once no saver of ours runs: a saver in full-copies-only mode still writes
+head rows ([ADR-0022](adr/0022-head-rows-every-mode.md)). A rewrite may need several times the disk
+the patched rows used; `rehydrate --dry-run` reports it first
+([ADR-0010](adr/0010-rollback-disk.md)). The procedure is in [Rolling back](rollback.md).
+
+## Versions
+
+The saver targets `langgraph-checkpoint-postgres` 3.2.0. It runs upstream's own migration list
+verbatim under upstream's version numbers and refuses a database whose recorded migration head it
+does not know ([architecture.md §3](architecture.md#3-tables)). The supported Python, PostgreSQL
+and dependency versions are listed once, in
+[Adopting the saver](adoption.md#supported-versions) ([ADR-0006](adr/0006-postgres-matrix.md),
+[ADR-0007](adr/0007-python-versions.md)).

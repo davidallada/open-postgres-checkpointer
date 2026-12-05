@@ -1,0 +1,355 @@
+"""``from_conn_string`` raises a bad conninfo's own connection error at once, as upstream's
+does, instead of the pool's timeout that hides it."""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from psycopg import OperationalError
+from psycopg_pool import PoolTimeout
+
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    CheckpointerError,
+    OpenPostgresCheckpointer,
+    PoolConfigError,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+
+def _unreachable(tmp_path: Path) -> str:
+    """A conninfo whose socket directory holds no server: refused on any host, no network."""
+    return f"postgresql:///nodb?host={tmp_path}"
+
+
+async def test_the_async_saver_raises_the_connection_error(tmp_path: Path) -> None:
+    with pytest.raises(OperationalError) as raised:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(
+            _unreachable(tmp_path)
+        ) as saver:
+            await saver.setup()
+
+    assert not isinstance(raised.value, PoolTimeout)
+
+
+def test_the_sync_saver_raises_the_connection_error(tmp_path: Path) -> None:
+    with (
+        pytest.raises(OperationalError) as raised,
+        OpenPostgresCheckpointer.from_conn_string(_unreachable(tmp_path)) as saver,
+    ):
+        saver.setup()
+
+    assert not isinstance(raised.value, PoolTimeout)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"base_cache_bytes": -1}, "non-negative"),
+        ({"min_size": -1}, "min_size"),
+        ({"max_size": 0}, "max_size|min_size"),
+        ({"min_size": 5, "max_size": 2}, "max_size"),
+        ({"pool_kwargs": {"open": True}}, "reserved"),
+        ({"pool_kwargs": {"kwargs": {"autocommit": True}}}, "reserved"),
+        ({"pool_kwargs": {"min_size": 2}}, "reserved"),
+        ({"pool_kwargs": {"max_size": 8}}, "reserved"),
+    ],
+)
+async def test_from_conn_string_rejects_bad_pool_args_before_connecting(
+    tmp_path: Path, kwargs: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(
+            _unreachable(tmp_path), **kwargs
+        ):
+            pass
+
+
+async def test_from_conn_string_rejects_autocommit_false_in_conn_kwargs(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(PoolConfigError, match="autocommit"):
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(
+            _unreachable(tmp_path), conn_kwargs={"autocommit": False}
+        ):
+            pass
+
+
+@dataclasses.dataclass
+class _Item:
+    value: int
+
+
+class _OpenPool:
+    closed = False
+    name = "stub-pool"
+
+
+async def test_aclose_is_idempotent_and_safe_with_allowlist_clones() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    saver = AsyncOpenPostgresCheckpointer(pool, serde=strict)
+    clone = cast(
+        "AsyncOpenPostgresCheckpointer",
+        saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
+    )
+    assert clone is not saver
+
+    # Closing a clone never shuts down the owning saver's codec thread.
+    await clone.aclose()
+    assert await saver._on_codec_thread(lambda: 42) == 42
+
+    # Closing the owning saver is idempotent and closes the shared codec state for clones too.
+    await saver.aclose()
+    await saver.aclose()
+    assert not pool.closed
+    with pytest.raises(CheckpointerError, match="closed"):
+        async with saver:
+            pass
+    with pytest.raises(CheckpointerError, match="closed"):
+        await saver._on_codec_thread(lambda: 1)
+    with pytest.raises(CheckpointerError, match="closed"):
+        await clone._on_codec_thread(lambda: 1)
+
+
+async def test_asweep_expired_rejects_negative_idle_for() -> None:
+    from datetime import timedelta
+
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="idle_for must be non-negative"):
+            await saver.asweep_expired(timedelta(seconds=-1))
+
+
+async def test_with_allowlist_clones_share_patching_off_and_migrations_checked() -> (
+    None
+):
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    async with AsyncOpenPostgresCheckpointer(pool, serde=strict) as saver:
+        clone_a = cast(
+            "AsyncOpenPostgresCheckpointer",
+            saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
+        )
+        clone_b = cast(
+            "AsyncOpenPostgresCheckpointer",
+            saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
+        )
+        assert not saver._patching_off
+        assert not clone_a._patching_off
+        assert not clone_b._patching_off
+
+        clone_a._turn_patching_off()
+        assert saver._patching_off
+        assert saver._full_copies
+        assert clone_b._patching_off
+        assert clone_b._full_copies
+
+        saver._codec_state.migrations_checked = True
+        assert clone_a._codec_state.migrations_checked
+        assert clone_b._codec_state.migrations_checked
+
+
+async def test_aprune_deduplicates_thread_ids_preserving_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    seen: list[str] = []
+
+    async def fake_retain(thread_id: str, _policy: object) -> int:
+        seen.append(thread_id)
+        return 0
+
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        monkeypatch.setattr(saver, "_retain", fake_retain)
+        await saver.aprune(["t1", "t2", "t1", "t3", "t2"])
+
+    assert seen == ["t1", "t2", "t3"]
+
+
+async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from open_postgres_checkpointer import _patch
+
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        serde = saver.serde
+        base_items = [f"turn-{i}: payload-{i * 7919}" for i in range(200)]
+        base_typ, base_raw = serde.dumps_typed(base_items)
+        patch_typ, patch_raw = serde.dumps_typed([*base_items, "turn-200: appended"])
+        cached_typ, cached_raw = serde.dumps_typed({"c": "c" * 1000})
+        uncached_typ, uncached_raw = serde.dumps_typed({"u": "u" * 1000})
+        start_typ, start_raw = serde.dumps_typed({"s": "s" * 1000})
+
+        base_enc = _patch.encode(base_typ, base_raw, None, "1")
+        base_obj = _patch.Base.from_raw("1", base_raw, len(base_enc.blob))
+        patch_enc = _patch.encode(patch_typ, patch_raw, base_obj, "2")
+        assert patch_enc.base_version == "1"
+        cached_enc = _patch.encode(cached_typ, cached_raw, None, "1")
+        uncached_enc = _patch.encode(uncached_typ, uncached_raw, None, "1")
+        start_enc = _patch.encode(start_typ, start_raw, None, "1")
+
+        # 16-tuples matching _sql._read_sql:
+        # (n, thread_id, ns, cp_id, parent_id, checkpoint, metadata, head_seq,
+        #  versions, pending_writes, pending_sends, channel, version, type, blob, base_version)
+        rows: list[tuple[Any, ...]] = [
+            (
+                0,
+                "t1",
+                "",
+                "cp1",
+                None,
+                {
+                    "id": "cp1",
+                    "channel_values": {},
+                    "channel_versions": {},
+                },
+                {},
+                1,
+                [
+                    ["patched", "2"],
+                    ["cached", "1"],
+                    ["uncached", "1"],
+                    ["__start__", "1"],
+                ],
+                [],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                None,
+                "t1",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "patched",
+                "1",
+                base_enc.typ,
+                base_enc.blob,
+                None,
+            ),
+            (
+                None,
+                "t1",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "patched",
+                "2",
+                patch_enc.typ,
+                patch_enc.blob,
+                "1",
+            ),
+            (
+                None,
+                "t1",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "cached",
+                "1",
+                cached_enc.typ,
+                cached_enc.blob,
+                None,
+            ),
+            (
+                None,
+                "t1",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "uncached",
+                "1",
+                uncached_enc.typ,
+                uncached_enc.blob,
+                None,
+            ),
+            (
+                None,
+                "t1",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "__start__",
+                "1",
+                start_enc.typ,
+                start_enc.blob,
+                None,
+            ),
+        ]
+
+        observed_keep: list[set[_patch.Key]] = []
+        real_stored = _patch.Stored
+
+        class _SpyStored(real_stored):
+            def __init__(
+                self,
+                value_rows: dict[_patch.Key, _patch.Encoded],
+                *,
+                keep: Any = (),
+                cached_bases: Any = None,
+                skipped_bases: Any = None,
+            ) -> None:
+                observed_keep.append(set(keep))
+                super().__init__(
+                    value_rows,
+                    keep=keep,
+                    cached_bases=cached_bases,
+                    skipped_bases=skipped_bases,
+                )
+
+        monkeypatch.setattr(_patch, "Stored", _SpyStored)
+
+        cached_base = _patch.Base.from_raw("1", cached_raw, len(cached_enc.blob))
+        tuples, primed = saver._load_page(
+            rows,
+            prime_bound=1 << 20,
+            cached_bases={"cached": cached_base},
+        )
+
+        assert len(tuples) == 1
+        assert observed_keep == [{("t1", "", "uncached", "1")}]
+        assert {ch for (_, _, ch), _ in primed} == {"patched", "uncached"}

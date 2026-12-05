@@ -1,0 +1,144 @@
+# AGENTS.md
+
+Guidance for coding agents working in **Open Postgres Checkpointer**.
+
+This file is agent-facing. It is a starting point — ground-truth lives in code, not here.
+Verify directory layout and recipe availability against `git log` and the actual
+filesystem before trusting any specific claim below.
+
+## What this is
+
+A LangGraph checkpointer for Postgres that implements the `BaseCheckpointSaver` contract, runs on
+the tables upstream's `langgraph-checkpoint-postgres` already created, and stores a changed value
+as a small compressed patch against an earlier full copy instead of writing the whole value again.
+It ships an async saver, a sync saver and a thread listing function
+([ADR-0025](docs/adr/0025-thread-listing-only.md)).
+
+**Read [`docs/architecture.md`](docs/architecture.md), [`docs/compatibility.md`](docs/compatibility.md)
+and the decision records in [`docs/adr/`](docs/adr/README.md) before designing or implementing
+anything.** A new decision gets a new ADR; a changed one is superseded, never rewritten.
+
+A Python library. The importable package is `open_postgres_checkpointer`.
+Versions, dependencies, and tool config are declared in `pyproject.toml` — read it
+there, never hardcode version numbers in prose or code.
+
+## Compatibility promise ([docs/compatibility.md](docs/compatibility.md))
+
+- **Adopt in place.** The saver reads every row upstream's saver wrote; pointing it at an existing
+  database needs no data migration.
+- **Upstream cannot read what we write.** Once this saver has written to a thread, upstream's saver
+  must not be used on that thread.
+- **That failure must be loud.** A patch must never look to upstream like a missing channel.
+- **Roll back with a command.** `rehydrate` rewrites every patch, saver-compressed copy and
+  saver-compressed pending write as a plain upstream row and removes the side rows naming them, in bounded, resumable batches. It leaves the
+  patching-off switch, so a saver of ours still running cannot start patching again, and the thread
+  head rows, which upstream never reads
+  ([ADR-0021](docs/adr/0021-rehydrate-keeps-head-rows.md)).
+
+## Benchmark rule ([benchmarks/README.md](benchmarks/README.md#the-benchmark-rule))
+
+Every speed or disk claim records all of: four **arms** — upstream; upstream on a `DeltaChannel`
+graph; ours on the plain graph; ours on the `DeltaChannel` graph — and **both speed and disk**
+(bytes per table after `VACUUM` including our side tables and indexes, `put`/`get_tuple` p50 and
+p95, client CPU, peak RSS). **Fairness:** the same pool size on every arm; upstream with and without
+pipeline mode; Postgres compression at its default; sequential and concurrent workloads reported
+separately. **Provenance:** a clean commit, an uncontended host, results in the ledger
+(`benchmarks/results/`); a dirty or contended run is not quoted. See `benchmarks/README.md`.
+
+## Work tracking
+
+Issues are tracked on GitHub: <https://github.com/davidallada/open-postgres-checkpointer/issues>.
+
+## Upstream reference
+
+There is no `langgraph/` clone in this repository. Cite upstream by installed package version and path inside it (for example
+`langgraph/checkpoint/postgres/base.py` in `langgraph-checkpoint-postgres` 3.2.0).
+
+## Dependency holds
+
+- **pytest is held at 9.1.1 in `uv.lock`** until langsmith stops calling
+  `asyncio.iscoroutinefunction` (deprecated on Python 3.14; it turns into a test-collection failure).
+  Re-apply with `uv lock --upgrade-package pytest==9.1.1`, never by editing the lock. Why:
+  [`.wiki/langsmith-plugin-masks-py314-deprecation.md`](.wiki/langsmith-plugin-masks-py314-deprecation.md).
+- `langgraph-checkpoint-postgres` is pinned to 3.2.0 in the test group; the weekly `upstream-drift`
+  workflow upgrades langgraph, the checkpoint packages and psycopg, then runs the
+  vendored-migrations, contract and write-ordering checks, the corpus (and its regeneration),
+  upstream's baseline conformance and this saver's own conformance against them.
+
+## Where things live
+
+- `src/open_postgres_checkpointer/` — package source: the async saver (`aio.py`), the sync saver
+  that drives it on its own loop (`sync.py`), thread listing (`listing.py`), every SQL
+  statement it and `rehydrate` send (`_sql.py`), the patch codec and base cache (`_patch.py`),
+  the rollback command (`rehydrate.py`), upstream's vendored migrations and our own ledger
+  (`_migrations.py`), error types (`_errors.py`).
+- `docs/architecture.md` — the design. `docs/compatibility.md` — the promise to adopters.
+  `docs/adr/` — one record per decision. `docs/design/` — the approach comparison and benchmark write-ups.
+- `benchmarks/` — the harnesses, the runner and its case table (`run_all.py`), and the ledger (`results/`).
+- `tests/` — pytest suite (unit by default; integration tests are marked and deselected unless opted in).
+  `tests/corpus/` — rows written by upstream's own saver, with their generator.
+  `tests/integration/` — testcontainers Postgres (`OPC_POSTGRES_VERSION`, default 16), upstream's
+  baseline conformance run, the corpus checks, server facts.
+- `.wiki/` — internal engineering notes on non-obvious Postgres, psycopg, and LangGraph invariants.
+- `pyproject.toml` — dependencies, dependency groups, and tool config (ruff, pytest, coverage);
+  basedpyright's is in `pyrightconfig.json`.
+- `justfile` — the task runner; every routine command has a recipe.
+- Keep agent instructions in this file: a `CLAUDE.md` or `CLAUDE.local.md` makes Claude Code
+  stop reading `AGENTS.md`.
+
+## Common tasks (`just`)
+
+Run `just` (or `just --list`) to see everything. The core loop:
+
+- `just install` — sync all dependency groups and install git hooks.
+- `just test` — run the unit suite.
+- `just test-int` — run the integration suite (needs a Docker daemon).
+- `just lint` / `just lint-fix` — ruff check (with autofix).
+- `just fmt` / `just fmt-check` — ruff format.
+- `just typecheck` — basedpyright (strict).
+- `just pre-commit` — run all pre-commit hooks across the repo.
+- `just docs` — strict docs build.
+- `just bench-case <case>` — run a named benchmark case and print a summary (`--list` lists them).
+- `just bench` / `just bench-check` — run benchmarks into the ledger / validate the ledger.
+
+Prefer the recipe over the raw command so behavior matches CI. Run them inside the dev container.
+
+## Compaction
+
+When compacting, keep the list of modified files, the branch and PR in flight, and the
+verification commands already run (`just test`, `just test-int`, `just lint`, `just typecheck`).
+
+## Hard rules
+
+These are non-negotiable.
+
+1. **Never commit directly to `main`.** Branch, push, open a PR.
+2. **Never force-push without explicit human confirmation**, and then only
+   `--force-with-lease` — never bare `--force` / `-f` / `+refspec`. By default, rebase
+   only unpublished work; update a published branch by merging `origin/main`.
+3. **Never bypass the gate** with `--no-verify`, and never amend-then-push a
+   published commit.
+4. **Never merge red.** Failing lint, types, or tests block the merge — full stop.
+5. **Fix the gate, not the symptom.** When a check fails, fix the underlying
+   cause. Don't silence the linter, loosen a type, skip a test, or lower the
+   coverage floor to make red turn green.
+
+
+## Anti-Potemkin rule
+
+Every change must be **fully wired or explicitly flagged.** Do not leave a
+function defined-but-uncalled, a flag parsed-but-ignored, a branch stubbed with
+`pass`/`TODO`, or a test that asserts nothing, while implying the feature works.
+If something is intentionally incomplete, say so plainly in the PR and in the
+code (a `TODO` with context) — never present a stub as finished.
+
+## Ground-truth discipline
+
+Before acting on any assumption about this repo, confirm it against reality:
+
+- `git log` / `git status` for what actually changed and the current branch.
+- The filesystem for what files and recipes actually exist.
+- `pyproject.toml` for versions and configured tools.
+
+A claim in this file, a README, or a stale comment is a hypothesis until the
+code confirms it. When they conflict, the code wins — and fix the doc.

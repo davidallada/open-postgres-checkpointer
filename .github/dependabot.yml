@@ -1,0 +1,121 @@
+# Dependabot — auto-PRs for security advisories and routine version bumps.
+#
+# Supply-chain hardening:
+#
+#   1. NO AUTO-MERGE. There is no `auto-merge` field below, and no companion
+#      workflow that auto-merges Dependabot PRs. Every PR is hand-reviewed.
+#      The dominant attack vector is malicious-publish-via-compromised-
+#      maintainer; auto-merge defeats every defense.
+#
+#   2. uv, github-actions and pre-commit group minor + patch updates so one PR
+#      covers a weekly batch (fewer PRs to review); docker (weekly) and
+#      devcontainers (monthly) open one PR per bump. Weekly (not daily) cadence
+#      gives the advisory feeds time to flag bad releases before a routine bump lands.
+#
+#   3. `open-pull-requests-limit` is capped per ecosystem so a flurry of bot
+#      PRs never crowds out human work.
+#
+# Every PR uses `prefix: "chore"` + `include: "scope"`, so Dependabot renders
+# `chore(deps): …` / `chore(deps-dev): …` titles — Conventional-Commits clean.
+# The `needs-review` label flags each PR as awaiting human eyes.
+
+version: 2
+updates:
+  # Python dependencies (uv).
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:  # gives a compromised release time to be yanked before we adopt it
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "deps"
+      - "needs-review"
+    ignore:
+      # AGENTS.md "Dependency holds": pytest is held at 9.1.1 (9.2 fails test collection
+      # on Python 3.14). Lift this entry together with that hold.
+      - dependency-name: "pytest"
+        versions: [">=9.2"]
+      # Exact pins that move deliberately, on upstream-drift.yml's evidence, never as a
+      # side effect of a grouped bump.
+      - dependency-name: "langgraph-checkpoint-postgres"
+      - dependency-name: "langgraph-checkpoint-conformance"
+    groups:
+      python-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # GitHub Actions in our workflows. They are SHA-pinned with a `# vX.Y.Z`
+  # comment; Dependabot bumps the SHA and the comment together.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:  # gives a compromised release time to be yanked before we adopt it
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "deps"
+      - "needs-review"
+    groups:
+      actions-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # pre-commit hook revs (.pre-commit-config.yaml), frozen to SHAs with a
+  # `# frozen: vX.Y.Z` comment that Dependabot keeps in step.
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:  # gives a compromised release time to be yanked before we adopt it
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "deps"
+      - "needs-review"
+    groups:
+      pre-commit-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # Images CI runs but never builds, each pinned in a .github/*.Dockerfile.
+  # Bumps each tag and its digest together.
+  - package-ecosystem: "docker"
+    directory: "/.github"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:  # gives a compromised release time to be yanked before we adopt it
+      default-days: 7
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "deps"
+      - "needs-review"
+  # Devcontainer base image + features.
+  - package-ecosystem: "devcontainers"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    cooldown:  # gives a compromised release time to be yanked before we adopt it
+      default-days: 7
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "deps"
+      - "needs-review"
