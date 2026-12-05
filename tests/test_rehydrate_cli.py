@@ -151,3 +151,69 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
     assert report.rewritten_bytes == 6 * 16_384
     # 1 empty patches scan + 2 full_copies scans (initial page + trailing empty) + 1 empty writes scan
     assert scan_calls == 4
+
+
+def test_cli_conninfo_is_optional_and_defaults_to_empty_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, int, bool]] = []
+
+    async def fake_rehydrate(
+        conn_string: str = "",
+        *,
+        batch_bytes: int = rehydrate_module.DEFAULT_BATCH_BYTES,
+        dry_run: bool = False,
+    ) -> rehydrate_module.RehydrateReport:
+        seen.append((conn_string, batch_bytes, dry_run))
+        return rehydrate_module.RehydrateReport()
+
+    monkeypatch.setattr(rehydrate_module, "rehydrate", fake_rehydrate)
+
+    rehydrate_module.main(["--dry-run"])
+
+    assert seen == [("", rehydrate_module.DEFAULT_BATCH_BYTES, True)]
+
+
+def test_rehydrate_forwards_conn_kwargs_and_rejects_autocommit_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from open_postgres_checkpointer import PoolConfigError
+
+    connect_kwargs: list[dict[str, Any]] = []
+
+    class _FakeConn:
+        async def __aenter__(self) -> _FakeConn:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    async def fake_connect(_conninfo: str, **kwargs: Any) -> _FakeConn:
+        connect_kwargs.append(kwargs)
+        return _FakeConn()
+
+    monkeypatch.setattr(rehydrate_module, "_scan", AsyncMock(return_value=[]))
+    monkeypatch.setattr(rehydrate_module, "check_head", AsyncMock())
+    monkeypatch.setattr(
+        rehydrate_module.AsyncConnection, "connect", staticmethod(fake_connect)
+    )
+
+    asyncio.run(
+        rehydrate_module.rehydrate(
+            "postgresql://fake",
+            dry_run=True,
+            conn_kwargs={"prepare_threshold": None, "application_name": "custom-rehyd"},
+        )
+    )
+    assert connect_kwargs[-1]["prepare_threshold"] is None
+    assert connect_kwargs[-1]["application_name"] == "custom-rehyd"
+    assert connect_kwargs[-1]["autocommit"] is True
+
+    with pytest.raises(PoolConfigError, match="autocommit"):
+        asyncio.run(
+            rehydrate_module.rehydrate(
+                "postgresql://fake",
+                dry_run=True,
+                conn_kwargs={"autocommit": False},
+            )
+        )

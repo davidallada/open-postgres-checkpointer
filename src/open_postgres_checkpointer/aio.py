@@ -77,6 +77,7 @@ import asyncio
 import json
 import logging
 import random
+import warnings
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -96,7 +97,7 @@ from langgraph.checkpoint.serde.types import (
     TASKS,
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
 )
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, Connection
 from psycopg.errors import (
     ForeignKeyViolation,
     SerializationFailure,
@@ -105,7 +106,7 @@ from psycopg.errors import (
 from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4, Int8
-from psycopg_pool import AsyncConnectionPool, PoolClosed
+from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
 
 from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import (
@@ -332,12 +333,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         full_copies_only: bool = False,
         base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
     ) -> None:
-        # Upstream's saver also takes one connection, so a swapped class name reaches here.
-        if isinstance(pool, AsyncConnection):
+        # Upstream's saver also takes one connection or a sync pool, so a swapped class
+        # name reaches here.
+        if isinstance(pool, (AsyncConnection, Connection, ConnectionPool)):
             msg = (
-                "pool must be a psycopg_pool.AsyncConnectionPool, not an AsyncConnection: "
-                "each operation takes its own connection from it. For a single "
-                "connection, use from_conn_string(conn_string, max_size=1)."
+                "pool must be a psycopg_pool.AsyncConnectionPool, not "
+                f"{type(pool).__name__}: each operation takes its own connection from it. "
+                "For a single connection, use from_conn_string(conn_string, max_size=1); "
+                "for synchronous code, use OpenPostgresCheckpointer.from_conn_string(conn_string)."
             )
             raise TypeError(msg)
         super().__init__(serde=serde)
@@ -356,6 +359,15 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
         )
         self._owns_codec = True
+
+    def __del__(self) -> None:
+        if getattr(self, "_owns_codec", False) and not self._codec_state.closed:
+            msg = (
+                f"unclosed {type(self).__name__}; use 'async with' or call "
+                "'await saver.aclose()' to shut down its codec worker thread"
+            )
+            warnings.warn(msg, ResourceWarning, stacklevel=2, source=self)
+            self._codec_state.executor.shutdown(wait=False)
 
     def with_allowlist(
         self, extra_allowlist: Collection[tuple[str, ...]]

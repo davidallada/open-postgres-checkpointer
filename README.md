@@ -181,11 +181,12 @@ just bench-case large     # 1 / 3 / 10 MB agent threads
 3. **Online rollback:** `opc-rehydrate` rewrites every patch and compressed row back to plain upstream format in resumable, memory-bounded batches while savers keep running:
 
 ```bash
-opc-rehydrate "$DB_URI" --dry-run   # estimate row counts and disk needed
-opc-rehydrate "$DB_URI"             # or: python -m open_postgres_checkpointer.rehydrate
+# Authenticate via PG* environment variables or .pgpass (avoids credentials in process args)
+opc-rehydrate --dry-run   # estimate row counts and disk needed
+opc-rehydrate             # or: python -m open_postgres_checkpointer.rehydrate
 ```
 
-See [Rolling back](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/rollback.md) for the full procedure and dropping our side tables.
+An explicit libpq connection string argument is also accepted (`opc-rehydrate "$DB_URI"`). See [Rolling back](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/rollback.md) for the full procedure and dropping our side tables.
 
 ---
 

@@ -20,8 +20,10 @@ as the row upstream's saver would have written, and deletes the side rows naming
    benchmark thread ([ADR-0010](adr/0010-rollback-disk.md)).
 
    ```bash
-   opc-rehydrate "$DB_URI" --dry-run
-   # or: python -m open_postgres_checkpointer.rehydrate "$DB_URI" --dry-run
+   # Authenticate via PG* environment variables or .pgpass (avoids credentials in process args)
+   opc-rehydrate --dry-run
+   # or: python -m open_postgres_checkpointer.rehydrate --dry-run
+   # (an explicit CONNINFO argument is also accepted: opc-rehydrate "$DB_URI" --dry-run)
    ```
 
 2. **Run it.** Savers of ours may keep running. `rehydrate` first sets the patching-off switch
@@ -37,7 +39,7 @@ as the row upstream's saver would have written, and deletes the side rows naming
    `CheckpointerError` if a row of ours is left at the end.
 
    ```bash
-   opc-rehydrate "$DB_URI"
+   opc-rehydrate
    ```
 
    From Python ([API reference](api-reference.md#open_postgres_checkpointer.rehydrate)):

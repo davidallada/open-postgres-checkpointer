@@ -559,3 +559,89 @@ def test_merge_conn_kwargs_defaults_and_precedence(
     assert override["connect_timeout"] == 2
     assert override["application_name"] == "from-kwarg"
     assert override["autocommit"] is True
+
+
+async def test_open_pool_probe_uses_custom_connection_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from open_postgres_checkpointer import _connection, open_pool
+
+    probe_calls: list[str] = []
+
+    class _DummyPool:
+        closed = False
+        name = "dummy"
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _DummyPool:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            self.closed = True
+
+    class _CustomConn:
+        @classmethod
+        async def connect(cls, conninfo: str, **_kwargs: Any) -> _CustomConn:
+            probe_calls.append(conninfo)
+            return cls()
+
+        async def __aenter__(self) -> _CustomConn:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            pass
+
+    async def _fail_default_connect(*_args: Any, **_kwargs: Any) -> Any:
+        msg = "default AsyncConnection.connect should not be called"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(_connection, "AsyncConnectionPool", _DummyPool)
+    monkeypatch.setattr(
+        _connection.AsyncConnection, "connect", staticmethod(_fail_default_connect)
+    )
+
+    async with open_pool(
+        "postgresql://custom", pool_kwargs={"connection_class": _CustomConn}
+    ):
+        pass
+
+    assert probe_calls == ["postgresql://custom"]
+
+
+def test_constructor_refuses_sync_connection_and_sync_pool() -> None:
+    from psycopg import Connection
+    from psycopg_pool import ConnectionPool
+
+    sync_pool: ConnectionPool[Connection[Any]] = ConnectionPool("", open=False)
+    with pytest.raises(TypeError, match="AsyncConnectionPool"):
+        AsyncOpenPostgresCheckpointer(sync_pool)  # pyright: ignore[reportArgumentType]
+
+    sync_conn = object.__new__(Connection)
+    with pytest.raises(TypeError, match="AsyncConnectionPool"):
+        AsyncOpenPostgresCheckpointer(sync_conn)  # pyright: ignore[reportArgumentType]
+
+
+async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None:
+    import gc
+
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+
+    # An owning saver dropped without closing emits ResourceWarning.
+    def _drop_unclosed() -> None:
+        saver = AsyncOpenPostgresCheckpointer(pool)
+        del saver
+        gc.collect()
+
+    with pytest.warns(ResourceWarning, match="unclosed AsyncOpenPostgresCheckpointer"):
+        _drop_unclosed()
+
+    # A closed saver and its with_allowlist() clones emit no ResourceWarning.
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    async with AsyncOpenPostgresCheckpointer(pool, serde=strict) as owned:
+        clone = owned.with_allowlist({(_Item.__module__, _Item.__qualname__)})
+        assert clone is not owned
+        del clone
+        gc.collect()
+    gc.collect()

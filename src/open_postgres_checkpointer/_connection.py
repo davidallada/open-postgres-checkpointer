@@ -40,6 +40,12 @@ def merge_conn_kwargs(
     Respects parameters already present in ``conn_string`` (URI or keyword/value),
     ``extra_conn``, and libpq env vars (``PGCONNECT_TIMEOUT``, ``PGAPPNAME``).
     """
+    if "autocommit" in extra_conn and not extra_conn["autocommit"]:
+        msg = (
+            "conn_kwargs cannot set autocommit=False: every connection used by this "
+            "saver must be in autocommit mode."
+        )
+        raise PoolConfigError(msg)
     try:
         uri_params = conninfo_to_dict(conn_string)
     except ProgrammingError:
@@ -135,10 +141,13 @@ async def open_pool(
     ``pool_kwargs`` specifies ``check``) that sweeps remaining dead idle sockets in the
     background on failure.
 
-    This is the pool ``from_conn_string`` builds. An application that owns its pool, to
-    share it or to outlive one saver, opens it here and passes it to
+    This is the pool ``from_conn_string`` builds. An application that owns its
+    checkpointer pool's lifecycle — for example in a web framework lifespan or across
+    multiple savers — opens it here and passes it to
     [`AsyncOpenPostgresCheckpointer`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer];
-    the pool closes when this block exits, not when the saver does.
+    the pool closes when this block exits, not when the saver does. Keep this pool
+    dedicated to checkpointer traffic: its connections run with ``autocommit=True``,
+    ``prepare_threshold=0``, and ``application_name="open-postgres-checkpointer"``.
     """
     extra_pool: dict[str, Any] = dict(pool_kwargs or {})
     reserved = RESERVED_POOL_KWARGS.intersection(extra_pool)
@@ -147,12 +156,6 @@ async def open_pool(
         msg = f"pool_kwargs cannot set reserved parameter(s): {names}"
         raise ValueError(msg)
     extra_conn: dict[str, Any] = dict(conn_kwargs or {})
-    if "autocommit" in extra_conn and not extra_conn["autocommit"]:
-        msg = (
-            "conn_kwargs cannot set autocommit=False: every connection used by this "
-            "saver must be in autocommit mode."
-        )
-        raise PoolConfigError(msg)
     merged_conn_kwargs = merge_conn_kwargs(conn_string, extra_conn)
     resolved_min = (
         (4 if max_size is None else min(4, max_size)) if min_size is None else min_size
@@ -190,7 +193,10 @@ async def open_pool(
         open=False,
         **extra_pool,
     )
-    async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs):
+    conn_cls: type[AsyncConnection[Any]] = extra_pool.get(
+        "connection_class", AsyncConnection
+    )
+    async with await conn_cls.connect(conn_string, **merged_conn_kwargs):
         pass
     async with pool:
         try:

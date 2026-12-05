@@ -321,8 +321,8 @@ async def test_setup_on_a_dict_row_pool_rebuilds_an_index_left_invalid(
         fresh_db, kwargs={"autocommit": True, "row_factory": dict_row}, open=False
     )
 
-    async with pool:
-        await AsyncOpenPostgresCheckpointer(pool).setup()
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        await saver.setup()
 
     async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
         cur = await conn.execute(
@@ -594,8 +594,7 @@ async def test_a_pool_without_autocommit_is_refused(fresh_db: str) -> None:
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
         fresh_db, kwargs={"autocommit": False}, open=False
     )
-    async with pool:
-        saver = AsyncOpenPostgresCheckpointer(pool)
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
         with pytest.raises(PoolConfigError):
             await saver.adelete_thread("t")
         with pytest.raises(PoolConfigError):
