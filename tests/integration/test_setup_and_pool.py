@@ -561,6 +561,13 @@ async def test_a_pool_without_autocommit_is_refused(fresh_db: str) -> None:
             await saver.setup()
 
 
+async def test_a_bare_connection_is_refused_at_construction(db: str) -> None:
+    """Upstream's saver takes one; a swapped class name must not fail later, obscurely."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        with pytest.raises(TypeError, match="AsyncConnectionPool"):
+            AsyncOpenPostgresCheckpointer(conn)  # pyright: ignore[reportArgumentType]
+
+
 async def test_writes_after_from_conn_string_exits_raise_pool_closed(db: str) -> None:
     """Writes run the codec thread, which leaves with the pool, before they take a
     connection; they must still say the saver is closed, as reads do."""
@@ -675,9 +682,12 @@ async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_el
 async def _terminate_app_backends(db: str, app_name: str) -> int:
     """Terminate every Postgres backend tagged with ``app_name`` (simulates a restart)."""
     async with await AsyncConnection.connect(db, autocommit=True) as admin:
+        # The timeout makes Postgres wait until each backend has exited. Without it the
+        # call returns once the signal is sent, up to a millisecond before the client
+        # socket shows it, and a checkout inside that gap passes the socket check.
         cur = await admin.execute(
             """SELECT count(*) FROM (
-                   SELECT pg_terminate_backend(pid)
+                   SELECT pg_terminate_backend(pid, 10000)
                    FROM pg_stat_activity
                    WHERE datname = current_database()
                      AND application_name = %s
