@@ -97,3 +97,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0039](0039-out-of-scope.md) | Out of scope: element decomposition, projection, run leases, relay, blob cache | Accepted |
 | [0040](0040-listing-index-tie-breaker.md) | Include `thread_id` in the listing index | Accepted |
 | [0041](0041-default-pool-connection-check.md) | Default zero-RTT pool checkout check in `from_conn_string` | Accepted |
+| [0042](0042-pool-only-constructors.md) | The savers take a pool, not a connection, a pipeline or a sync pool | Accepted |

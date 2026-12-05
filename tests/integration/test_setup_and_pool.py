@@ -561,6 +561,13 @@ async def test_a_pool_without_autocommit_is_refused(fresh_db: str) -> None:
             await saver.setup()
 
 
+async def test_a_bare_connection_is_refused_at_construction(db: str) -> None:
+    """Upstream's saver takes one; a swapped class name must not fail later, obscurely."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        with pytest.raises(TypeError, match="AsyncConnectionPool"):
+            AsyncOpenPostgresCheckpointer(conn)  # pyright: ignore[reportArgumentType]
+
+
 async def test_writes_after_from_conn_string_exits_raise_pool_closed(db: str) -> None:
     """Writes run the codec thread, which leaves with the pool, before they take a
     connection; they must still say the saver is closed, as reads do."""
