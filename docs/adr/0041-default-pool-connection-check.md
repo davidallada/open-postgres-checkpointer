@@ -21,19 +21,19 @@ Passing `psycopg_pool`'s built-in `AsyncConnectionPool.check_connection` uncondi
 `await conn.execute("")` on every checkout, adding a full network round trip before every
 single-statement `aget_tuple`, `aput`, `aput_writes`, `alist`, and `alist_threads`. Furthermore,
 when all `min_size` idle connections die together on a restart, `psycopg_pool`'s
-`_getconn_with_check_loop` pops and backs off exponentially (`1 + 2 + 4 + 8s…`) on each dead
-connection sequentially, causing ~15 s stalls on a 4-connection pool and `PoolTimeout` on larger
-pools.
+`_getconn_with_check_loop` pops and backs off exponentially (`AttemptWithBackoff`:
+`INITIAL_DELAY = 1.0`, `DELAY_BACKOFF = 2.0`) on each dead connection sequentially, stalling
+across every dead slot in the pool and risking `PoolTimeout` on larger pools.
 
 ## Decision
 
 `from_conn_string()` will install a default checkout `check` callback whenever `pool_kwargs` does
 not specify `"check"`. The default check polls the connection's socket non-blockingly (`poll(0)`
-on POSIX, `select` fallback on Windows) for unread data, EOF, hangup, or error (~1 µs, zero
-network round trips on healthy idle connections) and delegates to
-`AsyncConnectionPool.check_connection` only when the socket is closed, broken, invalid, or signals
-activity. When a check fails, it schedules one background `pool.check()` sweep so remaining dead
-idle connections are replaced during the first backoff sleep instead of stalling sequentially.
+on POSIX, `select` fallback on Windows) for unread data, EOF, hangup, or error — zero network
+round trips on healthy idle connections — and delegates to `AsyncConnectionPool.check_connection`
+only when the socket is closed, broken, invalid, or signals activity. When a check fails, it
+schedules one background `pool.check()` sweep so remaining dead idle connections are replaced
+during the first backoff sleep instead of stalling sequentially.
 
 Callers may override this with `pool_kwargs={"check": AsyncConnectionPool.check_connection}` (to
 ping on every checkout, e.g. across silent NAT/firewall blackholes) or
@@ -53,7 +53,8 @@ ping on every checkout, e.g. across silent NAT/firewall blackholes) or
 ## Consequences
 
 - Healthy checkouts pay zero extra Postgres round trips while Postgres restarts and terminated
-  backends recover transparently on the next turn (~1 s regardless of pool size).
+  backends recover transparently on the next turn without sequential backoff across every dead
+  slot in the pool.
 - Benign unsolicited server frames (such as TLS 1.3 `NewSessionTicket` or `NoticeResponse`) trigger
   one `check_connection` pass to consume them, then return to zero-RTT checkouts.
 - Silent network blackholes (where a firewall drops packets with neither FIN nor RST) are not
