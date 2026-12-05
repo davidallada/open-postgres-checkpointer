@@ -22,7 +22,7 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: read  # actions/checkout
@@ -98,8 +98,8 @@ jobs:
           SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" uv build --no-sources
       - name: Check package hygiene and metadata
         run: |
-          uvx check-wheel-contents dist/*-py3-none-any.whl
-          uvx twine check --strict dist/*-py3-none-any.whl dist/*.tar.gz
+          uvx check-wheel-contents@0.6.3 dist/*-py3-none-any.whl
+          uvx twine@7.0.0 check --strict dist/*-py3-none-any.whl dist/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist
@@ -121,7 +121,7 @@ jobs:
     # SLSA build provenance stored in GitHub (verifiable via `gh attestation verify`).
     # Runs after CI passes, in an isolated job with no checkout or test code.
     needs: [build, ci]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       id-token: write  # Sigstore OIDC
@@ -141,7 +141,7 @@ jobs:
   publish-pypi:
     # Every tag, pre-releases included.
     needs: [build, ci, attest]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     environment:
       name: pypi
@@ -159,7 +159,7 @@ jobs:
 
   github-release:
     needs: [build, publish-pypi]
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: write  # gh release create
