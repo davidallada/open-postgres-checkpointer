@@ -29,7 +29,7 @@ weaknesses.
 | Upstream weakness (`langgraph-checkpoint-postgres` 3.2.0) | Production impact | How Open Postgres Checkpointer solves it |
 |---|---|---|
 | **1. O(N²) disk & WAL amplification on plain channels** — every step rewrites every changed channel blob in full. | A 5,000-step conversation takes **1.79 GB** on disk; a 10 MB agent thread rewrites 10 MB on every step. | Stores changed blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy, with automatic rebasing. Cuts plain-graph disk **4.0×–12.5×** with zero graph changes. |
-| **2. `DeltaChannel` is opt-in, changes semantics, and cannot be pruned** — `aprune(keep_latest)` raises `NotImplementedError` on any `DeltaChannel` thread. | Rewriting graphs per channel is invasive; `_messages_delta_reducer` drops `REMOVE_ALL_MESSAGES`; old history can never be pruned without deleting the whole thread. | Works automatically on plain graphs *and* supports `DeltaChannel` threads fully: patches their snapshots (**0.65×** disk at 5,000 steps), compresses writes, and **prunes them safely** by preserving snapshot ancestor chains. |
+| **2. `DeltaChannel` is opt-in, changes semantics, and cannot be pruned** — `aprune(keep_latest)` raises `NotImplementedError` on any `DeltaChannel` thread. | Rewriting graphs per channel is invasive; `_messages_delta_reducer` is not `add_messages` (an unknown-id remove passes silently); old history can never be pruned without deleting the whole thread. | Works automatically on plain graphs *and* supports `DeltaChannel` threads fully: patches their snapshots (**0.65×** disk at 5,000 steps), compresses writes, and **prunes them safely** by preserving snapshot ancestor chains. |
 | **3. One saver-wide `asyncio.Lock` serializes all traffic** — `_cursor()` holds a single lock even on an `AsyncConnectionPool`. | Concurrency collapses to 1 DB operation at a time per saver; one 50 MB put stalls tiny threads behind it (**2,968 ms** p95 vs. **764 ms** with ours). | Completely **lock-free** across threads and coroutines, using one pooled autocommit connection per call (**1.5×–1.7×** higher turns/s at 8–32 concurrent threads; **2.0×–2.3×** faster on 100-thread bursts). |
 | **4. Multi-statement, non-atomic writes** — `aput` issues `executemany` for blobs then a separate checkpoint `INSERT`; `AsyncPipeline` is forbidden on pools. | Extra network round trips per step, partial-write windows on failure, and hex-escaped `bytea` overhead. | Fuses fence check, blob inserts, patch side rows, checkpoint upsert, and head update into **one atomic SQL statement** using binary `bytea[]` arrays (`unnest`). Same for `aput_writes`. |
 | **5. Redundant blob reads in `alist`** — `SELECT_SQL` aggregates `checkpoint_blobs` inside a correlated subquery per checkpoint row. | An unchanged 1 MB channel referenced by 50 checkpoints is transferred and deserialized 50 times. | Deduplicates `(thread_id, checkpoint_ns, channel, version)` across each 100-row page in SQL (`SELECT DISTINCT`) and decodes shared values **once per page**. |
@@ -242,8 +242,9 @@ every write through the channel's reducer. That cuts disk on append-only lists, 
 
 - You must change every channel in your graph (and it only fits reducer channels, not arbitrary
   mutated dicts or documents).
-- Its message reducer (`_messages_delta_reducer`) does not match `add_messages` (it silently ignores
-  `REMOVE_ALL_MESSAGES` and unknown-ID removals).
+- Its message reducer (`_messages_delta_reducer`) does not match `add_messages`: it silently ignores
+  a remove of an unknown ID instead of raising. (Before langgraph 1.2.24 it also ignored
+  `REMOVE_ALL_MESSAGES`; langgraph #9735 fixed that.)
 - **Upstream cannot prune `DeltaChannel` threads** (`aprune(keep_latest)` raises
   `NotImplementedError`).
 - Full snapshots themselves are still written whole, and reading deep history replays writes from
