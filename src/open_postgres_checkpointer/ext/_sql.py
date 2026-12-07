@@ -225,3 +225,126 @@ SELECT r.occupied, r.refused,
        r.missing
 FROM refusal r
 """  # noqa: S608 -- interpolates only core's fixed fragments
+
+
+# ── aget_channel_history ────────────────────────────────────────────────────────────────
+
+
+def _channel_history_sql(target: LiteralString) -> LiteralString:
+    """Walk the parent chain from one checkpoint to root for a single channel.
+
+    Returns three row kinds in one snapshot:
+    - ``c``: each checkpoint hop on the chain (``depth`` 0 at target, increasing toward root);
+    - ``b``: each distinct stored blob version for ``%(channel)s`` on the chain (plus its
+      ``opc_blob_patch`` base);
+    - ``w``: pending writes for ``%(channel)s`` on those hops (populated only when at least
+      one hop records ``counters_since_delta_snapshot`` for ``%(channel)s``).
+    """
+    return f"""
+WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
+    SELECT 0, t.checkpoint_id, t.parent_checkpoint_id, t.checkpoint_id
+    FROM (
+        SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
+        WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s{target}
+    ) t
+  UNION ALL
+    SELECT w.depth + 1, c.checkpoint_id, c.parent_checkpoint_id, w.target
+    FROM walk w
+    JOIN checkpoints c
+      ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = %(checkpoint_ns)s
+     AND c.checkpoint_id = w.parent_checkpoint_id
+     -- as the base lineage walk (`_sql.py`): upstream never reaches an ancestor newer
+     -- than the target, which an overwritten checkpoint can name as its parent
+     AND c.checkpoint_id <= w.target
+    WHERE w.parent_checkpoint_id IS NOT NULL
+      AND (
+          w.depth < 256
+          OR w.depth < (
+              SELECT count(*) FROM checkpoints
+              WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+          )
+      )
+),
+hop AS MATERIALIZED (
+    SELECT depth, checkpoint_id, parent_checkpoint_id
+    FROM (
+        SELECT w.*, row_number() OVER (PARTITION BY w.checkpoint_id ORDER BY w.depth) AS visit
+        FROM walk w
+    ) v
+    WHERE visit = 1
+),
+chain AS MATERIALIZED (
+    SELECT h.depth, c.checkpoint_id, c.parent_checkpoint_id,
+           c.checkpoint -> 'channel_versions' ->> %(channel)s AS version,
+           c.checkpoint -> 'channel_values' -> %(channel)s AS inline,
+           coalesce((c.checkpoint -> 'channel_values') ? %(channel)s, FALSE) AS has_inline,
+           coalesce(
+               jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
+               AND (c.metadata -> 'counters_since_delta_snapshot') ? %(channel)s,
+               FALSE
+           ) AS is_delta,
+           c.metadata,
+           coalesce(c.checkpoint ->> 'ts', '') AS created_at
+    FROM hop h
+    JOIN checkpoints c
+      ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = %(checkpoint_ns)s
+     AND c.checkpoint_id = h.checkpoint_id
+),
+vers AS MATERIALIZED (
+    SELECT DISTINCT version FROM chain WHERE version IS NOT NULL
+),
+blob_keys AS MATERIALIZED (
+    SELECT v.version, p.base_version
+    FROM vers v
+    LEFT JOIN LATERAL (
+        SELECT base_version FROM opc_blob_patch
+        WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+          AND channel = %(channel)s AND version = v.version
+        LIMIT 1
+    ) p ON TRUE
+),
+fetch_keys AS (
+    SELECT version, base_version FROM blob_keys
+    UNION
+    SELECT base_version, NULL FROM blob_keys WHERE base_version IS NOT NULL
+),
+has_delta AS (
+    SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
+)
+SELECT 'c'::text AS kind, c.depth, c.checkpoint_id, c.parent_checkpoint_id,
+       c.version, c.inline, c.has_inline, c.is_delta, c.metadata, c.created_at,
+       NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version,
+       NULL::text AS task_id, NULL::text AS task_path, NULL::int AS idx
+FROM chain c
+UNION ALL
+SELECT 'b'::text, NULL::int, NULL::text, NULL::text,
+       bl.version, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
+       bl.type, bl.blob, k.base_version, NULL::text, NULL::text, NULL::int
+FROM fetch_keys k
+CROSS JOIN LATERAL (
+    SELECT version, type, blob FROM checkpoint_blobs
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+      AND channel = %(channel)s AND version = k.version
+    LIMIT 1
+) bl
+UNION ALL
+SELECT 'w'::text, c.depth, c.checkpoint_id, NULL::text,
+       NULL::text, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
+       cw.type, cw.blob, NULL::text, cw.task_id, cw.task_path, cw.idx
+FROM chain c
+CROSS JOIN LATERAL (
+    SELECT type, blob, task_id, task_path, idx FROM checkpoint_writes
+    WHERE (SELECT need_writes FROM has_delta)
+      AND thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+      AND checkpoint_id = c.checkpoint_id AND channel = %(channel)s
+    OFFSET 0
+) cw
+"""  # noqa: S608 -- interpolates only fixed predicates
+
+
+CHANNEL_HISTORY_BY_ID_SQL: LiteralString = _channel_history_sql(
+    " AND checkpoint_id = %(checkpoint_id)s"
+)
+CHANNEL_HISTORY_LATEST_SQL: LiteralString = _channel_history_sql(
+    " ORDER BY checkpoint_id DESC LIMIT 1"
+)

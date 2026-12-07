@@ -9,6 +9,7 @@ import pytest
 import open_postgres_checkpointer
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, ext
 from open_postgres_checkpointer.ext import (
+    aget_channel_history,
     aget_channel_values,
     aget_latest_tuples,
 )
@@ -29,10 +30,13 @@ class _ClosedTrapPool:
 
 def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
     expected = {
+        "ChannelVersion",
         "afork_thread",
+        "aget_channel_history",
         "aget_channel_values",
         "aget_latest_tuples",
         "fork_thread",
+        "get_channel_history",
         "get_channel_values",
         "get_latest_tuples",
     }
@@ -63,3 +67,21 @@ async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
             await aget_channel_values(saver, {"configurable": {"thread_id": "t"}}, [])
             == {}
         )
+
+
+async def test_aget_channel_history_validates_limit() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="limit must be non-negative"):
+            _ = [
+                x
+                async for x in aget_channel_history(
+                    saver, {"configurable": {"thread_id": "t"}}, "messages", limit=-1
+                )
+            ]
+        assert [
+            x
+            async for x in aget_channel_history(
+                saver, {"configurable": {"thread_id": "t"}}, "messages", limit=0
+            )
+        ] == []
