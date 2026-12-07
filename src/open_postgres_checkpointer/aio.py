@@ -204,7 +204,7 @@ def _head_token(configurable: Mapping[str, Any], thread_id: str) -> _HeadToken |
 @dataclass(frozen=True, slots=True)
 class SweepReport:
     """What one [`asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]
-    call did."""
+    call did, or with `dry_run=True` would do."""
 
     swept: int
     """Threads deleted."""
@@ -1316,8 +1316,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         skipped = failed = 0
         swept: set[str] = set()
         for candidate in candidates:
-            # the candidate's thread_id and seq, which the lock re-checks
-            params = {**candidate, "idle_for": idle_for}
+            # the candidate's thread_id and seq, which the lock re-checks; never the
+            # pre-lock has_newer_root, as the delete decides in its own snapshot
+            params = {
+                "thread_id": candidate["thread_id"],
+                "seq": candidate["seq"],
+                "idle_for": idle_for,
+            }
             deleted = False
             try:
                 async with (
