@@ -3,14 +3,16 @@ type: convention
 title: Guard tests and fuzz oracles must be able to fail
 description: A fuzz oracle must compute the goal independently, never restate the SQL's predicate; and restore a mutation check from a saved copy, never a git restore on a branch carrying other work.
 tags: [testing, fuzz, mutation-testing, git, dependencies]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:45:20Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-07T22:32:37Z}
 verified:
   - {by: okf-wiki/claude-opus-5-5, at: 2026-11-12T05:30:37Z, commit: db6537e999c3}
   - {by: okf-wiki/claude-opus-5-5, at: 2026-11-13T14:17:46Z, commit: 43ef6bd58277}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:20Z, commit: c10cfc9e06e1}
+  - {by: okf-wiki/unknown, at: 2026-12-07T22:32:37Z, commit: dc6f4d410cc0}
 sources:
-  - {id: s1, resource: tests/integration/test_differential.py, title: "Sabotage tests proving the differential oracle fails when a defect is injected"}
-  - {id: s2, resource: .devcontainer/devcontainer.json, title: "Container-only .venv named volume"}
+  - {id: s1, resource: tests/integration/test_differential.py, title: Sabotage tests proving the differential oracle fails when a defect is injected}
+  - {id: s2, resource: .devcontainer/devcontainer.json, title: Container-only .venv named volume}
+  - {id: s3, resource: tests/integration/test_core_ops.py, title: _TYPED_METADATA and test_typed_metadata_filters_match_upstream}
 ---
 
 # Guard tests and fuzz oracles must be able to fail
@@ -18,8 +20,8 @@ sources:
 ## Rule
 
 Mutation-check every guard test: break the thing it guards, see it fail, restore it, see it pass, and
-put that evidence in the PR. For generated inputs, count how often the generator reaches the state
-the property is about and assert a floor in the test. Further traps:
+put that evidence in the PR. For generated inputs, assert a floor on how often the generator reaches
+the tested state. Further traps:
 
 1. **An oracle must compute the goal, not the rule.** Derive the expected answer by an independent
    method (e.g. a BFS over the parent map), never by re-expressing the implementation's predicate
@@ -33,6 +35,10 @@ the property is about and assert a floor in the test. Further traps:
    so the "failing" run passes. Edit the container's `.venv` from inside the container.
 4. **Use a hex sentinel id.** `~` sorts before hex under the database collation; a mutation using it
    emptied every read and failed for the wrong reason.
+5. **Take a metadata-filter oracle from upstream's SQL, not Python.** Python's `True == 1`, so a
+   flat-key Python containment check can answer wrongly. The implementing agent reported that it gives
+   the wrong answer for `{"f": True}` against a stored `1` (not re-run here).
+   `test_typed_metadata_filters_match_upstream` compares 14 filters against upstream's alist[^s3].
 
 ## Why
 
