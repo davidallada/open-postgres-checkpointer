@@ -215,7 +215,9 @@ opc-calibrate --max-threads 200 --active-threads 128 --json
 `opc-calibrate` decodes any existing `opc:` rows back to raw serde bytes, replays each sampled
 channel history through the real zstd compressor and patcher while accounting for `opc_blob_patch`
 heap and B-tree index overhead, and never writes to the database (`--thread-query` executes inside
-`SET TRANSACTION READ ONLY` via a server-side cursor).
+`SET TRANSACTION READ ONLY` via a server-side cursor). Sampling stops at `--max-bytes` of decoded
+bytes, cutting the last thread to its earliest versions, so memory stays a small multiple of
+`--max-bytes`.
 
 From Python ([API reference](api-reference.md#open_postgres_checkpointer.calibrate)):
 

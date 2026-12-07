@@ -41,8 +41,8 @@ if TYPE_CHECKING:
 DEFAULT_MAX_THREADS: Final = 100
 """Default cap on distinct threads sampled when ``thread_ids`` is not given."""
 DEFAULT_MAX_BYTES: Final = 128 * 1024 * 1024
-"""Default cap on decoded raw bytes sampled (128 MiB); sampling stops after the thread
-that crosses this budget."""
+"""Default cap on decoded raw bytes sampled (128 MiB); sampling stops at this budget,
+cutting the last thread to its earliest versions."""
 DEFAULT_ACTIVE_THREADS: Final = 64
 """Default expected hot/concurrent threads per saver process, used to size
 ``base_cache_bytes``."""
@@ -195,7 +195,8 @@ class CorpusStats:
     raw_write_bytes: int
     """Total decoded serde bytes across sampled pending writes."""
     truncated_by_bytes: bool
-    """Whether sampling stopped early upon reaching ``max_bytes``."""
+    """Whether sampling stopped at ``max_bytes``, cutting the last thread to its earliest
+    versions."""
     p50_blob_bytes: int
     """Median decoded blob size in bytes."""
     p95_blob_bytes: int
@@ -886,6 +887,38 @@ async def _fetch_rows(
         return await cur.fetchall()
 
 
+async def _fetch_blob_rows(
+    conn: AsyncConnection[Any],
+    query: LiteralString,
+    params: Mapping[str, Any],
+    budget: int,
+) -> tuple[list[DictRow], bool]:
+    """Fetch one thread's blob rows until their decoded bytes reach ``budget``, returning
+    the rows and whether rows were left unread."""
+    rows: list[DictRow] = []
+    total = 0
+    # A named (server-side) cursor needs a transaction on this autocommit connection.
+    async with (
+        conn.transaction(),
+        conn.cursor(
+            name="opc_calibrate_blobs", binary=True, row_factory=dict_row
+        ) as cur,
+    ):
+        await cur.execute(query, params)
+        while batch := await cur.fetchmany(16):
+            for i, row in enumerate(batch):
+                rows.append(row)
+                blob: bytes = row["blob"]
+                total += (
+                    _patch.frame_len(blob)
+                    if row["type"].startswith(_patch.OUR_PREFIX)
+                    else len(blob)
+                )
+                if total >= budget:
+                    return rows, i + 1 < len(batch) or bool(await cur.fetchmany(1))
+        return rows, False
+
+
 async def _sample_threads_by_query(
     conn: AsyncConnection[Any],
     query: str,
@@ -956,7 +989,8 @@ async def calibrate(
         max_threads: Maximum distinct threads to sample when ``thread_ids`` is omitted
             (also caps distinct threads collected from ``thread_query``; default 100).
         max_bytes: Maximum decoded payload bytes to sample across threads (default 128 MiB).
-            Sampling stops after the thread that reaches this limit.
+            Sampling stops at this budget, cutting the last thread to its earliest
+            versions, so memory is a small multiple of ``max_bytes``.
         active_threads: Expected concurrent/hot threads held in one saver process, used to
             size ``recommended_base_cache_bytes`` (default 64).
         thread_ids: Optional explicit sequence of thread IDs to analyze instead of sampling.
@@ -1047,7 +1081,10 @@ async def calibrate(
             checkpoint_rows = await _fetch_rows(
                 conn, _sql.CALIBRATE_THREAD_CHECKPOINTS_SQL, params
             )
-            blob_rows = await _fetch_rows(conn, blobs_sql, params)
+            blob_rows, cut = await _fetch_blob_rows(
+                conn, blobs_sql, params, max_bytes - sampled_raw_bytes
+            )
+            truncated_by_bytes = truncated_by_bytes or cut
             write_rows = await _fetch_rows(
                 conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params
             )
@@ -1101,7 +1138,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--max-bytes",
         type=int,
         default=DEFAULT_MAX_BYTES,
-        help="maximum decoded payload bytes to sample (default: %(default)s, 128 MiB)",
+        help=(
+            "maximum decoded payload bytes to sample; the last thread is cut to its "
+            "earliest versions at this budget (default: %(default)s, 128 MiB)"
+        ),
     )
     parser.add_argument(
         "--active-threads",

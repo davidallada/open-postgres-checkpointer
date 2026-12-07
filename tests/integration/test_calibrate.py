@@ -127,6 +127,26 @@ async def test_calibrate_on_opc_database_and_apply_recommended_config(
         assert len(snap.values["messages"]) == 12
 
 
+async def test_calibrate_max_bytes_cuts_a_single_large_thread(db: str) -> None:
+    """``max_bytes`` bounds a thread larger than the budget: the thread is cut, not read
+    whole."""
+    tid = "opc-big"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        app = _chat_graph().compile(checkpointer=saver)
+        cfg = {"configurable": {"thread_id": tid}}
+        for turn in range(30):
+            await app.ainvoke(
+                {"messages": [{"role": "user", "content": f"turn-{turn} hello"}]}, cfg
+            )
+    whole = await calibrate(db, thread_ids=[tid])
+    budget = whole.corpus.raw_blob_bytes // 4
+
+    capped = await calibrate(db, thread_ids=[tid], max_bytes=budget)
+
+    assert capped.corpus.truncated_by_bytes is True
+    assert capped.corpus.raw_blob_bytes < budget + capped.corpus.max_blob_bytes
+
+
 async def test_custom_patch_config_controls_stored_row_forms_and_reads_cross_config(
     db: str,
 ) -> None:

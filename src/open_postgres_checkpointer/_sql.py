@@ -1056,7 +1056,7 @@ CALIBRATE_THREAD_BLOBS_UPSTREAM_SQL: LiteralString = """
 SELECT checkpoint_ns, channel, version, type, blob, NULL::text AS base_version
 FROM checkpoint_blobs
 WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
-ORDER BY checkpoint_ns, channel, version
+ORDER BY version, checkpoint_ns, channel
 """
 
 # Non-empty blobs of one thread on an OPC database, joined with opc_blob_patch so existing
@@ -1070,7 +1070,7 @@ LEFT JOIN opc_blob_patch p
  AND p.channel = b.channel
  AND p.version = b.version
 WHERE b.thread_id = %(thread_id)s AND b.type <> 'empty' AND b.blob IS NOT NULL
-ORDER BY b.checkpoint_ns, b.channel, b.version
+ORDER BY b.version, b.checkpoint_ns, b.channel
 """
 
 # Pending writes of one thread; calibration decodes any opc:zstd:* writes back to raw
