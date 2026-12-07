@@ -597,6 +597,8 @@ class _Calibrator:
         write_rows: Sequence[Mapping[str, Any]],
     ) -> int:
         """Decode and simulate one thread, returning its decoded raw bytes."""
+        if not checkpoint_rows and not blob_rows and not write_rows:
+            return 0
         self.threads_sampled += 1
         self.checkpoints_sampled += len(checkpoint_rows)
         thread_raw_bytes = 0

@@ -192,6 +192,28 @@ def test_growing_chat_corpus_achieves_large_savings_and_keeps_defaults() -> None
     assert "PatchConfig(" in report.format_text()
 
 
+def test_thread_with_no_rows_is_not_counted() -> None:
+    payloads = [_chat_payload(step, turn_words=90) for step in range(1, 11)]
+    cps, blobs, writes = _make_thread("real", "messages", payloads)
+
+    alone = _Calibrator(active_threads=64)
+    alone.process_thread("real", cps, blobs, writes)
+    with_missing = _Calibrator(active_threads=64)
+    with_missing.process_thread("real", cps, blobs, writes)
+    with_missing.process_thread("missing", [], [], [])
+
+    report = with_missing.build_report(
+        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
+    )
+    alone_report = alone.build_report(
+        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
+    )
+    assert report.corpus.threads_sampled == 1
+    assert (
+        report.corpus.p95_thread_base_bytes == alone_report.corpus.p95_thread_base_bytes
+    )
+
+
 def test_tiny_repetitive_corpus_lowers_min_compress_bytes() -> None:
     cal = _Calibrator(active_threads=64)
     # 180-byte highly repetitive JSON payloads (< 256, >= 128)
