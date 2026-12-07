@@ -30,9 +30,15 @@ async def afork_thread(
     snapshot statement, dropping any checkpoints newer than `checkpoint_id` and any
     sibling branches. Copies patches as patches (with their base rows) and carries full
     `DeltaChannel` ancestor chains. When `include_subgraphs=True` (default), also copies
-    each subgraph checkpoint that a copied root checkpoint started (matched through
-    `metadata.parents`), in every namespace and at every nesting depth. Gives
-    `target_thread_id` a fresh head row at `checkpoint_id` under a new generation.
+    each subgraph checkpoint that a copied root checkpoint started, in every namespace
+    and at every depth, with that checkpoint's own ancestors in its namespace. A
+    subgraph checkpoint names the root checkpoint its task ran from; when that one was
+    never stored (`durability="exit"`), it belongs to the first stored root checkpoint
+    after it, which is its run's. Gives `target_thread_id` a fresh head row at
+    `checkpoint_id` under a new generation. Under `durability="exit"`, a later run
+    stores its `DeltaChannel` writes on the checkpoint it started from, so forking at
+    that checkpoint copies them as pending writes; LangGraph re-snapshots the channel on
+    resume, so the forked graph state is unaffected.
 
     Args:
         saver: Checkpointer whose database to fork within.

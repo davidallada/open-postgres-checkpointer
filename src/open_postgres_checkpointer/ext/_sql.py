@@ -96,10 +96,11 @@ CHANNEL_VALUES_LATEST_SQL: LiteralString = _channel_values_sql(
 
 # ── afork_thread ────────────────────────────────────────────────────────────────────────
 
-# Copy a source thread's root parent chain up to `checkpoint_id` (plus the subgraph
-# checkpoints whose root parent is in that chain, when `include_subgraphs` is true) into
-# an unoccupied `target` thread in one snapshot statement. Carries patches as patches and
-# sets a fresh head row at `checkpoint_id`.
+# Copy a source thread's root parent chain up to `checkpoint_id` (plus, when
+# `include_subgraphs` is true, the subgraph checkpoints whose run's root checkpoint is in
+# that chain, with their ancestors in their namespace) into an unoccupied `target` thread
+# in one snapshot statement. Carries patches as patches and sets a fresh head row at
+# `checkpoint_id`.
 FORK_THREAD_SQL: LiteralString = """
 WITH RECURSIVE state AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
@@ -137,13 +138,32 @@ root_walk(depth, checkpoint_id, parent_checkpoint_id) AS (
 root_ids AS MATERIALIZED (
     SELECT DISTINCT checkpoint_id FROM root_walk
 ),
-sub_ids AS MATERIALIZED (
-    SELECT c.checkpoint_ns, c.checkpoint_id
+sub_walk(checkpoint_ns, checkpoint_id, parent_checkpoint_id) AS (
+    -- a subgraph checkpoint names the root checkpoint its task ran from; under
+    -- durability="exit" that one is never stored, and the first stored root checkpoint
+    -- at or after it is its run's
+    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id
     FROM checkpoints c
     WHERE %(include_subgraphs)s
       AND c.thread_id = %(source)s
       AND c.checkpoint_ns <> ''
-      AND (c.metadata -> 'parents' ->> '') IN (SELECT checkpoint_id FROM root_ids)
+      AND (
+          SELECT r.checkpoint_id FROM checkpoints r
+          WHERE r.thread_id = %(source)s AND r.checkpoint_ns = ''
+            AND r.checkpoint_id >= c.metadata -> 'parents' ->> ''
+          ORDER BY r.checkpoint_id
+          LIMIT 1
+      ) IN (SELECT checkpoint_id FROM root_ids)
+  UNION
+    -- and each one's own ancestors in its namespace: a DeltaChannel replays from them
+    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id
+    FROM sub_walk w
+    JOIN checkpoints c
+      ON c.thread_id = %(source)s AND c.checkpoint_ns = w.checkpoint_ns
+     AND c.checkpoint_id = w.parent_checkpoint_id
+),
+sub_ids AS MATERIALIZED (
+    SELECT checkpoint_ns, checkpoint_id FROM sub_walk
 ),
 selected_checkpoints AS MATERIALIZED (
     SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.type,

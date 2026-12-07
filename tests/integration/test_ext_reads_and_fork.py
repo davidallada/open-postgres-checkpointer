@@ -34,7 +34,7 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _Chat, _chat_graph, _subgraph_graph
+from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
 
 pytestmark = pytest.mark.integration
 
@@ -62,6 +62,25 @@ async def _put_values(
     if parent_id is not None:
         configurable["checkpoint_id"] = parent_id
     await saver.aput({"configurable": configurable}, cp, _META, versions)
+
+
+def _own_history_graph(schema: type[Any]) -> Any:
+    """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
+    g: Any = StateGraph(_Chat)
+    g.add_node("child", _chat_graph(schema).compile(checkpointer=True))
+    g.add_edge(START, "child")
+    g.add_edge("child", END)
+    return g
+
+
+async def _run_exit_turns(app: Any, thread: str, turns: int) -> None:
+    """``turns`` invocations that store only each run's last checkpoint."""
+    for turn in range(turns):
+        await app.ainvoke(
+            {"messages": [{"role": "user", "content": f"turn-{turn}"}]},
+            config(thread),
+            durability="exit",
+        )
 
 
 # ── aget_latest_tuples ──────────────────────────────────────────────────────────────────
@@ -295,12 +314,7 @@ async def test_afork_thread_subgraph_inclusion_and_exclusion(
 async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    # A `checkpointer=True` subgraph keeps one namespace for the whole thread.
-    g: Any = StateGraph(_Chat)
-    g.add_node("child", _chat_graph(_Chat).compile(checkpointer=True))
-    g.add_edge(START, "child")
-    g.add_edge("child", END)
-    app = g.compile(checkpointer=saver)
+    app = _own_history_graph(_Chat).compile(checkpointer=saver)
     await run_turns(app, "src", 2)
     at_fork = await read_back(saver, "src")
     head = await saver.aget_tuple(config("src"))
@@ -316,6 +330,79 @@ async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
 
     assert {ns for ns, _ in at_fork} == {"", "child"}
     assert await read_back(saver, "forked") == at_fork
+
+
+async def test_afork_thread_copies_own_history_subgraph_written_at_exit(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _own_history_graph(_Chat).compile(checkpointer=saver)
+    await _run_exit_turns(app, "src", 2)
+    at_fork = await read_back(saver, "src")
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    await _run_exit_turns(app, "src", 2)
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert {ns for ns, _ in at_fork} == {"", "child"}
+    assert await read_back(saver, "forked") == at_fork
+
+
+async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
+    await _run_exit_turns(app, "src", 2)
+    at_fork = await read_back(saver, "src")
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    # Default durability: an exit-mode run would store its delta writes on the fork point.
+    await run_turns(app, "src", 2)
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert {ns for ns, _ in at_fork} == {"", "child"}
+    assert await read_back(saver, "forked") == at_fork
+
+
+async def test_afork_thread_copies_subgraph_ancestors_outside_the_root_lineage(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
+    await run_turns(app, "src", 1)
+    first_turn_end = await saver.aget_tuple(config("src"))
+    assert first_turn_end is not None
+    await run_turns(app, "src", 1)
+    # A new input at an earlier root checkpoint: the subgraph still continues from its
+    # latest checkpoint, so its parent chain leaves the new root branch.
+    await app.ainvoke(
+        {"messages": [{"role": "user", "content": "branch"}]},
+        config("src", first_turn_end.config.get("configurable", {})["checkpoint_id"]),
+    )
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    want = (await app.aget_state(config("src", checkpoint_ns="child"))).values
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert len(want["messages"]) == 6
+    forked = await app.aget_state(config("forked", checkpoint_ns="child"))
+    assert forked.values == want
 
 
 async def test_afork_thread_error_paths(
