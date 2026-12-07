@@ -190,13 +190,23 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
         uncached_typ, uncached_raw = serde.dumps_typed({"u": "u" * 1000})
         start_typ, start_raw = serde.dumps_typed({"s": "s" * 1000})
 
-        base_enc = _patch.encode(base_typ, base_raw, None, "1")
+        base_enc = _patch.encode(
+            base_typ, base_raw, None, "1", config=_patch.DEFAULT_PATCH_CONFIG
+        )
         base_obj = _patch.Base.from_raw("1", base_raw, len(base_enc.blob))
-        patch_enc = _patch.encode(patch_typ, patch_raw, base_obj, "2")
+        patch_enc = _patch.encode(
+            patch_typ, patch_raw, base_obj, "2", config=_patch.DEFAULT_PATCH_CONFIG
+        )
         assert patch_enc.base_version == "1"
-        cached_enc = _patch.encode(cached_typ, cached_raw, None, "1")
-        uncached_enc = _patch.encode(uncached_typ, uncached_raw, None, "1")
-        start_enc = _patch.encode(start_typ, start_raw, None, "1")
+        cached_enc = _patch.encode(
+            cached_typ, cached_raw, None, "1", config=_patch.DEFAULT_PATCH_CONFIG
+        )
+        uncached_enc = _patch.encode(
+            uncached_typ, uncached_raw, None, "1", config=_patch.DEFAULT_PATCH_CONFIG
+        )
+        start_enc = _patch.encode(
+            start_typ, start_raw, None, "1", config=_patch.DEFAULT_PATCH_CONFIG
+        )
 
         # 16-tuples matching _sql._read_sql:
         # (n, thread_id, ns, cp_id, parent_id, checkpoint, metadata, head_seq,

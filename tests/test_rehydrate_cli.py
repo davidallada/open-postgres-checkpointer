@@ -90,7 +90,9 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     raw = b"x" * 16_384
-    enc = _patch.encode("msgpack", raw, None, version="v1")
+    enc = _patch.encode(
+        "msgpack", raw, None, version="v1", config=_patch.DEFAULT_PATCH_CONFIG
+    )
     head = enc.blob[:18]
     all_rows = [
         {

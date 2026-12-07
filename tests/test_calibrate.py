@@ -381,7 +381,13 @@ def test_opc_encoded_corpus_matches_plain_upstream_simulation() -> None:
     opc_blobs: list[dict[str, Any]] = []
     base: _patch.Base | None = None
     for row in plain_blobs:
-        enc = _patch.encode(row["type"], row["blob"], base, row["version"])
+        enc = _patch.encode(
+            row["type"],
+            row["blob"],
+            base,
+            row["version"],
+            config=_patch.DEFAULT_PATCH_CONFIG,
+        )
         opc_blobs.append(
             {
                 **row,
@@ -394,7 +400,9 @@ def test_opc_encoded_corpus_matches_plain_upstream_simulation() -> None:
             base = _patch.Base.from_raw(row["version"], row["blob"], len(enc.blob))
     opc_writes: list[dict[str, Any]] = []
     for w in plain_writes:
-        enc_w = _patch.encode(w["type"], w["blob"], None, version="")
+        enc_w = _patch.encode(
+            w["type"], w["blob"], None, version="", config=_patch.DEFAULT_PATCH_CONFIG
+        )
         opc_writes.append({**w, "type": enc_w.typ, "blob": enc_w.blob})
 
     cal_up = _Calibrator(active_threads=64)

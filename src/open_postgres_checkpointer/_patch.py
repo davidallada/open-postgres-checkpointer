@@ -110,17 +110,6 @@ DEFAULT_PATCH_CONFIG: Final = PatchConfig()
 DEFAULT_BASE_CACHE_BYTES: Final = 64 * 1024 * 1024
 
 
-def default_patch_config() -> PatchConfig:
-    """Return ``DEFAULT_PATCH_CONFIG`` (or a config reflecting monkeypatched module constants)."""
-    if (
-        DEFAULT_PATCH_CONFIG.min_compress_bytes == MIN_COMPRESS_BYTES
-        and DEFAULT_PATCH_CONFIG.min_patch_bytes == MIN_PATCH_BYTES
-        and DEFAULT_PATCH_CONFIG.patch_fraction == PATCH_FRACTION
-    ):
-        return DEFAULT_PATCH_CONFIG
-    return PatchConfig(MIN_COMPRESS_BYTES, MIN_PATCH_BYTES, PATCH_FRACTION)
-
-
 #: Every type tag of ours starts with this; upstream's never do.
 OUR_PREFIX: Final = "opc:"
 #: The type tag of a patch and of a full copy the saver compressed: this prefix, then the
@@ -422,7 +411,7 @@ def encode(
     base: Base | None,
     version: str,
     *,
-    config: PatchConfig | None = None,
+    config: PatchConfig,
 ) -> Encoded:
     """How to store the serde's ``(typ, raw)`` at ``version``. The first that applies:
 
@@ -432,21 +421,20 @@ def encode(
     3. a compressed full copy, when that is smaller than ``raw``;
     4. ``(typ, raw)`` as is.
     """
-    cfg = default_patch_config() if config is None else config
-    if len(raw) < cfg.min_compress_bytes:
+    if len(raw) < config.min_compress_bytes:
         return Encoded(typ, raw, None)
     if (
         base is not None
-        and len(raw) >= cfg.min_patch_bytes
+        and len(raw) >= config.min_patch_bytes
         # a version patched against itself would be a row whose base is the row
         and base.version != version
         # A value far smaller than its base (a summary, a trimmed window) patches to
         # almost nothing, but every read of it would decode the whole base, and the base
         # would stay stored.
-        and base.raw_len <= max_base_len(len(raw), cfg.patch_fraction)
+        and base.raw_len <= max_base_len(len(raw), config.patch_fraction)
     ):
         patch = make_patch(base, raw)
-        if patch is not None and len(patch) <= cfg.patch_fraction * base.stored_len:
+        if patch is not None and len(patch) <= config.patch_fraction * base.stored_len:
             return Encoded(PATCH_PREFIX + typ, patch, base.version)
     full = compress(raw)
     # an encrypting serde's output does not compress; upstream's form is then smaller

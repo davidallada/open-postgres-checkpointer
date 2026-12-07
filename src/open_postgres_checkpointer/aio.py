@@ -354,7 +354,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self.pool = pool
         self.full_copies_only = full_copies_only
         self.patch_config = (
-            _patch.default_patch_config() if patch_config is None else patch_config
+            _patch.DEFAULT_PATCH_CONFIG if patch_config is None else patch_config
         )
 
         # The latest full copy per channel, to patch new values against; LRU, byte-bounded.
