@@ -701,28 +701,24 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # One READ COMMITTED transaction per thread: lock its head row, then decide and delete.
 
 # The threads no root put of ours touched for `idle_for`, oldest first, one more than a
-# pass takes so the caller learns whether more are waiting.
+# pass takes so the caller learns whether more are waiting. `has_newer_root` is for a dry
+# run only: a sweep must decide in `SWEEP_DELETE_SQL`'s snapshot, taken after the lock.
+# It is computed outside the LIMIT, so it probes `checkpoints` once per candidate, not
+# once per idle thread.
 SWEEP_CANDIDATES_SQL: LiteralString = """
-SELECT thread_id, seq FROM opc_thread_head
-WHERE touched_at < now() - %(idle_for)s
-ORDER BY touched_at
-LIMIT %(limit)s
-"""
-
-# Read-only candidate check for `asweep_expired(..., dry_run=True)`: the same oldest
-# `max_threads + 1` idle rows `SWEEP_CANDIDATES_SQL` picks, each tagged with whether a
-# root checkpoint newer than its head exists (the same condition `SWEEP_DELETE_SQL` uses
-# to skip instead of delete). Takes no locks and mutates nothing.
-SWEEP_DRY_RUN_SQL: LiteralString = """
-SELECT EXISTS (
+SELECT h.thread_id, h.seq,
+       EXISTS (
            SELECT 1 FROM checkpoints k
            WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
              AND k.checkpoint_id > coalesce(h.head_id, '')
        ) AS has_newer_root
-FROM opc_thread_head h
-WHERE h.touched_at < now() - %(idle_for)s
+FROM (
+    SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
+    WHERE touched_at < now() - %(idle_for)s
+    ORDER BY touched_at
+    LIMIT %(limit)s
+) h
 ORDER BY h.touched_at
-LIMIT %(limit)s
 """
 
 # One candidate's head row, locked only if unlocked (a put holding it is skipped, not

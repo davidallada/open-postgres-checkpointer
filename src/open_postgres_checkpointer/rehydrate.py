@@ -417,18 +417,15 @@ def rehydrate_sync(
             + "await rehydrate() instead"
         )
         raise RuntimeError(msg)
-    coro = (
-        rehydrate(conn_string, batch_bytes=batch_bytes, dry_run=dry_run)
-        if conn_kwargs is None
-        else rehydrate(
-            conn_string,
-            batch_bytes=batch_bytes,
-            dry_run=dry_run,
-            conn_kwargs=conn_kwargs,
-        )
-    )
     with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-        return runner.run(coro)
+        return runner.run(
+            rehydrate(
+                conn_string,
+                batch_bytes=batch_bytes,
+                dry_run=dry_run,
+                conn_kwargs=conn_kwargs,
+            )
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> None:

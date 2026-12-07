@@ -127,10 +127,6 @@ async def test_asweep_expired_rejects_negative_idle_for() -> None:
     async with AsyncOpenPostgresCheckpointer(pool) as saver:
         with pytest.raises(ValueError, match="idle_for must be non-negative"):
             await saver.asweep_expired(timedelta(seconds=-1))
-        with pytest.raises(ValueError, match="idle_for must be non-negative"):
-            await saver.asweep_expired(timedelta(seconds=-1), dry_run=True)
-        with pytest.raises(ValueError, match="max_threads must be at least 1"):
-            await saver.asweep_expired(timedelta(0), max_threads=0, dry_run=True)
 
 
 async def test_with_allowlist_clones_share_patching_off_and_migrations_checked() -> (

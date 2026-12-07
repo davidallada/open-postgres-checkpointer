@@ -174,13 +174,17 @@ refuses calls in child processes with `CheckpointerError`.
   touched for `idle_for`, on the database's clock. Make `idle_for` longer than your longest run;
   a run whose thread was swept gets `ThreadConflictError` at its next put. Each call deletes at
   most `max_threads` (100 by default) threads and returns a `SweepReport`; call it again while
-  `report.more` is true. Pass `dry_run=True` to preview how many idle threads would be swept or
-  skipped without deleting or locking anything. Threads counted in `report.failed` are tried again on the next call.
+  `report.more` is true. Threads counted in `report.failed` are tried again on the next call.
 
   ```python
   while (await saver.asweep_expired(idle_for)).more:
       pass
   ```
+
+  Pass `dry_run=True` to preview one call: it locks and deletes nothing and reports how many of
+  its first `max_threads` idle threads a sweep would delete or skip. Do not loop a dry run on
+  `report.more`, which it never clears; for a full count, pass a `max_threads` above your thread
+  count.
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
@@ -280,11 +284,11 @@ never regenerated to match the code; a new format adds files beside them.
 
 **Python API stability.** From 1.0.0 on, the public Python API is everything listed in
 `open_postgres_checkpointer.__all__` together with `open_postgres_checkpointer.rehydrate`
-(`rehydrate`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`) and the `opc-rehydrate` CLI. Everything in
-`_`-prefixed modules (`_connection`, `_sql`, `_patch`, `_migrations`, `_errors`) and any
-`_`-prefixed attribute is internal and may change in any release. Public breaking changes happen
-only in a major release; deprecations emit `DeprecationWarning` for at least one minor release
-before removal.
+(`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`) and the `opc-rehydrate`
+CLI. Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`, `_migrations`,
+`_errors`) and any `_`-prefixed attribute is internal and may change in any release. Public
+breaking changes happen only in a major release; deprecations emit `DeprecationWarning` for at
+least one minor release before removal.
 
 A later 1.x release may add migrations of its own. A saver checks both ledgers on its first
 operation and raises `MigrationError` when either records a version newer than it knows, so an

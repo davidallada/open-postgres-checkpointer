@@ -1227,9 +1227,7 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
     head_before = await _head(db, "t2")
 
     bounded = await saver.asweep_expired(timedelta(0), max_threads=2, dry_run=True)
-    assert bounded.swept + bounded.skipped == 2
-    assert bounded.failed == 0
-    assert bounded.more is True
+    assert bounded == SweepReport(swept=1, skipped=1, failed=0, more=True)
 
     full_preview = await saver.asweep_expired(
         timedelta(0), max_threads=10, dry_run=True
