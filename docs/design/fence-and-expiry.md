@@ -238,14 +238,18 @@ Who writes `touched_at`:
 ### 3.2 The method
 
 ```python
-async def asweep_expired(self, idle_for: timedelta, *, max_threads: int = 100) -> SweepReport
+async def asweep_expired(
+    self, idle_for: timedelta, *, max_threads: int = 100, dry_run: bool = False
+) -> SweepReport
 ```
 
 The application calls it (on a schedule of its choosing); the saver starts no task. One call:
 
 1. Picks up to `max_threads` candidates: `SELECT thread_id, seq FROM opc_thread_head WHERE
    touched_at < now() - idle_for ORDER BY touched_at LIMIT max_threads`. No index (decision D8): a
-   scan of one small row per thread.
+   scan of one small row per thread. The query also flags each candidate that has a root
+   checkpoint newer than its head; with `dry_run=True` (added 2026-12-07) the call stops here
+   and returns counts from that flag, and a real sweep ignores it and decides in step 2.
 2. For each candidate, one transaction of two statements (the E2 `SWEEP_ONE` prototype, split
    2026-11-18, below): lock the row `FOR UPDATE SKIP LOCKED` where `seq` is still the chosen one
    and it is still idle; then, in a snapshot taken after the lock, **confirm against `checkpoints`

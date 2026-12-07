@@ -23,6 +23,29 @@ Versions, dependencies, and tool config are declared in `pyproject.toml` — rea
 there, never hardcode version numbers in prose or code. The exceptions are the holds
 below and citations of the upstream version a behaviour was checked against.
 
+## Base capabilities come first — the top rule
+
+The base capabilities — the `BaseCheckpointSaver` contract (`aput`, `aput_writes`, `aget_tuple`,
+`alist`, `adelete_thread`, `acopy_thread`, `aprune` and their sync twins), the patch codec, and the
+compatibility promise below — must stay rock solid. An extended capability (anything beyond that
+contract: `ext/`, calibration, sweep, listing, CLI tools) never degrades or compromises them, and
+correctness and speed must not suffer for it either. When the two conflict, the extension gives way.
+
+- **Defaults stay byte-identical.** A new knob on a base path defaults to exactly the old
+  behaviour; a test pins that the default writes the same rows as before.
+- **Extensions sit beside the base path.** Prefer new modules and new SQL statements to editing
+  ones base code runs. An edit to base code, shared SQL, a migration or an index needs its own
+  justification in the PR and a benchmark under the rule below if it touches `put`/`get_tuple`.
+- **Writes into shared tables keep every base invariant.** Anything that writes `checkpoints`,
+  `checkpoint_blobs`, `checkpoint_writes` or an `opc_*` table — fork, import, copy — keeps head rows
+  and fence tokens, patch bases and their keys, `opc_patching_off`, and stays undoable by
+  `rehydrate` and cleaned up by `adelete_thread`, `aprune` and sweep. Reuse the base saver's own
+  statements where they fit.
+- **Extensions never weaken the base gate.** No base test loosened, skipped or deleted to make an
+  extension pass; no base guarantee in `docs/` reworded down.
+- **Review asks it first.** Every PR that adds an extended capability states in its body which base
+  paths it touches (or "none") and why base behaviour is unchanged.
+
 ## Compatibility promise ([docs/compatibility.md](docs/compatibility.md))
 
 - **Adopt in place.** The saver reads every row upstream's saver wrote; pointing it at an existing

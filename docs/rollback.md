@@ -50,6 +50,14 @@ as the row upstream's saver would have written, and deletes the side rows naming
    report = await rehydrate(DB_URI)
    ```
 
+   Or synchronously (when no event loop is running):
+
+   ```python
+   from open_postgres_checkpointer.rehydrate import rehydrate_sync
+
+   report = rehydrate_sync(DB_URI)
+   ```
+
 3. **Deploy upstream's saver.** It reads every thread again. The switch stays set, so patching
    cannot be turned back on for this database.
 
