@@ -254,18 +254,21 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
       one hop records ``counters_since_delta_snapshot`` for ``%(channel)s``).
     """
     return f"""
-WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id) AS (
-    SELECT 0, t.checkpoint_id, t.parent_checkpoint_id
+WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
+    SELECT 0, t.checkpoint_id, t.parent_checkpoint_id, t.checkpoint_id
     FROM (
         SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
         WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s{target}
     ) t
   UNION ALL
-    SELECT w.depth + 1, c.checkpoint_id, c.parent_checkpoint_id
+    SELECT w.depth + 1, c.checkpoint_id, c.parent_checkpoint_id, w.target
     FROM walk w
     JOIN checkpoints c
       ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = %(checkpoint_ns)s
      AND c.checkpoint_id = w.parent_checkpoint_id
+     -- as the base lineage walk (`_sql.py`): upstream never reaches an ancestor newer
+     -- than the target, which an overwritten checkpoint can name as its parent
+     AND c.checkpoint_id <= w.target
     WHERE w.parent_checkpoint_id IS NOT NULL
       AND (
           w.depth < 256

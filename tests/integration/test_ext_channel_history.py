@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
@@ -251,3 +253,71 @@ async def test_delta_channel_history_isolates_nested_in_place_mutations(
         )
     ]
     assert [e.value["nested"]["count"] for e in entries] == [3, 2, 1]
+
+
+async def test_history_stops_at_an_ancestor_newer_than_the_target(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """The base lineage walk's rule: upstream pages downwards from the target, so a parent
+    id newer than the target (an overwritten checkpoint can name one) is never reached."""
+    await _put_step(saver, "t", "03", {"tag": "c"}, {"tag": "3"}, {"tag": "3"})
+    await _put_step(
+        saver, "t", "01", {"tag": "a"}, {"tag": "1"}, {"tag": "1"}, parent_id="03"
+    )
+    await _put_step(
+        saver, "t", "02", {"tag": "b"}, {"tag": "2"}, {"tag": "2"}, parent_id="01"
+    )
+
+    entries = [e async for e in aget_channel_history(saver, config("t", "02"), "tag")]
+    assert [e.value for e in entries] == ["b", "a"]
+
+
+_replay_started = threading.Event()
+_replay_may_finish = threading.Event()
+_replay_may_finish.set()
+
+
+def _gated_sum(state: list[int], writes: Sequence[int]) -> list[int]:
+    _replay_started.set()
+    assert _replay_may_finish.wait(30)
+    return [*state, *writes]
+
+
+class _GatedState(TypedDict):
+    items: Annotated[list[int], DeltaChannel(_gated_sum, list)]
+
+
+async def test_base_put_and_get_complete_while_a_history_replay_is_in_progress(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """History decodes and replays off the saver's single codec thread, so a long replay
+    (here: a reducer held open) does not hold up the base saver's puts and reads."""
+    g: Any = StateGraph(_GatedState)
+    g.add_node("add", lambda _state: {"items": 1})  # pyright: ignore[reportUnknownLambdaType]
+    g.add_edge(START, "add")
+    g.add_edge("add", END)
+    app: Any = g.compile(checkpointer=saver)
+    for _ in range(3):
+        await app.ainvoke({}, config("t"))
+
+    async def history() -> list[ChannelVersion]:
+        return [
+            e
+            async for e in aget_channel_history(
+                saver, config("t"), "items", channel_spec=app.channels["items"]
+            )
+        ]
+
+    _replay_started.clear()
+    _replay_may_finish.clear()
+    task = asyncio.create_task(history())
+    try:
+        assert await asyncio.to_thread(_replay_started.wait, 30)
+        async with asyncio.timeout(10):
+            await _put_step(
+                saver, "other", "01", {"n": "x" * 2048}, {"n": "1"}, {"n": "1"}
+            )
+            assert await saver.aget_tuple(config("other")) is not None
+    finally:
+        _replay_may_finish.set()
+    assert [e.value for e in await task] == [[1, 1, 1], [1, 1], [1]]
