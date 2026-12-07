@@ -7,7 +7,7 @@
 [![Typed](https://img.shields.io/badge/typing-typed-blue.svg)](https://packaging.python.org/en/latest/specifications/py-typed-data/)
 [![Docs](https://img.shields.io/badge/docs-mkdocs-blue.svg)](https://davidallada.github.io/open-postgres-checkpointer/)
 
-**A drop-in LangGraph PostgreSQL checkpointer that cuts disk usage 4×–12.5× using flat zstd patches, lock-free pooled concurrency, optimistic thread fencing, and production lifecycle primitives — on upstream's own tables.**
+**A drop-in LangGraph PostgreSQL checkpointer on upstream's own tables — with 4×–12.5× smaller disk, lock-free pooled concurrency, optimistic writer fencing, and production thread & retention primitives.**
 
 [Documentation](https://davidallada.github.io/open-postgres-checkpointer/) · [Why & How It Works](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/how-it-works.md) · [Quickstart](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/quickstart.md) · [Benchmarks](#benchmarks) · [Changelog](https://github.com/davidallada/open-postgres-checkpointer/blob/main/CHANGELOG.md)
 
@@ -15,19 +15,27 @@
 
 ---
 
-## Why Open Postgres Checkpointer?
+## Top Improvements over `langgraph-checkpoint-postgres`
 
-Upstream's `langgraph-checkpoint-postgres` rewrites every changed channel value in full at every step (causing O(N²) disk and WAL growth on growing chat/agent state), serializes all traffic behind a single saver-wide `asyncio.Lock`, lets concurrent runs on one thread silently fork history, refuses to prune `DeltaChannel` threads, and omits operational primitives like thread listing and idle-thread expiry.
+1. **4×–12.5× smaller disk with zero graph changes** — Upstream rewrites every changed channel value in full at every step (O(N²) disk and WAL growth). We store changed channel blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy (at most 1 hop to read, auto-rebased) and zstd-compress pending writes ≥ 256 B when smaller: **6.9× smaller** on 400-step chat and **4.0× / 5.7× / 12.5× smaller** on 1 / 3 / 10 MB plain agent threads.
+2. **Lock-free concurrency & single-statement atomic writes** — Upstream serializes every operation on a saver behind a single `asyncio.Lock` and splits writes across multiple round trips. We check out a pooled autocommit connection per call with no saver-wide lock and fuse fence check, blob inserts, patch side rows, checkpoint upsert, and head update into **one atomic SQL statement** using binary `bytea[]` arrays (`aput` and `aput_writes`): **1.5×–1.7×** higher turns/s and **0.21×–0.53×** `put` p50 at 8–32 concurrent threads, without large writes stalling unrelated threads behind a global lock.
+3. **Optimistic concurrency fence (no silent thread forks)** — Two overlapping runs on the same `thread_id` (double-clicks, webhook retries, worker timeouts) silently fork history upstream. Here, every read embeds a generation token checked inside `put`; the stale writer writes nothing and raises `ThreadConflictError`.
+4. **Production retention, `DeltaChannel` pruning, & thread operations** — Ships what upstream leaves to manual SQL: `aprune` / `prune` that **works on `DeltaChannel` threads** (upstream raises `NotImplementedError`), history thinning (`keep_last=N`), batched idle-thread expiry (`asweep_expired` / `sweep_expired`), run-scoped cleanup (`adelete_for_runs` / `delete_for_runs`), single-statement thread cloning (`acopy_thread` / `copy_thread`), indexed metadata-filtered thread listing (`alist_threads` / `list_threads`), and advisory-locked `setup()`.
+5. **Off-event-loop codec & deduplicated reads** — All serialization, zstd compression, patching, and decoding run on a single dedicated codec thread per saver (no event-loop blocking or thread-pool allocator fragmentation). `alist` deduplicates shared blobs **once per page**, warm `aget_tuple` skips base-blob wire fetches via an LRU `BaseCache`, and `DeltaChannel` history walks the real parent chain.
+6. **Adopt in place, roll out safely, roll back online** — Implements `BaseCheckpointSaver` directly on upstream's existing four tables and reads every row upstream wrote with **no data migration**. Roll out with zero downtime via `full_copies_only=True`, fail loudly if upstream ever touches a patched thread, and roll back online in resumable, memory-bounded batches with `opc-rehydrate`.
 
-Open Postgres Checkpointer implements LangGraph's `BaseCheckpointSaver` directly on upstream's existing four tables — adopting existing databases in place with no data migration:
+### Side-by-side vs. upstream (`langgraph-checkpoint-postgres` 3.2.0)
 
 | Capability | `langgraph-checkpoint-postgres` | `open-postgres-checkpointer` |
 |---|---|---|
 | **Disk on plain graphs** | O(N²) full rewrites every step | **4.0×–12.5× smaller** via flat zstd-prefix patches (no graph changes) |
-| **Concurrency** | Single saver-wide `asyncio.Lock` | **Lock-free connection pool** + single-statement atomic `put` / `put_writes` (**1.5×–1.7×** turns/s) |
+| **Pending writes** | Stored uncompressed | zstd-compressed ≥ 256 B when smaller |
+| **Concurrency** | Single saver-wide `asyncio.Lock` | **Lock-free pool** (**1.5×–1.7×** turns/s at 8–32 concurrent threads) |
+| **Write path** | Multi-statement `aput` / `aput_writes` | **Single-statement atomic** binary `bytea[]` upserts + dedicated codec thread |
+| **Read path** | Re-fetches unchanged blobs per row in `alist` | Deduplicated `alist` per page + wire-skip `BaseCache` |
 | **Racing writers on one thread** | Silently forks history | **Optimistic fence** raises `ThreadConflictError` |
 | **Retention & pruning** | Refuses `DeltaChannel` threads | `aprune` / `prune` works on `DeltaChannel`, plus `keep_last=N` thinning and `adelete_for_runs` |
-| **Thread operations** | Manual SQL | Indexed `alist_threads` / `list_threads`, `acopy_thread`, and idle-thread `asweep_expired` |
+| **Thread operations** | Manual SQL | Indexed `alist_threads` / `list_threads`, `acopy_thread`, `asweep_expired`, advisory-locked `setup()` |
 | **Adoption & rollback** | — | Reads all upstream rows in place; `full_copies_only=True` rollout; online rollback via `opc-rehydrate` |
 
 For turn-by-turn diagrams of how upstream stores checkpoints and how each optimization works, see **[Why & How It Works](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/how-it-works.md)**.
