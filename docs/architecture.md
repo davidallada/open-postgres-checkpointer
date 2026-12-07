@@ -46,7 +46,7 @@ upstream on disk by construction.
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | History of one channel | Not built yet ([ADR-0034](adr/0034-channel-history-to-build.md)) |
 | Extended reads and thread forking (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `afork_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md)) |
-| Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0025](adr/0025-thread-listing-only.md)) |
+| Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`
 ([ADR-0038](adr/0038-deferred-serde-compression-async-commit.md)); element decomposition,
