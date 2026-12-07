@@ -709,6 +709,22 @@ ORDER BY touched_at
 LIMIT %(limit)s
 """
 
+# Read-only candidate check for `asweep_expired(..., dry_run=True)`: the same oldest
+# `max_threads + 1` idle rows `SWEEP_CANDIDATES_SQL` picks, each tagged with whether a
+# root checkpoint newer than its head exists (the same condition `SWEEP_DELETE_SQL` uses
+# to skip instead of delete). Takes no locks and mutates nothing.
+SWEEP_DRY_RUN_SQL: LiteralString = """
+SELECT EXISTS (
+           SELECT 1 FROM checkpoints k
+           WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
+             AND k.checkpoint_id > coalesce(h.head_id, '')
+       ) AS has_newer_root
+FROM opc_thread_head h
+WHERE h.touched_at < now() - %(idle_for)s
+ORDER BY h.touched_at
+LIMIT %(limit)s
+"""
+
 # One candidate's head row, locked only if unlocked (a put holding it is skipped, not
 # waited for), still at the generation the candidate query saw (a thread deleted and
 # re-created never is: the sequence never repeats a generation) and still idle. Returns a

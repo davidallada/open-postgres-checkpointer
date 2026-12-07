@@ -6,5 +6,6 @@
     options:
       members:
         - rehydrate
+        - rehydrate_sync
         - RehydrateReport
         - DEFAULT_BATCH_BYTES

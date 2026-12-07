@@ -204,17 +204,18 @@ def _head_token(configurable: Mapping[str, Any], thread_id: str) -> _HeadToken |
 @dataclass(frozen=True, slots=True)
 class SweepReport:
     """What one [`asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]
-    call did."""
+    call did (or would do when ``dry_run=True``)."""
 
     swept: int
-    """Threads deleted."""
+    """Threads deleted (or eligible to be deleted on a dry run)."""
     skipped: int
     """Candidates left alone: a put held the head row, or the thread was written,
-    deleted or re-created since it was picked, or upstream wrote a newer checkpoint."""
+    deleted or re-created since it was picked, or upstream wrote a newer checkpoint
+    (on a dry run, candidates with a newer root checkpoint)."""
     failed: int
     """Candidates whose delete failed with ``ForeignKeyViolation`` (a patching writer
     committed against a value it deleted) or ``SerializationFailure``; the next call
-    tries them again."""
+    tries them again (always ``0`` on a dry run)."""
     more: bool
     """Whether more idle threads were found than the call's ``max_threads``."""
 
@@ -1258,7 +1259,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             raise CheckpointerError(msg)
 
     async def asweep_expired(
-        self, idle_for: timedelta, *, max_threads: int = 100
+        self,
+        idle_for: timedelta,
+        *,
+        max_threads: int = 100,
+        dry_run: bool = False,
     ) -> SweepReport:
         """Delete whole threads that no root-namespace put of this saver touched for
         `idle_for`, on the database's clock; at most `max_threads` per call.
@@ -1273,6 +1278,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         - holds a root checkpoint newer than its head (`langgraph-checkpoint-postgres`
           wrote it, or puts committed out of id order). The thread's head moves to that
           checkpoint, and the thread is counted idle from now.
+
+        When `dry_run=True`, no locks are taken and nothing is deleted, refreshed, or
+        evicted from the base cache; the returned `SweepReport` reports how many of the
+        first `max_threads` idle candidates would be deleted (`swept`) or skipped for
+        holding a newer root checkpoint (`skipped`), with `failed=0` and `more` indicating
+        whether more idle candidates exist.
 
         Cancelling a call leaves every thread swept or untouched. A thread swept under a
         running run is gone; that run's next put raises
@@ -1290,6 +1301,19 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if max_threads < 1:
             msg = f"max_threads must be at least 1; got {max_threads!r}"
             raise ValueError(msg)
+        if dry_run:
+            rows = await self._fetch(
+                _sql.SWEEP_DRY_RUN_SQL,
+                {"idle_for": idle_for, "limit": max_threads + 1},
+            )
+            page = rows[:max_threads]
+            skipped = sum(1 for row in page if row["has_newer_root"])
+            return SweepReport(
+                swept=len(page) - skipped,
+                skipped=skipped,
+                failed=0,
+                more=len(rows) > max_threads,
+            )
         # 1. Pick the idle threads, oldest first. One extra tells whether more wait.
         candidates = await self._fetch(
             _sql.SWEEP_CANDIDATES_SQL,

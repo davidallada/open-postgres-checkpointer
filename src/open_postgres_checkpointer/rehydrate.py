@@ -394,6 +394,43 @@ async def rehydrate(
     return report
 
 
+def rehydrate_sync(
+    conn_string: str = "",
+    *,
+    batch_bytes: int = DEFAULT_BATCH_BYTES,
+    dry_run: bool = False,
+    conn_kwargs: Mapping[str, Any] | None = None,
+) -> RehydrateReport:
+    """Synchronous wrapper for [`rehydrate`][open_postgres_checkpointer.rehydrate.rehydrate].
+
+    Runs [`rehydrate`][open_postgres_checkpointer.rehydrate.rehydrate] on a fresh event loop
+    built with the selector loop factory psycopg requires on Windows. Call from synchronous
+    code with no running event loop; inside an async context, await `rehydrate` directly.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        msg = (
+            "rehydrate_sync() cannot be called from a running event loop; "
+            + "await rehydrate() instead"
+        )
+        raise RuntimeError(msg)
+    coro = (
+        rehydrate(conn_string, batch_bytes=batch_bytes, dry_run=dry_run)
+        if conn_kwargs is None
+        else rehydrate(
+            conn_string,
+            batch_bytes=batch_bytes,
+            dry_run=dry_run,
+            conn_kwargs=conn_kwargs,
+        )
+    )
+    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
+        return runner.run(coro)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-rehydrate`` or ``python -m open_postgres_checkpointer.rehydrate``."""
     prog = (
@@ -441,12 +478,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     handler.setFormatter(logging.Formatter("rehydrate: %(message)s"))
     _log.addHandler(handler)
     try:
-        with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-            report = runner.run(
-                rehydrate(
-                    args.conninfo, batch_bytes=args.batch_bytes, dry_run=args.dry_run
-                )
-            )
+        report = rehydrate_sync(
+            args.conninfo, batch_bytes=args.batch_bytes, dry_run=args.dry_run
+        )
     except (CheckpointerError, psycopg.Error) as e:
         sys.stderr.write(f"rehydrate: {e}\n")
         sys.exit(1)

@@ -1215,6 +1215,39 @@ async def test_a_thread_whose_delete_fails_is_counted_and_the_pass_goes_on(
     assert await _root_ids(db, "good") == []
 
 
+async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
+    saver: _Racing, db: str
+) -> None:
+    """dry_run=True reports the same swept/skipped/more breakdown without deleting rows
+    or refreshing a skipped thread's head row."""
+    for thread in ("t1", "t2", "t3"):
+        await _put(saver, config(thread), "01")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t2", "01"), _checkpoint("02"), META, {})
+    head_before = await _head(db, "t2")
+
+    bounded = await saver.asweep_expired(timedelta(0), max_threads=2, dry_run=True)
+    assert bounded.swept + bounded.skipped == 2
+    assert bounded.failed == 0
+    assert bounded.more is True
+
+    full_preview = await saver.asweep_expired(
+        timedelta(0), max_threads=10, dry_run=True
+    )
+    assert full_preview == SweepReport(swept=2, skipped=1, failed=0, more=False)
+    # Nothing was deleted or refreshed.
+    assert await _root_ids(db, "t1") == ["01"]
+    assert await _root_ids(db, "t2") == ["01", "02"]
+    assert await _root_ids(db, "t3") == ["01"]
+    assert await _head(db, "t2") == head_before
+
+    actual = await saver.asweep_expired(timedelta(0), max_threads=10)
+    assert actual == full_preview
+    assert await _root_ids(db, "t1") == []
+    assert await _root_ids(db, "t2") == ["01", "02"]
+    assert await _root_ids(db, "t3") == []
+
+
 # ── the ledger migration ────────────────────────────────────────────────────────────────
 
 

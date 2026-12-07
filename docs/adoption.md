@@ -174,7 +174,8 @@ refuses calls in child processes with `CheckpointerError`.
   touched for `idle_for`, on the database's clock. Make `idle_for` longer than your longest run;
   a run whose thread was swept gets `ThreadConflictError` at its next put. Each call deletes at
   most `max_threads` (100 by default) threads and returns a `SweepReport`; call it again while
-  `report.more` is true. Threads counted in `report.failed` are tried again on the next call.
+  `report.more` is true. Pass `dry_run=True` to preview how many idle threads would be swept or
+  skipped without deleting or locking anything. Threads counted in `report.failed` are tried again on the next call.
 
   ```python
   while (await saver.asweep_expired(idle_for)).more:
