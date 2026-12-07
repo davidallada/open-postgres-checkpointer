@@ -1100,7 +1100,8 @@ async def calibrate(
                 ]
             write_rows: list[DictRow] = []
             write_budget = max_bytes - sampled_raw_bytes - blob_bytes
-            if not cut and write_budget > 0:
+            # A spent budget still reads one write, so unread writes report a cut.
+            if not cut:
                 write_rows, _, cut = await _fetch_budgeted_rows(
                     conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params, write_budget
                 )

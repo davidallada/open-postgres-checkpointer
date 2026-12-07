@@ -23,6 +23,8 @@ from open_postgres_checkpointer import (
 from open_postgres_checkpointer.calibrate import calibrate, main
 
 if TYPE_CHECKING:
+    from langchain_core.runnables import RunnableConfig
+
     from .conftest import UpstreamWrittenDb
 
 pytestmark = pytest.mark.integration
@@ -178,6 +180,34 @@ async def test_calibrate_max_bytes_cuts_pending_writes(db: str) -> None:
 
     assert capped.corpus.truncated_by_bytes is True
     assert capped.corpus.raw_write_bytes < budget + largest_write
+
+
+async def test_calibrate_writes_past_an_exactly_spent_budget_are_truncated(
+    db: str,
+) -> None:
+    """Blobs that use the whole budget without a cut still leave the writes cut."""
+    tid = "opc-exact"
+    cfg: RunnableConfig = {"configurable": {"thread_id": tid}}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        app = _chat_graph().compile(checkpointer=saver)
+        for turn in range(3):
+            await app.ainvoke(
+                {"messages": [{"role": "user", "content": f"turn-{turn} hello"}]}, cfg
+            )
+        latest = await saver.aget_tuple(cfg)
+        assert latest is not None
+        await saver.aput_writes(
+            latest.config,
+            [(f"c{i}", "pending write text. " * 50) for i in range(3)],
+            "t",
+        )
+    whole = await calibrate(db, thread_ids=[tid])
+
+    capped = await calibrate(
+        db, thread_ids=[tid], max_bytes=whole.corpus.raw_blob_bytes
+    )
+
+    assert capped.corpus.truncated_by_bytes is True
 
 
 async def test_calibrate_cut_drops_a_patch_whose_base_sorts_after_it(db: str) -> None:
