@@ -1303,7 +1303,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # 1. Pick the idle threads, oldest first. One extra tells whether more wait.
         candidates = await self._fetch(
             _sql.SWEEP_CANDIDATES_SQL,
-            {"idle_for": idle_for, "limit": max_threads + 1},
+            {"idle_for": idle_for, "limit": max_threads + 1, "dry_run": dry_run},
         )
         more = len(candidates) > max_threads
         candidates = candidates[:max_threads]

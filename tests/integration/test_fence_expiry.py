@@ -1220,8 +1220,15 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
 ) -> None:
     """dry_run=True reports the same swept/skipped/more breakdown without deleting rows
     or refreshing a skipped thread's head row."""
-    for thread in ("t1", "t2", "t3"):
+    for idx, thread in enumerate(("t1", "t2", "t3")):
         await _put(saver, config(thread), "01")
+        await _execute(
+            db,
+            """UPDATE opc_thread_head
+               SET touched_at = now() - make_interval(hours => %s)
+               WHERE thread_id = %s""",
+            (4 - idx, thread),
+        )
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t2", "01"), _checkpoint("02"), META, {})
     head_before = await _head(db, "t2")
