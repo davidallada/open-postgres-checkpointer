@@ -205,13 +205,80 @@ COPY_LOCK_SQL: LiteralString = (
     "SELECT pg_advisory_xact_lock(1869636468, hashtext(%(target)s))"
 )
 
+
+def copy_rows_sql(
+    checkpoints: LiteralString,
+    blobs: LiteralString,
+    writes: LiteralString,
+    patches: LiteralString,
+    head_id: LiteralString,
+) -> LiteralString:
+    """The CTEs that write a copy: ``copied_checkpoints``, ``copied_blobs``,
+    ``copied_writes``, ``copied_patches`` and ``copied_head``.
+
+    Each of the first four arguments is a fixed row source, ``<table or CTE> WHERE
+    <predicate>``, with the columns of the table it fills. Its rows go in under
+    ``%(target)s`` when the statement's ``go`` CTE, which must come first, is true. When
+    anything was copied the target gets a head row at ``head_id``, a fixed expression.
+    """
+    return f"""copied_checkpoints AS (
+    INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+                             type, checkpoint, metadata)
+    SELECT %(target)s, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
+           checkpoint, metadata
+    FROM {checkpoints} AND (SELECT go FROM go)
+    RETURNING 1
+),
+copied_blobs AS (
+    INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+    SELECT %(target)s, checkpoint_ns, channel, version, type, blob
+    FROM {blobs} AND (SELECT go FROM go)
+    RETURNING 1
+),
+copied_writes AS (
+    INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id,
+                                   task_path, idx, channel, type, blob)
+    SELECT %(target)s, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
+           type, blob
+    FROM {writes} AND (SELECT go FROM go)
+    RETURNING 1
+),
+-- the patch rows' keys reference the blob rows above; checked at the statement's end
+copied_patches AS (
+    INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
+    SELECT %(target)s, checkpoint_ns, channel, version, base_version
+    FROM {patches} AND (SELECT go FROM go)
+),
+-- a new generation, so no token read from an earlier thread of this id matches; replaces
+-- a row upstream's delete_thread left behind
+copied_head AS (
+    INSERT INTO opc_thread_head (thread_id, head_id, seq)
+    SELECT %(target)s,
+           {head_id},
+           nextval('opc_head_seq')
+    WHERE EXISTS (SELECT 1 FROM copied_checkpoints) OR EXISTS (SELECT 1 FROM copied_blobs)
+       OR EXISTS (SELECT 1 FROM copied_writes)
+    ON CONFLICT (thread_id) DO UPDATE
+    SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
+)"""  # noqa: S608 -- interpolates only callers' fixed fragments
+
+
+_COPY_WRITES = copy_rows_sql(
+    "checkpoints WHERE thread_id = %(source)s",
+    "checkpoint_blobs WHERE thread_id = %(source)s",
+    "checkpoint_writes WHERE thread_id = %(source)s",
+    "opc_blob_patch WHERE thread_id = %(source)s",
+    """(SELECT max(checkpoint_id) FROM checkpoints
+            WHERE thread_id = %(source)s AND checkpoint_ns = '')""",
+)
+
 # Every row of the source thread under the target's id, in one statement and so one
 # snapshot, unless the target holds any row or `rehydrate`'s switch is on while the source
 # holds rows of ours (a copy is SQL only and never decodes; a finished rehydrate leaves
 # none, so this refuses only a copy during one). Returns whether each refusal applied, and
 # the total of checkpoint, blob and write rows it copied (compared with
 # COPY_TARGET_ROWS_SQL's total).
-COPY_THREAD_SQL: LiteralString = """
+COPY_THREAD_SQL: LiteralString = f"""
 WITH state AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
            OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
@@ -225,52 +292,12 @@ WITH state AS (
                AS refused
 ),
 go AS (SELECT NOT (occupied OR refused) AS go FROM state),
-copied_checkpoints AS (
-    INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
-                             type, checkpoint, metadata)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
-           checkpoint, metadata
-    FROM checkpoints WHERE thread_id = %(source)s AND (SELECT go FROM go)
-    RETURNING 1
-),
-copied_blobs AS (
-    INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
-    SELECT %(target)s, checkpoint_ns, channel, version, type, blob
-    FROM checkpoint_blobs WHERE thread_id = %(source)s AND (SELECT go FROM go)
-    RETURNING 1
-),
-copied_writes AS (
-    INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id,
-                                   task_path, idx, channel, type, blob)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
-           type, blob
-    FROM checkpoint_writes WHERE thread_id = %(source)s AND (SELECT go FROM go)
-    RETURNING 1
-),
--- the patch rows' keys reference the blob rows above; checked at the statement's end
-copied_patches AS (
-    INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
-    SELECT %(target)s, checkpoint_ns, channel, version, base_version
-    FROM opc_blob_patch WHERE thread_id = %(source)s AND (SELECT go FROM go)
-),
--- a new generation, so no token read from an earlier thread of this id matches; replaces
--- a row upstream's delete_thread left behind
-copied_head AS (
-    INSERT INTO opc_thread_head (thread_id, head_id, seq)
-    SELECT %(target)s,
-           (SELECT max(checkpoint_id) FROM checkpoints
-            WHERE thread_id = %(source)s AND checkpoint_ns = ''),
-           nextval('opc_head_seq')
-    WHERE EXISTS (SELECT 1 FROM copied_checkpoints) OR EXISTS (SELECT 1 FROM copied_blobs)
-       OR EXISTS (SELECT 1 FROM copied_writes)
-    ON CONFLICT (thread_id) DO UPDATE
-    SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
-)
+{_COPY_WRITES}
 SELECT occupied, refused,
        (SELECT count(*) FROM copied_checkpoints) + (SELECT count(*) FROM copied_blobs)
        + (SELECT count(*) FROM copied_writes) AS copied
 FROM state
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed fragments
 
 # The destination's rows, in copy_thread's transaction after COPY_THREAD_SQL and so in a
 # newer snapshot: a put to the destination that the copy's statement waited on (its head

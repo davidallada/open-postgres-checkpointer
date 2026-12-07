@@ -96,12 +96,20 @@ CHANNEL_VALUES_LATEST_SQL: LiteralString = _channel_values_sql(
 
 # ── afork_thread ────────────────────────────────────────────────────────────────────────
 
+_FORK_WRITES = _core_sql.copy_rows_sql(
+    "selected_checkpoints WHERE TRUE",
+    "selected_blobs WHERE TRUE",
+    "selected_writes WHERE TRUE",
+    "needed_patches WHERE TRUE",
+    "%(checkpoint_id)s",
+)
+
 # Copy a source thread's root parent chain up to `checkpoint_id` (plus, when
 # `include_subgraphs` is true, the subgraph checkpoints whose run's root checkpoint is in
 # that chain, with their ancestors in their namespace) into an unoccupied `target` thread
 # in one snapshot statement. Carries patches as patches and sets a fresh head row at
 # `checkpoint_id`.
-FORK_THREAD_SQL: LiteralString = """
+FORK_THREAD_SQL: LiteralString = f"""
 WITH RECURSIVE state AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
            OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
@@ -221,43 +229,9 @@ refusal AS (
     FROM state s
 ),
 go AS (SELECT NOT (occupied OR missing OR refused) AS go FROM refusal),
-copied_checkpoints AS (
-    INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
-                             type, checkpoint, metadata)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
-           checkpoint, metadata
-    FROM selected_checkpoints WHERE (SELECT go FROM go)
-    RETURNING 1
-),
-copied_blobs AS (
-    INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
-    SELECT %(target)s, checkpoint_ns, channel, version, type, blob
-    FROM selected_blobs WHERE (SELECT go FROM go)
-    RETURNING 1
-),
-copied_writes AS (
-    INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id,
-                                   task_path, idx, channel, type, blob)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
-           type, blob
-    FROM selected_writes WHERE (SELECT go FROM go)
-    RETURNING 1
-),
-copied_patches AS (
-    INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
-    SELECT %(target)s, checkpoint_ns, channel, version, base_version
-    FROM needed_patches WHERE (SELECT go FROM go)
-),
-copied_head AS (
-    INSERT INTO opc_thread_head (thread_id, head_id, seq)
-    SELECT %(target)s, %(checkpoint_id)s, nextval('opc_head_seq')
-    WHERE (SELECT go FROM go)
-    ON CONFLICT (thread_id) DO UPDATE
-    SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
-)
-SELECT r.occupied, r.missing, r.refused,
-       (SELECT count(*) FROM copied_checkpoints)
-       + (SELECT count(*) FROM copied_blobs)
+{_FORK_WRITES}
+SELECT r.occupied, r.refused,
+       (SELECT count(*) FROM copied_checkpoints) + (SELECT count(*) FROM copied_blobs)
        + (SELECT count(*) FROM copied_writes) AS copied
 FROM refusal r
-"""
+"""  # noqa: S608 -- interpolates only core's fixed fragments

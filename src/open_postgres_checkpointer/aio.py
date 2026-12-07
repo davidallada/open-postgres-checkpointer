@@ -1196,27 +1196,28 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             assert row is not None  # noqa: S101 -- the statement always returns one row
             return row["deleted"]
 
-    async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
-        """Copy every checkpoint, write and stored value of a thread to another thread.
+    async def _copy_rows(
+        self,
+        statement: LiteralString,
+        source_thread_id: str,
+        target_thread_id: str,
+        operation: str,
+        **extra: object,
+    ) -> int:
+        """Run a copy statement and return how many checkpoint, blob and write rows it copied.
 
-        The copy keeps checkpoint ids, parents, namespaces and pending writes, and copies
-        patches as patches, so each copied checkpoint reads back as its source does,
-        ``DeltaChannel`` history included (the whole parent chain comes along). It reads
-        one snapshot of the source: a run writing to it meanwhile is copied entirely or
-        not at all. A source with no rows copies nothing. The target gets a head row of
-        its own, at the source's newest root checkpoint under a new generation, so no
-        token read from an earlier thread of the target's id admits a put to it.
-
-        Raises:
-            ValueError: the target thread already has rows, including when a concurrent
-                copy to the same target won (copies to one target run one at a time) or a
-                put to it committed while the copy ran.
-            CheckpointerError: ``rehydrate`` has turned patching off but the source still
-                holds rows of this saver's; finish ``rehydrate``, then copy.
+        ``statement`` is built on `_sql.copy_rows_sql` and returns ``occupied``,
+        ``refused`` and ``copied``; ``extra`` holds its parameters besides ``source`` and
+        ``target``. ``operation`` names the caller in the errors, which are the ones
+        `acopy_thread` documents.
         """
-        params = {"source": str(source_thread_id), "target": str(target_thread_id)}
+        params = {
+            "source": str(source_thread_id),
+            "target": str(target_thread_id),
+            **extra,
+        }
         target_exists_msg = (
-            f"thread {target_thread_id!r} already exists; copy_thread wrote nothing"
+            f"thread {target_thread_id!r} already exists; {operation} wrote nothing"
         )
         async with self._connection() as conn:
             try:
@@ -1229,8 +1230,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     await cur.execute(_sql.COPY_LOCK_SQL, params)
                     # 2. Copy in one statement. It copies nothing when the target has
                     # rows (occupied), or when rehydrate has turned patching off and
-                    # the source holds rows of ours (refused).
-                    await cur.execute(_sql.COPY_THREAD_SQL, params)
+                    # the rows to copy hold rows of ours (refused).
+                    await cur.execute(statement, params)
                     occupied, refused, copied = cast(
                         "tuple[bool, bool, int]", await cur.fetchone()
                     )
@@ -1252,10 +1253,33 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             msg = (
                 f"thread {source_thread_id!r} still holds rows in this saver's format "
                 "(patches, compressed values or compressed pending writes), but "
-                "rehydrate has turned patching off; copy_thread wrote nothing. Run "
+                f"rehydrate has turned patching off; {operation} wrote nothing. Run "
                 "rehydrate to the end first."
             )
             raise CheckpointerError(msg)
+        return copied
+
+    async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
+        """Copy every checkpoint, write and stored value of a thread to another thread.
+
+        The copy keeps checkpoint ids, parents, namespaces and pending writes, and copies
+        patches as patches, so each copied checkpoint reads back as its source does,
+        ``DeltaChannel`` history included (the whole parent chain comes along). It reads
+        one snapshot of the source: a run writing to it meanwhile is copied entirely or
+        not at all. A source with no rows copies nothing. The target gets a head row of
+        its own, at the source's newest root checkpoint under a new generation, so no
+        token read from an earlier thread of the target's id admits a put to it.
+
+        Raises:
+            ValueError: the target thread already has rows, including when a concurrent
+                copy to the same target won (copies to one target run one at a time) or a
+                put to it committed while the copy ran.
+            CheckpointerError: ``rehydrate`` has turned patching off but the source still
+                holds rows of this saver's; finish ``rehydrate``, then copy.
+        """
+        await self._copy_rows(
+            _sql.COPY_THREAD_SQL, source_thread_id, target_thread_id, "copy_thread"
+        )
 
     async def asweep_expired(
         self, idle_for: timedelta, *, max_threads: int = 100

@@ -2,13 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from psycopg.errors import UniqueViolation
-from psycopg.rows import tuple_row
-
-from open_postgres_checkpointer import _sql as _core_sql
-from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -54,47 +49,21 @@ async def afork_thread(
         CheckpointerError: `rehydrate` has turned patching off while rows in the forked
             lineage still use this saver's format.
     """
-    params = {
-        "source": str(source_thread_id),
-        "target": str(target_thread_id),
-        "checkpoint_id": str(checkpoint_id),
-        "include_subgraphs": include_subgraphs,
-    }
-    target_exists_msg = (
-        f"thread {target_thread_id!r} already exists; fork_thread wrote nothing"
+    copied = await saver._copy_rows(  # pyright: ignore[reportPrivateUsage]
+        _ext_sql.FORK_THREAD_SQL,
+        source_thread_id,
+        target_thread_id,
+        "fork_thread",
+        checkpoint_id=str(checkpoint_id),
+        include_subgraphs=include_subgraphs,
     )
-    async with saver._connection() as conn:  # pyright: ignore[reportPrivateUsage]
-        try:
-            async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
-                await cur.execute(_core_sql.COPY_LOCK_SQL, params)
-                await cur.execute(_ext_sql.FORK_THREAD_SQL, params)
-                occupied, missing, refused, copied = cast(
-                    "tuple[bool, bool, bool, int]", await cur.fetchone()
-                )
-                if not (occupied or missing or refused):
-                    await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, params)
-                    (target_rows,) = cast("tuple[int]", await cur.fetchone())
-                    if target_rows != copied:
-                        raise ValueError(target_exists_msg)
-        except UniqueViolation as e:
-            raise ValueError(target_exists_msg) from e
-    if occupied:
-        raise ValueError(target_exists_msg)
-    if missing:
+    # The checkpoint itself is always copied, so nothing copied means it was not found.
+    if not copied:
         msg = (
             f"checkpoint {checkpoint_id!r} was not found in root namespace of "
             + f"thread {source_thread_id!r}; fork_thread wrote nothing"
         )
         raise LookupError(msg)
-    if refused:
-        saver._turn_patching_off()  # pyright: ignore[reportPrivateUsage]
-        msg = (
-            f"thread {source_thread_id!r} still holds rows in this saver's format "
-            + "(patches, compressed values or compressed pending writes), but "
-            + "rehydrate has turned patching off; fork_thread wrote nothing. Run "
-            + "rehydrate to the end first."
-        )
-        raise CheckpointerError(msg)
 
 
 def fork_thread(
