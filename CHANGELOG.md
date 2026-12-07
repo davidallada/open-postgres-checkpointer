@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `asweep_expired` and `sweep_expired` accept `dry_run=True`, which locks and deletes nothing and
+  returns a `SweepReport` of how many of the call's first `max_threads` idle threads a sweep would
+  delete or skip.
+- `rehydrate_sync()`, a synchronous `rehydrate()` for code with no running event loop. The
+  `opc-rehydrate` command runs on it.
+
 ## [1.0.0] - 2026-12-05
 
 First stable release.
