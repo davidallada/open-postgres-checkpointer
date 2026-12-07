@@ -6,6 +6,7 @@ on:
     # push and pull request; this is the slow probe. Sundays 03:00, plus manual dispatch.
     - cron: "0 3 * * 0"
   workflow_dispatch:
+  workflow_call:  # release.yml runs this on the tagged commit before publishing
 
 permissions: {}
 
