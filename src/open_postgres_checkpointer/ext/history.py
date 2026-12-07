@@ -216,9 +216,9 @@ def _decode_channel_history(
                 else:
                     ch.update([v for _, _, v in decoded_writes])
         if idx in wanted_set:
-            # Snapshot a shallow copy so subsequent reducer updates never mutate earlier entries.
+            # Deep-copy so reducers that mutate nested state in place cannot alter earlier entries.
             replayed.append(
-                _make_entry(thread_id, checkpoint_ns, row, copy.copy(ch.get()))
+                _make_entry(thread_id, checkpoint_ns, row, copy.deepcopy(ch.get()))
             )
 
     replayed.reverse()
