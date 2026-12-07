@@ -120,6 +120,9 @@ root_walk(depth, checkpoint_id, parent_checkpoint_id) AS (
     JOIN checkpoints c
       ON c.thread_id = %(source)s AND c.checkpoint_ns = ''
      AND c.checkpoint_id = w.parent_checkpoint_id
+     -- base's lineage rule: an overwritten checkpoint can name a newer one as its parent,
+     -- which upstream's walk, paging downwards from the target, never reaches
+     AND c.checkpoint_id <= %(checkpoint_id)s
     WHERE w.parent_checkpoint_id IS NOT NULL
       AND (
           w.depth < 256
