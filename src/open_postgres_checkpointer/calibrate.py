@@ -1086,6 +1086,18 @@ async def calibrate(
             blob_rows, blob_bytes, cut = await _fetch_budgeted_rows(
                 conn, blobs_sql, params, max_bytes - sampled_raw_bytes
             )
+            if cut:
+                # Unpadded versions can sort a patch before its base; drop a patch whose
+                # base fell past the cut (bases are full copies, so one pass suffices).
+                fetched = {
+                    (r["checkpoint_ns"], r["channel"], r["version"]) for r in blob_rows
+                }
+                blob_rows = [
+                    r
+                    for r in blob_rows
+                    if r["base_version"] is None
+                    or (r["checkpoint_ns"], r["channel"], r["base_version"]) in fetched
+                ]
             write_rows: list[DictRow] = []
             write_budget = max_bytes - sampled_raw_bytes - blob_bytes
             if not cut and write_budget > 0:

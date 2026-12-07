@@ -180,6 +180,37 @@ async def test_calibrate_max_bytes_cuts_pending_writes(db: str) -> None:
     assert capped.corpus.raw_write_bytes < budget + largest_write
 
 
+async def test_calibrate_cut_drops_a_patch_whose_base_sorts_after_it(db: str) -> None:
+    """Unpadded versions can sort a patch before its base; a cut between them must not
+    raise ``PatchError``."""
+    cfg = _patch.DEFAULT_PATCH_CONFIG
+    base_raw = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
+    raw = base_raw + b"appended-tail;" * 20
+    base_enc = _patch.encode("msgpack", base_raw, None, "9", config=cfg)
+    base = _patch.Base.from_raw("9", base_raw, len(base_enc.blob))
+    patch_version = "00000000000000000000000000000010.0.1"  # sorts before "9"
+    patch_enc = _patch.encode("msgpack", raw, base, patch_version, config=cfg)
+    assert patch_enc.base_version == "9"
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        for version, enc in (("9", base_enc), (patch_version, patch_enc)):
+            await conn.execute(
+                """INSERT INTO checkpoint_blobs
+                   (thread_id, checkpoint_ns, channel, version, type, blob)
+                   VALUES ('r2', '', 'm', %s, %s, %s)""",
+                (version, enc.typ, enc.blob),
+            )
+        await conn.execute(
+            """INSERT INTO opc_blob_patch
+               (thread_id, checkpoint_ns, channel, version, base_version)
+               VALUES ('r2', '', 'm', %s, '9')""",
+            (patch_version,),
+        )
+
+    report = await calibrate(db, thread_ids=["r2"], max_bytes=len(raw))
+
+    assert report.corpus.truncated_by_bytes is True
+
+
 async def test_custom_patch_config_controls_stored_row_forms_and_reads_cross_config(
     db: str,
 ) -> None:
