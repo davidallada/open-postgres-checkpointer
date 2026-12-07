@@ -205,18 +205,92 @@ COPY_LOCK_SQL: LiteralString = (
     "SELECT pg_advisory_xact_lock(1869636468, hashtext(%(target)s))"
 )
 
+
+def copy_rows_sql(
+    checkpoints: LiteralString,
+    blobs: LiteralString,
+    writes: LiteralString,
+    patches: LiteralString,
+    *,
+    where: LiteralString,
+    head_id: LiteralString,
+) -> LiteralString:
+    """The CTEs that write a copy: ``copied_checkpoints``, ``copied_blobs``,
+    ``copied_writes``, ``copied_patches`` and ``copied_head``.
+
+    Each of the first four arguments names a table or CTE with the columns of the table
+    it fills. Its rows matching ``where`` go in under ``%(target)s`` when the statement's
+    ``go`` CTE, which must come first, is true. When anything was copied the target gets a
+    head row at ``head_id``, a fixed expression.
+    """
+    return f"""copied_checkpoints AS (
+    INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+                             type, checkpoint, metadata)
+    SELECT %(target)s, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
+           checkpoint, metadata
+    FROM {checkpoints} WHERE {where} AND (SELECT go FROM go)
+    RETURNING 1
+),
+copied_blobs AS (
+    INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+    SELECT %(target)s, checkpoint_ns, channel, version, type, blob
+    FROM {blobs} WHERE {where} AND (SELECT go FROM go)
+    RETURNING 1
+),
+copied_writes AS (
+    INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id,
+                                   task_path, idx, channel, type, blob)
+    SELECT %(target)s, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
+           type, blob
+    FROM {writes} WHERE {where} AND (SELECT go FROM go)
+    RETURNING 1
+),
+-- the patch rows' keys reference the blob rows above; checked at the statement's end
+copied_patches AS (
+    INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
+    SELECT %(target)s, checkpoint_ns, channel, version, base_version
+    FROM {patches} WHERE {where} AND (SELECT go FROM go)
+),
+-- a new generation, so no token read from an earlier thread of this id matches; replaces
+-- a row upstream's delete_thread left behind
+copied_head AS (
+    INSERT INTO opc_thread_head (thread_id, head_id, seq)
+    SELECT %(target)s,
+           {head_id},
+           nextval('opc_head_seq')
+    WHERE EXISTS (SELECT 1 FROM copied_checkpoints) OR EXISTS (SELECT 1 FROM copied_blobs)
+       OR EXISTS (SELECT 1 FROM copied_writes)
+    ON CONFLICT (thread_id) DO UPDATE
+    SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
+)"""  # noqa: S608 -- interpolates only callers' fixed fragments
+
+
+# Whether the copy's target thread already has rows; COPY_TARGET_ROWS_SQL counts the same
+# three tables.
+TARGET_OCCUPIED: LiteralString = """EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
+           OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
+           OR EXISTS (SELECT 1 FROM checkpoint_writes WHERE thread_id = %(target)s)
+               AS occupied"""
+
+_COPY_WRITES = copy_rows_sql(
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+    "opc_blob_patch",
+    where="thread_id = %(source)s",
+    head_id="""(SELECT max(checkpoint_id) FROM checkpoints
+            WHERE thread_id = %(source)s AND checkpoint_ns = '')""",
+)
+
 # Every row of the source thread under the target's id, in one statement and so one
 # snapshot, unless the target holds any row or `rehydrate`'s switch is on while the source
 # holds rows of ours (a copy is SQL only and never decodes; a finished rehydrate leaves
 # none, so this refuses only a copy during one). Returns whether each refusal applied, and
 # the total of checkpoint, blob and write rows it copied (compared with
 # COPY_TARGET_ROWS_SQL's total).
-COPY_THREAD_SQL: LiteralString = """
+COPY_THREAD_SQL: LiteralString = f"""
 WITH state AS (
-    SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_writes WHERE thread_id = %(target)s)
-               AS occupied,
+    SELECT {TARGET_OCCUPIED},
            EXISTS (SELECT 1 FROM opc_patching_off)
            AND (EXISTS (SELECT 1 FROM checkpoint_blobs
                         WHERE thread_id = %(source)s AND type LIKE 'opc:%%')
@@ -225,52 +299,12 @@ WITH state AS (
                AS refused
 ),
 go AS (SELECT NOT (occupied OR refused) AS go FROM state),
-copied_checkpoints AS (
-    INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
-                             type, checkpoint, metadata)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
-           checkpoint, metadata
-    FROM checkpoints WHERE thread_id = %(source)s AND (SELECT go FROM go)
-    RETURNING 1
-),
-copied_blobs AS (
-    INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
-    SELECT %(target)s, checkpoint_ns, channel, version, type, blob
-    FROM checkpoint_blobs WHERE thread_id = %(source)s AND (SELECT go FROM go)
-    RETURNING 1
-),
-copied_writes AS (
-    INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id,
-                                   task_path, idx, channel, type, blob)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
-           type, blob
-    FROM checkpoint_writes WHERE thread_id = %(source)s AND (SELECT go FROM go)
-    RETURNING 1
-),
--- the patch rows' keys reference the blob rows above; checked at the statement's end
-copied_patches AS (
-    INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
-    SELECT %(target)s, checkpoint_ns, channel, version, base_version
-    FROM opc_blob_patch WHERE thread_id = %(source)s AND (SELECT go FROM go)
-),
--- a new generation, so no token read from an earlier thread of this id matches; replaces
--- a row upstream's delete_thread left behind
-copied_head AS (
-    INSERT INTO opc_thread_head (thread_id, head_id, seq)
-    SELECT %(target)s,
-           (SELECT max(checkpoint_id) FROM checkpoints
-            WHERE thread_id = %(source)s AND checkpoint_ns = ''),
-           nextval('opc_head_seq')
-    WHERE EXISTS (SELECT 1 FROM copied_checkpoints) OR EXISTS (SELECT 1 FROM copied_blobs)
-       OR EXISTS (SELECT 1 FROM copied_writes)
-    ON CONFLICT (thread_id) DO UPDATE
-    SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
-)
+{_COPY_WRITES}
 SELECT occupied, refused,
        (SELECT count(*) FROM copied_checkpoints) + (SELECT count(*) FROM copied_blobs)
        + (SELECT count(*) FROM copied_writes) AS copied
 FROM state
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed fragments
 
 # The destination's rows, in copy_thread's transaction after COPY_THREAD_SQL and so in a
 # newer snapshot: a put to the destination that the copy's statement waited on (its head
@@ -341,6 +375,39 @@ def _page_sql(where: LiteralString) -> LiteralString:
     LIMIT %(limit)s"""  # noqa: S608 -- interpolates this module's ORDER and callers' fixed predicates
 
 
+def _with_bases(*, skip: bool) -> LiteralString:
+    """The CTEs ``vals`` and ``wanted``: every value a ``keys`` CTE names, which the caller
+    defines first with ``thread_id``, ``checkpoint_ns``, ``channel`` and ``version``, plus
+    each patch's base; a base is a full copy, so one step finds them all. ``skip`` is
+    `_read_sql`'s, and adds the ``is_base_only`` column it needs.
+    """
+    # With one checkpoint each channel is in `vals` once, so a patch's base is never also
+    # a named value of that channel: UNION ALL loses nothing and keeps the flag exact.
+    union: LiteralString = "UNION ALL" if skip else "UNION"
+    named: LiteralString = ", FALSE AS is_base_only" if skip else ""
+    base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
+    return f"""-- each named value with its base's version when it is a patch (NULL for a full copy).
+-- LIMIT 1 for the reason the blobs lateral below gives.
+vals AS MATERIALIZED (
+    SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
+    FROM keys k
+    LEFT JOIN LATERAL (
+        SELECT base_version FROM opc_blob_patch
+        WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
+          AND channel = k.channel AND version = k.version
+        LIMIT 1
+    ) s ON TRUE
+),
+-- every value to fetch: the named values and their bases, each once. A base is a full
+-- copy, so it names no base of its own: one step finds them all.
+wanted AS (
+    SELECT thread_id, checkpoint_ns, channel, version, base_version{named} FROM vals
+    {union}
+    SELECT thread_id, checkpoint_ns, channel, base_version, NULL{base_only} FROM vals
+    WHERE base_version IS NOT NULL
+)"""  # noqa: S608 -- interpolates only this function's fixed fragments
+
+
 def _read_sql(page: LiteralString, *, skip: bool = False) -> LiteralString:
     """The statement `select_sql` describes, over the checkpoint rows ``page`` selects.
 
@@ -355,11 +422,6 @@ def _read_sql(page: LiteralString, *, skip: bool = False) -> LiteralString:
     it (the caller holds it in ``BaseCache``), which saves detoasting and sending it while
     still checking that the row exists and reading its type.
     """
-    # With one checkpoint each channel is in `vals` once, so a patch's base is never also
-    # a named value of that channel: UNION ALL loses nothing and keeps the flag exact.
-    union: LiteralString = "UNION ALL" if skip else "UNION"
-    named: LiteralString = ", FALSE AS is_base_only" if skip else ""
-    base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
     skip_cte: LiteralString = (
         """,
 skip AS MATERIALIZED (
@@ -383,26 +445,7 @@ keys AS (
     SELECT DISTINCT p.thread_id, p.checkpoint_ns, v.key AS channel, v.value AS version
     FROM page p CROSS JOIN LATERAL jsonb_each_text(p.checkpoint -> 'channel_versions') v
 ),
--- each named value with its base's version when it is a patch (NULL for a full copy).
--- LIMIT 1 for the reason the blobs lateral below gives.
-vals AS MATERIALIZED (
-    SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
-    FROM keys k
-    LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
-        WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
-          AND channel = k.channel AND version = k.version
-        LIMIT 1
-    ) s ON TRUE
-),
--- every value to fetch: the named values and their bases, each once. A base is a full
--- copy, so it names no base of its own: one step finds them all.
-wanted AS (
-    SELECT thread_id, checkpoint_ns, channel, version, base_version{named} FROM vals
-    {union}
-    SELECT thread_id, checkpoint_ns, channel, base_version, NULL{base_only} FROM vals
-    WHERE base_version IS NOT NULL
-){skip_cte}
+{_with_bases(skip=skip)}{skip_cte}
 -- 1. one row per checkpoint of the page. Numbered here, not in `page`: a window there
 -- would run before LIMIT, over every matching row
 SELECT row_number() OVER (ORDER BY {ORDER}) AS n,

@@ -31,6 +31,7 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
 def _channel_values_sql(target: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
     (plus any patch bases) for one checkpoint."""
+    bases = _core_sql._with_bases(skip=False)  # pyright: ignore[reportPrivateUsage]
     return f"""
 WITH cp AS MATERIALIZED (
     SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata
@@ -53,30 +54,17 @@ vers AS MATERIALIZED (
     FROM cp c
     CROSS JOIN wanted_ch w
 ),
-blob_keys AS MATERIALIZED (
-    SELECT v.thread_id, v.checkpoint_ns, v.channel, v.version, p.base_version
-    FROM vers v
-    LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
-        WHERE thread_id = v.thread_id AND checkpoint_ns = v.checkpoint_ns
-          AND channel = v.channel AND version = v.version
-        LIMIT 1
-    ) p ON TRUE
-    WHERE v.version IS NOT NULL
+keys AS (
+    SELECT thread_id, checkpoint_ns, channel, version FROM vers WHERE version IS NOT NULL
 ),
-fetch_keys AS (
-    SELECT thread_id, checkpoint_ns, channel, version, base_version FROM blob_keys
-    UNION
-    SELECT thread_id, checkpoint_ns, channel, base_version, NULL FROM blob_keys
-    WHERE base_version IS NOT NULL
-)
+{bases}
 SELECT 'c'::text AS kind, v.channel, v.version, v.inline, v.has_inline, v.is_delta,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version
 FROM vers v
 UNION ALL
 SELECT 'b'::text AS kind, k.channel, bl.version, NULL::jsonb, FALSE, FALSE,
        bl.type, bl.blob, k.base_version
-FROM fetch_keys k
+FROM wanted k
 CROSS JOIN LATERAL (
     SELECT version, type, blob FROM checkpoint_blobs
     WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
@@ -96,15 +84,23 @@ CHANNEL_VALUES_LATEST_SQL: LiteralString = _channel_values_sql(
 
 # ── afork_thread ────────────────────────────────────────────────────────────────────────
 
-# Copy a source thread's root parent chain up to `checkpoint_id` (plus matching subgraph
-# namespaces when `include_subgraphs` is true) into an unoccupied `target` thread in one
-# snapshot statement. Carries patches as patches and sets a fresh head row at `checkpoint_id`.
-FORK_THREAD_SQL: LiteralString = """
+_FORK_WRITES = _core_sql.copy_rows_sql(
+    "selected_checkpoints",
+    "selected_blobs",
+    "selected_writes",
+    "needed_patches",
+    where="TRUE",
+    head_id="%(checkpoint_id)s",
+)
+
+# Copy a source thread's root parent chain up to `checkpoint_id` (plus, when
+# `include_subgraphs` is true, the subgraph checkpoints whose run's root checkpoint is in
+# that chain, with their ancestors in their namespace) into an unoccupied `target` thread
+# in one snapshot statement. Carries patches as patches and sets a fresh head row at
+# `checkpoint_id`.
+FORK_THREAD_SQL: LiteralString = f"""
 WITH RECURSIVE state AS (
-    SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_writes WHERE thread_id = %(target)s)
-               AS occupied,
+    SELECT {_core_sql.TARGET_OCCUPIED},
            NOT EXISTS (
                SELECT 1 FROM checkpoints
                WHERE thread_id = %(source)s AND checkpoint_ns = ''
@@ -136,13 +132,32 @@ root_walk(depth, checkpoint_id, parent_checkpoint_id) AS (
 root_ids AS MATERIALIZED (
     SELECT DISTINCT checkpoint_id FROM root_walk
 ),
-sub_nss AS MATERIALIZED (
-    SELECT DISTINCT c.checkpoint_ns
+sub_walk(checkpoint_ns, checkpoint_id, parent_checkpoint_id) AS (
+    -- a subgraph checkpoint names the root checkpoint its task ran from; under
+    -- durability="exit" that one is never stored, and the first stored root checkpoint
+    -- at or after it is its run's
+    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id
     FROM checkpoints c
     WHERE %(include_subgraphs)s
       AND c.thread_id = %(source)s
       AND c.checkpoint_ns <> ''
-      AND (c.metadata -> 'parents' ->> '') IN (SELECT checkpoint_id FROM root_ids)
+      AND (
+          SELECT r.checkpoint_id FROM checkpoints r
+          WHERE r.thread_id = %(source)s AND r.checkpoint_ns = ''
+            AND r.checkpoint_id >= c.metadata -> 'parents' ->> ''
+          ORDER BY r.checkpoint_id
+          LIMIT 1
+      ) IN (SELECT checkpoint_id FROM root_ids)
+  UNION
+    -- and each one's own ancestors in its namespace: a DeltaChannel replays from them
+    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id
+    FROM sub_walk w
+    JOIN checkpoints c
+      ON c.thread_id = %(source)s AND c.checkpoint_ns = w.checkpoint_ns
+     AND c.checkpoint_id = w.parent_checkpoint_id
+),
+sub_ids AS MATERIALIZED (
+    SELECT checkpoint_ns, checkpoint_id FROM sub_walk
 ),
 selected_checkpoints AS MATERIALIZED (
     SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.type,
@@ -151,7 +166,8 @@ selected_checkpoints AS MATERIALIZED (
     WHERE c.thread_id = %(source)s
       AND (
           (c.checkpoint_ns = '' AND c.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR c.checkpoint_ns IN (SELECT checkpoint_ns FROM sub_nss)
+          OR (c.checkpoint_ns, c.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
       )
 ),
 named_blobs AS (
@@ -185,7 +201,8 @@ selected_writes AS MATERIALIZED (
     WHERE w.thread_id = %(source)s
       AND (
           (w.checkpoint_ns = '' AND w.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR w.checkpoint_ns IN (SELECT checkpoint_ns FROM sub_nss)
+          OR (w.checkpoint_ns, w.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
       )
 ),
 refusal AS (
@@ -198,46 +215,13 @@ refusal AS (
     FROM state s
 ),
 go AS (SELECT NOT (occupied OR missing OR refused) AS go FROM refusal),
-copied_checkpoints AS (
-    INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
-                             type, checkpoint, metadata)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
-           checkpoint, metadata
-    FROM selected_checkpoints WHERE (SELECT go FROM go)
-    RETURNING 1
-),
-copied_blobs AS (
-    INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
-    SELECT %(target)s, checkpoint_ns, channel, version, type, blob
-    FROM selected_blobs WHERE (SELECT go FROM go)
-    RETURNING 1
-),
-copied_writes AS (
-    INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id,
-                                   task_path, idx, channel, type, blob)
-    SELECT %(target)s, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
-           type, blob
-    FROM selected_writes WHERE (SELECT go FROM go)
-    RETURNING 1
-),
-copied_patches AS (
-    INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
-    SELECT %(target)s, checkpoint_ns, channel, version, base_version
-    FROM needed_patches WHERE (SELECT go FROM go)
-),
-copied_head AS (
-    INSERT INTO opc_thread_head (thread_id, head_id, seq)
-    SELECT %(target)s, %(checkpoint_id)s, nextval('opc_head_seq')
-    WHERE (SELECT go FROM go)
-    ON CONFLICT (thread_id) DO UPDATE
-    SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
-)
-SELECT r.occupied, r.missing, r.refused,
-       (SELECT count(*) FROM copied_checkpoints)
-       + (SELECT count(*) FROM copied_blobs)
-       + (SELECT count(*) FROM copied_writes) AS copied
+{_FORK_WRITES}
+SELECT r.occupied, r.refused,
+       (SELECT count(*) FROM copied_checkpoints) + (SELECT count(*) FROM copied_blobs)
+       + (SELECT count(*) FROM copied_writes) AS copied,
+       r.missing
 FROM refusal r
-"""
+"""  # noqa: S608 -- interpolates only core's fixed fragments
 
 
 # ── aget_channel_history ────────────────────────────────────────────────────────────────

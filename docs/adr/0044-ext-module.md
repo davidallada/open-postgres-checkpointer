@@ -45,8 +45,12 @@ standalone async and sync functions taking the saver (following [ADR-0027](0027-
   weight, and zero schema/index overhead.
 - Extended operations require no new runtime dependencies (`ChannelProtocol` for optional
   `DeltaChannel` replay already lives in `langgraph-checkpoint`).
-- Supersedes [ADR-0025](0025-thread-listing-only.md)'s decision not to ship convenience reads;
-  top-level `alist_threads` / `list_threads` remain exported as shipped in 1.0.0.
+- Supersedes [ADR-0025](0025-thread-listing-only.md): its features 11 (latest value of named
+  channels, as `aget_channel_values`) and 15 (latest checkpoint of many threads, as
+  `aget_latest_tuples`) now ship. Features 12 (messages of a thread, paged) and 14 (channels
+  changed between two checkpoints) stay unshipped, each a recipe on LangGraph's own API, for the
+  reasons ADR-0025 gave. Top-level `alist_threads` / `list_threads` remain exported as shipped in
+  1.0.0.
 - Any future `ext` operation that requires additional indexes or tables must use an opt-in
   migration step rather than adding write amplification to core `setup()`.
 

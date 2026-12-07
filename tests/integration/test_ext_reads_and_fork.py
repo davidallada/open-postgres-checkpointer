@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
+from langgraph.graph import END, START, StateGraph
 from psycopg import AsyncConnection
 
 if TYPE_CHECKING:
@@ -27,13 +28,14 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    _content,
     big_graph,
     config,
     counts,
     read_back,
     run_turns,
 )
-from .conftest import _subgraph_graph
+from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
 
 pytestmark = pytest.mark.integration
 
@@ -61,6 +63,25 @@ async def _put_values(
     if parent_id is not None:
         configurable["checkpoint_id"] = parent_id
     await saver.aput({"configurable": configurable}, cp, _META, versions)
+
+
+def _own_history_graph(schema: type[Any]) -> Any:
+    """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
+    g: Any = StateGraph(_Chat)
+    g.add_node("child", _chat_graph(schema).compile(checkpointer=True))
+    g.add_edge(START, "child")
+    g.add_edge("child", END)
+    return g
+
+
+async def _run_exit_turns(app: Any, thread: str, turns: int) -> None:
+    """``turns`` invocations that store only each run's last checkpoint."""
+    for turn in range(turns):
+        await app.ainvoke(
+            {"messages": [{"role": "user", "content": f"turn-{turn}"}]},
+            config(thread),
+            durability="exit",
+        )
 
 
 # ── aget_latest_tuples ──────────────────────────────────────────────────────────────────
@@ -108,12 +129,14 @@ async def test_aget_latest_tuples_reads_non_root_namespace(
 async def test_aget_channel_values_reads_inline_and_patched_without_touching_others(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
+    base = [_content(i) for i in range(20)]
+    patched = [*base, _content(20)]
     await _put_values(
         saver,
         "t",
         "01",
         {
-            "patched": ["base-" + "x" * 2048],
+            "patched": base,
             "other": ["other-" + "y" * 2048],
             "flag_true": True,
             "flag_false": False,
@@ -127,7 +150,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
         "t",
         "02",
         {
-            "patched": ["base-" + "x" * 2048, "delta"],
+            "patched": patched,
             "other": ["other-" + "y" * 2048, "delta2"],
             "flag_true": True,
             "flag_false": False,
@@ -137,6 +160,8 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
         },
         parent_id="01",
     )
+    # the fixture reaches what the read must decode: a patch (when patching is on)
+    assert ((await counts(db, "t"))["opc_blob_patch"] > 0) is not saver.full_copies_only
     # Corrupt the unrequested channel's blob; aget_channel_values must never read it.
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await conn.execute(
@@ -158,7 +183,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
         ],
     )
     assert latest == {
-        "patched": ["base-" + "x" * 2048, "delta"],
+        "patched": patched,
         "flag_true": True,
         "flag_false": False,
         "zero": 0,
@@ -167,7 +192,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
     }
 
     earlier = await aget_channel_values(saver, config("t", "01"), ["patched"])
-    assert earlier == {"patched": ["base-" + "x" * 2048]}
+    assert earlier == {"patched": base}
     assert await aget_channel_values(saver, config("no-such"), ["patched"]) == {}
 
 
@@ -179,17 +204,15 @@ async def test_aget_channel_values_refuses_delta_channel(
     await run_turns(app, "t", 4)
     history = [s async for s in app.aget_state_history(config("t"))]
 
-    # Latest checkpoint (post-snapshot: tracked in counters_since_delta_snapshot)
+    # history[0] names the channel in its delta counters; history[3] holds a
+    # snapshot of it and no counter. Each refuses on a different path.
+    counted, snapshot = history[0], history[3]
+    assert "messages" in counted.metadata["counters_since_delta_snapshot"]
+    assert "messages" not in snapshot.metadata["counters_since_delta_snapshot"]
     with pytest.raises(ValueError, match="DeltaChannel"):
-        await aget_channel_values(saver, history[0].config, ["messages"])
-
-    # Every checkpoint that holds a DeltaChannel snapshot or counter refuses cleanly,
-    # while a plain channel on the same thread reads normally.
-    for snap in history:
-        if "messages" in snap.values:
-            with pytest.raises(ValueError, match="DeltaChannel"):
-                await aget_channel_values(saver, snap.config, ["messages"])
-            break
+        await aget_channel_values(saver, counted.config, ["messages"])
+    with pytest.raises(ValueError, match="DeltaChannel"):
+        await aget_channel_values(saver, snapshot.config, ["messages"])
 
     notes = await aget_channel_values(saver, config("t"), ["notes"])
     assert "notes" in notes
@@ -213,7 +236,10 @@ async def test_afork_thread_copies_only_lineage_and_can_continue(
         config("src", fork_cp),
     )
 
+    src_before = await read_back(saver, "src")
     await afork_thread(saver, "src", "forked", checkpoint_id=fork_cp)
+    # The fork left the source thread as it was.
+    assert await read_back(saver, "src") == src_before
 
     # Target head is the forked checkpoint; newer steps and the sibling branch are gone.
     forked_head = await saver.aget_tuple(config("forked"))
@@ -249,8 +275,6 @@ async def test_afork_thread_copies_only_lineage_and_can_continue(
         getattr(m, "content", None) == "after-fork"
         for m in continued.values["messages"]
     )
-    # Source thread was not modified.
-    assert await read_back(saver, "src") != await read_back(saver, "forked")
 
 
 async def test_afork_thread_subgraph_inclusion_and_exclusion(
@@ -290,6 +314,100 @@ async def test_afork_thread_subgraph_inclusion_and_exclusion(
     assert len(with_sub_nss) > 1
     assert len(with_sub_nss) < len(all_src_nss)
     assert no_sub_nss == {""}
+
+
+async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _own_history_graph(_Chat).compile(checkpointer=saver)
+    await run_turns(app, "src", 2)
+    at_fork = await read_back(saver, "src")
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    await run_turns(app, "src", 2)
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert {ns for ns, _ in at_fork} == {"", "child"}
+    assert await read_back(saver, "forked") == at_fork
+
+
+async def test_afork_thread_copies_own_history_subgraph_written_at_exit(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _own_history_graph(_Chat).compile(checkpointer=saver)
+    await _run_exit_turns(app, "src", 2)
+    at_fork = await read_back(saver, "src")
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    await _run_exit_turns(app, "src", 2)
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert {ns for ns, _ in at_fork} == {"", "child"}
+    assert await read_back(saver, "forked") == at_fork
+
+
+async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
+    await _run_exit_turns(app, "src", 2)
+    at_fork = await read_back(saver, "src")
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    # Default durability: an exit-mode run would store its delta writes on the fork point.
+    await run_turns(app, "src", 2)
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert {ns for ns, _ in at_fork} == {"", "child"}
+    assert await read_back(saver, "forked") == at_fork
+
+
+async def test_afork_thread_copies_subgraph_ancestors_outside_the_root_lineage(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
+    await run_turns(app, "src", 1)
+    first_turn_end = await saver.aget_tuple(config("src"))
+    assert first_turn_end is not None
+    await run_turns(app, "src", 1)
+    # A new input at an earlier root checkpoint: the subgraph still continues from its
+    # latest checkpoint, so its parent chain leaves the new root branch.
+    await app.ainvoke(
+        {"messages": [{"role": "user", "content": "branch"}]},
+        config("src", first_turn_end.config.get("configurable", {})["checkpoint_id"]),
+    )
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    want = (await app.aget_state(config("src", checkpoint_ns="child"))).values
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert len(want["messages"]) == 6
+    forked = await app.aget_state(config("forked", checkpoint_ns="child"))
+    assert forked.values == want
 
 
 async def test_afork_thread_error_paths(
