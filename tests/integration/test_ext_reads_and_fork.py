@@ -28,6 +28,7 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    _content,
     big_graph,
     config,
     counts,
@@ -128,12 +129,14 @@ async def test_aget_latest_tuples_reads_non_root_namespace(
 async def test_aget_channel_values_reads_inline_and_patched_without_touching_others(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
+    base = [_content(i) for i in range(20)]
+    patched = [*base, _content(20)]
     await _put_values(
         saver,
         "t",
         "01",
         {
-            "patched": ["base-" + "x" * 2048],
+            "patched": base,
             "other": ["other-" + "y" * 2048],
             "flag_true": True,
             "flag_false": False,
@@ -147,7 +150,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
         "t",
         "02",
         {
-            "patched": ["base-" + "x" * 2048, "delta"],
+            "patched": patched,
             "other": ["other-" + "y" * 2048, "delta2"],
             "flag_true": True,
             "flag_false": False,
@@ -157,6 +160,8 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
         },
         parent_id="01",
     )
+    # the fixture reaches what the read must decode: a patch (when patching is on)
+    assert ((await counts(db, "t"))["opc_blob_patch"] > 0) is not saver.full_copies_only
     # Corrupt the unrequested channel's blob; aget_channel_values must never read it.
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await conn.execute(
@@ -178,7 +183,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
         ],
     )
     assert latest == {
-        "patched": ["base-" + "x" * 2048, "delta"],
+        "patched": patched,
         "flag_true": True,
         "flag_false": False,
         "zero": 0,
@@ -187,7 +192,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
     }
 
     earlier = await aget_channel_values(saver, config("t", "01"), ["patched"])
-    assert earlier == {"patched": ["base-" + "x" * 2048]}
+    assert earlier == {"patched": base}
     assert await aget_channel_values(saver, config("no-such"), ["patched"]) == {}
 
 
