@@ -128,6 +128,9 @@ The workflow then:
 2. **ci** — runs `ci.yml` (lint, types, the unit suite on every Python, coverage with
    the integration tier, and isolated wheel/sdist install smoke tests across Python
    3.11–3.14) on the tagged commit. Nothing is attested or published unless it passes.
+   **pg-matrix** runs `pg-version-matrix.yml` beside it: the integration suite on
+   PostgreSQL 15–18, where only 15 and 16 can stop the release
+   ([ADR-0006](docs/adr/0006-postgres-matrix.md)).
 3. **attest** — generates GitHub SLSA build provenance attestations (`actions/attest-build-provenance`)
    for the wheel and sdist, verifiable via `gh attestation verify`.
 4. **publish-pypi** — every tag, pre-releases included: uploads to PyPI through trusted

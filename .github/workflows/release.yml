@@ -1,6 +1,6 @@
 name: release
 
-# A pushed `v*` tag on a commit of main runs CI on it, builds the sdist and wheel once,
+# A pushed `v*` tag on a commit of main runs CI and the PostgreSQL matrix on it, builds the sdist and wheel once,
 # publishes them through PyPI trusted publishing, then opens the GitHub Release. The `pypi`
 # environment and its trusted publisher are configured on GitHub and PyPI, not here
 # (CONTRIBUTING.md, "Release process").
@@ -117,10 +117,16 @@ jobs:
     permissions:
       contents: read  # actions/checkout in ci.yml
 
+  pg-matrix:
+    # The integration suite on PostgreSQL 15-18; only 15 and 16 can block (ADR-0006).
+    uses: ./.github/workflows/pg-version-matrix.yml
+    permissions:
+      contents: read  # actions/checkout in pg-version-matrix.yml
+
   attest:
     # SLSA build provenance stored in GitHub (verifiable via `gh attestation verify`).
     # Runs after CI passes, in an isolated job with no checkout or test code.
-    needs: [build, ci]
+    needs: [build, ci, pg-matrix]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
@@ -140,7 +146,7 @@ jobs:
 
   publish-pypi:
     # Every tag, pre-releases included.
-    needs: [build, ci, attest]
+    needs: [build, ci, pg-matrix, attest]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     environment:
