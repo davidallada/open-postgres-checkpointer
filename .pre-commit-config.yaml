@@ -1,3 +1,8 @@
+# Restrict hooks to pre-commit unless they opt into another stage (e.g. uv-sync
+# on post-checkout/post-merge); otherwise always-run hooks like no-commit-to-branch
+# trip on `git pull` / `git checkout` on main.
+default_stages: [pre-commit]
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
