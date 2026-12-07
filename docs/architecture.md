@@ -46,8 +46,8 @@ upstream on disk by construction.
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | History of one channel | Not built yet ([ADR-0034](adr/0034-channel-history-to-build.md)) |
-| Latest value of named channels; messages of a thread, paged | Not shipped: a recipe on `aget_state` ([ADR-0025](adr/0025-thread-listing-only.md)) |
-| Channels changed between two checkpoints; latest checkpoint of many threads | Not shipped: a recipe on `aget_tuple` ([ADR-0025](adr/0025-thread-listing-only.md)) |
+| Extended reads and thread forking (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `afork_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md)) |
+| Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`
 ([ADR-0038](adr/0038-deferred-serde-compression-async-commit.md)); element decomposition,
@@ -83,7 +83,7 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
    full copy is stored and becomes the new base. Values under `min_compress_bytes` (default
    `MIN_COMPRESS_BYTES`, `256`) stay plain. All three thresholds are configurable via
    `PatchConfig` and can be calibrated against an existing database with `opc-calibrate`
-   ([ADR-0044](adr/0044-configurable-patch-thresholds-and-calibration.md)).
+   ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)).
 3. One statement, array parameters, `ON CONFLICT`. A retried `put` is a no-op.
 4. Serializing, compressing, patching and decoding run on one thread per saver, never on the event
    loop.

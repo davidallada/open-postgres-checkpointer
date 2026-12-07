@@ -1,6 +1,6 @@
 # ADR-0025 — Convenience reads: thread listing only
 
-- **Status:** Accepted
+- **Status:** Superseded by ADR-0044
 - **Date:** 2026-11-13
 - **Supersedes:** ADR-0004
 - **Authors:** project maintainers

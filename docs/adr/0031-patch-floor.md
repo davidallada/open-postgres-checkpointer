@@ -1,6 +1,6 @@
 # ADR-0031 — A floor below which values are never patched
 
-- **Status:** Superseded by [ADR-0044](0044-configurable-patch-thresholds-and-calibration.md)
+- **Status:** Superseded by [ADR-0045](0045-configurable-patch-thresholds-and-calibration.md)
 - **Date:** 2026-11-14
 - **Supersedes:** _none_
 - **Authors:** project maintainers

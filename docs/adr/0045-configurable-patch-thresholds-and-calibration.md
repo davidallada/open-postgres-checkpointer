@@ -1,4 +1,4 @@
-# ADR-0044 — Configurable patch thresholds (`PatchConfig`) and corpus calibration
+# ADR-0045 — Configurable patch thresholds (`PatchConfig`) and corpus calibration
 
 - **Status:** Accepted
 - **Date:** 2026-12-07

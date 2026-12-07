@@ -198,7 +198,7 @@ refuses calls in child processes with `CheckpointerError`.
   (`min_patch_bytes=1024`), and patches are kept when at most 25% of their base's stored size
   (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
   every reader decodes stored values from their type tags regardless of the writer's thresholds
-  ([ADR-0044](adr/0044-configurable-patch-thresholds-and-calibration.md)).
+  ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)).
 
 ## Calibrating configuration from existing data
 

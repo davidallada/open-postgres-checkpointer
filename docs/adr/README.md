@@ -80,13 +80,13 @@ record three earlier decisions that had no number. The design and its current st
 | [0022](0022-head-rows-every-mode.md) | Head rows are written in every mode | Accepted |
 | [0023](0023-expiry-under-live-run.md) | A thread that expires under a live run is deleted | Accepted |
 | [0024](0024-no-head-time-index.md) | No index on the head row's last-write time | Accepted |
-| [0025](0025-thread-listing-only.md) | Convenience reads: thread listing only | Accepted |
+| [0025](0025-thread-listing-only.md) | Convenience reads: thread listing only | Superseded by [ADR-0044](0044-ext-module.md) |
 | [0026](0026-channel-history-deferred.md) | History of one channel, deferred until measured | Superseded by [ADR-0034](0034-channel-history-to-build.md) |
 | [0027](0027-listing-shape.md) | Thread listing is a function taking the saver | Accepted |
 | [0028](0028-listing-filter-order.md) | Listing's filter and order | Accepted |
 | [0029](0029-listing-index.md) | The listing index | Superseded by [ADR-0040](0040-listing-index-tie-breaker.md) |
 | [0030](0030-large-thread-put-bar-pool.md) | The large-thread `put` bar is judged on one saver | Accepted |
-| [0031](0031-patch-floor.md) | A floor below which values are never patched | Superseded by [ADR-0044](0044-configurable-patch-thresholds-and-calibration.md) |
+| [0031](0031-patch-floor.md) | A floor below which values are never patched | Superseded by [ADR-0045](0045-configurable-patch-thresholds-and-calibration.md) |
 | [0032](0032-base-cache-default.md) | The base cache stays at 64 MiB | Accepted |
 | [0033](0033-cross-namespace-bases.md) | Cross-namespace bases, deferred | Accepted |
 | [0034](0034-channel-history-to-build.md) | History of one channel, to be built | Accepted (not yet implemented) |
@@ -99,4 +99,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0041](0041-default-pool-connection-check.md) | Default zero-RTT pool checkout check in `from_conn_string` | Accepted |
 | [0042](0042-pool-only-constructors.md) | The savers take a pool, not a connection, a pipeline or a sync pool | Accepted |
 | [0043](0043-migration-lock-timeout.md) | Migration statements wait one second for a table lock, then retry | Accepted |
-| [0044](0044-configurable-patch-thresholds-and-calibration.md) | Configurable patch thresholds (`PatchConfig`) and corpus calibration | Accepted |
+| [0044](0044-ext-module.md) | Opt-in `ext` submodule for extended operations | Accepted |
+| [0045](0045-configurable-patch-thresholds-and-calibration.md) | Configurable patch thresholds (`PatchConfig`) and corpus calibration | Accepted |
