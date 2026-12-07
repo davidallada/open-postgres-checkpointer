@@ -44,7 +44,7 @@ upstream on disk by construction.
 | Thread expiry and a sweeper method the application calls | Ships |
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
-| History of one channel | Not built yet ([ADR-0034](adr/0034-channel-history-to-build.md)) |
+| History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
 | Extended reads and thread forking (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `afork_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0025](adr/0025-thread-listing-only.md)) |
 
