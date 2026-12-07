@@ -9,16 +9,29 @@ base's stored size, so a base of one or two messages would be rewritten as a ful
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Literal
+import hashlib
+import operator
+import os
+import random
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
 import pytest
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.serde.types import TASKS, _DeltaSnapshot
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, Send, interrupt
 from psycopg import AsyncConnection
 from psycopg.errors import ForeignKeyViolation
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _sql
+from open_postgres_checkpointer.ext import aexport_thread, aimport_thread
+from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import META, config, messages, new_checkpoint
 from .conftest import (
@@ -665,10 +678,12 @@ def _expected(t: CheckpointTuple) -> list[HumanMessage]:
     return _run_value(run, step) if run else _value(step)
 
 
-async def _all_read_back(saver: AsyncOpenPostgresCheckpointer, thread: str) -> int:
-    """Assert every checkpoint of ``thread`` reads back as put, by list and by id; returns
-    how many there are."""
-    listed = [t async for t in saver.alist(config(thread))]
+async def _all_read_back(
+    saver: AsyncOpenPostgresCheckpointer, thread: str, checkpoint_ns: str = ""
+) -> int:
+    """Assert every checkpoint of ``thread`` in ``checkpoint_ns`` reads back as put, by
+    list and by id; returns how many there are."""
+    listed = [t async for t in saver.alist(config(thread, checkpoint_ns=checkpoint_ns))]
     for t in listed:
         assert t.checkpoint["channel_values"]["m"] == _expected(t), t.config
         got = await saver.aget_tuple(t.config)
@@ -739,6 +754,503 @@ async def test_threads_whose_version_strings_coincide_read_their_own_values(
             assert await _all_read_back(reader, thread) == 5
     for thread in ("t1", "t2"):
         assert any(t == _PATCH for _, t, _ in await _stored(db, thread))
+
+
+async def _put_coinciding(
+    saver: AsyncOpenPostgresCheckpointer,
+    parent: RunnableConfig,
+    step: int,
+    run: str,
+) -> RunnableConfig:
+    """Checkpoint ``c{run}{step}`` holding ``_run_value(run, step)`` (``_value(step)``
+    with no run) at version ``{step}``, the same string whatever the run."""
+    value = _run_value(run, step) if run else _value(step)
+    return await saver.aput(
+        parent,
+        _checkpoint(f"c{run}{step:02}", value, f"{step:02}"),
+        META,
+        {"m": f"{step:02}"},
+    )
+
+
+async def test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinciding_versions(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Deleting a thread forgets its cached bases. Another saver recreates the thread with
+    the same version strings, so a base kept from before the delete would carry the
+    version of the new full copy but the deleted content: the next patch would be made
+    against the wrong bytes and the database could not tell."""
+    await _grow(ours, "t", 5)
+    await ours.adelete_thread("t")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        last = await _put_coinciding(other, config("t"), 1, "x")
+
+    for step in range(2, 6):
+        last = await _put_coinciding(ours, last, step, "x")
+
+    assert await _all_read_back(ours, "t") == 5
+    assert await _all_read_back(fresh_reader, "t") == 5
+    assert await _stored(db, "t") == [
+        ("01", _FULL, None),
+        *[(f"{i:02}", _PATCH, "01") for i in range(2, 6)],
+    ]
+
+
+async def test_root_and_subgraph_namespaces_with_coinciding_versions_read_their_own_values(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """One thread, one channel, equal versions in the root and a subgraph namespace: each
+    namespace patches against, and reads, its own base (rule 5)."""
+    root, sub = config("t"), config("t", checkpoint_ns="sub")
+    for step in range(1, 6):
+        root = await _put_coinciding(ours, root, step, "")
+        sub = await _put_coinciding(ours, sub, step, "x")
+
+    for reader in (ours, fresh_reader):
+        assert await _all_read_back(reader, "t") == 5
+        assert await _all_read_back(reader, "t", "sub") == 5
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        cur = await conn.execute(
+            """SELECT checkpoint_ns, count(*) FROM opc_blob_patch WHERE thread_id = 't'
+               GROUP BY checkpoint_ns ORDER BY checkpoint_ns"""
+        )
+        assert await cur.fetchall() == [("", 4), ("sub", 4)]
+
+
+def _large(entries: int) -> list[str]:
+    """``entries`` strings of 1 KB of random hex: ~3 MB at 3,000, and nothing in one
+    entry repeats another, so only the base can make an appended value's patch small."""
+    return [random.Random(i).randbytes(512).hex() for i in range(entries)]
+
+
+async def test_a_multi_megabyte_value_grown_by_small_appends_is_stored_as_a_small_patch(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Rule 3: above 1 MiB the patch's match tables reach the whole base."""
+    last = config("t")
+    for step in range(4):
+        last = await _put(ours, last, step + 1, _large(3_000 + step))
+
+    read = await fresh_reader.aget_tuple(last)
+
+    assert read is not None
+    assert read.checkpoint["channel_values"]["m"] == _large(3_003)
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        cur = await conn.execute(
+            """SELECT b.version, b.type, p.base_version, octet_length(b.blob)
+               FROM checkpoint_blobs b
+               LEFT JOIN opc_blob_patch p USING (thread_id, checkpoint_ns, channel, version)
+               WHERE b.thread_id = 't' ORDER BY b.version"""
+        )
+        rows = await cur.fetchall()
+    assert [r[:3] for r in rows] == [
+        ("01", _FULL, None),
+        *[(f"{i:02}", _PATCH, "01") for i in range(2, 5)],
+    ]
+    assert rows[0][3] > 1024 * 1024
+    assert all(size < 64 * 1024 for *_, size in rows[1:]), rows
+
+
+# ── thresholds through Postgres (docs/architecture.md §4 rule 2) ──────────────
+
+
+def _sized(saver: AsyncOpenPostgresCheckpointer, size: int, text: str) -> list[str]:
+    """A one-string list whose serialized form is exactly ``size`` bytes: a prefix of
+    ``text``."""
+    for k in range(max(0, size - 8), size + 1):
+        value = [text[:k]]
+        if len(saver.serde.dumps_typed(value)[1]) == size:
+            return value
+    msg = f"no prefix of the text serializes to {size} bytes"
+    raise AssertionError(msg)
+
+
+def _hex(seed: int, chars: int) -> str:
+    """``chars`` characters of random hex: compresses to about half, never to nothing."""
+    return random.Random(seed).randbytes(chars // 2 + 1).hex()[:chars]
+
+
+async def _stored_by_channel(
+    uri: str, thread: str
+) -> dict[tuple[str, str], tuple[str, str | None]]:
+    """``(channel, version) -> (type, base version)`` of each stored value of ``thread``."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(
+            """SELECT b.channel, b.version, b.type, p.base_version FROM checkpoint_blobs b
+               LEFT JOIN opc_blob_patch p USING (thread_id, checkpoint_ns, channel, version)
+               WHERE b.thread_id = %s""",
+            (thread,),
+        )
+        return {(c, v): (t, b) for c, v, t, b in await cur.fetchall()}
+
+
+async def _put_channels(
+    saver: AsyncOpenPostgresCheckpointer,
+    parent: RunnableConfig,
+    checkpoint_id: str,
+    values: dict[str, Any],
+    version: str,
+) -> RunnableConfig:
+    """Checkpoint ``checkpoint_id`` holding ``values``, every channel at ``version``."""
+    versions: ChannelVersions = dict.fromkeys(values, version)
+    return await saver.aput(
+        parent, new_checkpoint(checkpoint_id, values, versions), META, versions
+    )
+
+
+async def test_a_value_one_byte_under_the_compression_floor_stays_plain_and_one_at_it_compresses(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    floor = ours.patch_config.min_compress_bytes
+    values = {
+        "under": _sized(ours, floor - 1, "a" * floor),
+        "at": _sized(ours, floor, "a" * floor),
+    }
+    last = await _put_channels(ours, config("t"), "c01", values, "01")
+
+    read = await fresh_reader.aget_tuple(last)
+
+    assert await _stored_by_channel(db, "t") == {
+        ("under", "01"): ("msgpack", None),
+        ("at", "01"): (_FULL, None),
+    }
+    assert read is not None
+    assert read.checkpoint["channel_values"] == values
+
+
+async def test_a_value_one_byte_under_the_patch_floor_is_a_full_copy_and_one_at_it_patches(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Both values are their base cut short, so each patch would be tiny: only the floor
+    decides, and the warm saver holds both bases."""
+    floor = ours.patch_config.min_patch_bytes
+    text = {"under": _hex(1, floor + 200), "at": _hex(2, floor + 200)}
+    first = await _put_channels(
+        ours, config("t"), "c01", {c: [t] for c, t in text.items()}, "01"
+    )
+    values = {
+        "under": _sized(ours, floor - 1, text["under"]),
+        "at": _sized(ours, floor, text["at"]),
+    }
+    last = await _put_channels(ours, first, "c02", values, "02")
+
+    read = await fresh_reader.aget_tuple(last)
+
+    stored = await _stored_by_channel(db, "t")
+    assert (stored["under", "02"], stored["at", "02"]) == (
+        (_FULL, None),
+        (_PATCH, "01"),
+    )
+    assert read is not None
+    assert read.checkpoint["channel_values"] == values
+
+
+async def test_a_change_whose_patch_passes_the_fraction_is_a_new_base_for_later_patches(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """A patch over ``patch_fraction`` of its base's stored size is stored as a full copy,
+    which the next small change patches against."""
+    start = [_hex(i, 1000) for i in range(4)]
+    rewritten = [*start, *(_hex(100 + i, 1000) for i in range(4))]  # patch ~ 2 KB
+    steps = [start, [*start, "small"], rewritten, [*rewritten, "small"]]
+    last = config("t")
+    for i, value in enumerate(steps, start=1):
+        last = await _put(ours, last, i, value)
+
+    assert await _stored(db, "t") == [
+        ("01", _FULL, None),
+        ("02", _PATCH, "01"),
+        ("03", _FULL, None),
+        ("04", _PATCH, "03"),
+    ]
+    got = [
+        t.checkpoint["channel_values"]["m"]
+        async for t in fresh_reader.alist(config("t"))
+    ]
+    assert got == steps[::-1]
+
+
+async def test_many_channels_with_coinciding_versions_each_patch_against_their_own_base(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Rule 5 by channel: every channel of one put at the same version string."""
+    channels = [f"ch{i}" for i in range(12)]
+    steps = [
+        {
+            c: [*(_hex(i * 10 + j, 400) for j in range(8)), *map(str, range(n))]
+            for i, c in enumerate(channels)
+        }
+        for n in range(3)
+    ]
+    last = config("t")
+    for n, values in enumerate(steps, start=1):
+        last = await _put_channels(ours, last, f"c{n:02}", values, f"{n:02}")
+
+    for reader in (ours, fresh_reader):
+        listed = [
+            t.checkpoint["channel_values"] async for t in reader.alist(config("t"))
+        ]
+        assert listed == steps[::-1]
+    stored = await _stored_by_channel(db, "t")
+    assert {stored[c, "03"] for c in channels} == {(_PATCH, "01")}
+
+
+def _unusual(step: int) -> list[Any]:
+    """Records the serde writes as ext types or non-ASCII text, growing by one a step."""
+    return [
+        {
+            "text": f"ünïcødé {i} 日本語 🙂 " * 8,
+            "raw": bytes(range(256)) * 2,
+            "when": datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=i),
+            "id": uuid.UUID(int=i),
+            "amount": Decimal(f"{i}.10"),
+            "pair": (i, -i),
+            "tags": {f"tag-{i}", f"tag-{i + 1}"},
+        }
+        for i in range(10 + step)
+    ]
+
+
+async def test_unicode_and_ext_typed_values_read_back_through_their_patches(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    last = config("t")
+    for step in range(1, 4):
+        last = await _put(ours, last, step, _unusual(step))
+
+    got = [
+        t.checkpoint["channel_values"]["m"]
+        async for t in fresh_reader.alist(config("t"))
+    ]
+
+    assert [t for _, t, _ in await _stored(db, "t")] == [_FULL, _PATCH, _PATCH]
+    # what the serde alone returns: some types (a tuple, say) do not come back as put
+    assert got == [
+        ours.serde.loads_typed(ours.serde.dumps_typed(_unusual(step)))
+        for step in (3, 2, 1)
+    ]
+
+
+# ── Send fan-out, and serdes whose type tag is not msgpack ───────────────────
+
+
+class _FanOut(TypedDict):
+    items: list[str]
+    results: Annotated[list[str], operator.add]
+
+
+def _work(packet: dict[str, str]) -> dict[str, list[str]]:
+    item = packet["item"]
+    answer = interrupt(f"approve {item[:8]}?") if item.startswith("ask") else "auto"
+    return {"results": [f"{item[:8]}:{answer}"]}
+
+
+def _fan_out_graph() -> Any:
+    g: Any = StateGraph(_FanOut)
+    g.add_node("work", _work)
+    g.add_conditional_edges(START, _send_each_item, ["work"])
+    return g
+
+
+def _send_each_item(state: _FanOut) -> list[Send]:
+    return [Send("work", {"item": i}) for i in state["items"]]
+
+
+async def _graph_history(saver: Any, thread: str) -> list[Any]:
+    """Every state of ``thread`` as a graph reads it: values, next nodes, and each task's
+    name, interrupts and result."""
+    app = _fan_out_graph().compile(checkpointer=saver)
+    return [
+        (s.values, s.next, [(t.name, t.interrupts, t.result) for t in s.tasks])
+        async for s in app.aget_state_history(config(thread))
+    ]
+
+
+async def test_a_send_fanout_written_by_us_reads_back_everywhere(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """Each Send packet is a pending write of over 256 B, stored compressed; a run stopped
+    at an interrupt mid fan-out and resumed reads back the same through every reader,
+    and through upstream once rehydrated."""
+    items = [
+        f"{kind}-{i}-" + _hex(i, 400) for i, kind in enumerate(["a", "ask", "b", "c"])
+    ]
+    app = _fan_out_graph().compile(checkpointer=ours)
+    await app.ainvoke({"items": items, "results": []}, config("t"))
+    await app.ainvoke(Command(resume="yes"), config("t"))
+
+    want = await _graph_history(ours, "t")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as fresh,
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=True
+        ) as plain,
+    ):
+        assert await _graph_history(fresh, "t") == want
+        assert await _graph_history(plain, "t") == want
+    assert set(await _channel_write_types(db, "t", TASKS)) == {_FULL}
+    await rehydrate(db)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        assert await _graph_history(upstream, "t") == want
+
+    assert sorted(want[0][0]["results"]) == sorted(
+        f"{i[:8]}:{'yes' if i.startswith('ask') else 'auto'}" for i in items
+    )
+
+
+async def _channel_write_types(uri: str, thread: str, channel: str) -> list[str]:
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(
+            "SELECT type FROM checkpoint_writes WHERE thread_id = %s AND channel = %s",
+            (thread, channel),
+        )
+        return [t for (t,) in await cur.fetchall()]
+
+
+class _StubCipher:
+    """XOR with a SHA-256 keystream under a fresh nonce per message, as AES-EAX does: no
+    two ciphertexts share bytes, so nothing compresses or patches."""
+
+    def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
+        nonce = os.urandom(16)
+        return "stub", nonce + self._xor(nonce, plaintext)
+
+    def decrypt(self, ciphername: str, ciphertext: bytes) -> bytes:
+        assert ciphername == "stub"
+        return self._xor(ciphertext[:16], ciphertext[16:])
+
+    @staticmethod
+    def _xor(nonce: bytes, data: bytes) -> bytes:
+        stream = b"".join(
+            hashlib.sha256(nonce + i.to_bytes(8, "big")).digest()
+            for i in range(len(data) // 32 + 1)
+        )
+        return bytes(a ^ b for a, b in zip(data, stream, strict=False))
+
+
+async def test_an_encrypted_serde_round_trips_and_rolls_back(db: str) -> None:
+    """Ciphertext neither compresses nor patches, so every value and write is stored as
+    upstream stores it, under the serde's own ``+stub`` tag, through every path out."""
+    serde = EncryptedSerializer(_StubCipher())
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
+        last = await _grow(saver, "t", 4)
+        await saver.aput_writes(last, [("m", messages(10))], "task")
+        bundle = await aexport_thread(saver, "t")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, serde=serde
+    ) as reader:
+        want = [
+            t.checkpoint["channel_values"]["m"] async for t in reader.alist(config("t"))
+        ]
+    stored = {t for _, t, _ in await _stored(db, "t")} | set(
+        await _write_types(db, "t")
+    )
+    await rehydrate(db)
+    async with AsyncPostgresSaver.from_conn_string(db, serde=serde) as upstream:
+        via_upstream = [
+            t.checkpoint["channel_values"]["m"]
+            async for t in upstream.alist(config("t"))
+        ]
+    assert bundle is not None
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as dst:
+        await aimport_thread(dst, bundle, target_thread_id="imported")
+        imported = [
+            t.checkpoint["channel_values"]["m"]
+            async for t in dst.alist(config("imported"))
+        ]
+
+    assert stored == {"msgpack+stub"}
+    assert want == [_value(i) for i in range(4, 0, -1)]
+    assert via_upstream == want
+    assert {b.type for b in bundle.blobs} == {"msgpack+stub"}
+    assert imported == want
+
+
+class _FixedNonceCipher(_StubCipher):
+    """The stub cipher with one nonce for every message: a deterministic cipher, so a
+    grown plaintext's ciphertext starts with its base's, and patches."""
+
+    def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
+        nonce = bytes(16)
+        return "stub", nonce + self._xor(nonce, plaintext)
+
+
+async def test_a_deterministic_custom_serde_patches_and_keeps_its_type_tag(
+    db: str,
+) -> None:
+    serde = EncryptedSerializer(_FixedNonceCipher())
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
+        await _grow(saver, "t", 4)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as fresh:
+        got = [
+            t.checkpoint["channel_values"]["m"] async for t in fresh.alist(config("t"))
+        ]
+    stored = await _stored(db, "t")
+    await rehydrate(db)
+    async with AsyncPostgresSaver.from_conn_string(db, serde=serde) as upstream:
+        via_upstream = [
+            t.checkpoint["channel_values"]["m"]
+            async for t in upstream.alist(config("t"))
+        ]
+
+    # ciphertext does not compress, so the base keeps upstream's form; patches still apply
+    assert stored == [
+        ("01", "msgpack+stub", None),
+        *[(f"{i:02}", "opc:zstd-patch:msgpack+stub", "01") for i in range(2, 5)],
+    ]
+    assert got == [_value(i) for i in range(4, 0, -1)]
+    assert via_upstream == got
+
+
+class _Opaque:
+    """A value msgpack refuses (``__slots__``, no ext hook), so the serde pickles it."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Opaque) and other.text == self.text
+
+    def __hash__(self) -> int:
+        return hash(self.text)
+
+
+async def test_pickle_fallback_values_patch_and_read_back(db: str) -> None:
+    serde = JsonPlusSerializer(pickle_fallback=True)
+    steps = [[_Opaque(m.content) for m in _value(i)] for i in range(1, 5)]  # pyright: ignore[reportArgumentType]
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
+        assert saver.serde.dumps_typed(steps[0])[0] == "pickle"
+        last = config("t")
+        for i, value in enumerate(steps, start=1):
+            last = await _put(saver, last, i, value)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as fresh:
+        got = [
+            t.checkpoint["channel_values"]["m"] async for t in fresh.alist(config("t"))
+        ]
+
+    assert await _stored(db, "t") == [
+        ("01", "opc:zstd:pickle", None),
+        *[(f"{i:02}", "opc:zstd-patch:pickle", "01") for i in range(2, 5)],
+    ]
+    assert got == steps[::-1]
 
 
 # ── failures, retries and cancellation ───────────────────────────────────────

@@ -10,20 +10,25 @@ from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 import psycopg
 import pytest
 from langchain_core.messages import AIMessage, AnyMessage
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph, add_messages
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, sql
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     MigrationError,
     OpenPostgresCheckpointer,
     PatchConfig,
+    _migrations,
     _patch,
 )
 from open_postgres_checkpointer.calibrate import calibrate, main
 
+from ._lifecycle import META, config, messages, new_checkpoint
+
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.base import BaseCheckpointSaver
 
     from .conftest import UpstreamWrittenDb
 
@@ -210,6 +215,103 @@ async def test_calibrate_writes_past_an_exactly_spent_budget_are_truncated(
     assert capped.corpus.truncated_by_bytes is True
 
 
+async def _chain(saver: BaseCheckpointSaver[Any], thread: str, steps: range) -> None:
+    """Checkpoints ``steps`` of ``thread``, each a step on from the last, holding a list
+    ``m`` one ~300 B message longer (~6 KB on, past the patch floor): the same values
+    whichever saver stores them."""
+    for i in steps:
+        version = f"{i + 1:04}"
+        await saver.aput(
+            config(thread, f"{i - 1:03}" if i else None),
+            new_checkpoint(f"{i:03}", {"m": messages(20 + i)}, {"m": version}),
+            META,
+            {"m": version},
+        )
+
+
+async def _pending(saver: BaseCheckpointSaver[Any], thread: str) -> None:
+    """A ~9 KB pending write on :func:`_chain`'s eighth checkpoint."""
+    await saver.aput_writes(config(thread, "007"), [("m", messages(30))], "task")
+
+
+async def _row_forms(uri: str, thread: str) -> tuple[int, int, int]:
+    """``thread``'s patches, rows this saver compressed (patches included), and plain rows,
+    across its stored values and pending writes."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(
+            """SELECT (SELECT count(*) FROM opc_blob_patch WHERE thread_id = %(t)s),
+                      count(*) FILTER (WHERE type LIKE 'opc:%%'),
+                      count(*) FILTER (WHERE type NOT LIKE 'opc:%%')
+               FROM (SELECT type FROM checkpoint_blobs WHERE thread_id = %(t)s
+                     UNION ALL
+                     SELECT type FROM checkpoint_writes WHERE thread_id = %(t)s) r""",
+            {"t": thread},
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    return row
+
+
+# Single-letter thread ids throughout: the side-row estimate counts the thread id's bytes,
+# so threads compared report by report need ids of one length.
+
+
+async def test_calibrate_reads_a_full_copies_thread_as_the_same_values_stored_as_patches(
+    db: str,
+) -> None:
+    """Calibration decodes every row back to its value, so a thread a full_copies_only
+    saver wrote, all plain rows, reports exactly as the same values stored as patches: the
+    same numbers and the same recommendation."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, full_copies_only=True
+    ) as full:
+        await _chain(full, "f", range(8))
+        await _pending(full, "f")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as patched:
+        await _chain(patched, "p", range(8))
+        await _pending(patched, "p")
+    full_forms, patched_forms = await _row_forms(db, "f"), await _row_forms(db, "p")
+
+    full_report = await calibrate(db, thread_ids=["f"])
+    patched_report = await calibrate(db, thread_ids=["p"])
+
+    assert full_forms == (0, 0, 9)  # 8 stored values and the write, all plain
+    assert patched_forms[0] > 0
+    assert full_report.to_dict() == patched_report.to_dict()
+    corpus = full_report.corpus
+    assert corpus.checkpoints_sampled == corpus.blobs_sampled == 8
+    assert corpus.writes_sampled == 1
+    assert full_report.recommended_estimate.patched_blobs > 0
+    assert full_report.recommended_estimate.total_bytes < full_report.upstream_bytes
+
+
+async def test_calibrate_reads_a_thread_upstream_and_our_patches_wrote_as_one_only_patches_wrote(
+    db: str,
+) -> None:
+    """Upstream wrote a thread's first half and its pending write, our saver, patching,
+    its second half: it reports as the same values all stored by our saver, and the
+    database as both threads."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await _chain(upstream, "m", range(4))
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours:
+        await _chain(ours, "m", range(4, 8))
+        await _chain(ours, "p", range(8))
+        await _pending(ours, "p")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await _pending(upstream, "m")
+    patches, _, plain = await _row_forms(db, "m")
+
+    mixed = await calibrate(db, thread_ids=["m"])
+    patched = await calibrate(db, thread_ids=["p"])
+    whole = await calibrate(db)
+
+    assert (patches > 0, plain >= 5) == (True, True)  # upstream's 4 values and write
+    assert mixed.to_dict() == patched.to_dict()
+    assert whole.corpus.threads_sampled == 2
+    assert whole.corpus.blobs_sampled == 2 * patched.corpus.blobs_sampled
+    assert whole.upstream_bytes == 2 * patched.upstream_bytes
+
+
 async def test_calibrate_cut_drops_a_patch_whose_base_sorts_after_it(db: str) -> None:
     """Unpadded versions can sort a patch before its base; a cut between them must not
     raise ``PatchError``."""
@@ -314,6 +416,82 @@ async def test_calibrate_refuses_unmigrated_db(fresh_db: str) -> None:
         await calibrate(fresh_db)
 
 
+async def _upstream_migrated_to(uri: str, version: int) -> None:
+    """Upstream's ledger, then its migrations 1..``version`` applied and 0..``version``
+    recorded, as its setup() would; -1 leaves the ledger empty."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        await conn.execute(_migrations.MIGRATIONS[0])
+        for v in range(1, version + 1):
+            await conn.execute(_migrations.MIGRATIONS[v])
+        for v in range(version + 1):
+            await conn.execute(
+                "INSERT INTO checkpoint_migrations (v) VALUES (%s)", (v,)
+            )
+
+
+@pytest.mark.parametrize(
+    ("version", "label"), [(-1, "no versions"), (1, "version 1"), (2, "version 2")]
+)
+async def test_calibrate_refuses_a_database_whose_upstream_head_lacks_the_checkpoint_tables(
+    fresh_db: str, version: int, label: str
+) -> None:
+    await _upstream_migrated_to(fresh_db, version)
+
+    with pytest.raises(
+        MigrationError, match=f"records {label}, which is missing the checkpoint tables"
+    ):
+        await calibrate(fresh_db)
+
+
+async def test_calibrate_reads_a_database_upstream_migrated_only_to_the_checkpoint_tables(
+    fresh_db: str,
+) -> None:
+    """Version 3 is the first with all three checkpoint tables: enough to calibrate."""
+    await _upstream_migrated_to(fresh_db, 3)
+
+    report = await calibrate(fresh_db)
+
+    assert report.corpus.source_format == "upstream"
+    assert report.corpus.threads_sampled == 0
+
+
+@pytest.mark.parametrize(
+    ("ledger", "match"),
+    [
+        ("checkpoint_migrations", "newer langgraph-checkpoint-postgres"),
+        ("opc_migrations", "newer open-postgres-checkpointer"),
+    ],
+)
+async def test_calibrate_refuses_a_ledger_newer_than_this_saver(
+    db: str, ledger: str, match: str
+) -> None:
+    """A newer saver's tables may differ from the ones calibration reads."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute(
+            sql.SQL("INSERT INTO {0} (v) SELECT max(v) + 1 FROM {0}").format(
+                sql.Identifier(ledger)
+            )
+        )
+
+    with pytest.raises(MigrationError, match=match):
+        await calibrate(db)
+
+
+async def test_calibrate_reads_a_database_whose_own_ledger_has_no_side_table_yet_as_upstream(
+    fresh_db: str,
+) -> None:
+    """Our ledger at version 0 has no opc_blob_patch (version 1 creates it), so the
+    database is read with upstream's statements."""
+    await _upstream_migrated_to(fresh_db, _migrations.HEAD)
+    async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
+        await conn.execute(_migrations.OPC_MIGRATIONS[0])
+        await conn.execute("INSERT INTO opc_migrations (v) VALUES (0)")
+
+    report = await calibrate(fresh_db)
+
+    assert report.corpus.source_format == "upstream"
+
+
 async def test_calibrate_empty_db(db: str) -> None:
     report = await calibrate(db)
     assert report.corpus.source_format == "opc"
@@ -414,3 +592,29 @@ SELECT thread_id FROM d""",
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         cur = await conn.execute("SELECT count(DISTINCT thread_id) FROM checkpoints")
         assert await cur.fetchone() == (3,)
+
+
+async def test_calibrate_thread_query_skips_nulls_and_caps_on_distinct_ids(
+    db: str,
+) -> None:
+    """Every checkpoint row's thread id (each thread's many times) and NULLs: the NULLs
+    are no thread, and three distinct ids under max_threads=3 fill the cap exactly
+    without saying more are waiting."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        app = _chat_graph().compile(checkpointer=saver)
+        for thread in ("a", "b", "c"):
+            for turn in range(2):
+                cfg: RunnableConfig = {"configurable": {"thread_id": thread}}
+                await app.ainvoke(
+                    {"messages": [{"role": "user", "content": f"{thread}-{turn}"}]}, cfg
+                )
+
+    report = await calibrate(
+        db,
+        max_threads=3,
+        thread_query="""SELECT NULL::text UNION ALL SELECT thread_id FROM checkpoints
+                        UNION ALL SELECT NULL::text""",
+    )
+
+    assert report.corpus.threads_sampled == 3
+    assert report.corpus.has_more_threads is False

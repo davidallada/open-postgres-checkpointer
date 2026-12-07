@@ -12,22 +12,27 @@ import asyncio
 import dataclasses
 import gc
 import os
+import re
 import signal
+import sys
 import threading
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     CheckpointerError,
     OpenPostgresCheckpointer,
+    PatchConfig,
     SweepReport,
     ThreadConflictError,
     alist_threads,
@@ -40,6 +45,7 @@ from .conftest import assert_conformance
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from types import AsyncGeneratorType
 
     from langchain_core.runnables import RunnableConfig
 
@@ -104,6 +110,47 @@ async def test_a_sync_graph_on_delta_channels_reads_back_as_through_the_async_sa
     assert await read_back(AsAsync(saver), "t") == expected
 
 
+async def _ours(uri: str) -> tuple[int, int]:
+    """Patches, and stored values this saver compressed (patches included)."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(
+            """SELECT (SELECT count(*) FROM opc_blob_patch),
+                      (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')"""
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    return row
+
+
+async def test_sync_from_conn_string_forwards_patch_config(db: str) -> None:
+    """A patch floor no value reaches: values are compressed, never patched."""
+    huge = PatchConfig(min_patch_bytes=1 << 40)
+    with OpenPostgresCheckpointer.from_conn_string(db, patch_config=huge) as saver:
+        _sync_turns(saver, delta=False)
+
+    patches, compressed = await _ours(db)
+    assert (patches, compressed > 0) == (0, True)
+
+
+async def test_sync_from_conn_string_forwards_full_copies_only(db: str) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db, full_copies_only=True) as saver:
+        _sync_turns(saver, delta=False)
+
+    assert await _ours(db) == (0, 0)
+
+
+def test_sync_from_conn_string_forwards_base_cache_bytes(db: str) -> None:
+    """The cache's bound also bounds the base a patch may rest on (``aput``'s
+    ``min(bound, max_base_len(...))``), so with no room for a base nothing is patched:
+    values are still compressed, and no base is held."""
+    with OpenPostgresCheckpointer.from_conn_string(db, base_cache_bytes=0) as saver:
+        _sync_turns(saver, delta=False)
+        held = saver._saver._base_cache.held
+
+    patches, compressed = asyncio.run(_ours(db))
+    assert (held, patches, compressed > 0) == (0, 0, True)
+
+
 def test_puts_from_many_threads_on_one_read_admit_exactly_one(
     saver: OpenPostgresCheckpointer,
 ) -> None:
@@ -164,6 +211,136 @@ def test_sweep_expired_deletes_an_idle_thread(saver: OpenPostgresCheckpointer) -
 
     assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
     assert saver.get_tuple(config("t")) is None
+
+
+#: Calls the async saver refuses, by id: the sync method's name (the async one's is ``a``
+#: and the name), its arguments and keyword arguments, and the error and message both raise.
+#: Thread ``t`` holds two checkpoints, so a mis-forwarded prune or copy changes its rows.
+_REFUSED_CALLS: dict[
+    str, tuple[str, tuple[Any, ...], dict[str, Any], type[Exception], str]
+] = {
+    "prune-a-str": (
+        "prune",
+        ("t",),
+        {},
+        TypeError,
+        "thread_ids must be a sequence of thread IDs, not a str",
+    ),
+    "prune-unknown-strategy": (
+        "prune",
+        (["t"],),
+        {"strategy": "keep_last"},
+        ValueError,
+        "Unknown prune strategy: 'keep_last'",
+    ),
+    "prune-keep-last-below-one": (
+        "prune",
+        (["t"],),
+        {"keep_last": 0},
+        ValueError,
+        "keep_last must be at least 1; got 0",
+    ),
+    "prune-keep-last-with-delete": (
+        "prune",
+        (["t"],),
+        {"strategy": "delete", "keep_last": 2},
+        ValueError,
+        "keep_last applies only to strategy='keep_latest', not 'delete'",
+    ),
+    "delete-for-runs-a-str": (
+        "delete_for_runs",
+        ("r",),
+        {},
+        TypeError,
+        "run_ids must be a sequence of run IDs, not a str",
+    ),
+    "sweep-max-threads-below-one": (
+        "sweep_expired",
+        (timedelta(0),),
+        {"max_threads": 0},
+        ValueError,
+        "max_threads must be at least 1; got 0",
+    ),
+    "sweep-negative-idle-for": (
+        "sweep_expired",
+        (timedelta(seconds=-1),),
+        {},
+        ValueError,
+        f"idle_for must be non-negative; got {timedelta(seconds=-1)!r}",
+    ),
+    "copy-onto-itself": (
+        "copy_thread",
+        ("t", "t"),
+        {},
+        ValueError,
+        "thread 't' already exists; copy_thread wrote nothing",
+    ),
+    "copy-a-missing-source-onto-an-occupied-target": (
+        "copy_thread",
+        ("no-such-thread", "t"),
+        {},
+        ValueError,
+        "thread 't' already exists; copy_thread wrote nothing",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs", "error", "message"),
+    _REFUSED_CALLS.values(),
+    ids=_REFUSED_CALLS.keys(),
+)
+async def test_a_refused_call_raises_what_the_async_saver_raises_and_changes_nothing(
+    db: str,
+    method: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    error: type[Exception],
+    message: str,
+) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        _put(saver, config("t"), "01")
+        _put(saver, config("t", "01"), "02")
+        before = await counts(db, "t")
+
+        with pytest.raises(error, match=f"^{re.escape(message)}$"):
+            getattr(saver, method)(*args, **kwargs)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
+        with pytest.raises(error, match=f"^{re.escape(message)}$"):
+            await getattr(async_saver, f"a{method}")(*args, **kwargs)
+
+    assert await counts(db, "t") == before
+
+
+async def test_a_sync_copy_refuses_a_patched_source_while_rehydrate_has_patching_off(
+    db: str,
+) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        _sync_turns(saver, delta=False)
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute("INSERT INTO opc_patching_off DEFAULT VALUES")
+    message = (
+        "thread 't' still holds rows in this saver's format (patches, compressed values "
+        "or compressed pending writes), but rehydrate has turned patching off; "
+        "copy_thread wrote nothing. Run rehydrate to the end first."
+    )
+
+    with (
+        OpenPostgresCheckpointer.from_conn_string(db) as saver,
+        pytest.raises(CheckpointerError, match=f"^{re.escape(message)}$"),
+    ):
+        saver.copy_thread("t", "dst")
+
+    assert set((await counts(db, "dst")).values()) == {0}
+
+
+async def test_a_sync_copy_of_a_missing_source_leaves_the_destination_empty(
+    saver: OpenPostgresCheckpointer, db: str
+) -> None:
+    """As the async saver: an absent source is no error, it copies nothing."""
+    saver.copy_thread("no-such-thread", "dst")
+
+    assert set((await counts(db, "dst")).values()) == {0}
 
 
 def test_leaving_from_conn_string_ends_the_loop_thread(db: str) -> None:
@@ -273,6 +450,38 @@ def test_sync_list_batches_cross_thread_hops_by_page(
     assert hops == 3
 
 
+def test_early_break_from_a_multi_page_sync_list_returns_cleanly(
+    saver: OpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With one item per page, the first next() leaves the async listing unfinished.
+    Dropping the iterator on the caller's thread closes the listing there and then,
+    rather than leaving it suspended for the loop's finalizer to close later."""
+    monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
+    for i in range(5):
+        _put(saver, config("t"), f"{i:04}")
+    listings: list[AsyncGeneratorType[Any, Any]] = []
+    real_alist = saver._saver.alist
+
+    def spy(*args: Any, **kwargs: Any) -> AsyncGeneratorType[Any, Any]:
+        listing = cast("AsyncGeneratorType[Any, Any]", real_alist(*args, **kwargs))
+        listings.append(listing)
+        return listing
+
+    monkeypatch.setattr(saver._saver, "alist", spy)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        it = saver.list(config("t"))
+        assert next(it) is not None
+        del it
+        gc.collect()
+
+    (listing,) = listings
+    assert listing.ag_frame is None  # closed: the spy's reference keeps it alive
+    assert [str(w.message) for w in caught] == []
+    assert saver.get_tuple(config("t")) is not None
+
+
 def test_cyclic_gc_of_abandoned_sync_iterator_on_loop_thread_never_deadlocks(
     db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -307,6 +516,21 @@ def test_cyclic_gc_of_abandoned_sync_iterator_on_loop_thread_never_deadlocks(
         assert saver.get_tuple(config("t")) is not None
 
 
+def _waits_on_a_future(thread_id: int) -> bool:
+    """Whether thread ``thread_id`` is inside ``concurrent.futures.Future.result``."""
+    frame = sys._current_frames().get(thread_id)
+    while frame is not None:
+        code = frame.f_code
+        if code.co_name == "result" and Path(code.co_filename).parts[-3:] == (
+            "concurrent",
+            "futures",
+            "_base.py",
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
 @pytest.mark.skipif(
     not hasattr(signal, "pthread_kill"), reason="POSIX pthread_kill required"
 )
@@ -314,12 +538,16 @@ def test_an_interrupted_call_cancels_its_work_on_the_loop(
     saver: OpenPostgresCheckpointer,
 ) -> None:
     cancelled = threading.Event()
+    main = threading.main_thread().ident or 0
 
     async def blocked() -> None:
         # Stands in for a statement in flight when the caller's thread is interrupted.
-        # The pause lets that thread reach its wait first so SIGINT hits inside the cancel handler.
-        await asyncio.sleep(0.5)
-        signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGINT)
+        # SIGINT is sent once that thread waits on the call's result, so the interrupt
+        # lands in the wait that must cancel the work, not before the future exists.
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            while not _waits_on_a_future(main):
+                await asyncio.sleep(0.01)
+        signal.pthread_kill(main, signal.SIGINT)
         try:
             await asyncio.sleep(60)
         except asyncio.CancelledError:

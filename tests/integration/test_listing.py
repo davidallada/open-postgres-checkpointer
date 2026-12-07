@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """Thread listing (docs/design/thread-listing.md §6) equals the answer the graph's own
 ``aget_state`` gives, thread by thread.
 
@@ -26,6 +27,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from psycopg import AsyncConnection
+from psycopg.errors import InvalidRowCountInLimitClause
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -36,6 +38,7 @@ from open_postgres_checkpointer import (
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
+from .test_core_ops import _TYPED_FILTERS, _TYPED_METADATA
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -372,3 +375,144 @@ async def test_alist_threads_with_limit_zero_sends_no_statements(
         statements.rowcounts.clear()
         assert [t async for t in alist_threads(saver, limit=0)] == []
         assert statements.rowcounts == []
+
+
+def _root(thread: str, checkpoint_id: str | None = None) -> RunnableConfig:
+    configurable: dict[str, Any] = {"thread_id": thread, "checkpoint_ns": ""}
+    if checkpoint_id is not None:
+        configurable["checkpoint_id"] = checkpoint_id
+    return {"configurable": configurable}
+
+
+async def _put_root(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread: str,
+    checkpoint_id: str,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    cp = empty_checkpoint()
+    cp["id"] = checkpoint_id
+    meta: Any = {"source": "loop", "step": 1, "parents": {}, **(metadata or {})}
+    await saver.aput(_root(thread), cp, meta, {})
+
+
+def _names(infos: list[ThreadInfo]) -> list[tuple[str, str]]:
+    return [
+        (
+            i.config.get("configurable", {})["thread_id"],
+            i.config.get("configurable", {})["checkpoint_id"],
+        )
+        for i in infos
+    ]
+
+
+async def test_listing_with_typed_filters_equals_upstreams_filter_on_each_latest_checkpoint(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The oracle: each thread's latest root checkpoint (``aget_tuple``), listed when
+    upstream's ``alist`` with the same filter returns it. Each thread's older checkpoint
+    holds another thread's metadata, so a filter matching only it must not list the
+    thread."""
+    n = len(_TYPED_METADATA)
+    for i, meta in enumerate(_TYPED_METADATA):
+        await _put_root(ours, f"t{i}", "00", _TYPED_METADATA[(i + 1) % n])
+        await _put_root(ours, f"t{i}", "01", meta)
+
+    partial = 0
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        for f in _TYPED_FILTERS:
+            want: list[tuple[str, str]] = []
+            for thread in sorted((f"t{i}" for i in range(n)), reverse=True):
+                latest = await ours.aget_tuple(_root(thread))
+                assert latest is not None
+                checkpoint_id = latest.config.get("configurable", {})["checkpoint_id"]
+                matching = [
+                    t.config.get("configurable", {})["checkpoint_id"]
+                    async for t in upstream.alist(_root(thread), filter=f)
+                ]
+                if checkpoint_id in matching:
+                    want.append((thread, checkpoint_id))
+            got = _names([i async for i in alist_threads(ours, filter=f)])
+            assert got == want, f
+            partial += 0 < len(want) < n
+    assert partial >= 8
+
+
+async def test_a_negative_limit_fails_in_postgres_as_upstreams_list_does(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await _put_root(ours, "t", "01")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        with pytest.raises(InvalidRowCountInLimitClause):
+            _ = [t async for t in upstream.alist(_root("t"), limit=-1)]
+    with pytest.raises(InvalidRowCountInLimitClause):
+        _ = [i async for i in alist_threads(ours, limit=-1)]
+
+
+async def test_an_empty_database_lists_no_threads(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    assert [i async for i in alist_threads(ours)] == []
+    assert [i async for i in alist_threads(ours, filter={"a": 1}, limit=3)] == []
+
+
+async def test_limit_and_before_at_their_bounds(
+    ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(aio, "_LIST_PAGE_SIZE", 2)
+    for i in range(4):  # 4: exactly two pages
+        await _put_root(ours, f"t{i}", f"{i:02}")
+    every = [("t3", "03"), ("t2", "02"), ("t1", "01"), ("t0", "00")]
+
+    assert _names([i async for i in alist_threads(ours)]) == every
+    assert _names([i async for i in alist_threads(ours, filter={})]) == every
+    for limit in (1, 2, 3, 4, 5):
+        assert (
+            _names([i async for i in alist_threads(ours, limit=limit)]) == every[:limit]
+        )
+    # after the last entry: nothing; after the first: the rest
+    assert [i async for i in alist_threads(ours, before=_root("t0", "00"))] == []
+    assert (
+        _names([i async for i in alist_threads(ours, before=_root("t3", "03"))])
+        == every[1:]
+    )
+    # a cursor names no row: one between two entries, and one past the newest
+    assert (
+        _names([i async for i in alist_threads(ours, before=_root("t", "015"))])
+        == every[2:]
+    )
+    assert (
+        _names([i async for i in alist_threads(ours, before=_root("t", "99"))]) == every
+    )
+    # a tie on the id goes by thread id, so a cursor at (02, t9) keeps t2 and (02, t0) drops it
+    assert (
+        _names([i async for i in alist_threads(ours, before=_root("t9", "02"))])
+        == every[1:]
+    )
+    assert (
+        _names([i async for i in alist_threads(ours, before=_root("t0", "02"))])
+        == every[2:]
+    )
+
+
+async def test_lifecycle_operations_move_or_drop_a_threads_entry(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """A deleted thread is not listed; a pruned one is listed at the checkpoint prune
+    kept; one whose latest root checkpoint a deleted run held is listed at its newest
+    remaining one; an untouched one, once, at its latest."""
+    for thread in ("deleted", "pruned", "run-deleted", "untouched"):
+        await _put_root(ours, thread, "01", {"run_id": f"{thread}-old"})
+        await _put_root(ours, thread, "02", {"run_id": f"{thread}-new"})
+
+    await ours.adelete_thread("deleted")
+    await ours.aprune(["pruned"])
+    await ours.adelete_for_runs(["run-deleted-new"])
+
+    listed = [i async for i in alist_threads(ours)]
+    assert _names(listed) == [
+        ("untouched", "02"),
+        ("pruned", "02"),
+        ("run-deleted", "01"),
+    ]
+    assert listed[2].metadata.get("run_id") == "run-deleted-old"

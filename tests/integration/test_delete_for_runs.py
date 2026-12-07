@@ -3,8 +3,9 @@
 checkpoints read stays (ADR-0012 and ADR-0013: no erasure guarantee, chains kept, never refused).
 
 Survivors are compared on values, metadata and writes; a parent in the deleted run is
-severed, as upstream's prune severs. Every test runs with patches on and in full-copies
-mode.
+severed, as upstream's prune severs. Every test on our own writes runs with patches on and
+in full-copies mode; on threads only upstream wrote, which a delete writes nothing to, they
+are read back through upstream's saver.
 """
 
 from __future__ import annotations
@@ -12,9 +13,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.types import TASKS
+from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
 
@@ -27,8 +32,11 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _subgraph_graph
-from .test_prune import _blobs, _namespaces, _reads
+from .conftest import _subgraph_graph, checkpoint_key, without_token
+from .test_prune import _HEAD, _blobs, _namespaces, _pre_v4_head, _reads
+
+if TYPE_CHECKING:
+    from .conftest import UpstreamWrittenDb
 
 pytestmark = pytest.mark.integration
 
@@ -231,3 +239,114 @@ async def test_delete_for_runs_with_empty_run_ids_is_a_silent_noop(
 
     assert statements.rowcounts == []
     assert caplog.text == ""
+
+
+# ── threads only upstream wrote ─────────────────────────────────────────────────────
+async def _upstream_runs(uri: str, turns: int, *, delta: bool) -> Any:
+    """``turns`` runs, ``r-0`` on, of :func:`big_graph` on thread ``runs``, written by
+    upstream's saver: LangGraph stamps each run's checkpoints with its ``run_id``. Returns
+    the uncompiled graph."""
+    builder = big_graph(delta=delta)
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        await run_turns(
+            builder.compile(checkpointer=upstream), "runs", turns, run_id="r"
+        )
+    return builder
+
+
+async def _upstream_reads(
+    upstream: AsyncPostgresSaver, thread: str
+) -> dict[tuple[str, str], Any]:
+    """Each checkpoint's values, metadata and writes as upstream's ``alist`` reads them,
+    keyed as :func:`read_back` keys them. Not ``read_back``: upstream holds its lock across
+    ``alist``, so a history read inside the loop never gets it."""
+    return {
+        checkpoint_key(t)[1:]: (t.checkpoint, t.metadata, t.pending_writes)
+        async for t in upstream.alist(config(thread))
+    }
+
+
+async def test_a_run_upstream_wrote_goes_and_the_rest_reads_back_through_upstream_unchanged(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    """The survivors read back through upstream's saver as before, and through ours as
+    upstream reads them (a severed parent included); no other thread loses a row."""
+    uri = upstream_written_db.uri
+    await _upstream_runs(uri, 3, delta=False)
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        before = await _upstream_reads(upstream, "runs")
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as ours:
+            await ours.setup()
+            await ours.adelete_for_runs(["r-0"])
+            mine = [without_token(t) async for t in ours.alist(config("runs"))]
+        after = await _upstream_reads(upstream, "runs")
+        theirs = [t async for t in upstream.alist(config("runs"))]
+        rest = {
+            checkpoint_key(t): t
+            async for t in upstream.alist(None)
+            if checkpoint_key(t)[0] != "runs"
+        }
+    survivors = {k for k, v in before.items() if v[1]["run_id"] != "r-0"}
+
+    assert 0 < len(survivors) < len(before)  # r-0 matched some checkpoints, not all
+    assert after == {k: before[k] for k in survivors}
+    assert mine == theirs
+    assert rest == upstream_written_db.checkpoints
+
+
+async def test_older_runs_upstream_wrote_on_a_delta_thread_keep_the_chain_newer_runs_replay(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    """ADR-0013 on upstream's rows: each newer run's checkpoint reads back through
+    upstream's saver, and the graph on upstream's saver rebuilds the same state there."""
+    uri = upstream_written_db.uri
+    older = [f"r-{turn}" for turn in range(6)]
+    builder = await _upstream_runs(uri, 12, delta=True)
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        app = builder.compile(checkpointer=upstream)
+        before = await _upstream_reads(upstream, "runs")
+        newer = {k for k, v in before.items() if v[1]["run_id"] not in older}
+        states = {k: (await app.aget_state(config("runs", k[1]))).values for k in newer}
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as ours:
+            await ours.setup()
+            await ours.adelete_for_runs(older)
+        after = await _upstream_reads(upstream, "runs")
+        states_after = {
+            k: (await app.aget_state(config("runs", k[1]))).values for k in newer
+        }
+
+    assert {k: after[k] for k in newer} == {k: before[k] for k in newer}
+    assert states_after == states
+    assert before.keys() > after.keys() > newer  # some older checkpoints kept, not all
+
+
+async def test_a_pre_v4_heads_sends_parent_in_a_deleted_run_stays_for_upstreams_read(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    """A pre-v4 head reads its pending sends from its parent's writes, so the parent stays
+    when its run is deleted, as upstream's prune keeps it: the head reads back through
+    upstream unchanged, its parent included."""
+    uri = upstream_written_db.uri
+    await _pre_v4_head(uri)
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        await conn.execute(
+            """UPDATE checkpoints SET metadata = metadata || jsonb_build_object(
+                   'run_id', CASE WHEN checkpoint_id = %s THEN 'new' ELSE 'old' END)
+               WHERE thread_id = 'pregel-tasks-01'""",
+            (_HEAD,),
+        )
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        before = await upstream.aget_tuple(config("pregel-tasks-01"))
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as ours:
+            await ours.setup()
+            await ours.adelete_for_runs(["old"])
+            mine = await ours.aget_tuple(config("pregel-tasks-01"))
+        after = await upstream.aget_tuple(config("pregel-tasks-01"))
+        left = [t async for t in upstream.alist(config("pregel-tasks-01"))]
+
+    assert before is not None
+    assert before.checkpoint["channel_values"][TASKS]  # the head has sends
+    assert after == before
+    assert mine is not None
+    assert without_token(mine) == after
+    assert len(left) == 2  # the head and the parent holding its sends
