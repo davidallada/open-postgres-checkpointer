@@ -180,17 +180,15 @@ async def test_aget_channel_values_refuses_delta_channel(
     await run_turns(app, "t", 4)
     history = [s async for s in app.aget_state_history(config("t"))]
 
-    # Latest checkpoint (post-snapshot: tracked in counters_since_delta_snapshot)
+    # history[0] names the channel in its delta counters; history[3] holds a
+    # snapshot of it and no counter. Each refuses on a different path.
+    counted, snapshot = history[0], history[3]
+    assert "messages" in counted.metadata["counters_since_delta_snapshot"]
+    assert "messages" not in snapshot.metadata["counters_since_delta_snapshot"]
     with pytest.raises(ValueError, match="DeltaChannel"):
-        await aget_channel_values(saver, history[0].config, ["messages"])
-
-    # Every checkpoint that holds a DeltaChannel snapshot or counter refuses cleanly,
-    # while a plain channel on the same thread reads normally.
-    for snap in history:
-        if "messages" in snap.values:
-            with pytest.raises(ValueError, match="DeltaChannel"):
-                await aget_channel_values(saver, snap.config, ["messages"])
-            break
+        await aget_channel_values(saver, counted.config, ["messages"])
+    with pytest.raises(ValueError, match="DeltaChannel"):
+        await aget_channel_values(saver, snapshot.config, ["messages"])
 
     notes = await aget_channel_values(saver, config("t"), ["notes"])
     assert "notes" in notes
@@ -214,7 +212,10 @@ async def test_afork_thread_copies_only_lineage_and_can_continue(
         config("src", fork_cp),
     )
 
+    src_before = await read_back(saver, "src")
     await afork_thread(saver, "src", "forked", checkpoint_id=fork_cp)
+    # The fork left the source thread as it was.
+    assert await read_back(saver, "src") == src_before
 
     # Target head is the forked checkpoint; newer steps and the sibling branch are gone.
     forked_head = await saver.aget_tuple(config("forked"))
@@ -250,8 +251,6 @@ async def test_afork_thread_copies_only_lineage_and_can_continue(
         getattr(m, "content", None) == "after-fork"
         for m in continued.values["messages"]
     )
-    # Source thread was not modified.
-    assert await read_back(saver, "src") != await read_back(saver, "forked")
 
 
 async def test_afork_thread_subgraph_inclusion_and_exclusion(
