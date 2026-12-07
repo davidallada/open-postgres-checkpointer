@@ -25,6 +25,8 @@ repos:
     hooks:
       - id: codespell
         additional_dependencies: ["tomli"]
+        # Corpus fixtures hold base64 row bytes, not prose.
+        exclude: ^tests/corpus/.*\.jsonl$
 
   # Secret scanning: a leaked token is caught before it reaches a commit.
   - repo: https://github.com/gitleaks/gitleaks
