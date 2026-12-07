@@ -709,3 +709,24 @@ async def test_the_rollback_guides_drop_leaves_no_relation_of_ours_and_upstream_
         ]
         await upstream.adelete_thread("t")
         assert [t async for t in upstream.alist(None)] == []
+
+
+async def test_rehydrate_sync_dry_run_and_rollback(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    await _grow(ours, "t", 4)
+    before = await _ours_left(db)
+    assert before[0] > 0
+
+    preview = await asyncio.to_thread(rehydrate_module.rehydrate_sync, db, dry_run=True)
+    assert preview.patches == before[0]
+    assert preview.batches == 0
+    assert await _ours_left(db) == before
+
+    report = await asyncio.to_thread(rehydrate_module.rehydrate_sync, db)
+    assert report.patches == preview.patches
+    assert report.full_copies == preview.full_copies
+    assert report.batches > 0
+    assert await _ours_left(db) == (0, 0)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        assert await upstream.aget_tuple(config("t")) is not None

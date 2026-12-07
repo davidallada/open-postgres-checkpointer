@@ -410,6 +410,24 @@ async def test_afork_thread_copies_subgraph_ancestors_outside_the_root_lineage(
     assert forked.values == want
 
 
+async def test_afork_thread_stops_at_an_ancestor_newer_than_the_fork_point(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    # The base lineage walk's rule: an overwritten checkpoint can name a newer one as its
+    # parent, and upstream's walk pages downwards from the target, so it never reaches it.
+    await _put_values(saver, "src", "03", {"tag": "c"})
+    await _put_values(saver, "src", "01", {"tag": "a"}, parent_id="03")
+    await _put_values(saver, "src", "02", {"tag": "b"}, parent_id="01")
+
+    await afork_thread(saver, "src", "forked", checkpoint_id="02")
+
+    forked_ids = [
+        t.config.get("configurable", {})["checkpoint_id"]
+        async for t in saver.alist(config("forked"))
+    ]
+    assert forked_ids == ["02", "01"]
+
+
 async def test_afork_thread_error_paths(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
