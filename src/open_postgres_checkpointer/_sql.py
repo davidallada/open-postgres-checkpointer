@@ -211,28 +211,30 @@ def copy_rows_sql(
     blobs: LiteralString,
     writes: LiteralString,
     patches: LiteralString,
+    *,
+    where: LiteralString,
     head_id: LiteralString,
 ) -> LiteralString:
     """The CTEs that write a copy: ``copied_checkpoints``, ``copied_blobs``,
     ``copied_writes``, ``copied_patches`` and ``copied_head``.
 
-    Each of the first four arguments is a fixed row source, ``<table or CTE> WHERE
-    <predicate>``, with the columns of the table it fills. Its rows go in under
-    ``%(target)s`` when the statement's ``go`` CTE, which must come first, is true. When
-    anything was copied the target gets a head row at ``head_id``, a fixed expression.
+    Each of the first four arguments names a table or CTE with the columns of the table
+    it fills. Its rows matching ``where`` go in under ``%(target)s`` when the statement's
+    ``go`` CTE, which must come first, is true. When anything was copied the target gets a
+    head row at ``head_id``, a fixed expression.
     """
     return f"""copied_checkpoints AS (
     INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
                              type, checkpoint, metadata)
     SELECT %(target)s, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
            checkpoint, metadata
-    FROM {checkpoints} AND (SELECT go FROM go)
+    FROM {checkpoints} WHERE {where} AND (SELECT go FROM go)
     RETURNING 1
 ),
 copied_blobs AS (
     INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
     SELECT %(target)s, checkpoint_ns, channel, version, type, blob
-    FROM {blobs} AND (SELECT go FROM go)
+    FROM {blobs} WHERE {where} AND (SELECT go FROM go)
     RETURNING 1
 ),
 copied_writes AS (
@@ -240,14 +242,14 @@ copied_writes AS (
                                    task_path, idx, channel, type, blob)
     SELECT %(target)s, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
            type, blob
-    FROM {writes} AND (SELECT go FROM go)
+    FROM {writes} WHERE {where} AND (SELECT go FROM go)
     RETURNING 1
 ),
 -- the patch rows' keys reference the blob rows above; checked at the statement's end
 copied_patches AS (
     INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
     SELECT %(target)s, checkpoint_ns, channel, version, base_version
-    FROM {patches} AND (SELECT go FROM go)
+    FROM {patches} WHERE {where} AND (SELECT go FROM go)
 ),
 -- a new generation, so no token read from an earlier thread of this id matches; replaces
 -- a row upstream's delete_thread left behind
@@ -263,12 +265,20 @@ copied_head AS (
 )"""  # noqa: S608 -- interpolates only callers' fixed fragments
 
 
+# Whether the copy's target thread already has rows; COPY_TARGET_ROWS_SQL counts the same
+# three tables.
+TARGET_OCCUPIED: LiteralString = """EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
+           OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
+           OR EXISTS (SELECT 1 FROM checkpoint_writes WHERE thread_id = %(target)s)
+               AS occupied"""
+
 _COPY_WRITES = copy_rows_sql(
-    "checkpoints WHERE thread_id = %(source)s",
-    "checkpoint_blobs WHERE thread_id = %(source)s",
-    "checkpoint_writes WHERE thread_id = %(source)s",
-    "opc_blob_patch WHERE thread_id = %(source)s",
-    """(SELECT max(checkpoint_id) FROM checkpoints
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+    "opc_blob_patch",
+    where="thread_id = %(source)s",
+    head_id="""(SELECT max(checkpoint_id) FROM checkpoints
             WHERE thread_id = %(source)s AND checkpoint_ns = '')""",
 )
 
@@ -280,10 +290,7 @@ _COPY_WRITES = copy_rows_sql(
 # COPY_TARGET_ROWS_SQL's total).
 COPY_THREAD_SQL: LiteralString = f"""
 WITH state AS (
-    SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_writes WHERE thread_id = %(target)s)
-               AS occupied,
+    SELECT {TARGET_OCCUPIED},
            EXISTS (SELECT 1 FROM opc_patching_off)
            AND (EXISTS (SELECT 1 FROM checkpoint_blobs
                         WHERE thread_id = %(source)s AND type LIKE 'opc:%%')

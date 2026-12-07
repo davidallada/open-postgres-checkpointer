@@ -1203,12 +1203,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         target_thread_id: str,
         operation: str,
         **extra: object,
-    ) -> int:
-        """Run a copy statement and return how many checkpoint, blob and write rows it copied.
+    ) -> tuple[object, ...]:
+        """Run a copy statement and return the columns it reports after its first three.
 
         ``statement`` is built on `_sql.copy_rows_sql` and returns ``occupied``,
-        ``refused`` and ``copied``; ``extra`` holds its parameters besides ``source`` and
-        ``target``. ``operation`` names the caller in the errors, which are the ones
+        ``refused`` and ``copied`` first; ``extra`` holds its parameters besides ``source``
+        and ``target``. ``operation`` names the caller in the errors, which are the ones
         `acopy_thread` documents.
         """
         params = {
@@ -1232,8 +1232,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     # rows (occupied), or when rehydrate has turned patching off and
                     # the rows to copy hold rows of ours (refused).
                     await cur.execute(statement, params)
-                    occupied, refused, copied = cast(
-                        "tuple[bool, bool, int]", await cur.fetchone()
+                    occupied, refused, copied, *rest = cast(
+                        "tuple[bool, bool, int, *tuple[object, ...]]",
+                        await cur.fetchone(),
                     )
                     if not (occupied or refused):
                         # 3. Count the target's rows in a newer snapshot. A put to the
@@ -1257,7 +1258,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 "rehydrate to the end first."
             )
             raise CheckpointerError(msg)
-        return copied
+        return tuple(rest)
 
     async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         """Copy every checkpoint, write and stored value of a thread to another thread.

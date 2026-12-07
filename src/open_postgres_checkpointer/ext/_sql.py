@@ -27,12 +27,11 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
 
 # ── aget_channel_values ─────────────────────────────────────────────────────────────────
 
-_BASES = _core_sql._with_bases(skip=False)  # pyright: ignore[reportPrivateUsage]
-
 
 def _channel_values_sql(target: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
     (plus any patch bases) for one checkpoint."""
+    bases = _core_sql._with_bases(skip=False)  # pyright: ignore[reportPrivateUsage]
     return f"""
 WITH cp AS MATERIALIZED (
     SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata
@@ -58,7 +57,7 @@ vers AS MATERIALIZED (
 keys AS (
     SELECT thread_id, checkpoint_ns, channel, version FROM vers WHERE version IS NOT NULL
 ),
-{_BASES}
+{bases}
 SELECT 'c'::text AS kind, v.channel, v.version, v.inline, v.has_inline, v.is_delta,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version
 FROM vers v
@@ -86,11 +85,12 @@ CHANNEL_VALUES_LATEST_SQL: LiteralString = _channel_values_sql(
 # ── afork_thread ────────────────────────────────────────────────────────────────────────
 
 _FORK_WRITES = _core_sql.copy_rows_sql(
-    "selected_checkpoints WHERE TRUE",
-    "selected_blobs WHERE TRUE",
-    "selected_writes WHERE TRUE",
-    "needed_patches WHERE TRUE",
-    "%(checkpoint_id)s",
+    "selected_checkpoints",
+    "selected_blobs",
+    "selected_writes",
+    "needed_patches",
+    where="TRUE",
+    head_id="%(checkpoint_id)s",
 )
 
 # Copy a source thread's root parent chain up to `checkpoint_id` (plus, when
@@ -100,10 +100,7 @@ _FORK_WRITES = _core_sql.copy_rows_sql(
 # `checkpoint_id`.
 FORK_THREAD_SQL: LiteralString = f"""
 WITH RECURSIVE state AS (
-    SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(target)s)
-           OR EXISTS (SELECT 1 FROM checkpoint_writes WHERE thread_id = %(target)s)
-               AS occupied,
+    SELECT {_core_sql.TARGET_OCCUPIED},
            NOT EXISTS (
                SELECT 1 FROM checkpoints
                WHERE thread_id = %(source)s AND checkpoint_ns = ''
@@ -221,6 +218,7 @@ go AS (SELECT NOT (occupied OR missing OR refused) AS go FROM refusal),
 {_FORK_WRITES}
 SELECT r.occupied, r.refused,
        (SELECT count(*) FROM copied_checkpoints) + (SELECT count(*) FROM copied_blobs)
-       + (SELECT count(*) FROM copied_writes) AS copied
+       + (SELECT count(*) FROM copied_writes) AS copied,
+       r.missing
 FROM refusal r
 """  # noqa: S608 -- interpolates only core's fixed fragments

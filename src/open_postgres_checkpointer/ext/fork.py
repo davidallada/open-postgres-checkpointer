@@ -49,7 +49,7 @@ async def afork_thread(
         CheckpointerError: `rehydrate` has turned patching off while rows in the forked
             lineage still use this saver's format.
     """
-    copied = await saver._copy_rows(  # pyright: ignore[reportPrivateUsage]
+    (missing,) = await saver._copy_rows(  # pyright: ignore[reportPrivateUsage]
         _ext_sql.FORK_THREAD_SQL,
         source_thread_id,
         target_thread_id,
@@ -57,8 +57,7 @@ async def afork_thread(
         checkpoint_id=str(checkpoint_id),
         include_subgraphs=include_subgraphs,
     )
-    # The checkpoint itself is always copied, so nothing copied means it was not found.
-    if not copied:
+    if missing:
         msg = (
             f"checkpoint {checkpoint_id!r} was not found in root namespace of "
             + f"thread {source_thread_id!r}; fork_thread wrote nothing"
