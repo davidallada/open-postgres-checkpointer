@@ -348,3 +348,73 @@ CHANNEL_HISTORY_BY_ID_SQL: LiteralString = _channel_history_sql(
 CHANNEL_HISTORY_LATEST_SQL: LiteralString = _channel_history_sql(
     " ORDER BY checkpoint_id DESC LIMIT 1"
 )
+
+
+# ── aexport_thread / aimport_thread ─────────────────────────────────────────────────────
+
+EXPORT_CHECKPOINTS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata
+FROM checkpoints
+WHERE thread_id = %(thread_id)s
+ORDER BY checkpoint_ns, checkpoint_id
+"""
+
+EXPORT_BLOBS_SQL: LiteralString = """
+SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.blob, p.base_version
+FROM checkpoint_blobs b
+LEFT JOIN opc_blob_patch p
+  ON p.thread_id = b.thread_id AND p.checkpoint_ns = b.checkpoint_ns
+ AND p.channel = b.channel AND p.version = b.version
+WHERE b.thread_id = %(thread_id)s
+ORDER BY b.checkpoint_ns, b.channel, b.version
+"""
+
+EXPORT_WRITES_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob
+FROM checkpoint_writes
+WHERE thread_id = %(thread_id)s
+ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
+"""
+
+IMPORT_CHECKPOINTS_SQL: LiteralString = """
+INSERT INTO checkpoints
+    (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
+SELECT %(target)s, r.checkpoint_ns, r.checkpoint_id, r.parent_checkpoint_id, r.type,
+       r.checkpoint, r.metadata
+FROM unnest(
+    %(nss)s::text[], %(ids)s::text[], %(parents)s::text[], %(types)s::text[],
+    %(checkpoints)s::jsonb[], %(metadatas)s::jsonb[]
+) AS r(checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
+"""
+
+IMPORT_BLOBS_SQL: LiteralString = """
+INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+SELECT %(target)s, r.checkpoint_ns, r.channel, r.version, r.type, r.blob
+FROM unnest(
+    %(nss)s::text[], %(channels)s::text[], %(versions)s::text[], %(types)s::text[],
+    %(blobs)b::bytea[]
+) AS r(checkpoint_ns, channel, version, type, blob)
+"""
+
+IMPORT_WRITES_SQL: LiteralString = """
+INSERT INTO checkpoint_writes
+    (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob)
+SELECT %(target)s, r.checkpoint_ns, r.checkpoint_id, r.task_id, r.task_path, r.idx,
+       r.channel, r.type, r.blob
+FROM unnest(
+    %(nss)s::text[], %(ids)s::text[], %(task_ids)s::text[], %(task_paths)s::text[],
+    %(idxs)s::int[], %(channels)s::text[], %(types)s::text[], %(blobs)b::bytea[]
+) AS r(checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob)
+"""
+
+# The head as COPY_THREAD_SQL picks it: max() in the database's collation, over the rows
+# the statements before this one inserted.
+IMPORT_HEAD_SQL: LiteralString = """
+INSERT INTO opc_thread_head (thread_id, head_id, seq)
+SELECT %(target)s,
+       (SELECT max(checkpoint_id) FROM checkpoints
+        WHERE thread_id = %(target)s AND checkpoint_ns = ''),
+       nextval('opc_head_seq')
+ON CONFLICT (thread_id) DO UPDATE
+SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
+"""

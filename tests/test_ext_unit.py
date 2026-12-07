@@ -9,9 +9,15 @@ import pytest
 import open_postgres_checkpointer
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, ext
 from open_postgres_checkpointer.ext import (
+    EXPORT_FORMAT_VERSION,
+    ExportedBlob,
+    ExportedCheckpoint,
+    ExportedWrite,
+    ThreadExport,
     aget_channel_history,
     aget_channel_values,
     aget_latest_tuples,
+    aimport_thread,
 )
 
 if TYPE_CHECKING:
@@ -30,15 +36,24 @@ class _ClosedTrapPool:
 
 def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
     expected = {
+        "EXPORT_FORMAT_VERSION",
         "ChannelVersion",
+        "ExportedBlob",
+        "ExportedCheckpoint",
+        "ExportedWrite",
+        "ThreadExport",
+        "aexport_thread",
         "afork_thread",
         "aget_channel_history",
         "aget_channel_values",
         "aget_latest_tuples",
+        "aimport_thread",
+        "export_thread",
         "fork_thread",
         "get_channel_history",
         "get_channel_values",
         "get_latest_tuples",
+        "import_thread",
     }
     assert set(ext.__all__) == expected
     assert expected <= set(dir(ext))
@@ -85,3 +100,87 @@ async def test_aget_channel_history_validates_limit() -> None:
                 saver, {"configurable": {"thread_id": "t"}}, "messages", limit=0
             )
         ] == []
+
+
+def test_thread_export_bytes_round_trip_and_validation() -> None:
+    bundle = ThreadExport(
+        format_version=EXPORT_FORMAT_VERSION,
+        thread_id="t-1",
+        checkpoints=(
+            ExportedCheckpoint(
+                checkpoint_ns="",
+                checkpoint_id="01",
+                parent_checkpoint_id=None,
+                type=None,
+                checkpoint={"id": "01", "v": 4},
+                metadata={"step": 0},
+            ),
+        ),
+        blobs=(
+            ExportedBlob("", "notes", "1", "msgpack", b"\x00\x01\xff"),
+            ExportedBlob("", "empty_ch", "1", "empty", None),
+        ),
+        writes=(
+            ExportedWrite("", "01", "task-1", "", 0, "notes", "msgpack", b"raw-write"),
+        ),
+    )
+    raw = bundle.to_bytes()
+    assert ThreadExport.from_bytes(raw) == bundle
+
+    with pytest.raises(ValueError, match="invalid ThreadExport bundle"):
+        ThreadExport.from_bytes(b"not-gzip")
+
+    import gzip
+    import json
+
+    bad_version = gzip.compress(
+        json.dumps(
+            {
+                "format_version": 999,
+                "thread_id": "t",
+                "checkpoints": [],
+                "blobs": [],
+                "writes": [],
+            }
+        ).encode()
+    )
+    with pytest.raises(ValueError, match="unsupported ThreadExport format_version"):
+        ThreadExport.from_bytes(bad_version)
+
+
+async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    bad_blob = ThreadExport(
+        format_version=EXPORT_FORMAT_VERSION,
+        thread_id="t",
+        checkpoints=(),
+        blobs=(ExportedBlob("", "ch", "1", "opc:zstd:msgpack", b"x"),),
+        writes=(),
+    )
+    bad_write = ThreadExport(
+        format_version=EXPORT_FORMAT_VERSION,
+        thread_id="t",
+        checkpoints=(),
+        blobs=(),
+        writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "opc:zstd:msgpack", b"x"),),
+    )
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="non-portable encoding"):
+            await aimport_thread(saver, bad_blob)
+        with pytest.raises(ValueError, match="non-portable encoding"):
+            await aimport_thread(saver, bad_write)
+
+
+async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    for body in ({"id": "02", "v": 4}, {"v": 4}):
+        bundle = ThreadExport(
+            format_version=EXPORT_FORMAT_VERSION,
+            thread_id="t",
+            checkpoints=(ExportedCheckpoint("", "01", None, None, body, {}),),
+            blobs=(),
+            writes=(),
+        )
+        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+            with pytest.raises(ValueError, match="holds a checkpoint with id"):
+                await aimport_thread(saver, bundle)

@@ -19,6 +19,17 @@ if TYPE_CHECKING:
         aget_channel_history,
         get_channel_history,
     )
+    from open_postgres_checkpointer.ext.portability import (
+        EXPORT_FORMAT_VERSION,
+        ExportedBlob,
+        ExportedCheckpoint,
+        ExportedWrite,
+        ThreadExport,
+        aexport_thread,
+        aimport_thread,
+        export_thread,
+        import_thread,
+    )
     from open_postgres_checkpointer.ext.reads import (
         aget_channel_values,
         aget_latest_tuples,
@@ -27,7 +38,19 @@ if TYPE_CHECKING:
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "EXPORT_FORMAT_VERSION": (
+        "open_postgres_checkpointer.ext.portability",
+        "EXPORT_FORMAT_VERSION",
+    ),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
+    "ExportedBlob": ("open_postgres_checkpointer.ext.portability", "ExportedBlob"),
+    "ExportedCheckpoint": (
+        "open_postgres_checkpointer.ext.portability",
+        "ExportedCheckpoint",
+    ),
+    "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
+    "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
+    "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "afork_thread": ("open_postgres_checkpointer.ext.fork", "afork_thread"),
     "aget_channel_history": (
         "open_postgres_checkpointer.ext.history",
@@ -41,6 +64,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_tuples",
     ),
+    "aimport_thread": ("open_postgres_checkpointer.ext.portability", "aimport_thread"),
+    "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "fork_thread": ("open_postgres_checkpointer.ext.fork", "fork_thread"),
     "get_channel_history": (
         "open_postgres_checkpointer.ext.history",
@@ -54,18 +79,28 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "get_latest_tuples",
     ),
+    "import_thread": ("open_postgres_checkpointer.ext.portability", "import_thread"),
 }
 
 __all__ = [
+    "EXPORT_FORMAT_VERSION",
     "ChannelVersion",
+    "ExportedBlob",
+    "ExportedCheckpoint",
+    "ExportedWrite",
+    "ThreadExport",
+    "aexport_thread",
     "afork_thread",
     "aget_channel_history",
     "aget_channel_values",
     "aget_latest_tuples",
+    "aimport_thread",
+    "export_thread",
     "fork_thread",
     "get_channel_history",
     "get_channel_values",
     "get_latest_tuples",
+    "import_thread",
 ]
 
 
