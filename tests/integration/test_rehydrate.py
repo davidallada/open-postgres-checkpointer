@@ -329,39 +329,53 @@ async def test_a_saver_that_finds_patching_off_in_put_writes_holds_no_base(
     assert ours._base_cache.held == 0
 
 
+class _CountingPolls:
+    """The connection ``_wait_for_older_transactions`` polls on; sets ``looping`` at its
+    second poll, which it sends only after its first found a transaction to wait for."""
+
+    def __init__(self, conn: AsyncConnection[Any], looping: asyncio.Event) -> None:
+        self._conn = conn
+        self._looping = looping
+        self._polls = 0
+
+    async def execute(self, query: Any, params: Any = None) -> Any:
+        self._polls += 1
+        if self._polls == 2:
+            self._looping.set()
+        return await self._conn.execute(query, params)
+
+
 async def _rehydrate_around(
-    open_txn: AsyncConnection[Any],
-    uri: str,
-    watcher_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
+    open_txn: AsyncConnection[Any], uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> bool:
     """Run ``rehydrate(uri)`` while ``open_txn`` holds a transaction open, and commit it
-    once rehydrate is seen polling for older transactions. True if no scan started
-    before that commit, which is what rehydrate's wait must ensure."""
-    real = rehydrate_module._scan
+    once rehydrate is either seen polling again for older transactions or scanning. True
+    if no scan started before that commit, which is what rehydrate's wait must ensure."""
+    real_scan, real_wait = (
+        rehydrate_module._scan,
+        rehydrate_module._wait_for_older_transactions,
+    )
     scanned_while_open: list[bool] = []
+    scanned, looping = asyncio.Event(), asyncio.Event()
 
     async def scan(*args: Any) -> Any:
         scanned_while_open.append(
             open_txn.info.transaction_status is TransactionStatus.INTRANS
         )
-        return await real(*args)
+        scanned.set()
+        return await real_scan(*args)
+
+    async def wait(conn: AsyncConnection[Any]) -> None:
+        await real_wait(cast("AsyncConnection[Any]", _CountingPolls(conn, looping)))
 
     monkeypatch.setattr(rehydrate_module, "_scan", scan)
+    monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", wait)
     task = asyncio.create_task(rehydrate(uri))
-    async with await AsyncConnection.connect(watcher_uri, autocommit=True) as watcher:
-        while not task.done():
-            # psycopg binds server side, so the poll shows as $n placeholders
-            cur = await watcher.execute(
-                """SELECT count(*) FROM pg_stat_activity
-                   WHERE datname = current_database() AND pid <> pg_backend_pid()
-                     AND query LIKE '%%l.locktype = ''virtualxid''%%'"""
-            )
-            if (await cur.fetchone())[0]:  # pyright: ignore[reportOptionalSubscript]
-                break
-            await asyncio.sleep(rehydrate_module._POLL_S)
-    # time for a rehydrate that did not wait to start scanning
-    await asyncio.sleep(3 * rehydrate_module._POLL_S)
+    signals = [asyncio.create_task(e.wait()) for e in (scanned, looping)]
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        await asyncio.wait([task, *signals], return_when=asyncio.FIRST_COMPLETED)
+    for signal in signals:
+        signal.cancel()
     await open_txn.commit()
     await task
     return not scanned_while_open[0]
@@ -392,7 +406,7 @@ async def test_rehydrate_run_by_another_role_waits_for_the_apps_transaction(
             ) as app_txn:
                 await app_txn.execute("SELECT 1")  # a transaction, holding its vxid
                 waited = await _rehydrate_around(
-                    app_txn, make_conninfo(db, user=ops, password="pw"), db, monkeypatch
+                    app_txn, make_conninfo(db, user=ops, password="pw"), monkeypatch
                 )
         finally:
             for role in (app, ops):
@@ -415,7 +429,7 @@ async def test_rehydrate_names_the_sessions_it_waits_for(
         pid = idle.info.backend_pid
         monkeypatch.setattr(rehydrate_module, "_WARN_EVERY_S", 0)
         with caplog.at_level(logging.WARNING, logger=rehydrate_module.__name__):
-            await _rehydrate_around(idle, db, db, monkeypatch)
+            await _rehydrate_around(idle, db, monkeypatch)
 
     assert f"pid {pid} (report-job)" in caplog.text
 
@@ -432,7 +446,7 @@ async def test_rehydrate_waits_for_a_put_that_started_before_patching_was_off(
                VALUES ('t', '', 'late', '01', 'opc:zstd:msgpack', %s)""",
             (_patch.compress(b"x" * 1000),),
         )
-        waited = await _rehydrate_around(late, db, db, monkeypatch)
+        waited = await _rehydrate_around(late, db, monkeypatch)
 
     assert waited
     assert await _ours_left(db) == (0, 0)
@@ -541,6 +555,33 @@ async def test_a_thread_deleted_during_rehydrate_is_skipped(
     report = await rehydrate(db)
 
     assert report.patches + report.full_copies > 0
+    assert await _ours_left(db) == (0, 0)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        assert await upstream.aget_tuple(config("gone")) is None
+        assert await upstream.aget_tuple(config("t")) is not None
+
+
+async def test_rehydrate_skips_a_value_deleted_between_its_scan_and_its_fetch(
+    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One row a batch, so a batch of the deleted thread's fetches nothing at all:
+    rehydrate skips it without a rewrite and goes on to the other thread."""
+    await _grow(ours, "gone", 3)
+    await _grow(ours, "t", 3)
+    real = rehydrate_module._rewrite
+    emptied: list[str] = []
+
+    async def delete_before_fetch(conn: Any, batch: Any) -> None:
+        if batch[0]["thread_id"] == "gone":
+            await ours.adelete_thread("gone")  # after the scan, just before the fetch
+            emptied.append(batch[0]["channel"])
+        await real(conn, batch)
+
+    monkeypatch.setattr(rehydrate_module, "_rewrite", delete_before_fetch)
+    report = await rehydrate(db, batch_bytes=1)
+
+    assert emptied  # a batch of the deleted thread's reached its fetch
+    assert report.batches == report.patches + report.full_copies + report.writes
     assert await _ours_left(db) == (0, 0)
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         assert await upstream.aget_tuple(config("gone")) is None
@@ -683,6 +724,17 @@ async def test_rehydrate_cli_reports_patch_error_cleanly(
     assert "rehydrate:" in capsys.readouterr().err
 
 
+async def _drop_as_the_rollback_guide_says(uri: str) -> None:
+    """docs/rollback.md's SQL, run as written."""
+    guide = (Path(__file__).parents[2] / "docs" / "rollback.md").read_text(
+        encoding="utf-8"
+    )
+    sql = guide.split("```sql\n", 1)[1].split("```", 1)[0]
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        for statement in filter(str.strip, sql.split(";")):
+            await conn.execute(cast("LiteralString", statement))
+
+
 async def test_the_rollback_guides_drop_leaves_no_relation_of_ours_and_upstream_works(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
@@ -692,14 +744,8 @@ async def test_the_rollback_guides_drop_leaves_no_relation_of_ours_and_upstream_
     await _grow(ours, "t", 6)
     listed = [t async for t in ours.alist(None)]
     await rehydrate(db)
-    guide = (Path(__file__).parents[2] / "docs" / "rollback.md").read_text(
-        encoding="utf-8"
-    )
-    sql = guide.split("```sql\n", 1)[1].split("```", 1)[0]
 
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        for statement in filter(str.strip, sql.split(";")):
-            await conn.execute(cast("LiteralString", statement))
+    await _drop_as_the_rollback_guide_says(db)
 
     left = await _one(db, "SELECT count(*) FROM pg_class WHERE relname LIKE 'opc%%'")
     assert left == (0,)
@@ -730,3 +776,40 @@ async def test_rehydrate_sync_dry_run_and_rollback(
     assert await _ours_left(db) == (0, 0)
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         assert await upstream.aget_tuple(config("t")) is not None
+
+
+async def test_after_a_full_rollback_our_setup_adopts_the_database_again(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """rehydrate, then the guide's drop, then our setup() again: the threads get head
+    rows back, read as before, and a put on them patches again."""
+    await _grow(ours, "t", 6)
+    listed = [without_token(t) async for t in ours.alist(None)]
+    await rehydrate(db)
+    await _drop_as_the_rollback_guide_says(db)
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as again:
+        await again.setup()
+        heads = await _one(db, _HEADS)
+        assert [without_token(t) async for t in again.alist(None)] == listed
+        head = await again.aget_tuple(config("t"))
+        assert head is not None
+        await _put(again, head.config, 7, _value(7))
+
+    assert heads == (1, [["t", "c06", "0"]])
+    assert (await _ours_left(db))[0] == 1  # the new put's patch
+
+
+async def test_a_saver_started_after_rehydrate_writes_no_patch(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """It finds the switch on at its first put that would patch, and writes upstream's
+    rows from then on, as a saver running through the rehydrate does."""
+    await _grow(ours, "t", 3)
+    await rehydrate(db)
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as late:
+        await _grow(late, "u", 6)
+        await late.aput_writes(config("u", "c06"), [("m", messages(30))], "task")
+
+    assert await _ours_left(db) == (0, 0)

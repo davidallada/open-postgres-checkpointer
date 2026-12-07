@@ -21,10 +21,14 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.postgres.base import PRUNE_DELTA_THREADS_SQL
 from langgraph.checkpoint.serde.types import TASKS
-from psycopg import AsyncConnection, sql
-from psycopg.errors import ForeignKeyViolation
+from psycopg import AsyncConnection, OperationalError, sql
+from psycopg.errors import ForeignKeyViolation, RaiseException, SerializationFailure
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+    _sql,
+)
 
 from ._lifecycle import (
     TABLES,
@@ -610,3 +614,207 @@ async def test_prune_with_empty_thread_ids_sends_no_statements(db: str) -> None:
         await saver.aprune([], strategy="delete")
 
     assert statements.rowcounts == []
+
+
+# ── keep_last at its bounds ─────────────────────────────────────────────────────────
+
+
+async def test_keep_last_one_differs_from_keep_latest_and_large_n_deletes_nothing(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """keep_last=1 keeps each run's newest besides the latest; N at or past the thread's
+    length keeps every checkpoint. Each strategy prunes its own copy of one thread."""
+    app = big_graph(delta=False).compile(checkpointer=saver)
+    await run_turns(app, "t", 3, run_id="run")
+    before = await read_back(saver, "t")
+    newest = sorted(before, reverse=True)
+    last_of_run = {before[k][1]["run_id"]: k for k in reversed(newest)}
+    for twin in ("latest", "last-1", "exact", "beyond"):
+        await saver.acopy_thread("t", twin)
+    rows = await counts(db, "t")
+
+    await saver.aprune(["latest"])
+    await saver.aprune(["last-1"], keep_last=1)
+    await saver.aprune(["exact"], keep_last=len(before))
+    await saver.aprune(["beyond"], keep_last=len(before) + 1)
+
+    assert len(last_of_run) == 3
+    assert set(await read_back(saver, "latest")) == {newest[0]}
+    assert await read_back(saver, "last-1") == {
+        k: before[k] for k in last_of_run.values()
+    }
+    assert await counts(db, "exact") == rows
+    assert await counts(db, "beyond") == rows
+    assert await read_back(saver, "exact") == before
+
+
+async def test_pruning_an_absent_thread_a_single_checkpoint_or_a_repeated_id_changes_nothing(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    t = _Thread(saver, "single")
+    await t.put(20)
+    before = await read_back(saver, "single")
+    rows = await counts(db, "single")
+
+    await saver.aprune(["absent", "single", "single"])
+    await saver.aprune(["single", "absent"], keep_last=1)
+
+    assert await read_back(saver, "single") == before
+    assert await counts(db, "single") == rows
+    assert set((await counts(db, "absent")).values()) == {0}
+
+
+@pytest.mark.parametrize("delta", [False, True], ids=["plain", "delta"])
+async def test_a_pruned_thread_runs_on_as_an_unpruned_copy_of_it_does(
+    saver: AsyncOpenPostgresCheckpointer, delta: bool
+) -> None:
+    """The kept head goes on: its next turns read and patch on what the prune kept, and
+    end at the values an unpruned copy of the thread reaches."""
+    app = big_graph(delta=delta).compile(checkpointer=saver)
+    await run_turns(app, "t", 6)
+    await saver.acopy_thread("t", "unpruned")
+
+    await saver.aprune(["t"])
+    await run_turns(app, "t", 3)
+    await run_turns(app, "unpruned", 3)
+
+    pruned = (await app.aget_state(config("t"))).values
+    unpruned = (await app.aget_state(config("unpruned"))).values
+    assert _without_ids(pruned) == _without_ids(unpruned)
+    assert len(pruned["messages"]) == 18
+
+
+def _without_ids(values: dict[str, Any]) -> dict[str, Any]:
+    """``values`` with each message as its type and content: message ids are random."""
+    return {
+        **values,
+        "messages": [(m.type, m.content) for m in values["messages"]],
+    }
+
+
+# ── races and failures ──────────────────────────────────────────────────────────────
+
+
+async def _chain(saver: AsyncOpenPostgresCheckpointer, thread: str, n: int) -> _Thread:
+    """``n`` checkpoints in one chain, ids ``00``.. so the last is the latest."""
+    t = _Thread(saver, thread)
+    parent = None
+    for i in range(n):
+        parent = await t.put(20 + i, parent=parent, checkpoint_id=f"{i:02}")
+    return t
+
+
+async def test_two_prunes_of_one_thread_one_fails_with_serialization_failure_and_a_retry_succeeds(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """The first prune has its snapshot when the second deletes and commits the rows it
+    is about to delete: it fails whole, and its retry, in a new snapshot, succeeds."""
+    await _chain(ours, "t", 5)
+    before = await read_back(ours, "t")
+    async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
+        first = asyncio.create_task(pruner.aprune(["t"]))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()
+        await ours.aprune(["t"])
+        go.set()
+        with pytest.raises(SerializationFailure):
+            await first
+        await pruner.aprune(["t"])
+
+    assert await read_back(ours, "t") == {("", "04"): before["", "04"]}
+
+
+async def test_a_run_appending_to_the_head_during_a_prune_is_kept_and_reads_back(
+    db: str, saver: AsyncOpenPostgresCheckpointer, full_copies: bool
+) -> None:
+    """The prune has its snapshot when a warm writer commits a child of the head, patched
+    on the base the head reads: the prune neither sees nor deletes it, keeps that base,
+    and commits."""
+    t = await _chain(saver, "t", 5)
+    async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
+        prune = asyncio.create_task(pruner.aprune(["t"]))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()
+        await t.put(25, parent="04", checkpoint_id="05")
+        go.set()
+        await prune
+
+    assert await _values(saver, "t") == {
+        ("", "04"): {"m": messages(24)},
+        ("", "05"): {"m": messages(25)},
+    }
+    _, bases = await _blobs(db, "t")
+    assert (("", "m", t.versions["", "05"]["m"]) in bases) is not full_copies
+
+
+async def test_a_multi_thread_prune_failing_on_one_thread_keeps_earlier_threads_pruned(
+    db: str, saver: AsyncOpenPostgresCheckpointer
+) -> None:
+    for thread in ("a", "b", "c"):
+        await _chain(saver, thread, 3)
+    rows = {thread: await counts(db, thread) for thread in ("b", "c")}
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute("""CREATE FUNCTION test_refuse() RETURNS trigger AS $$
+            BEGIN RAISE EXCEPTION 'refused'; END $$ LANGUAGE plpgsql""")
+        await conn.execute("""CREATE TRIGGER test_refuse BEFORE DELETE ON checkpoints
+            FOR EACH ROW WHEN (OLD.thread_id = 'b') EXECUTE FUNCTION test_refuse()""")
+
+        with pytest.raises(RaiseException, match="refused"):
+            await saver.aprune(["a", "b", "c"])
+
+        assert set(await read_back(saver, "a")) == {("", "02")}
+        assert {thread: await counts(db, thread) for thread in ("b", "c")} == rows
+
+        await conn.execute("DROP TRIGGER test_refuse ON checkpoints")
+    await saver.aprune(["a", "b", "c"])
+
+    for thread in ("a", "b", "c"):
+        assert set(await read_back(saver, thread)) == {("", "02")}, thread
+
+
+async def test_a_prune_whose_backend_is_killed_mid_delete_rolls_back_and_a_retry_succeeds(
+    db: str, saver: AsyncOpenPostgresCheckpointer
+) -> None:
+    await _chain(saver, "t", 5)
+    before = await read_back(saver, "t")
+    rows = await counts(db, "t")
+    await install_barrier(db, "checkpoints", "t", "DELETE")
+    async with barrier(db) as held:
+        prune = asyncio.create_task(saver.aprune(["t"]))
+        await held.reached()  # the prune's delete waits inside its statement
+        async with await AsyncConnection.connect(db, autocommit=True) as admin:
+            cur = await admin.execute(
+                """SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'
+                     AND pid <> pg_backend_pid()"""
+            )
+            assert await cur.fetchall() == [(True,)]
+        with pytest.raises(OperationalError):
+            await prune
+
+        assert await counts(db, "t") == rows
+        assert await read_back(saver, "t") == before
+    await saver.aprune(["t"])  # the barrier is released: the retry goes through
+
+    assert await read_back(saver, "t") == {("", "04"): before["", "04"]}
+
+
+async def test_the_sync_prune_keeps_what_the_async_prune_keeps(
+    db: str, saver: AsyncOpenPostgresCheckpointer, full_copies: bool
+) -> None:
+    app = big_graph(delta=False).compile(checkpointer=saver)
+    await run_turns(app, "t", 3, run_id="run")
+    for twin in ("async", "sync"):
+        await saver.acopy_thread("t", twin)
+
+    def sync_prune() -> None:
+        with OpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=full_copies
+        ) as sync:
+            sync.prune(["sync"], keep_last=1)
+
+    await saver.aprune(["async"], keep_last=1)
+    await asyncio.to_thread(sync_prune)
+
+    assert await read_back(saver, "sync") == await read_back(saver, "async")
+    assert len(await read_back(saver, "sync")) < len(await read_back(saver, "t"))

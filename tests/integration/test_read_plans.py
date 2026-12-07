@@ -347,3 +347,108 @@ async def test_warm_aget_tuple_recovers_from_stale_wire_skipped_base(db: str) ->
         loaded = await saver.aget_tuple(c2)
         assert loaded is not None
         assert loaded.checkpoint["channel_values"]["m"] == items2
+
+
+def _record_reads(
+    saver: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+    after_first: Any = None,
+) -> list[str]:
+    """The read statements ``saver`` sends, by their name in ``_sql``; ``after_first``
+    is awaited once the first one returns."""
+    names = {getattr(_sql, n): n for n in dir(_sql) if n.startswith("GET_")}
+    real = saver._fetch_tuples
+    sent: list[str] = []
+
+    async def record(query: Any, params: Any) -> Any:
+        rows = await real(query, params)
+        sent.append(names[query])
+        if after_first is not None and len(sent) == 1:
+            await after_first()
+        return rows
+
+    monkeypatch.setattr(saver, "_fetch_tuples", record)
+    return sent
+
+
+async def _three_step_thread(saver: AsyncOpenPostgresCheckpointer) -> list[Any]:
+    """Thread ``t``: a ~2.5 KB list, then two appends that patch against it."""
+    items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(100)]
+    last: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    values: list[Any] = []
+    for step in range(1, 4):
+        value = [*items, *(f"appended-{j}" for j in range(step - 1))]
+        cp = empty_checkpoint()
+        cp["id"] = f"000{step}"
+        cp["channel_values"] = {"m": value}
+        cp["channel_versions"] = {"m": f"0{step}"}
+        last = await saver.aput(last, cp, {}, {"m": f"0{step}"})
+        values.append(value)
+    return values
+
+
+async def test_warm_get_tuple_by_checkpoint_id_skips_cached_bases_and_reads_back(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit older checkpoint whose patch rests on the cached base: the read leaves
+    the base off the wire and still returns that checkpoint's value."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        values = await _three_step_thread(saver)
+        cached = saver._base_cache.get(("t", "", "m"))
+        assert cached is not None
+        assert cached.version == "01"
+        sent = _record_reads(saver, monkeypatch)
+        warm = await saver.aget_tuple(
+            {
+                "configurable": {
+                    "thread_id": "t",
+                    "checkpoint_ns": "",
+                    "checkpoint_id": "0002",
+                }
+            }
+        )
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as fresh:
+        cold = await fresh.aget_tuple(
+            {
+                "configurable": {
+                    "thread_id": "t",
+                    "checkpoint_ns": "",
+                    "checkpoint_id": "0002",
+                }
+            }
+        )
+
+    assert sent == ["GET_BY_ID_SKIP_SQL"]
+    assert warm is not None
+    assert cold is not None
+    assert warm.checkpoint == cold.checkpoint
+    assert warm.checkpoint["channel_values"]["m"] == values[1]
+
+
+async def test_stale_base_recovery_on_a_thread_deleted_meanwhile_returns_none(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stale-base recovery re-reads the checkpoint; a thread another process deleted
+    after the first read is then gone, which reads as None, not an error."""
+    from open_postgres_checkpointer import _patch
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await _three_step_thread(saver)
+        cached = saver._base_cache.get(("t", "", "m"))
+        assert cached is not None
+        saver._base_cache.put(
+            ("t", "", "m"),
+            _patch.Base.from_raw("01", b"wrong-base-bytes-" * 400, cached.stored_len),
+        )
+
+        async def delete_elsewhere() -> None:
+            async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+                await other.adelete_thread("t")
+
+        sent = _record_reads(saver, monkeypatch, delete_elsewhere)
+        got = await saver.aget_tuple(
+            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        )
+
+    assert sent == ["GET_LATEST_SKIP_SQL", "GET_LATEST_SQL"]
+    assert got is None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 
 import pytest
@@ -22,7 +23,18 @@ from open_postgres_checkpointer.ext import (
     import_thread,
 )
 
-from ._lifecycle import big_graph, config, counts, read_back, run_turns
+from ._lifecycle import (
+    META,
+    barrier,
+    big_graph,
+    config,
+    counts,
+    install_barrier,
+    messages,
+    new_checkpoint,
+    read_back,
+    run_turns,
+)
 from .conftest import _subgraph_graph
 
 pytestmark = pytest.mark.integration
@@ -194,16 +206,119 @@ async def test_import_refuses_a_repeated_row_key(
     assert not any((await counts(db, "dst")).values())
 
 
-def test_export_import_sync_parity(fresh_db: str) -> None:
-    with OpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        saver.setup()
+async def test_export_import_sync_parity(db: str) -> None:
+    """The sync wrappers export what the async export does, and import into the target
+    the async import would, read back the same."""
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
         app = big_graph().compile(checkpointer=saver)
-        app.invoke({"messages": [{"role": "user", "content": "hi"}]}, config("t1"))
+        for turn in range(3):
+            app.invoke(
+                {"messages": [{"role": "user", "content": f"hi-{turn}"}]}, config("t1")
+            )
+        sync_bundle = export_thread(saver, "t1")
+        assert sync_bundle is not None
+        assert export_thread(saver, "absent") is None
+        imported_id = import_thread(saver, sync_bundle, target_thread_id="sync-copy")
 
-        bundle = export_thread(saver, "t1")
-        assert bundle is not None
-        imported_id = import_thread(
-            saver, ThreadExport.from_bytes(bundle.to_bytes()), target_thread_id="t2"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
+        async_bundle = await aexport_thread(async_saver, "t1")
+        assert async_bundle is not None
+        await aimport_thread(async_saver, async_bundle, target_thread_id="async-copy")
+        sync_copy = await read_back(async_saver, "sync-copy")
+        async_copy = await read_back(async_saver, "async-copy")
+
+    assert sync_bundle == async_bundle
+    assert imported_id == "sync-copy"
+    assert sync_copy == async_copy
+    assert len(sync_copy) == 9  # 3 turns of 3 checkpoints: not an empty comparison
+
+
+async def test_an_export_is_the_same_whether_the_thread_was_stored_as_patches_or_full_copies(
+    db: str,
+) -> None:
+    """Export resolves every patch, compressed copy and compressed pending write, so the
+    same puts stored either way export the same bundle."""
+    checkpoints = [
+        new_checkpoint(f"c{i}", {"m": messages(20 + i), "inline": i}, {"m": f"{i:02}"})
+        for i in range(1, 5)
+    ]
+    bundles: dict[bool, ThreadExport | None] = {}
+    for full_copies in (False, True):
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=full_copies
+        ) as saver:
+            thread = f"t-{full_copies}"
+            last = config(thread)
+            for cp in checkpoints:
+                last = await saver.aput(
+                    last, cp, META, {"m": cp["channel_versions"]["m"]}
+                )
+            await saver.aput_writes(last, [("m", messages(10)), ("small", "x")], "task")
+            bundles[full_copies] = await aexport_thread(saver, thread)
+    patched, plain = bundles[False], bundles[True]
+    assert patched is not None
+    assert plain is not None
+
+    assert await _stored_types(db, "t-False") >= {
+        "opc:zstd-patch:msgpack",
+        "opc:zstd:msgpack",
+    }
+    assert dataclasses.replace(patched, thread_id=plain.thread_id) == plain
+    assert len(plain.blobs) == 4
+    assert len(plain.writes) == 2
+
+
+async def _stored_types(uri: str, thread: str) -> set[str]:
+    """Every stored type of ``thread``'s values and pending writes."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(
+            """SELECT type FROM checkpoint_blobs WHERE thread_id = %(t)s
+               UNION SELECT type FROM checkpoint_writes WHERE thread_id = %(t)s""",
+            {"t": thread},
         )
-        assert imported_id == "t2"
-        assert saver.get_tuple(config("t2")) is not None
+        return {t for (t,) in await cur.fetchall()}
+
+
+async def test_import_without_a_target_lands_at_the_bundle_thread(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = big_graph().compile(checkpointer=saver)
+    await run_turns(app, "src", 3)
+    expected = await read_back(saver, "src")
+    bundle = await aexport_thread(saver, "src")
+    assert bundle is not None
+    await saver.adelete_thread("src")
+
+    assert await aimport_thread(saver, bundle) == "src"
+    assert await read_back(saver, "src") == expected
+
+
+async def test_import_refuses_a_put_committed_during_it_and_writes_nothing(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The barrier holds the import's write rows uncommitted while a put to the same
+    thread commits; the import's final count sees the put's row and rolls back."""
+    app = big_graph().compile(checkpointer=saver)
+    await run_turns(app, "src", 2)
+    bundle = await aexport_thread(saver, "src")
+    assert bundle is not None
+    assert bundle.writes  # the import's write rows are where the barrier holds it
+    await install_barrier(db, "checkpoint_writes", "dst")
+
+    async with barrier(db) as gate:
+        importing = asyncio.create_task(
+            aimport_thread(saver, bundle, target_thread_id="dst")
+        )
+        await gate.reached()
+        await saver.aput(config("dst"), new_checkpoint("ff", {}, {}), META, {})
+        await gate.release()
+        with pytest.raises(ValueError, match="written to during the import"):
+            await importing
+
+    assert [t.checkpoint["id"] async for t in saver.alist(config("dst"))] == ["ff"]
+    assert await counts(db, "dst") == {
+        "checkpoints": 1,
+        "checkpoint_blobs": 0,
+        "checkpoint_writes": 0,
+        "opc_blob_patch": 0,
+    }

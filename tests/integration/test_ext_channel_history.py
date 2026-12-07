@@ -42,12 +42,18 @@ async def _put_step(
     new_versions: ChannelVersions,
     *,
     parent_id: str | None = None,
+    checkpoint_ns: str = "",
 ) -> None:
     cp = empty_checkpoint()
     cp["id"] = checkpoint_id
     cp["channel_values"] = values
     cp["channel_versions"] = versions
-    await saver.aput(config(thread_id, parent_id), cp, _META, new_versions)
+    await saver.aput(
+        config(thread_id, parent_id, checkpoint_ns=checkpoint_ns),
+        cp,
+        _META,
+        new_versions,
+    )
 
 
 async def test_plain_channel_history_emits_only_changed_versions_newest_first(
@@ -123,6 +129,37 @@ async def test_plain_channel_history_emits_only_changed_versions_newest_first(
     assert [e async for e in aget_channel_history(saver, config("gone"), "notes")] == []
 
 
+async def _expected_history(
+    app: Any, saver: AsyncOpenPostgresCheckpointer, thread: str, channel: str
+) -> list[tuple[str, Any]]:
+    """Ground truth from LangGraph's own ``aget_state_history``, newest first: each
+    checkpoint whose version of ``channel`` differs from its parent's (or whose parent is
+    gone), with the value the graph reads there."""
+    state_history = [s async for s in app.aget_state_history(config(thread))]
+    tuples_by_id = {
+        t.config.get("configurable", {})["checkpoint_id"]: t
+        async for t in saver.alist(config(thread))
+    }
+    expected: list[tuple[str, Any]] = []
+    for snap in state_history:
+        cid = snap.config.get("configurable", {})["checkpoint_id"]
+        tup = tuples_by_id[cid]
+        ver = tup.checkpoint["channel_versions"].get(channel)
+        parent_cid = (
+            tup.parent_config.get("configurable", {})["checkpoint_id"]
+            if tup.parent_config
+            else None
+        )
+        parent_ver = (
+            tuples_by_id[parent_cid].checkpoint["channel_versions"].get(channel)
+            if parent_cid and parent_cid in tuples_by_id
+            else None
+        )
+        if ver is not None and ver != parent_ver:
+            expected.append((cid, snap.values[channel]))
+    return expected
+
+
 async def test_delta_channel_history_matches_aget_state_history_across_snapshots(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
@@ -134,36 +171,9 @@ async def test_delta_channel_history_matches_aget_state_history_across_snapshots
     with pytest.raises(ValueError, match="channel_spec"):
         _ = [e async for e in aget_channel_history(saver, config("t"), "messages")]
 
-    # Build ground truth from LangGraph's own aget_state_history (changed versions only).
-    state_history = [s async for s in app.aget_state_history(config("t"))]
-    # state_history is newest-first; identify checkpoints where channel_versions changed
-    # compared to the checkpoint's parent.
-    tuples_by_id = {
-        t.config.get("configurable", {})["checkpoint_id"]: t
-        async for t in saver.alist(config("t"))
-    }
-
     for channel_name in ("messages", "log", "notes"):
         spec = app.channels[channel_name]
-        expected_pairs: list[tuple[str, Any]] = []
-        for snap in state_history:
-            cid = snap.config.get("configurable", {})["checkpoint_id"]
-            tup = tuples_by_id[cid]
-            ver = tup.checkpoint["channel_versions"].get(channel_name)
-            parent_cid = (
-                tup.parent_config.get("configurable", {})["checkpoint_id"]
-                if tup.parent_config
-                else None
-            )
-            parent_ver = (
-                tuples_by_id[parent_cid]
-                .checkpoint["channel_versions"]
-                .get(channel_name)
-                if parent_cid and parent_cid in tuples_by_id
-                else None
-            )
-            if ver is not None and ver != parent_ver:
-                expected_pairs.append((cid, snap.values[channel_name]))
+        expected_pairs = await _expected_history(app, saver, "t", channel_name)
 
         got = [
             e
@@ -195,27 +205,48 @@ async def test_delta_channel_history_matches_aget_state_history_across_snapshots
         ] == expected_pairs[:3]
 
 
-def test_get_channel_history_sync_parity(fresh_db: str) -> None:
-    with OpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        saver.setup()
+async def test_get_channel_history_sync_parity(db: str) -> None:
+    """The sync wrapper returns what the async function returns on the same rows, with
+    every argument passed through."""
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
         app = big_graph().compile(checkpointer=saver)
         for turn in range(4):
             app.invoke(
                 {"messages": [{"role": "user", "content": f"sync-{turn}"}]},
                 config("t"),
             )
+        mid = list(saver.list(config("t")))[2].config.get("configurable", {})[
+            "checkpoint_id"
+        ]
+        cases: list[tuple[Any, str, Any, int | None]] = [
+            (config("t"), "notes", None, None),
+            (config("t"), "notes", None, 2),
+            (config("t", mid), "notes", None, None),
+            (config("t"), "messages", app.channels["messages"], None),
+            (config("t"), "messages", app.channels["messages"], 2),
+            (config("t"), "absent", None, None),
+            (config("gone"), "notes", None, None),
+        ]
+        got = [
+            list(get_channel_history(saver, c, ch, channel_spec=spec, limit=lim))
+            for c, ch, spec, lim in cases
+        ]
 
-        plain = list(get_channel_history(saver, config("t"), "notes"))
-        assert len(plain) >= 4
-        assert len(plain[0].value) > len(plain[-1].value)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
+        want = [
+            [
+                e
+                async for e in aget_channel_history(
+                    async_saver, c, ch, channel_spec=spec, limit=lim
+                )
+            ]
+            for c, ch, spec, lim in cases
+        ]
 
-        delta = list(
-            get_channel_history(
-                saver, config("t"), "messages", channel_spec=app.channels["messages"]
-            )
-        )
-        assert len(delta) >= 4
-        assert len(delta[0].value) > len(delta[-1].value)
+    assert got == want
+    # not a comparison of empty lists: notes changes once a turn, messages twice (input,
+    # reply); checkpoint `mid` is turn 4's input, before its notes change
+    assert [len(g) for g in got] == [4, 2, 3, 8, 2, 0, 0]
 
 
 def _mutate_nested(
@@ -321,3 +352,88 @@ async def test_base_put_and_get_complete_while_a_history_replay_is_in_progress(
     finally:
         _replay_may_finish.set()
     assert [e.value for e in await task] == [[1, 1, 1], [1, 1], [1]]
+
+
+async def test_history_of_a_subgraph_namespace_reads_its_own_values_where_versions_coincide(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """The root and a subgraph namespace of one thread hold the same channel at the same
+    version strings with different contents."""
+    base = ["base-" + "x" * 2048]
+    want: dict[str, list[list[str]]] = {"": [], "sub": []}
+    for ns in want:
+        parent: str | None = None
+        for step in range(1, 4):
+            value = [*base, *(f"{ns or 'root'}-{i}" for i in range(step))]
+            await _put_step(
+                saver,
+                "t",
+                f"0{step}",
+                {"notes": value},
+                {"notes": str(step)},
+                {"notes": str(step)},
+                parent_id=parent,
+                checkpoint_ns=ns,
+            )
+            parent = f"0{step}"
+            want[ns].insert(0, value)
+
+    got = {
+        ns: [
+            e.value
+            async for e in aget_channel_history(
+                saver, config("t", checkpoint_ns=ns), "notes"
+            )
+        ]
+        for ns in want
+    }
+
+    assert got == want
+
+
+async def test_history_from_a_checkpoint_id_that_does_not_exist_is_empty(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await _put_step(saver, "t", "01", {"tag": "a"}, {"tag": "1"}, {"tag": "1"})
+
+    assert [
+        e async for e in aget_channel_history(saver, config("t", "00"), "tag")
+    ] == []
+
+
+@pytest.mark.parametrize(
+    ("delta", "keep_last", "kept"),
+    [(True, None, 5), (False, None, 1), (False, 4, 4)],
+    ids=["delta-keep_latest", "plain-keep_latest", "plain-keep_last_4"],
+)
+async def test_history_after_a_prune_matches_aget_state_history(
+    saver: AsyncOpenPostgresCheckpointer, delta: bool, keep_last: int | None, kept: int
+) -> None:
+    """A prune keeps the latest checkpoint's DeltaChannel ancestors and cuts the parent
+    link below them: history reads back as the graph's own state history does, and the
+    latest value as it read before the prune."""
+    app = big_graph(delta=delta).compile(checkpointer=saver)
+    await run_turns(app, "t", 7)
+    channels = ("messages", "log", "notes")
+
+    async def history(channel: str) -> list[tuple[str, Any]]:
+        return [
+            (e.config.get("configurable", {})["checkpoint_id"], e.value)
+            async for e in aget_channel_history(
+                saver,
+                config("t"),
+                channel,
+                channel_spec=app.channels[channel]
+                if delta and channel != "notes"
+                else None,
+            )
+        ]
+
+    before = {ch: (await history(ch))[0] for ch in channels}
+    await saver.aprune(["t"], strategy="keep_latest", keep_last=keep_last)
+    assert len([t async for t in saver.alist(config("t"))]) == kept
+
+    for channel in channels:
+        got = await history(channel)
+        assert got == await _expected_history(app, saver, "t", channel), channel
+        assert got[0] == before[channel], channel

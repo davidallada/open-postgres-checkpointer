@@ -36,9 +36,11 @@ from ._lifecycle import (
     TABLES,
     Barrier,
     barrier,
+    big_graph,
     config,
     counts,
     install_barrier,
+    messages,
     paused_before,
 )
 from .conftest import (
@@ -46,6 +48,7 @@ from .conftest import (
     _chat_graph,
     _DeltaChat,
     _interrupt_graph,
+    _subgraph_graph,
     saver_with_cursor,
 )
 
@@ -447,6 +450,43 @@ async def test_a_token_for_another_thread_is_treated_as_absent(
     assert await _root_ids(db, "t") == ["01", "02", "03"]
 
 
+def _token_config(thread: str, seq: int, at: str) -> RunnableConfig:
+    """A put's config from ``at`` carrying a token of generation ``seq``."""
+    return {
+        "configurable": {
+            "thread_id": thread,
+            "checkpoint_ns": "",
+            "checkpoint_id": at,
+            HEAD_TOKEN_KEY: _mint_head_token(thread, seq, at),
+        }
+    }
+
+
+@pytest.mark.parametrize("seq", [2**63, -(2**63) - 1], ids=["above", "below"])
+async def test_a_token_whose_generation_is_outside_bigint_is_treated_as_absent(
+    saver: _Racing, db: str, seq: int
+) -> None:
+    """The put casts the generation to bigint: one outside it must not reach the cast."""
+    await _put(saver, config("t"), "01")
+    await _put(saver, config("t", "01"), "02")
+
+    await _put(saver, _token_config("t", seq, "01"), "03")
+
+    assert await _root_ids(db, "t") == ["01", "02", "03"]
+
+
+async def test_a_stale_token_at_the_bigint_maximum_is_still_checked(
+    saver: _Racing, db: str
+) -> None:
+    await _put(saver, config("t"), "01")
+    await _put(saver, config("t", "01"), "02")
+
+    with pytest.raises(ThreadConflictError):
+        await _put(saver, _token_config("t", 2**63 - 1, "01"), "03")
+
+    assert await _root_ids(db, "t") == ["01", "02"]
+
+
 async def test_subgraph_namespace_puts_are_not_fenced_and_leave_the_head_row(
     saver: _Racing, db: str
 ) -> None:
@@ -558,6 +598,42 @@ async def test_a_copy_gives_its_target_a_new_generation_at_the_sources_head(
 # ── the fence through Pregel ────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(
+    ("first_full", "second_full"),
+    [(True, True), (True, False), (False, True)],
+    ids=["full-vs-full", "full-vs-patching", "patching-vs-full"],
+)
+async def test_a_full_copies_saver_fences_a_racing_put(
+    db: str, first_full: bool, second_full: bool
+) -> None:
+    """Full-copies mode writes upstream's rows but keeps the fence: two savers, at least
+    one in that mode, read one head and both put from it; the first is held inside its
+    statement until the second waits on it, and only the first is admitted."""
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=first_full
+        ) as first,
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=second_full
+        ) as second,
+    ):
+        await _put(first, config("t"), "01", messages(30))
+        first_read, second_read = await _read(first, "t"), await _read(second, "t")
+        await install_barrier(db, "checkpoints", "t")
+        async with barrier(db) as held:
+            winner = asyncio.create_task(_put(first, first_read, "a1", messages(31)))
+            await held.reached()
+            loser = asyncio.create_task(_put(second, second_read, "b1", messages(32)))
+            await held.reached(2)  # the second waits on the first's head row
+            await held.release()
+            await winner
+            with pytest.raises(ThreadConflictError):
+                await loser
+
+    assert await _root_ids(db, "t") == ["01", "a1"]
+    assert (await _head(db, "t") or (None,))[0] == "a1"
+
+
 def _message(text: str) -> dict[str, Any]:
     return {"messages": [{"role": "user", "content": text}]}
 
@@ -597,8 +673,11 @@ async def _newest_root_id(db: str, thread: str) -> str:
     return (await _root_ids(db, thread))[-1]
 
 
-async def test_two_invokes_from_one_head_one_wins(saver: _Racing, db: str) -> None:
-    app = _chat_graph(_Chat).compile(checkpointer=saver)
+@pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
+async def test_two_invokes_from_one_head_one_wins(
+    saver: _Racing, db: str, schema: type[Any]
+) -> None:
+    app = _chat_graph(schema).compile(checkpointer=saver)
     await app.ainvoke(_message("hi"), config("t"))
     start, before = await _newest_root_id(db, "t"), await _parents(db, "t")
 
@@ -916,6 +995,27 @@ async def test_a_thread_of_writes_only_gets_a_head_row_that_writes_never_refresh
     assert await _rows(db, "SELECT 1 FROM checkpoint_writes") == []
 
 
+async def test_a_thread_written_only_in_full_copies_mode_has_a_head_row_and_expires(
+    db: str,
+) -> None:
+    """A saver rolled out with full_copies_only=True writes only upstream's rows, but
+    still gives the thread the head row a sweep finds it by."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, full_copies_only=True
+    ) as plain:
+        app = _chat_graph(_Chat).compile(checkpointer=plain)
+        await app.ainvoke(_message("hi"), config("t"))
+        assert (await _head(db, "t") or (None,))[0] == await _newest_root_id(db, "t")
+        assert (await counts(db, "t"))["opc_blob_patch"] == 0
+        await _backdate(db, "t")
+
+        report = await plain.asweep_expired(timedelta(hours=1))
+
+    assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+    assert await _head(db, "t") is None
+
+
 async def test_writes_racing_the_sweep_of_their_thread_still_expire(
     saver: _Racing, db: str
 ) -> None:
@@ -1171,6 +1271,125 @@ async def test_a_sweep_takes_at_most_max_threads_and_says_more_are_waiting(
 
     assert first == SweepReport(swept=2, skipped=0, failed=0, more=True)
     assert second == SweepReport(swept=1, skipped=0, failed=0, more=False)
+
+
+@pytest.mark.parametrize("n", [1, 2])
+async def test_a_sweep_taking_exactly_max_threads_says_none_are_waiting(
+    saver: _Racing, n: int
+) -> None:
+    for i in range(n):
+        await _put(saver, config(f"t{i}"), "01")
+
+    report = await saver.asweep_expired(timedelta(0), max_threads=n)
+
+    assert report == SweepReport(swept=n, skipped=0, failed=0, more=False)
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [_subgraph_graph(), big_graph()],
+    ids=["subgraph", "delta"],
+)
+async def test_a_sweep_deletes_every_namespace_and_side_row_of_a_graph_thread(
+    db: str, builder: Any
+) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours:
+        app = builder.compile(checkpointer=ours)
+        for turn in range(4):
+            await app.ainvoke(_message(f"turn-{turn} " + "x" * 2000), config("t"))
+        head = await ours.aget_tuple(config("t"))
+        assert head is not None
+        await ours.aput_writes(head.config, [("m", messages(30))], "task-big")
+        assert all(n > 0 for n in (await counts(db, "t")).values())
+        assert await _rows(
+            db,
+            """SELECT 1 FROM checkpoint_writes
+               WHERE thread_id = 't' AND type LIKE 'opc:%%' LIMIT 1""",
+        )  # a pending write this saver compressed
+        await _backdate(db, "t")
+
+        report = await ours.asweep_expired(timedelta(hours=1))
+
+    assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+    assert await _head(db, "t") is None
+
+
+async def test_two_sweeps_at_once_sweep_each_thread_exactly_once(
+    saver: _Racing, db: str
+) -> None:
+    """Both pick all ten threads before either locks one: each thread is locked by one
+    sweep, and the other skips it."""
+    threads = [f"t{i}" for i in range(10)]
+    for thread in threads:
+        await _put(saver, config(thread), "01")
+    async with (
+        paused_before(db, _sql.SWEEP_LOCK_SQL) as (first, first_arrived, first_go),
+        paused_before(db, _sql.SWEEP_LOCK_SQL) as (second, second_arrived, second_go),
+    ):
+        sweeps = [
+            asyncio.create_task(s.asweep_expired(timedelta(0), max_threads=20))
+            for s in (first, second)
+        ]
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await first_arrived.wait()
+            await second_arrived.wait()
+        first_go.set()
+        second_go.set()
+        reports = await asyncio.gather(*sweeps)
+
+    assert sum(r.swept for r in reports) == 10
+    assert [(r.swept + r.skipped, r.failed) for r in reports] == [(10, 0), (10, 0)]
+    assert [await _root_ids(db, t) for t in threads] == [[]] * 10
+    assert await _rows(db, "SELECT 1 FROM opc_thread_head") == []
+
+
+@asynccontextmanager
+async def _paused_at(
+    uri: str, statement: str, nth: int
+) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event]]:
+    """A saver that, about to send ``statement`` for the ``nth`` time, sets the event
+    and waits until cancelled."""
+    arrived = asyncio.Event()
+    sent = 0
+
+    class Pausing(AsyncCursor[Any]):
+        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+            nonlocal sent
+            if query is statement:
+                sent += 1
+                if sent == nth:
+                    arrived.set()
+                    await asyncio.Event().wait()
+            return await super().execute(query, *args, **kwargs)
+
+    async with saver_with_cursor(uri, Pausing) as saver:
+        yield saver, arrived
+
+
+async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_or_gone(
+    saver: _Racing, db: str
+) -> None:
+    """Cancelled with the second thread's head row locked, before its delete: the first
+    thread is gone with its head row, the others are whole with theirs, and the lock is
+    gone with the cancelled transaction."""
+    for thread in ("t0", "t1", "t2"):
+        await _put(saver, config(thread), "01")
+    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived):
+        sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()
+        sweep.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sweep
+
+    left = {t: (await _root_ids(db, t), await _head(db, t)) for t in ("t0", "t1", "t2")}
+    assert left["t0"] == ([], None)
+    assert [(ids, head is not None) for ids, head in (left["t1"], left["t2"])] == [
+        (["01"], True),
+        (["01"], True),
+    ]
+    assert await saver.asweep_expired(timedelta(0)) == SweepReport(2, 0, 0, False)
 
 
 @pytest.mark.parametrize("max_threads", [0, -1, -2])

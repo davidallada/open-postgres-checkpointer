@@ -5,8 +5,11 @@ no single run's history depends on write order, so the saver needs no per-thread
 (``docs/design/write-ordering.md``). This runs the same scenarios and durabilities on
 our saver, where every call is a real round trip to Postgres plus a seeded number of
 event-loop yields before it, and compares each history with the ordered in-memory saver's.
-Single runs must match; two concurrent runs on one thread, with and without interrupts,
-are recorded only: they fork the thread, which the fence decides, not write order.
+Single runs must match. Two concurrent runs on a new thread, with and without interrupts,
+read no head, so their puts carry no token and the fence admits both: they fork the
+thread, and only that no other error occurs is asserted. Two concurrent runs that both read
+one head carry its token: the fence refuses exactly one, and the thread's history is the
+winner's alone, as the ordered saver records the winner run by itself.
 
 The yields are seeded but Postgres latency is not, so the interleavings differ from run to
 run: a real ordering bug would show up intermittently here, never as a reliable failure.
@@ -20,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -35,6 +39,7 @@ from ..ordering.test_write_ordering_trace import (
     _interrupts,
     _linear,
     _run,
+    _sequential,
 )
 
 if TYPE_CHECKING:
@@ -56,10 +61,11 @@ _SEEDS = range(5)
 _MAX_YIELDS = 8
 
 
-async def _concurrent_fenced(
+async def _fenced_outcomes(
     app: Any, inputs: list[Any], durability: Durability
-) -> None:
-    """Run the inputs concurrently; a run the fence refuses is an outcome, not a failure."""
+) -> list[Any]:
+    """Run the inputs concurrently and return each run's outcome: its final state, or the
+    ThreadConflictError the fence refused it with. Any other error is raised."""
     outcomes = await asyncio.gather(
         *(app.ainvoke(item, _CONFIG, durability=durability) for item in inputs),
         return_exceptions=True,
@@ -69,6 +75,14 @@ async def _concurrent_fenced(
             outcome, ThreadConflictError
         ):
             raise outcome
+    return outcomes
+
+
+async def _concurrent_fenced(
+    app: Any, inputs: list[Any], durability: Durability
+) -> None:
+    """Run the inputs concurrently; a run the fence refuses is an outcome, not a failure."""
+    await _fenced_outcomes(app, inputs, durability)
 
 
 # Two runs on one thread fork it; the fence refuses the run whose head moved, so the
@@ -150,9 +164,16 @@ async def test_a_single_run_history_matches_the_ordered_savers(
 
 @pytest.mark.parametrize("durability", ["sync", "async", "exit"])
 @pytest.mark.parametrize("scenario", ["concurrent", "concurrent_interrupts"])
-async def test_concurrent_runs_on_one_thread_are_recorded(
+async def test_concurrent_runs_on_one_thread_complete_without_unexpected_errors(
     saver: _Jittered, scenario: str, durability: Durability
 ) -> None:
+    """Every run finishes or is refused by the fence; any other error fails the test,
+    and each seed's run must reach the database. Both runs start on an empty thread, so
+    their reads hand out no token and the fence admits both: they fork the thread (no
+    seed was refused when last checked; the refusal itself is pinned by
+    test_a_run_refused_by_the_fence_is_recorded_not_raised). How many histories differ
+    from the ordered saver's is printed, not asserted: a graph-level interleaving no
+    saver orders."""
     differing = await _differing_runs(saver, scenario, durability)
     # recorded, not asserted: a graph-level interleaving, which no saver orders
     print(f"[ordering-pg] {scenario}/{durability}: {differing}/{len(_SEEDS)} differ")  # noqa: T201
@@ -194,8 +215,90 @@ class _ReadBetweenPuts(_Jittered):
 
 
 async def test_a_run_refused_by_the_fence_is_recorded_not_raised(fresh_db: str) -> None:
+    """The second run reads the head between the first run's first two puts, so the two
+    runs fork the thread: the fence admits one and refuses the other, and the harness
+    records the refusal as an outcome while the winner's checkpoints are stored."""
+    outcomes: list[Any] = []
+
+    async def recorded(app: Any, inputs: list[Any], durability: Durability) -> None:
+        outcomes.extend(await _fenced_outcomes(app, inputs, durability))
+
+    build, inputs, _ = _SCENARIOS_HERE["concurrent"]
     async with _ReadBetweenPuts.from_conn_string(fresh_db) as s:
         await s.setup()
         s.rng = random.Random(0)
-        history = await _run(_SCENARIOS_HERE["concurrent"], "sync", s)
-    assert history  # the winning run's checkpoints are recorded
+        history = await _run((build, inputs, recorded), "sync", s)
+
+    refused = [o for o in outcomes if isinstance(o, BaseException)]
+    won = [o for o in outcomes if not isinstance(o, BaseException)]
+    assert [type(o) for o in refused] == [ThreadConflictError], outcomes
+    assert len(won) == 1, outcomes
+    # the thread's newest checkpoint is the winner's final state
+    assert history[0][0] == won[0]
+
+
+class _ReadBeforeEitherPuts(_Jittered):
+    """Once ``go`` is set to a fresh event, holds each put until two are held: each run
+    reads the head before its first put, so both runs have read one head before either
+    writes."""
+
+    go: asyncio.Event | None = None
+    held = 0
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        if self.go is not None and not self.go.is_set():
+            self.held += 1
+            if self.held == 2:
+                self.go.set()
+            await self.go.wait()
+        return await super().aput(config, checkpoint, metadata, new_versions)
+
+
+# (graph builder, the inputs that give the thread its head, the two racing inputs). The
+# interrupts graph is run to its second interrupt first: a resume that only reaches the next
+# interrupt stores pending writes and no checkpoint, so no put of it meets the fence.
+_FROM_A_HEAD: dict[str, tuple[Any, list[Any], list[Any]]] = {
+    "linear": (_linear, [{"log": ["in0"]}], [{"log": ["in1"]}, {"log": ["in2"]}]),
+    "interrupts": (
+        _interrupts,
+        [{"log": []}, Command(resume="r1")],
+        [Command(resume="r2a"), Command(resume="r2b")],
+    ),
+}
+
+
+@pytest.mark.parametrize("seed", _SEEDS)
+@pytest.mark.parametrize("durability", ["sync", "async", "exit"])
+@pytest.mark.parametrize("scenario", sorted(_FROM_A_HEAD))
+async def test_two_runs_from_one_head_one_is_refused_and_the_history_is_the_winners(
+    fresh_db: str, scenario: str, durability: Durability, seed: int
+) -> None:
+    build, first, racing = _FROM_A_HEAD[scenario]
+    outcomes: list[Any] = []
+    async with _ReadBeforeEitherPuts.from_conn_string(fresh_db) as s:
+        await s.setup()
+        s.rng = random.Random(seed)
+
+        async def from_one_head(app: Any, inputs: list[Any], d: Durability) -> None:
+            for item in first:
+                await app.ainvoke(item, _CONFIG, durability=d)
+            s.go, s.held = asyncio.Event(), 0
+            async with asyncio.timeout(60):  # a hang guard, not a latency claim
+                outcomes.extend(await _fenced_outcomes(app, inputs, d))
+
+        history = await _run((build, racing, from_one_head), durability, s)
+
+    refused = [o for o in outcomes if isinstance(o, BaseException)]
+    winners = [i for i, o in zip(racing, outcomes, strict=True) if o not in refused]
+    assert [type(o) for o in refused] == [ThreadConflictError], outcomes
+    assert len(winners) == 1, outcomes
+    ordered = await _run(
+        (build, [*first, *winners], _sequential), durability, InMemorySaver()
+    )
+    assert history == ordered

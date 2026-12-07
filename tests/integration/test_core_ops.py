@@ -9,17 +9,29 @@ with patches on.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, LiteralString
+import operator
+from collections import Counter
+from datetime import timedelta
+from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict
 
 import pytest
+from langgraph.channels.delta import DeltaChannel
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import TASKS
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from psycopg import AsyncClientCursor, AsyncConnection, AsyncCursor
 from psycopg.errors import InvalidRowCountInLimitClause
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    ThreadConflictError,
+    alist_threads,
+)
+from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 
-from ._lifecycle import META, config, new_checkpoint
+from ._lifecycle import META, config, messages, new_checkpoint
 from .conftest import (
     Statements,
     _chat_graph,
@@ -31,10 +43,10 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
     from langchain_core.runnables import RunnableConfig
-    from langgraph.checkpoint.base import ChannelVersions
+    from langgraph.checkpoint.base import BaseCheckpointSaver, ChannelVersions
 
 pytestmark = pytest.mark.integration
 
@@ -551,3 +563,348 @@ async def test_a_pre_v4_checkpoint_reads_its_parents_pending_sends_like_upstream
     assert [without_token(t) async for t in ours_full_copies.alist(config("t"))] == [
         t async for t in upstream.alist(config("t"))
     ]
+
+
+# ── a parallel step that stops part-way resumes from its saved writes ─────────
+
+
+class _Boom(Exception):
+    """The failing sibling's error."""
+
+
+def _append(state: list[str], writes: Sequence[list[str]]) -> list[str]:
+    return [*state, *(x for w in writes for x in w)]
+
+
+class _FanOut(TypedDict):
+    out: Annotated[list[str], operator.add]
+
+
+class _DeltaFanOut(TypedDict):
+    out: Annotated[list[str], DeltaChannel(_append)]
+
+
+def _fan_out(delta: bool, calls: Counter[str], stop: str) -> Any:
+    """Three siblings in one step; ``c`` stops (raises or interrupts) on its first call,
+    once ``a`` and ``b`` have finished, so their writes are the step's saved ones."""
+
+    def finished(name: str) -> Any:
+        async def node(state: dict[str, Any]) -> dict[str, list[str]]:
+            calls[name] += 1
+            return {"out": [name]}
+
+        return node
+
+    async def c(state: dict[str, Any]) -> dict[str, list[str]]:
+        calls["c"] += 1
+        if calls["c"] == 1:
+            async with asyncio.timeout(30):  # a hang guard, not a latency claim
+                while calls["a"] < 1 or calls["b"] < 1:
+                    await asyncio.sleep(0)
+            for _ in range(20):  # let the runner commit the siblings' writes
+                await asyncio.sleep(0)
+            if stop == "error":
+                raise _Boom
+        answer = interrupt("go on?") if stop == "interrupt" else "retried"
+        return {"out": [f"c-{answer}"]}
+
+    g: Any = StateGraph(_DeltaFanOut if delta else _FanOut)
+    for name in ("a", "b"):
+        g.add_node(name, finished(name))
+        g.add_edge(START, name)
+        g.add_edge(name, END)
+    g.add_node("c", c)
+    g.add_edge(START, "c")
+    g.add_edge("c", END)
+    return g
+
+
+async def _stop_and_resume(
+    checkpointer: BaseCheckpointSaver[Any], delta: bool, stop: str
+) -> tuple[Counter[str], dict[str, Any], list[tuple[str, Any]]]:
+    """Run the fan-out until ``c`` stops, then resume it: the calls each node took, the
+    final values, and the writes saved against the step's checkpoint when it stopped."""
+    calls: Counter[str] = Counter()
+    app = _fan_out(delta, calls, stop).compile(checkpointer=checkpointer)
+    thread = config("fan")
+    if stop == "error":
+        with pytest.raises(_Boom):
+            await app.ainvoke({"out": []}, thread)
+    else:
+        await app.ainvoke({"out": []}, thread)
+    stopped = await checkpointer.aget_tuple(thread)
+    assert stopped is not None
+    saved = [(channel, value) for _, channel, value in stopped.pending_writes or ()]
+    await app.ainvoke(None if stop == "error" else Command(resume="ok"), thread)
+    return calls, (await app.aget_state(thread)).values, saved
+
+
+@pytest.mark.parametrize("stop", ["error", "interrupt"])
+@pytest.mark.parametrize("delta", [False, True], ids=["plain", "delta"])
+async def test_a_failed_parallel_step_resumes_without_rerunning_finished_siblings(
+    saver: AsyncOpenPostgresCheckpointer, delta: bool, stop: str
+) -> None:
+    calls, values, saved = await _stop_and_resume(saver, delta, stop)
+    _, in_memory, _ = await _stop_and_resume(InMemorySaver(), delta, stop)
+
+    assert calls == {"a": 1, "b": 1, "c": 2}
+    assert values == in_memory
+    resumed = {"error": "c-retried", "interrupt": "c-ok"}[stop]
+    assert sorted(values["out"]) == ["a", "b", resumed]
+    assert ("out", ["a"]) in saved
+    assert ("out", ["b"]) in saved
+    assert ("__error__" if stop == "error" else "__interrupt__") in {
+        c for c, _ in saved
+    }
+
+
+# ── odd strings and typed metadata ───────────────────────────────────────────
+
+# Thread ids a caller might pass: emoji, right-to-left text, LIKE's wildcards, a quote and
+# a backslash, LangGraph's namespace separators, surrounding spaces, the empty id, and one
+# accented letter composed and decomposed (two different ids). No NUL: Postgres text
+# refuses it.
+_ODD_THREADS = (
+    "emoji-😀🧵",
+    "rtl-שלום-مرحبا",
+    "pct%_under",
+    "q'uote\\back",
+    "colon:pipe|semi;",
+    " spaced ",
+    "",
+    "café",
+    "café",
+)
+# A subgraph call's namespace is `node:task`; a node name holds no `|` or `:`
+# (LangGraph's NS_SEP and NS_END), the rest may be anything
+_ODD_NS = "nödé😀%_'\\:task-ü"
+_ODD_META: dict[str, Any] = {
+    "ключ": "значение",
+    "emoji😀": "🎉",
+    "q'uote": "back\\slash",
+    "rtl": "שלום",
+}
+
+
+def _odd_checkpoint(checkpoint_id: str) -> Any:
+    return new_checkpoint(
+        checkpoint_id, {"m": [checkpoint_id, "ü😀"]}, {"m": checkpoint_id}
+    )
+
+
+async def test_unicode_and_odd_strings_round_trip_through_every_operation(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    meta: Any = {**META, **_ODD_META}
+    for thread in _ODD_THREADS:
+        await saver.aput(config(thread), _odd_checkpoint("01"), meta, {"m": "01"})
+        read = await saver.aget_tuple(config(thread))
+        assert read is not None
+        assert {k: read.metadata.get(k) for k in _ODD_META} == _ODD_META
+        assert read.config.get("configurable", {})["thread_id"] == thread
+        # the read's token admits the put that continues from it ...
+        await saver.aput(read.config, _odd_checkpoint("02"), meta, {"m": "02"})
+        # ... and refuses a second put from the same read, the head having moved
+        with pytest.raises(ThreadConflictError):
+            await saver.aput(read.config, _odd_checkpoint("02b"), meta, {"m": "02b"})
+        await saver.aput(
+            config(thread, checkpoint_ns=_ODD_NS),
+            _odd_checkpoint("03"),
+            {**meta, "parents": {"": "02"}},  # pyright: ignore[reportArgumentType]
+            {"m": "03"},
+        )
+
+        listed = [t async for t in saver.alist({"configurable": {"thread_id": thread}})]
+        assert [checkpoint_key(t) for t in listed] == [
+            (thread, _ODD_NS, "03"),
+            (thread, "", "02"),
+            (thread, "", "01"),
+        ]
+        assert [t.checkpoint["channel_values"]["m"] for t in listed] == [
+            ["03", "ü😀"],
+            ["02", "ü😀"],
+            ["01", "ü😀"],
+        ]
+        # a subgraph namespace is not fenced: its configs carry no token
+        assert HEAD_TOKEN_KEY not in listed[0].config.get("configurable", {})
+        assert [
+            checkpoint_key(t)
+            async for t in saver.alist(config(thread), filter={"ключ": "значение"})
+        ] == [(thread, "", "02"), (thread, "", "01")]
+
+    # every thread's latest root checkpoint has id 02: pages break the ties by thread id
+    unpaged = [i.config async for i in alist_threads(saver)]
+    paged: list[RunnableConfig] = []
+    before: RunnableConfig | None = None
+    while page := [
+        i.config async for i in alist_threads(saver, before=before, limit=1)
+    ]:
+        paged += page
+        before = page[-1]
+    assert paged == unpaged
+    assert sorted(c.get("configurable", {})["thread_id"] for c in paged) == sorted(
+        _ODD_THREADS
+    )
+
+    for thread in _ODD_THREADS:
+        await saver.acopy_thread(thread, f"{thread}→copy")
+        source = [
+            without_token(t)
+            async for t in saver.alist({"configurable": {"thread_id": thread}})
+        ]
+        copied = [
+            without_token(t)
+            async for t in saver.alist(
+                {"configurable": {"thread_id": f"{thread}→copy"}}
+            )
+        ]
+        assert [(t.checkpoint, t.metadata) for t in copied] == [
+            (t.checkpoint, t.metadata) for t in source
+        ]
+
+    report = await saver.asweep_expired(timedelta(0))
+    assert report.swept == 2 * len(_ODD_THREADS)
+    assert [t async for t in saver.alist(None)] == []
+
+
+# Stored metadata of typed values, and filters whose matches JSON containment decides by
+# type: true is not 1, 1 is 1.0, a nested object and an array match by containment, null
+# is a value. Each pairs with the checkpoints it should and should not match.
+_TYPED_METADATA: list[dict[str, Any]] = [
+    {"a": {"b": 1, "c": 2}, "x": None, "f": 1, "n": 1.0, "tags": ["x", "y"]},
+    {"a": {"b": 2}, "f": True, "n": 1, "tags": ["y"]},
+    {"a": {"b": 1}, "x": "None", "f": "true", "n": "1", "tags": "x"},
+    {"deep": {"l1": {"l2": [1, {"k": "v"}]}}},
+]
+_TYPED_FILTERS: list[dict[str, Any]] = [
+    {},
+    {"a": {"b": 1}},
+    {"a": {}},
+    {"x": None},
+    {"f": True},
+    {"f": 1},
+    {"n": 1},
+    {"n": 1.0},
+    {"tags": ["x"]},
+    {"tags": "x"},
+    {"tags": []},
+    {"missing": None},
+    {"a": {"b": 1}, "tags": ["x"]},
+    {"deep": {"l1": {"l2": [{"k": "v"}]}}},
+]
+
+
+async def _put_typed(saver: BaseCheckpointSaver[Any], thread: str) -> None:
+    for i, extra in enumerate(_TYPED_METADATA):
+        cp = new_checkpoint(f"{i:02}", {}, {})
+        meta: Any = {**META, **extra}
+        await saver.aput(config(thread), cp, meta, {})
+
+
+async def test_typed_metadata_filters_match_upstream(
+    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+) -> None:
+    await _put_typed(ours_full_copies, "ours")
+    await _put_typed(upstream, "theirs")
+
+    matched: list[list[str]] = []
+    for f in _TYPED_FILTERS:
+        ours = [
+            without_token(t)
+            async for t in ours_full_copies.alist(config("ours"), filter=f)
+        ]
+        assert ours == [t async for t in upstream.alist(config("ours"), filter=f)], f
+        # and the rows upstream wrote match the same checkpoints
+        theirs = [
+            checkpoint_key(t)[2]
+            async for t in ours_full_copies.alist(config("theirs"), filter=f)
+        ]
+        assert theirs == [checkpoint_key(t)[2] for t in ours], f
+        matched.append(theirs)
+
+    # the filters split the checkpoints: neither all nor none match most of them
+    assert sum(0 < len(m) < len(_TYPED_METADATA) for m in matched) >= 8
+    assert matched[_TYPED_FILTERS.index({"f": True})] == ["01"]
+    assert matched[_TYPED_FILTERS.index({"n": 1})] == ["01", "00"]
+
+
+# ── reads that find nothing, and list's bounds ───────────────────────────────
+
+
+async def test_reads_of_a_missing_thread_checkpoint_or_namespace_find_nothing_like_upstream(
+    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+) -> None:
+    await _put(ours_full_copies, config("t"), "01", {"m": [1]}, {"m": "1"})
+    misses: list[RunnableConfig] = [
+        config("absent"),
+        config("t", "02"),
+        config("t", checkpoint_ns="child:1"),
+        config("t", "01", checkpoint_ns="child:1"),
+    ]
+    for miss in misses:
+        assert await ours_full_copies.aget_tuple(miss) is None, miss
+        assert await upstream.aget_tuple(miss) is None, miss
+        assert [t async for t in ours_full_copies.alist(miss)] == [], miss
+        assert [t async for t in upstream.alist(miss)] == [], miss
+
+
+async def test_list_before_and_limit_at_their_bounds_match_upstream(
+    ours_full_copies: AsyncOpenPostgresCheckpointer,
+    upstream: AsyncPostgresSaver,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_LIST_PAGE_ATTR, 4)
+    for i in range(1, 9):  # 8: exactly two pages
+        await _put(ours_full_copies, config("t"), f"{i:02}", {"m": [i]}, {"m": f"{i}"})
+    cases: list[dict[str, Any]] = [
+        {"limit": 1},
+        {"limit": 4},  # one page exactly
+        {"limit": 5},  # one past a page
+        {"limit": 8},  # every checkpoint
+        {"limit": 9},  # more than there are
+        {"before": config("t", "08")},  # the newest: all but it
+        {"before": config("t", "01")},  # the oldest: nothing
+        {"before": config("t", "045")},  # an id between two
+        {"before": config("t", "99")},  # past the newest: all
+        {"before": config("t", "05"), "limit": 4},
+        {"filter": {}},
+    ]
+    for kwargs in cases:
+        ours = [
+            without_token(t)
+            async for t in ours_full_copies.alist(config("t"), **kwargs)
+        ]
+        theirs = [t async for t in upstream.alist(config("t"), **kwargs)]
+        assert ours == theirs, kwargs
+    assert len([t async for t in ours_full_copies.alist(config("t"), limit=9)]) == 8
+
+
+async def test_a_put_with_hundreds_of_channels_is_one_statement(
+    db: str, full_copies: bool
+) -> None:
+    """Every channel's value goes in the put's one statement, the warm child's patches
+    included: its bases are the parent's, held since the parent's put."""
+    stored = {f"ch{i:03}": messages(8) for i in range(300)}
+    inline = {f"n{i:03}": i for i in range(100)}
+    grown = {k: messages(9) for k in stored}
+    versions1: dict[str, str | int | float] = dict.fromkeys([*stored, *inline], "1")
+    versions2: dict[str, str | int | float] = dict.fromkeys(stored, "2")
+    async with counted_saver(db) as (saver, statements):
+        if full_copies:
+            saver.full_copies_only = True
+        parent = await _put(saver, config("t"), "01", {**stored, **inline}, versions1)
+        child = await _put(saver, parent, "02", {**grown, **inline}, versions2)
+        per_put = list(statements.rowcounts)
+        read_parent = await saver.aget_tuple(parent)
+        read_child = await saver.aget_tuple(child)
+
+    assert len(per_put) == 2
+    assert read_parent is not None
+    assert read_child is not None
+    assert read_parent.checkpoint["channel_values"] == {**stored, **inline}
+    assert read_child.checkpoint["channel_values"] == {**grown, **inline}
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        cur = await conn.execute(
+            "SELECT count(*) FROM opc_blob_patch WHERE thread_id = 't'"
+        )
+        assert await cur.fetchone() == (0 if full_copies else 300,)

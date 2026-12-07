@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.types import TASKS
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -31,10 +33,14 @@ from ._lifecycle import (
     run_turns,
 )
 from .conftest import _subgraph_graph
-from .test_prune import _blobs
+from .test_prune import _blobs, _pre_v4_head
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+
+    from langgraph.checkpoint.base import CheckpointTuple
+
+    from .conftest import UpstreamWrittenDb
 
 pytestmark = pytest.mark.integration
 
@@ -191,21 +197,57 @@ async def test_concurrent_copies_to_one_destination_one_wins_the_loser_gets_valu
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """From two different sources, so their checkpoint ids differ and only the copies'
-    serialization, not a key collision, can stop both from landing."""
+    serialization, not a key collision, can stop both from landing. The overlap is
+    pinned: the first copy is held inside its statement, rows written but not
+    committed, until the second has started and waits."""
     await _source(saver, "src-a")
     await _source(saver, "src-b")
-    sources = [await counts(db, "src-a"), await counts(db, "src-b")]
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
-        for rep in range(20):
-            results = await asyncio.gather(
-                saver.acopy_thread("src-a", f"dst-{rep}"),
-                other.acopy_thread("src-b", f"dst-{rep}"),
-                return_exceptions=True,
+    a_rows = await counts(db, "src-a")
+    await install_barrier(db, "checkpoints", "dst")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as other,
+        barrier(db) as held,
+    ):
+        first = asyncio.create_task(saver.acopy_thread("src-a", "dst"))
+        await held.reached()
+        second = asyncio.create_task(other.acopy_thread("src-b", "dst"))
+        await held.reached(2)
+        # the second waits on the copy lock (`_sql.COPY_LOCK_SQL`'s two-key advisory lock)
+        async with await AsyncConnection.connect(db, autocommit=True) as conn:
+            cur = await conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE locktype = 'advisory' AND NOT granted
+                     AND classid = 1869636468 AND objsubid = 2"""
             )
-            losers = [r for r in results if r is not None]
-            assert len(losers) == 1, f"rep {rep}: {results}"
-            assert isinstance(losers[0], ValueError), f"rep {rep}: {losers[0]!r}"
-            assert await counts(db, f"dst-{rep}") in sources
+            assert await cur.fetchone() == (1,)
+        await held.release()
+        await first
+        with pytest.raises(ValueError, match="already exists"):
+            await second
+
+    assert await counts(db, "dst") == a_rows
+
+
+async def test_a_copy_cancelled_inside_its_statement_leaves_the_destination_empty(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Cancelled with its rows written but not committed: the statement is cancelled on
+    the server and rolled back, so the copy lock is free and a copy run again lands."""
+    await _source(saver, "src")
+    rows = await counts(db, "src")
+    await install_barrier(db, "checkpoints", "dst")
+    async with barrier(db) as held:
+        copy = asyncio.create_task(saver.acopy_thread("src", "dst"))
+        await held.reached()
+        copy.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await copy
+        assert set((await counts(db, "dst")).values()) == {0}
+        await held.release()
+
+    await saver.acopy_thread("src", "dst")
+
+    assert await counts(db, "dst") == rows
 
 
 async def test_a_put_to_the_source_after_the_copys_snapshot_is_not_copied(
@@ -418,3 +460,71 @@ async def test_copy_thread_on_a_dict_row_pool_refuses_an_occupied_target(
 
     with pytest.raises(ValueError, match="already exists"):
         await dict_row_saver.acopy_thread("src", "dst")
+
+
+def _renamed(t: CheckpointTuple, thread: str) -> CheckpointTuple:
+    """``t`` as it would read on ``thread``: only the configs name the thread."""
+
+    def rename(conf: Any) -> Any:
+        if conf is None:
+            return None
+        return {**conf, "configurable": {**conf["configurable"], "thread_id": thread}}
+
+    return t._replace(config=rename(t.config), parent_config=rename(t.parent_config))
+
+
+async def test_copies_of_adopted_upstream_threads_read_back_as_their_sources(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    """Threads only upstream wrote, the corpus's included and one whose head is a pre-v4
+    checkpoint reading its sends from its parent's writes: each copy reads back, through
+    upstream's saver and through a graph on ours, as its source does."""
+    uri = upstream_written_db.uri
+    await _pre_v4_head(uri)
+    threads = sorted({key[0] for key in upstream_written_db.checkpoints})
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as ours:
+        await ours.setup()
+        for thread in threads:
+            await ours.acopy_thread(thread, f"copy-{thread}")
+        sends = await ours.aget_tuple(config("copy-pregel-tasks-01"))
+        states = {
+            thread: (
+                await builder.compile(checkpointer=ours).aget_state(
+                    config(f"copy-{thread}")
+                )
+            ).values
+            for thread, (builder, _) in upstream_written_db.states.items()
+        }
+
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        sources = {
+            thread: [
+                _renamed(t, f"copy-{thread}")
+                async for t in upstream.alist({"configurable": {"thread_id": thread}})
+            ]
+            for thread in threads
+        }
+        copies = {
+            thread: [
+                t
+                async for t in upstream.alist(
+                    {"configurable": {"thread_id": f"copy-{thread}"}}
+                )
+            ]
+            for thread in threads
+        }
+        pre_v4 = await upstream.aget_tuple(config("pregel-tasks-01"))
+
+    assert "pregel-tasks-01" in threads
+    assert copies == sources
+    assert states == {
+        thread: snapshot.values
+        for thread, (_, snapshot) in upstream_written_db.states.items()
+    }
+    assert sends is not None
+    assert pre_v4 is not None
+    assert pre_v4.checkpoint["channel_values"][TASKS]  # the head has sends
+    assert (
+        sends.checkpoint["channel_values"][TASKS]
+        == (pre_v4.checkpoint["channel_values"][TASKS])
+    )
