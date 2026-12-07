@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
+from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -20,6 +22,8 @@ from open_postgres_checkpointer.ext import (
 from ._lifecycle import big_graph, config, run_turns
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from langgraph.checkpoint.base import ChannelVersions
 
 pytestmark = pytest.mark.integration
@@ -210,3 +214,40 @@ def test_get_channel_history_sync_parity(fresh_db: str) -> None:
         )
         assert len(delta) >= 4
         assert len(delta[0].value) > len(delta[-1].value)
+
+
+def _mutate_nested(
+    state: dict[str, dict[str, int]], writes: Sequence[int]
+) -> dict[str, dict[str, int]]:
+    nested = state.setdefault("nested", {"count": 0})
+    for delta in writes:
+        nested["count"] += delta
+    return state
+
+
+class _NestedState(TypedDict):
+    stats: Annotated[dict[str, dict[str, int]], DeltaChannel(_mutate_nested, dict)]
+
+
+async def test_delta_channel_history_isolates_nested_in_place_mutations(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    def bump(_state: Any) -> dict[str, int]:
+        return {"stats": 1}
+
+    g: Any = StateGraph(_NestedState)
+    g.add_node("bump", bump)
+    g.add_edge(START, "bump")
+    g.add_edge("bump", END)
+    app: Any = g.compile(checkpointer=saver)
+
+    for _ in range(3):
+        await app.ainvoke({}, config("nested-t"))
+
+    entries = [
+        e
+        async for e in aget_channel_history(
+            saver, config("nested-t"), "stats", channel_spec=app.channels["stats"]
+        )
+    ]
+    assert [e.value["nested"]["count"] for e in entries] == [3, 2, 1]
