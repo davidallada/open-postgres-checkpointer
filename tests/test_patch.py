@@ -337,7 +337,7 @@ def test_a_kept_base_read_first_returns_the_bytes_it_decoded(
 
 def test_the_cache_evicts_the_least_recently_used_base_past_its_bound() -> None:
     size = MIN_COMPRESS_BYTES
-    cache = BaseCache(bound=2 * size + size // 2)
+    cache = BaseCache(bound=2 * size + size // 2, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * size, 10))
     cache.put(("t", "", "b"), Base.from_raw("1", b"b" * size, 10))
     cache.get(("t", "", "a"))
@@ -351,15 +351,15 @@ def test_the_cache_evicts_the_least_recently_used_base_past_its_bound() -> None:
 
 def test_the_cache_refuses_a_negative_bound() -> None:
     with pytest.raises(ValueError, match="non-negative"):
-        BaseCache(bound=-1)
+        BaseCache(bound=-1, min_base_bytes=MIN_COMPRESS_BYTES)
 
 
 def test_zero_bound_cache_never_holds_bases_and_oversized_put_drops_prior() -> None:
-    zero = BaseCache(bound=0)
+    zero = BaseCache(bound=0, min_base_bytes=MIN_COMPRESS_BYTES)
     zero.put(("t", "", "a"), Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10))
     assert (zero.get(("t", "", "a")), zero.held) == (None, 0)
 
-    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2)
+    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10))
     assert cache.held == MIN_COMPRESS_BYTES
     # Replacing with an oversized or undersized base drops the previous entry cleanly.
@@ -371,7 +371,7 @@ def test_zero_bound_cache_never_holds_bases_and_oversized_put_drops_prior() -> N
 
 
 def test_the_cache_holds_no_base_larger_than_its_bound() -> None:
-    cache = BaseCache(bound=MIN_COMPRESS_BYTES)
+    cache = BaseCache(bound=MIN_COMPRESS_BYTES, min_base_bytes=MIN_COMPRESS_BYTES)
 
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * (MIN_COMPRESS_BYTES + 1), 10))
 
@@ -380,7 +380,7 @@ def test_the_cache_holds_no_base_larger_than_its_bound() -> None:
 
 def test_the_cache_holds_no_base_too_small_to_patch_against() -> None:
     # zstd refuses a prefix under 8 bytes, and a patch on a tiny base is never kept
-    cache = BaseCache(bound=1_000)
+    cache = BaseCache(bound=1_000, min_base_bytes=MIN_COMPRESS_BYTES)
 
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * (MIN_COMPRESS_BYTES - 1), 10))
 
@@ -388,7 +388,7 @@ def test_the_cache_holds_no_base_too_small_to_patch_against() -> None:
 
 
 def test_dropping_threads_drops_their_bases_in_every_namespace() -> None:
-    cache = BaseCache(bound=10_000)
+    cache = BaseCache(bound=10_000, min_base_bytes=MIN_COMPRESS_BYTES)
     one, two, three, four = (
         Base.from_raw("1", c * MIN_COMPRESS_BYTES, 10) for c in (b"1", b"2", b"3", b"4")
     )
@@ -419,7 +419,7 @@ class _CountingDict(OrderedDict[tuple[str, str, str], Base]):
 
 def test_dropping_many_threads_reads_the_cache_once() -> None:
     # a prune of many threads runs on the event loop: one pass, not one per thread
-    cache = BaseCache(bound=1 << 20)
+    cache = BaseCache(bound=1 << 20, min_base_bytes=MIN_COMPRESS_BYTES)
     for i in range(100):
         cache.put((f"t{i}", "", "m"), Base.from_raw("1", b"x" * MIN_COMPRESS_BYTES, 10))
     counting = _CountingDict(cache._bases)
@@ -431,7 +431,7 @@ def test_dropping_many_threads_reads_the_cache_once() -> None:
 
 
 def test_dropping_empty_thread_set_does_not_scan_the_cache() -> None:
-    cache = BaseCache(bound=1 << 20)
+    cache = BaseCache(bound=1 << 20, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t1", "", "m"), Base.from_raw("1", b"x" * MIN_COMPRESS_BYTES, 10))
     counting = _CountingDict(cache._bases)
     cache._bases = counting
@@ -442,7 +442,7 @@ def test_dropping_empty_thread_set_does_not_scan_the_cache() -> None:
 
 
 def test_clearing_the_cache_drops_every_base() -> None:
-    cache = BaseCache(bound=10_000)
+    cache = BaseCache(bound=10_000, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t1", "", "m"), Base.from_raw("1", b"1" * MIN_COMPRESS_BYTES, 10))
     cache.put(("t2", "", "m"), Base.from_raw("1", b"2" * MIN_COMPRESS_BYTES, 10))
 
@@ -569,7 +569,7 @@ def test_base_cache_scope_bases_tracks_puts_evictions_drops_and_clears() -> None
     b1 = Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10)
     b2 = Base.from_raw("2", b"b" * MIN_COMPRESS_BYTES, 10)
     b3 = Base.from_raw("3", b"c" * MIN_COMPRESS_BYTES, 10)
-    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2)
+    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2, min_base_bytes=MIN_COMPRESS_BYTES)
 
     assert cache.scope_bases("t1", "") == {}
     cache.put(("t1", "", "m1"), b1)
@@ -696,14 +696,10 @@ def test_base_cache_and_stored_as_base_respect_min_base_bytes() -> None:
     cache.put(("t1", "", "m"), tiny)
     assert cache.get(("t1", "", "m")) is None
 
-    # Clamps at 8 bytes even when min_base_bytes=0
-    clamped = BaseCache(bound=4096, min_base_bytes=0)
-    assert clamped._min_base_bytes == 8
-
     k = ("t1", "", "m", "1")
     raw = b"a" * 160
     stored = Stored({k: Encoded("msgpack", raw, None)})
-    assert stored.as_base(k, 4096) is None
+    assert stored.as_base(k, 4096, min_base_bytes=MIN_COMPRESS_BYTES) is None
     built = stored.as_base(k, 4096, min_base_bytes=128)
     assert built is not None
     assert built.raw_len == 160

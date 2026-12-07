@@ -1052,7 +1052,8 @@ async def supervisor(
                     patch = (
                         _patch.make_patch(base_raw, raw)
                         if len(raw) >= _patch.MIN_PATCH_BYTES
-                        and len(base_raw) <= _patch.max_base_len(len(raw))
+                        and len(base_raw)
+                        <= _patch.max_base_len(len(raw), _patch.PATCH_FRACTION)
                         else None
                     )
                     if patch is not None and len(patch) <= _patch.PATCH_FRACTION * len(

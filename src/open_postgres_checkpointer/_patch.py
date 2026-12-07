@@ -162,7 +162,7 @@ def compress(raw: bytes) -> bytes:
     return zstd.compress(raw, options=_FULL_OPTIONS)
 
 
-def max_base_len(raw_len: int, patch_fraction: float = PATCH_FRACTION) -> int:
+def max_base_len(raw_len: int, patch_fraction: float) -> int:
     """The largest base a value of ``raw_len`` bytes is patched against: one that fits
     zstd's window with the value and is at most ``1 / patch_fraction`` times the value."""
     return min(WINDOW - raw_len, int(raw_len / patch_fraction))
@@ -379,19 +379,18 @@ class Stored:
         key: Key,
         bound: int,
         *,
-        min_base_bytes: int = MIN_COMPRESS_BYTES,
+        min_base_bytes: int,
     ) -> Base | None:
         """Build a :class:`Base` for full copy ``key`` if its size fits ``bound``, reusing
         an already-built dictionary when a patch on this read used it."""
-        floor = max(_MIN_PREFIX_BYTES, min_base_bytes)
         stored_len = len(self.rows[key].blob)
         if (existing := self._dicts.get(key)) is not None:
             raw_len = self._base_lens[key]
-            if not floor <= raw_len <= bound:
+            if not min_base_bytes <= raw_len <= bound:
                 return None
             return Base(key[3], existing, raw_len, stored_len)
         _, raw = self.raw(key)
-        if not floor <= len(raw) <= bound:
+        if not min_base_bytes <= len(raw) <= bound:
             return None
         return Base.from_raw(key[3], raw, stored_len)
 
@@ -487,15 +486,15 @@ class BaseCache:
     Holds base bytes (via raw-prefix ``ZstdDict``) only, never compressors. ``held`` counts
     the bytes held; when it passes ``bound``, the least recently used bases go first.
     Neither a base larger than ``bound`` (so ``bound`` is a real limit) nor one below
-    :data:`MIN_COMPRESS_BYTES` is held at all. Used from the event loop only.
+    ``min_base_bytes`` is held at all. Used from the event loop only.
     """
 
-    def __init__(self, bound: int, *, min_base_bytes: int = MIN_COMPRESS_BYTES) -> None:
+    def __init__(self, bound: int, *, min_base_bytes: int) -> None:
         if bound < 0:
             msg = f"base_cache_bytes must be non-negative; got {bound!r}"
             raise ValueError(msg)
         self.bound = bound
-        self._min_base_bytes = max(_MIN_PREFIX_BYTES, min_base_bytes)
+        self._min_base_bytes = min_base_bytes
         self.held = 0
         self._bases: OrderedDict[ChannelKey, Base] = OrderedDict()
         # O(1) lookup of cached bases per (thread_id, checkpoint_ns) for warm reads.
