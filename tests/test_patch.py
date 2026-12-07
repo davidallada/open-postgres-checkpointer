@@ -13,14 +13,17 @@ import pytest
 
 from open_postgres_checkpointer import PatchError, _patch, _sql
 from open_postgres_checkpointer._patch import (
+    DEFAULT_PATCH_CONFIG,
     FULL_PREFIX,
     MIN_COMPRESS_BYTES,
     MIN_PATCH_BYTES,
+    PATCH_FRACTION,
     PATCH_PREFIX,
     Base,
     BaseCache,
     Encoded,
     Key,
+    PatchConfig,
     Stored,
     compress,
     decode,
@@ -56,13 +59,19 @@ def _stored(typ: str, blob: bytes, base: Base | None) -> Stored:
 def test_a_small_value_is_stored_as_the_serde_wrote_it() -> None:
     raw = b"x" * (MIN_COMPRESS_BYTES - 1)
 
-    assert encode("msgpack", raw, None, "2") == ("msgpack", raw, None)
+    assert encode("msgpack", raw, None, "2", config=DEFAULT_PATCH_CONFIG) == (
+        "msgpack",
+        raw,
+        None,
+    )
 
 
 def test_a_value_without_a_base_is_a_compressed_full_copy() -> None:
     raw = _text(10_000)
 
-    typ, blob, base_version = encode("msgpack", raw, None, "2")
+    typ, blob, base_version = encode(
+        "msgpack", raw, None, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
     assert len(blob) < len(raw)
@@ -72,7 +81,11 @@ def test_a_value_without_a_base_is_a_compressed_full_copy() -> None:
 def test_a_value_zstd_cannot_shrink_keeps_the_serdes_form() -> None:
     raw = os.urandom(10_000)  # an encrypting serde's output looks like this
 
-    assert encode("msgpack+aes", raw, None, "2") == ("msgpack+aes", raw, None)
+    assert encode("msgpack+aes", raw, None, "2", config=DEFAULT_PATCH_CONFIG) == (
+        "msgpack+aes",
+        raw,
+        None,
+    )
 
 
 def test_a_value_close_to_its_base_is_a_patch_that_reads_back() -> None:
@@ -80,7 +93,9 @@ def test_a_value_close_to_its_base_is_a_patch_that_reads_back() -> None:
     base = Base.from_raw("1", base_raw, 12_000)
     raw = base_raw + b" appended"
 
-    typ, blob, base_version = encode("msgpack", raw, base, "2")
+    typ, blob, base_version = encode(
+        "msgpack", raw, base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (PATCH_PREFIX + "msgpack", "1")
     assert len(blob) < 100
@@ -92,7 +107,9 @@ def test_a_value_under_the_patch_floor_is_a_full_copy_even_beside_its_base() -> 
     base = Base.from_raw("1", base_raw, 300)
     raw = base_raw + b" appended"  # still under MIN_PATCH_BYTES
 
-    typ, _, base_version = encode("msgpack", raw, base, "2")
+    typ, _, base_version = encode(
+        "msgpack", raw, base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
 
@@ -101,7 +118,9 @@ def test_a_patch_over_the_fraction_of_its_base_is_a_full_copy_instead() -> None:
     base = Base.from_raw("1", _text(50_000), 12_000)
     raw = os.urandom(25_000).hex().encode()  # nothing in common with the base
 
-    typ, _, base_version = encode("msgpack", raw, base, "2")
+    typ, _, base_version = encode(
+        "msgpack", raw, base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
 
@@ -113,7 +132,9 @@ def test_a_value_far_smaller_than_its_base_is_a_full_copy() -> None:
     base = Base.from_raw("1", base_raw, 100_000)
     raw = base_raw[-20_000:]
 
-    typ, _, base_version = encode("msgpack", raw, base, "2")
+    typ, _, base_version = encode(
+        "msgpack", raw, base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
 
@@ -122,7 +143,9 @@ def test_a_version_is_never_patched_against_itself() -> None:
     base_raw = _text(50_000)
     base = Base.from_raw("2", base_raw, 12_000)
 
-    typ, _, base_version = encode("msgpack", base_raw, base, "2")
+    typ, _, base_version = encode(
+        "msgpack", base_raw, base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
 
@@ -134,7 +157,9 @@ def test_a_base_above_one_mib_still_patches_an_append_small(size: int) -> None:
     base_raw = _text(size)
     base = Base.from_raw("1", base_raw, size // 4)
 
-    _, blob, base_version = encode("msgpack", base_raw + b" appended", base, "2")
+    _, blob, base_version = encode(
+        "msgpack", base_raw + b" appended", base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert base_version == "1"
     assert len(blob) < 2_000
@@ -147,7 +172,9 @@ def test_a_base_above_zstds_dictionary_cut_still_patches_an_append_small() -> No
     base = Base.from_raw("1", base_raw, len(compress(base_raw)))
     raw = base_raw + _text(1_000_000)
 
-    typ, blob, base_version = encode("msgpack", raw, base, "2")
+    typ, blob, base_version = encode(
+        "msgpack", raw, base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (PATCH_PREFIX + "msgpack", "1")
     assert len(blob) < base.stored_len / 10  # the old dictionary patch was about 1/3
@@ -171,7 +198,9 @@ def test_a_patch_and_a_full_copy_written_by_python_zstandard_still_decode() -> N
 def test_a_patch_applied_to_other_bytes_fails_its_checksum() -> None:
     base_raw = _text(50_000)
     base = Base.from_raw("1", base_raw, 12_000)
-    typ, blob, _ = encode("msgpack", base_raw + b" appended", base, "2")
+    typ, blob, _ = encode(
+        "msgpack", base_raw + b" appended", base, "2", config=DEFAULT_PATCH_CONFIG
+    )
     other = Base.from_raw("1", base_raw.replace(b"w1", b"w2"), 12_000)
 
     with pytest.raises(PatchError, match="does not apply"):
@@ -181,7 +210,9 @@ def test_a_patch_applied_to_other_bytes_fails_its_checksum() -> None:
 def test_a_patch_whose_base_row_is_missing_raises() -> None:
     base_raw = _text(50_000)
     base = Base.from_raw("1", base_raw, 12_000)
-    typ, blob, _ = encode("msgpack", base_raw + b" appended", base, "2")
+    typ, blob, _ = encode(
+        "msgpack", base_raw + b" appended", base, "2", config=DEFAULT_PATCH_CONFIG
+    )
     rows: _Rows = {_KEY: Encoded(typ, blob, "1")}
 
     with pytest.raises(PatchError, match="base row was not found"):
@@ -201,7 +232,9 @@ def test_a_patch_whose_base_is_a_patch_raises() -> None:
 def test_a_patch_whose_side_row_is_missing_says_so() -> None:
     base_raw = _text(50_000)
     base = Base.from_raw("1", base_raw, 12_000)
-    typ, blob, _ = encode("msgpack", base_raw + b" appended", base, "2")
+    typ, blob, _ = encode(
+        "msgpack", base_raw + b" appended", base, "2", config=DEFAULT_PATCH_CONFIG
+    )
     rows: _Rows = {_KEY: Encoded(typ, blob, None)}
 
     with pytest.raises(PatchError, match="opc_blob_patch names no base"):
@@ -271,7 +304,9 @@ def test_a_value_and_base_past_the_window_are_a_full_copy(
     raw = base_raw + b" appended"
     monkeypatch.setattr(_patch, "WINDOW", base.raw_len + len(raw) - 1)
 
-    typ, _, base_version = encode("msgpack", raw, base, "2")
+    typ, _, base_version = encode(
+        "msgpack", raw, base, "2", config=DEFAULT_PATCH_CONFIG
+    )
 
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
 
@@ -285,7 +320,9 @@ def test_a_read_decodes_a_shared_base_once_and_keeps_others_only_in_keep(
         _BASE_KEY: Encoded(FULL_PREFIX + "msgpack", compress(base_raw), None)
     }
     for v in ("2", "3"):
-        rows["t", "", "m", v] = encode("msgpack", base_raw + v.encode() * 50, base, v)
+        rows["t", "", "m", v] = encode(
+            "msgpack", base_raw + v.encode() * 50, base, v, config=DEFAULT_PATCH_CONFIG
+        )
     decoded: list[str] = []
 
     def counting(typ: str, blob: bytes, base: zstd.ZstdDict | None, where: str):
@@ -314,7 +351,9 @@ def test_a_kept_base_read_first_returns_the_bytes_it_decoded(
     base = Base.from_raw("1", base_raw, 12_000)
     rows: _Rows = {
         _BASE_KEY: Encoded(FULL_PREFIX + "msgpack", compress(base_raw), None),
-        ("t", "", "m", "2"): encode("msgpack", base_raw + b"2" * 50, base, "2"),
+        ("t", "", "m", "2"): encode(
+            "msgpack", base_raw + b"2" * 50, base, "2", config=DEFAULT_PATCH_CONFIG
+        ),
     }
     decoded: list[tuple[str, bytes]] = []
 
@@ -333,7 +372,7 @@ def test_a_kept_base_read_first_returns_the_bytes_it_decoded(
 
 def test_the_cache_evicts_the_least_recently_used_base_past_its_bound() -> None:
     size = MIN_COMPRESS_BYTES
-    cache = BaseCache(bound=2 * size + size // 2)
+    cache = BaseCache(bound=2 * size + size // 2, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * size, 10))
     cache.put(("t", "", "b"), Base.from_raw("1", b"b" * size, 10))
     cache.get(("t", "", "a"))
@@ -347,15 +386,15 @@ def test_the_cache_evicts_the_least_recently_used_base_past_its_bound() -> None:
 
 def test_the_cache_refuses_a_negative_bound() -> None:
     with pytest.raises(ValueError, match="non-negative"):
-        BaseCache(bound=-1)
+        BaseCache(bound=-1, min_base_bytes=MIN_COMPRESS_BYTES)
 
 
 def test_zero_bound_cache_never_holds_bases_and_oversized_put_drops_prior() -> None:
-    zero = BaseCache(bound=0)
+    zero = BaseCache(bound=0, min_base_bytes=MIN_COMPRESS_BYTES)
     zero.put(("t", "", "a"), Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10))
     assert (zero.get(("t", "", "a")), zero.held) == (None, 0)
 
-    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2)
+    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10))
     assert cache.held == MIN_COMPRESS_BYTES
     # Replacing with an oversized or undersized base drops the previous entry cleanly.
@@ -367,7 +406,7 @@ def test_zero_bound_cache_never_holds_bases_and_oversized_put_drops_prior() -> N
 
 
 def test_the_cache_holds_no_base_larger_than_its_bound() -> None:
-    cache = BaseCache(bound=MIN_COMPRESS_BYTES)
+    cache = BaseCache(bound=MIN_COMPRESS_BYTES, min_base_bytes=MIN_COMPRESS_BYTES)
 
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * (MIN_COMPRESS_BYTES + 1), 10))
 
@@ -376,7 +415,7 @@ def test_the_cache_holds_no_base_larger_than_its_bound() -> None:
 
 def test_the_cache_holds_no_base_too_small_to_patch_against() -> None:
     # zstd refuses a prefix under 8 bytes, and a patch on a tiny base is never kept
-    cache = BaseCache(bound=1_000)
+    cache = BaseCache(bound=1_000, min_base_bytes=MIN_COMPRESS_BYTES)
 
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * (MIN_COMPRESS_BYTES - 1), 10))
 
@@ -384,7 +423,7 @@ def test_the_cache_holds_no_base_too_small_to_patch_against() -> None:
 
 
 def test_dropping_threads_drops_their_bases_in_every_namespace() -> None:
-    cache = BaseCache(bound=10_000)
+    cache = BaseCache(bound=10_000, min_base_bytes=MIN_COMPRESS_BYTES)
     one, two, three, four = (
         Base.from_raw("1", c * MIN_COMPRESS_BYTES, 10) for c in (b"1", b"2", b"3", b"4")
     )
@@ -415,7 +454,7 @@ class _CountingDict(OrderedDict[tuple[str, str, str], Base]):
 
 def test_dropping_many_threads_reads_the_cache_once() -> None:
     # a prune of many threads runs on the event loop: one pass, not one per thread
-    cache = BaseCache(bound=1 << 20)
+    cache = BaseCache(bound=1 << 20, min_base_bytes=MIN_COMPRESS_BYTES)
     for i in range(100):
         cache.put((f"t{i}", "", "m"), Base.from_raw("1", b"x" * MIN_COMPRESS_BYTES, 10))
     counting = _CountingDict(cache._bases)
@@ -427,7 +466,7 @@ def test_dropping_many_threads_reads_the_cache_once() -> None:
 
 
 def test_dropping_empty_thread_set_does_not_scan_the_cache() -> None:
-    cache = BaseCache(bound=1 << 20)
+    cache = BaseCache(bound=1 << 20, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t1", "", "m"), Base.from_raw("1", b"x" * MIN_COMPRESS_BYTES, 10))
     counting = _CountingDict(cache._bases)
     cache._bases = counting
@@ -438,7 +477,7 @@ def test_dropping_empty_thread_set_does_not_scan_the_cache() -> None:
 
 
 def test_clearing_the_cache_drops_every_base() -> None:
-    cache = BaseCache(bound=10_000)
+    cache = BaseCache(bound=10_000, min_base_bytes=MIN_COMPRESS_BYTES)
     cache.put(("t1", "", "m"), Base.from_raw("1", b"1" * MIN_COMPRESS_BYTES, 10))
     cache.put(("t2", "", "m"), Base.from_raw("1", b"2" * MIN_COMPRESS_BYTES, 10))
 
@@ -466,9 +505,9 @@ def test_stored_self_referencing_patch_reports_base_is_itself_a_patch() -> None:
 def test_stored_raw_unkept_base_populates_dict_and_patch_reuses_it() -> None:
     raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
     raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1")
+    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
     base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode("msgpack", raw_v2, base, version="2")
+    enc_v2 = encode("msgpack", raw_v2, base, version="2", config=DEFAULT_PATCH_CONFIG)
     assert enc_v2.base_version == "1"
 
     k1 = ("t1", "", "m", "1")
@@ -485,9 +524,9 @@ def test_stored_raw_unkept_base_populates_dict_and_patch_reuses_it() -> None:
 def test_stored_reuses_cached_base_dict_for_patch_without_decompressing_base() -> None:
     raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
     raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1")
+    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
     base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode("msgpack", raw_v2, base, version="2")
+    enc_v2 = encode("msgpack", raw_v2, base, version="2", config=DEFAULT_PATCH_CONFIG)
     assert enc_v2.base_version == "1"
 
     k1 = ("t1", "", "m", "1")
@@ -502,9 +541,11 @@ def test_stored_reuses_cached_base_dict_for_patch_without_decompressing_base() -
 def test_stored_falls_back_to_db_base_when_cached_base_is_stale() -> None:
     raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
     raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1")
+    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
     real_base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode("msgpack", raw_v2, real_base, version="2")
+    enc_v2 = encode(
+        "msgpack", raw_v2, real_base, version="2", config=DEFAULT_PATCH_CONFIG
+    )
     assert enc_v2.base_version == "1"
 
     stale_raw = b"".join(f"stale-{i:04d}-other!!;".encode() for i in range(400))
@@ -522,9 +563,9 @@ def test_stored_falls_back_to_db_base_when_cached_base_is_stale() -> None:
 def test_stored_missing_base_row_raises_even_when_cached() -> None:
     raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
     raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1")
+    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
     base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode("msgpack", raw_v2, base, version="2")
+    enc_v2 = encode("msgpack", raw_v2, base, version="2", config=DEFAULT_PATCH_CONFIG)
     assert enc_v2.base_version == "1"
 
     k1 = ("t1", "", "m", "1")
@@ -540,9 +581,11 @@ def test_stored_wire_skipped_stale_base_raises_stale_cached_base_error() -> None
 
     raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
     raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1")
+    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
     real_base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode("msgpack", raw_v2, real_base, version="2")
+    enc_v2 = encode(
+        "msgpack", raw_v2, real_base, version="2", config=DEFAULT_PATCH_CONFIG
+    )
     assert enc_v2.base_version == "1"
 
     stale_raw = b"".join(f"stale-{i:04d}-other!!;".encode() for i in range(400))
@@ -565,7 +608,7 @@ def test_base_cache_scope_bases_tracks_puts_evictions_drops_and_clears() -> None
     b1 = Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10)
     b2 = Base.from_raw("2", b"b" * MIN_COMPRESS_BYTES, 10)
     b3 = Base.from_raw("3", b"c" * MIN_COMPRESS_BYTES, 10)
-    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2)
+    cache = BaseCache(bound=MIN_COMPRESS_BYTES * 2, min_base_bytes=MIN_COMPRESS_BYTES)
 
     assert cache.scope_bases("t1", "") == {}
     cache.put(("t1", "", "m1"), b1)
@@ -583,3 +626,121 @@ def test_base_cache_scope_bases_tracks_puts_evictions_drops_and_clears() -> None
 
     cache.clear()
     assert cache.scope_bases("t2", "") == {}
+
+
+# ── PatchConfig ─────────────────────────────────────────────────────────────────────────
+
+
+def test_patch_config_defaults_and_validation() -> None:
+    assert (
+        PatchConfig(
+            min_compress_bytes=MIN_COMPRESS_BYTES,
+            min_patch_bytes=MIN_PATCH_BYTES,
+            patch_fraction=PATCH_FRACTION,
+        )
+        == DEFAULT_PATCH_CONFIG
+    )
+    assert DEFAULT_PATCH_CONFIG.min_base_bytes == MIN_COMPRESS_BYTES
+    # zstd refuses prefixes under 8 bytes even when min_compress_bytes is lower
+    assert PatchConfig(min_compress_bytes=0, min_patch_bytes=0).min_base_bytes == 8
+    assert PatchConfig(min_compress_bytes=4, min_patch_bytes=8).min_base_bytes == 8
+    # int patch_fraction=1 is normalized to float 1.0
+    one = PatchConfig(patch_fraction=1)
+    assert one.patch_fraction == 1.0
+    assert type(one.patch_fraction) is float
+
+    for bad_kwargs, pattern in (
+        ({"min_compress_bytes": -1}, "min_compress_bytes"),
+        ({"min_compress_bytes": True}, "min_compress_bytes"),
+        ({"min_patch_bytes": True}, "min_patch_bytes"),
+        ({"min_compress_bytes": 2048, "min_patch_bytes": 1024}, "min_patch_bytes"),
+        ({"patch_fraction": 0.0}, "patch_fraction"),
+        ({"patch_fraction": -0.1}, "patch_fraction"),
+        ({"patch_fraction": 1.01}, "patch_fraction"),
+        ({"patch_fraction": float("nan")}, "patch_fraction"),
+        ({"patch_fraction": float("inf")}, "patch_fraction"),
+        ({"patch_fraction": True}, "patch_fraction"),
+        ({"min_compress_bytes": 256.5}, "min_compress_bytes"),
+        ({"min_compress_bytes": None}, "min_compress_bytes"),
+        ({"min_patch_bytes": 1024.5}, "min_patch_bytes"),
+        ({"min_patch_bytes": None}, "min_patch_bytes"),
+        ({"patch_fraction": None}, "patch_fraction"),
+        ({"patch_fraction": "0.5"}, "patch_fraction"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            PatchConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+
+def test_encode_respects_custom_patch_config() -> None:
+    small_rep = b"alpha-beta-gamma-" * 10  # 170 bytes (< 256, >= 128)
+    assert (
+        encode("msgpack", small_rep, None, version="1", config=DEFAULT_PATCH_CONFIG).typ
+        == "msgpack"
+    )
+    low_compress = PatchConfig(min_compress_bytes=128, min_patch_bytes=512)
+    enc_small = encode("msgpack", small_rep, None, version="1", config=low_compress)
+    assert enc_small.typ == FULL_PREFIX + "msgpack"
+    assert decode(enc_small.typ, enc_small.blob, None, "small") == (
+        "msgpack",
+        small_rep,
+    )
+
+    # Custom min_patch_bytes: 700-byte append patches under min_patch_bytes=512, not 1024.
+    base_raw = _text(650)
+    enc_base = encode("msgpack", base_raw, None, version="1", config=low_compress)
+    base = Base.from_raw("1", base_raw, len(enc_base.blob))
+    grown = base_raw + b" trailing edit"
+    assert (
+        encode(
+            "msgpack", grown, base, version="2", config=DEFAULT_PATCH_CONFIG
+        ).base_version
+        is None
+    )
+    patched = encode("msgpack", grown, base, version="2", config=low_compress)
+    assert patched.base_version == "1"
+    assert patched.typ == PATCH_PREFIX + "msgpack"
+    assert decode(patched.typ, patched.blob, base.prefix, "grown") == ("msgpack", grown)
+
+    # Custom patch_fraction: a ~35% change is rejected at 0.25 but accepted at 0.50.
+    base_large = _text(8000)
+    enc_large = encode(
+        "msgpack", base_large, None, version="1", config=DEFAULT_PATCH_CONFIG
+    )
+    large_base = Base.from_raw("1", base_large, len(enc_large.blob))
+    rng = random.Random(42)
+    extra = rng.randbytes(int(len(enc_large.blob) * 0.35))
+    mid_raw = base_large + extra
+    at_default = encode(
+        "msgpack", mid_raw, large_base, version="2", config=DEFAULT_PATCH_CONFIG
+    )
+    at_half = encode(
+        "msgpack",
+        mid_raw,
+        large_base,
+        version="2",
+        config=PatchConfig(patch_fraction=0.50),
+    )
+    assert at_default.base_version is None
+    assert at_half.base_version == "1"
+    assert decode(at_half.typ, at_half.blob, large_base.prefix, "mid") == (
+        "msgpack",
+        mid_raw,
+    )
+
+
+def test_base_cache_and_stored_as_base_respect_min_base_bytes() -> None:
+    cache = BaseCache(bound=4096, min_base_bytes=128)
+    small = Base.from_raw("1", b"a" * 160, 40)
+    tiny = Base.from_raw("2", b"b" * 64, 64)
+    cache.put(("t1", "", "m"), small)
+    assert cache.get(("t1", "", "m")) is small
+    cache.put(("t1", "", "m"), tiny)
+    assert cache.get(("t1", "", "m")) is None
+
+    k = ("t1", "", "m", "1")
+    raw = b"a" * 160
+    stored = Stored({k: Encoded("msgpack", raw, None)})
+    assert stored.as_base(k, 4096, min_base_bytes=MIN_COMPRESS_BYTES) is None
+    built = stored.as_base(k, 4096, min_base_bytes=128)
+    assert built is not None
+    assert built.raw_len == 160

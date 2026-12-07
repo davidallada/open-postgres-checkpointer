@@ -1074,3 +1074,65 @@ WHERE l.locktype = 'virtualxid' AND l.pid <> pg_backend_pid()
        OR (a.backend_type IS NULL AND a.usesysid IS NOT NULL))
   AND (%(older)s::text[] IS NULL OR l.virtualxid = ANY (%(older)s::text[]))
 """
+
+# ── calibrate ───────────────────────────────────────────────────────────────────────────
+
+# Sample up to %(limit)s distinct thread_ids using a backward scan on checkpoints' thread
+# index (returns newest threads for UUIDv7/ULID keys and a deterministic sample for UUIDv4,
+# without a full-table scan). Callers request max_threads + 1 to detect whether more exist.
+CALIBRATE_SAMPLE_THREADS_SQL: LiteralString = """
+SELECT DISTINCT thread_id
+FROM checkpoints
+ORDER BY thread_id DESC
+LIMIT %(limit)s
+"""
+
+# Fallback thread sample when checkpoints has no rows (e.g. a corpus of orphaned blobs).
+CALIBRATE_SAMPLE_BLOB_THREADS_SQL: LiteralString = """
+SELECT DISTINCT thread_id
+FROM checkpoint_blobs
+WHERE type <> 'empty' AND blob IS NOT NULL
+ORDER BY thread_id DESC
+LIMIT %(limit)s
+"""
+
+# Checkpoints of one thread in chronological write order per namespace, with each step's
+# channel_versions map so calibration replays channel transitions faithfully.
+CALIBRATE_THREAD_CHECKPOINTS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id,
+       checkpoint -> 'channel_versions' AS channel_versions
+FROM checkpoints
+WHERE thread_id = %(thread_id)s
+ORDER BY checkpoint_ns, checkpoint_id ASC
+"""
+
+# Non-empty blobs of one thread on an upstream database (no opc_blob_patch table).
+CALIBRATE_THREAD_BLOBS_UPSTREAM_SQL: LiteralString = """
+SELECT checkpoint_ns, channel, version, type, blob, NULL::text AS base_version
+FROM checkpoint_blobs
+WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
+ORDER BY version, checkpoint_ns, channel
+"""
+
+# Non-empty blobs of one thread on an OPC database, joined with opc_blob_patch so existing
+# patches can be decoded back to raw serde bytes before re-simulating thresholds.
+CALIBRATE_THREAD_BLOBS_OPC_SQL: LiteralString = """
+SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.blob, p.base_version
+FROM checkpoint_blobs b
+LEFT JOIN opc_blob_patch p
+  ON p.thread_id = b.thread_id
+ AND p.checkpoint_ns = b.checkpoint_ns
+ AND p.channel = b.channel
+ AND p.version = b.version
+WHERE b.thread_id = %(thread_id)s AND b.type <> 'empty' AND b.blob IS NOT NULL
+ORDER BY b.version, b.checkpoint_ns, b.channel
+"""
+
+# Pending writes of one thread; calibration decodes any opc:zstd:* writes back to raw
+# serde bytes before evaluating min_compress_bytes.
+CALIBRATE_THREAD_WRITES_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, type, blob
+FROM checkpoint_writes
+WHERE thread_id = %(thread_id)s AND type IS NOT NULL AND blob IS NOT NULL
+ORDER BY checkpoint_id, checkpoint_ns, task_id, idx
+"""

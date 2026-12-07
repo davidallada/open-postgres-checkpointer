@@ -18,7 +18,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, sql
 from psycopg.types.json import Jsonb
 
-from open_postgres_checkpointer import _patch, _sql
+from open_postgres_checkpointer import PatchConfig, _patch, _sql
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
 gf = importlib.import_module("_greenfield")
@@ -308,7 +308,9 @@ async def test_core_set_xns_estimate_never_patches_what_encode_refuses(
 ) -> None:
     """The estimate must count a subgraph value as patched only if ``encode`` would."""
     cells: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(_patch, "MIN_PATCH_BYTES", 1 << 30)
+    monkeypatch.setattr(
+        _patch, "DEFAULT_PATCH_CONFIG", PatchConfig(min_patch_bytes=1 << 30)
+    )
     monkeypatch.setattr(core_set, "_SELECTED", frozenset({"ours"}))
     monkeypatch.setattr(core_set, "_cell", _recorder(cells))
     await core_set.supervisor(postgres_uri, 3, 3, 10, {"ours": 0, "upstream": 0})

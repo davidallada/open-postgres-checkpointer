@@ -192,9 +192,59 @@ refuses calls in child processes with `CheckpointerError`.
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
-- **Memory.** Each saver keeps recent full copies to patch against, bounded by
-  `base_cache_bytes` (64 MiB by default). Values under 256 bytes are stored as upstream stores
-  them; values under 1 KiB are compressed but never patched.
+- **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
+  `base_cache_bytes` (64 MiB by default). By default (`DEFAULT_PATCH_CONFIG`), values under 256
+  bytes stay plain (`min_compress_bytes=256`), values under 1 KiB are compressed but never patched
+  (`min_patch_bytes=1024`), and patches are kept when at most 25% of their base's stored size
+  (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
+  every reader decodes stored values from their type tags regardless of the writer's thresholds
+  ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)).
+
+## Calibrating configuration from existing data
+
+Before adopting — or after running in production — you can run `opc-calibrate` against an existing
+`langgraph-checkpoint-postgres` or `open-postgres-checkpointer` database to measure projected disk
+savings and get recommended `PatchConfig` and `base_cache_bytes` values for your actual workload:
+
+```bash
+# Authenticate via PG* environment variables or .pgpass (strictly read-only)
+opc-calibrate
+
+# Sample a specific slice of threads with a read-only SQL SELECT (e.g. date range or single agent)
+opc-calibrate --thread-query "SELECT DISTINCT thread_id FROM checkpoints WHERE metadata->>'agent' = 'researcher'"
+
+# Emit machine-readable JSON, sizing base_cache_bytes for 128 concurrent active threads
+opc-calibrate --max-threads 200 --active-threads 128 --json
+```
+
+`opc-calibrate` decodes any existing `opc:` rows back to raw serde bytes, replays each sampled
+channel history through the real zstd compressor and patcher while accounting for `opc_blob_patch`
+heap and B-tree index overhead, and never writes to the database (`--thread-query` executes inside
+`SET TRANSACTION READ ONLY` via a server-side cursor). Sampling stops at `--max-bytes` of decoded
+bytes, cutting the last thread to its earliest versions, so memory stays a small multiple of
+`--max-bytes`.
+
+From Python ([API reference](api-reference.md#open_postgres_checkpointer.calibrate)):
+
+```python
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer.calibrate import calibrate
+
+report = await calibrate(
+    DB_URI,
+    max_threads=100,
+    active_threads=64,
+    thread_query="SELECT DISTINCT thread_id FROM checkpoints WHERE (checkpoint->>'ts')::timestamptz >= now() - interval '7 days'",
+)
+print(report.format_text())
+
+async with AsyncOpenPostgresCheckpointer.from_conn_string(
+    DB_URI,
+    patch_config=report.recommended_config,
+    base_cache_bytes=report.recommended_base_cache_bytes,
+) as saver:
+    ...
+```
 
 ## Known limits
 
@@ -284,11 +334,13 @@ never regenerated to match the code; a new format adds files beside them.
 
 **Python API stability.** From 1.0.0 on, the public Python API is everything listed in
 `open_postgres_checkpointer.__all__` together with `open_postgres_checkpointer.rehydrate`
-(`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`) and the `opc-rehydrate`
-CLI. Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`, `_migrations`,
-`_errors`) and any `_`-prefixed attribute is internal and may change in any release. Public
-breaking changes happen only in a major release; deprecations emit `DeprecationWarning` for at
-least one minor release before removal.
+(`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`), the `opc-rehydrate`
+CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
+`StorageEstimate`, `DEFAULT_MAX_THREADS`, `DEFAULT_MAX_BYTES`, `DEFAULT_ACTIVE_THREADS`), and the
+`opc-calibrate` CLI. Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
+`_migrations`, `_errors`) and any `_`-prefixed attribute is internal and may change in any release.
+Public breaking changes happen only in a major release; deprecations emit `DeprecationWarning` for
+at least one minor release before removal.
 
 A later 1.x release may add migrations of its own. A saver checks both ledgers on its first
 operation and raises `MigrationError` when either records a version newer than it knows, so an

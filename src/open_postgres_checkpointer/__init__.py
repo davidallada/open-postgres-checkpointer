@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         PoolConfigError,
         ThreadConflictError,
     )
+    from open_postgres_checkpointer._patch import DEFAULT_PATCH_CONFIG, PatchConfig
     from open_postgres_checkpointer.aio import (
         AsyncOpenPostgresCheckpointer,
         SweepReport,
@@ -39,11 +40,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "AsyncOpenPostgresCheckpointer",
     ),
     "CheckpointerError": ("open_postgres_checkpointer._errors", "CheckpointerError"),
+    "DEFAULT_PATCH_CONFIG": (
+        "open_postgres_checkpointer._patch",
+        "DEFAULT_PATCH_CONFIG",
+    ),
     "MigrationError": ("open_postgres_checkpointer._errors", "MigrationError"),
     "OpenPostgresCheckpointer": (
         "open_postgres_checkpointer.sync",
         "OpenPostgresCheckpointer",
     ),
+    "PatchConfig": ("open_postgres_checkpointer._patch", "PatchConfig"),
     "PatchError": ("open_postgres_checkpointer._errors", "PatchError"),
     "PoolConfigError": ("open_postgres_checkpointer._errors", "PoolConfigError"),
     "SweepReport": ("open_postgres_checkpointer.aio", "SweepReport"),
@@ -58,10 +64,12 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "DEFAULT_PATCH_CONFIG",
     "AsyncOpenPostgresCheckpointer",
     "CheckpointerError",
     "MigrationError",
     "OpenPostgresCheckpointer",
+    "PatchConfig",
     "PatchError",
     "PoolConfigError",
     "SweepReport",
