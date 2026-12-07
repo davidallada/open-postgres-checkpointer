@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -279,10 +280,17 @@ async def aget_channel_history(
     )
     if not rows:
         return
-    entries = await saver._on_codec_thread(  # pyright: ignore[reportPrivateUsage]
-        lambda: _decode_channel_history(
-            saver, thread_id, checkpoint_ns, channel, rows, channel_spec, limit
-        )
+    # Not the saver's single codec thread: a long replay (and the caller's reducer) would
+    # hold up every concurrent put and read on this saver.
+    entries = await asyncio.to_thread(
+        _decode_channel_history,
+        saver,
+        thread_id,
+        checkpoint_ns,
+        channel,
+        rows,
+        channel_spec,
+        limit,
     )
     for entry in entries:
         yield entry
