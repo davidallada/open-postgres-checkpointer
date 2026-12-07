@@ -68,7 +68,8 @@ MIN_PATCH_CANDIDATES: Final[tuple[int, ...]] = (
 )
 PATCH_FRACTION_CANDIDATES: Final[tuple[float, ...]] = (0.15, 0.25, 0.35, 0.50)
 
-#: Largest base that can pair with an equal-or-larger value inside zstd's 256 MiB window.
+#: The largest base the simulation considers (the saver's own bound is ``max_base_len``);
+#: conservative, so the simulation can only under-count patches.
 _MAX_PATCHABLE_BASE_BYTES: Final = _patch.WINDOW // 2
 #: Clean MiB tiers for ``recommended_base_cache_bytes`` (16 MiB .. 1 GiB).
 _CACHE_TIERS_MIB: Final[tuple[int, ...]] = (16, 32, 64, 128, 256, 512, 1024)
@@ -206,7 +207,7 @@ class CorpusStats:
     max_single_base_bytes: int
     """Largest single patchable base encountered (at most 128 MiB)."""
     oversized_blobs: int
-    """Blobs larger than 128 MiB (cannot be patched inside zstd's 256 MiB window)."""
+    """Blobs larger than 128 MiB, which calibration never uses as a patch base."""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-friendly dictionary."""
@@ -555,8 +556,9 @@ def _select_base_cache_bytes(
         )
     if oversized_blobs > 0:
         notes.append(
-            f"{oversized_blobs} blob(s) exceed 128 MiB (half of zstd's 256 MiB window) "
-            + "and will always be stored as compressed full copies regardless of base_cache_bytes."
+            f"{oversized_blobs} blob(s) exceed 128 MiB (half of zstd's 256 MiB window): "
+            + "each can only be patched against a smaller base, and calibration never "
+            + "uses one as a base, so base_cache_bytes is not sized for them."
         )
     return recommended, notes
 

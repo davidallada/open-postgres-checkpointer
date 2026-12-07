@@ -13,11 +13,10 @@ the 400-step benchmark workloads in `benchmarks/`. Real production databases var
 key lengths (such as deep subgraph namespaces), payload entropy (encrypted or pre-compressed
 values), channel sizes, and thread lengths:
 
-- Short growing threads (e.g. 20–30 steps) pay more in rebase full copies than in patch
-  deltas and can save double-digit disk with a higher `patch_fraction` (0.35–0.50), whereas
-  100–400-step threads minimize disk at `0.25`.
-- Long `checkpoint_ns` or `thread_id` keys raise `opc_blob_patch` heap and index overhead
-  above ~600–900 bytes per patch, pushing the break-even `min_patch_bytes` above 1 KiB.
+- Short growing threads can pay more in rebase full copies than in patch deltas, so a
+  higher `patch_fraction` can store less; long threads are served by the default.
+- Long `checkpoint_ns` or `thread_id` keys raise the per-patch `opc_blob_patch` heap and
+  index cost, which can push the break-even `min_patch_bytes` above the default.
 - High-entropy or encrypted payloads never shrink under zstd; raising `min_compress_bytes`
   avoids wasted compression CPU.
 - Workloads with large active channel bases or many concurrent hot threads need a larger

@@ -761,7 +761,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                         (thread_id, checkpoint_ns, v.channel), new_base
                     )
                 else:
-                    # Value shrank below MIN_COMPRESS_BYTES or grew past cache bound.
+                    # Value is below patch_config.min_base_bytes or past the cache bound.
                     self._base_cache.drop((thread_id, checkpoint_ns, v.channel))
         return {
             "configurable": {
