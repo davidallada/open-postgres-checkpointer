@@ -42,6 +42,7 @@ binary = ["psycopg[binary]>=3.3.6"]
 c = ["psycopg[c]>=3.3.6"]
 
 [project.scripts]
+opc-calibrate = "open_postgres_checkpointer.calibrate:main"
 opc-rehydrate = "open_postgres_checkpointer.rehydrate:main"
 
 [project.urls]

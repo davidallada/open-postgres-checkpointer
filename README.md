@@ -153,6 +153,7 @@ checkpoint_blobs
 - **Wire-skip warm reads:** An in-memory LRU `BaseCache` (64 MiB default) caches base bytes and `ZstdDict` prefixes so warm reads skip re-fetching the base blob over the wire.
 - **Database-enforced integrity:** A `DEFERRABLE INITIALLY DEFERRED` foreign key in `opc_blob_patch` prevents orphaned patches, and zstd content checksums verify every decoded frame.
 - **Off the event loop:** All serialization, compression, and decoding run on a dedicated single codec thread per saver.
+- **Corpus-driven calibration:** Run `opc-calibrate` (read-only on either upstream or OPC databases, with optional `--thread-query` SQL filtering) to simulate your actual corpus and tune `PatchConfig` (`min_compress_bytes`, `min_patch_bytes`, `patch_fraction`) and `base_cache_bytes` ([Adopting the saver](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#calibrating-configuration-from-existing-data)).
 
 ---
 

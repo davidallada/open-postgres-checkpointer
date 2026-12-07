@@ -1,0 +1,10 @@
+{
+  "generated_utc": "2026-12-07T18:13:39.364962+00:00",
+  "generator": "tests/corpus/defaults/generate.py",
+  "langgraph_checkpoint": "4.3.2",
+  "open_postgres_checkpointer": "1.0.0",
+  "postgres_server": "16.16 (Debian 16.16-1.pgdg13+1)",
+  "psycopg": "3.3.9",
+  "source_commit": "ce9fbfc",
+  "source_package": "build/main-src/src/open_postgres_checkpointer"
+}
