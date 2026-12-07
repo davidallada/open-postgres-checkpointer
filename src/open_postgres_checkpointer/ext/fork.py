@@ -30,7 +30,8 @@ async def afork_thread(
     snapshot statement, dropping any checkpoints newer than `checkpoint_id` and any
     sibling branches. Copies patches as patches (with their base rows) and carries full
     `DeltaChannel` ancestor chains. When `include_subgraphs=True` (default), also copies
-    subgraph namespaces started from root checkpoints in the copied lineage. Gives
+    each subgraph checkpoint that a copied root checkpoint started (matched through
+    `metadata.parents`), in every namespace and at every nesting depth. Gives
     `target_thread_id` a fresh head row at `checkpoint_id` under a new generation.
 
     Args:
@@ -38,8 +39,8 @@ async def afork_thread(
         source_thread_id: Existing thread ID to branch from.
         target_thread_id: New, unoccupied thread ID to create.
         checkpoint_id: Root-namespace checkpoint ID in `source_thread_id` to fork at.
-        include_subgraphs: Whether to include subgraph namespaces originating from
-            copied root checkpoints (default `True`).
+        include_subgraphs: Whether to include subgraph checkpoints started from copied
+            root checkpoints (default `True`).
 
     Raises:
         ValueError: `target_thread_id` already has rows (including from a racing fork or put).

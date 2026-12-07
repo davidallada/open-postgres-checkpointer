@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
+from langgraph.graph import END, START, StateGraph
 from psycopg import AsyncConnection
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _subgraph_graph
+from .conftest import _Chat, _chat_graph, _subgraph_graph
 
 pytestmark = pytest.mark.integration
 
@@ -290,6 +291,32 @@ async def test_afork_thread_subgraph_inclusion_and_exclusion(
     assert len(with_sub_nss) > 1
     assert len(with_sub_nss) < len(all_src_nss)
     assert no_sub_nss == {""}
+
+
+async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    # A `checkpointer=True` subgraph keeps one namespace for the whole thread.
+    g: Any = StateGraph(_Chat)
+    g.add_node("child", _chat_graph(_Chat).compile(checkpointer=True))
+    g.add_edge(START, "child")
+    g.add_edge("child", END)
+    app = g.compile(checkpointer=saver)
+    await run_turns(app, "src", 2)
+    at_fork = await read_back(saver, "src")
+    head = await saver.aget_tuple(config("src"))
+    assert head is not None
+    await run_turns(app, "src", 2)
+
+    await afork_thread(
+        saver,
+        "src",
+        "forked",
+        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+    )
+
+    assert {ns for ns, _ in at_fork} == {"", "child"}
+    assert await read_back(saver, "forked") == at_fork
 
 
 async def test_afork_thread_error_paths(

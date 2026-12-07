@@ -96,9 +96,10 @@ CHANNEL_VALUES_LATEST_SQL: LiteralString = _channel_values_sql(
 
 # ── afork_thread ────────────────────────────────────────────────────────────────────────
 
-# Copy a source thread's root parent chain up to `checkpoint_id` (plus matching subgraph
-# namespaces when `include_subgraphs` is true) into an unoccupied `target` thread in one
-# snapshot statement. Carries patches as patches and sets a fresh head row at `checkpoint_id`.
+# Copy a source thread's root parent chain up to `checkpoint_id` (plus the subgraph
+# checkpoints whose root parent is in that chain, when `include_subgraphs` is true) into
+# an unoccupied `target` thread in one snapshot statement. Carries patches as patches and
+# sets a fresh head row at `checkpoint_id`.
 FORK_THREAD_SQL: LiteralString = """
 WITH RECURSIVE state AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints WHERE thread_id = %(target)s)
@@ -136,8 +137,8 @@ root_walk(depth, checkpoint_id, parent_checkpoint_id) AS (
 root_ids AS MATERIALIZED (
     SELECT DISTINCT checkpoint_id FROM root_walk
 ),
-sub_nss AS MATERIALIZED (
-    SELECT DISTINCT c.checkpoint_ns
+sub_ids AS MATERIALIZED (
+    SELECT c.checkpoint_ns, c.checkpoint_id
     FROM checkpoints c
     WHERE %(include_subgraphs)s
       AND c.thread_id = %(source)s
@@ -151,7 +152,8 @@ selected_checkpoints AS MATERIALIZED (
     WHERE c.thread_id = %(source)s
       AND (
           (c.checkpoint_ns = '' AND c.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR c.checkpoint_ns IN (SELECT checkpoint_ns FROM sub_nss)
+          OR (c.checkpoint_ns, c.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
       )
 ),
 named_blobs AS (
@@ -185,7 +187,8 @@ selected_writes AS MATERIALIZED (
     WHERE w.thread_id = %(source)s
       AND (
           (w.checkpoint_ns = '' AND w.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR w.checkpoint_ns IN (SELECT checkpoint_ns FROM sub_nss)
+          OR (w.checkpoint_ns, w.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
       )
 ),
 refusal AS (
