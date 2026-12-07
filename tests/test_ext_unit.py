@@ -169,3 +169,18 @@ async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
             await aimport_thread(saver, bad_blob)
         with pytest.raises(ValueError, match="non-portable encoding"):
             await aimport_thread(saver, bad_write)
+
+
+async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    for body in ({"id": "02", "v": 4}, {"v": 4}):
+        bundle = ThreadExport(
+            format_version=EXPORT_FORMAT_VERSION,
+            thread_id="t",
+            checkpoints=(ExportedCheckpoint("", "01", None, None, body, {}),),
+            blobs=(),
+            writes=(),
+        )
+        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+            with pytest.raises(ValueError, match="holds a checkpoint with id"):
+                await aimport_thread(saver, bundle)

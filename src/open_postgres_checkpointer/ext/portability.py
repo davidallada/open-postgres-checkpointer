@@ -405,6 +405,13 @@ async def aimport_thread(
     uses, and creates a fresh `opc_thread_head` row at the newest root checkpoint under a
     new generation. Returns the imported thread ID.
 
+    Import the bundle only from a trusted source. Each checkpoint's own `id` is checked
+    against its row, and nothing else about the bundle's content is: the blob and write
+    `type` tags and payloads are stored as given and reach the application's serde on the
+    next read, and a bundle with rows removed imports as a thread with those values
+    missing (a channel with no stored value, a write with no checkpoint and a parent that
+    is gone are all rows this saver itself writes, so none is refused).
+
     Args:
         saver: Destination checkpointer.
         bundle: Exported thread bundle from `aexport_thread` or `ThreadExport.from_bytes`.
@@ -412,7 +419,9 @@ async def aimport_thread(
 
     Raises:
         ValueError: `bundle.format_version` is unsupported, `bundle` contains `opc:*`
-            encodings, or the destination thread already has rows.
+            encodings, a checkpoint's `id` differs from its row's `checkpoint_id`, a row
+            key repeats, or the destination thread already has rows or is written to
+            during the import. Nothing is written.
     """
     if bundle.format_version != EXPORT_FORMAT_VERSION:
         msg = (
@@ -420,6 +429,14 @@ async def aimport_thread(
             + f"expected {EXPORT_FORMAT_VERSION}"
         )
         raise ValueError(msg)
+    for c in bundle.checkpoints:
+        # reads build the config from the row's id and return the checkpoint's own
+        if c.checkpoint.get("id") != c.checkpoint_id:
+            msg = (
+                f"export bundle checkpoint ({c.checkpoint_ns!r}, {c.checkpoint_id!r}) "
+                + f"holds a checkpoint with id {c.checkpoint.get('id')!r}"
+            )
+            raise ValueError(msg)
     for b in bundle.blobs:
         if b.type.startswith(_patch.OUR_PREFIX):
             msg = (
@@ -436,13 +453,13 @@ async def aimport_thread(
             raise ValueError(msg)
 
     dest = bundle.thread_id if target_thread_id is None else str(target_thread_id)
-    target_exists_msg = f"thread {dest!r} already exists; import_thread wrote nothing"
+    raced_msg = (
+        f"thread {dest!r} was written to during the import, or the bundle repeats a "
+        + "row key; import_thread wrote nothing"
+    )
     expected_rows = len(bundle.checkpoints) + len(bundle.blobs) + len(bundle.writes)
     if expected_rows == 0:
         return dest
-
-    root_ids = [c.checkpoint_id for c in bundle.checkpoints if c.checkpoint_ns == ""]
-    head_id = max(root_ids) if root_ids else None
 
     async with saver._connection() as conn:  # pyright: ignore[reportPrivateUsage]
         try:
@@ -451,7 +468,8 @@ async def aimport_thread(
                 await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, {"target": dest})
                 (existing,) = cast("tuple[int]", await cur.fetchone())
                 if existing > 0:
-                    raise ValueError(target_exists_msg)
+                    msg = f"thread {dest!r} already exists; import_thread wrote nothing"
+                    raise ValueError(msg)
 
                 if bundle.checkpoints:
                     await cur.execute(
@@ -499,15 +517,13 @@ async def aimport_thread(
                             "blobs": [w.blob for w in bundle.writes],
                         },
                     )
-                await cur.execute(
-                    _ext_sql.IMPORT_HEAD_SQL, {"target": dest, "head_id": head_id}
-                )
+                await cur.execute(_ext_sql.IMPORT_HEAD_SQL, {"target": dest})
                 await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, {"target": dest})
                 (total_rows,) = cast("tuple[int]", await cur.fetchone())
                 if total_rows != expected_rows:
-                    raise ValueError(target_exists_msg)
+                    raise ValueError(raced_msg)
         except UniqueViolation as e:
-            raise ValueError(target_exists_msg) from e
+            raise ValueError(raced_msg) from e
     return dest
 
 

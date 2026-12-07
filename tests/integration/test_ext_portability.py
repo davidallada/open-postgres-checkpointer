@@ -151,6 +151,49 @@ async def test_import_refuses_occupied_target(
     assert await counts(db, "dst") == before
 
 
+async def test_import_takes_the_sparse_threads_the_saver_writes(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A channel with no stored value, a parent that is gone and a write with no
+    checkpoint are rows a tokenless put and put_writes leave, so import refuses none."""
+    cp = empty_checkpoint()
+    cp["id"] = "c2"
+    cp["channel_values"] = {"inline": "x"}
+    cp["channel_versions"] = {"inline": "1", "no_value": "1"}
+    await saver.aput(
+        config("src", checkpoint_id="gone"), cp, _META, {"inline": "1", "no_value": "1"}
+    )
+    await saver.aput_writes(config("src", checkpoint_id="never-saved"), [("a", 1)], "t")
+
+    bundle = await aexport_thread(saver, "src")
+    assert bundle is not None
+    assert bundle.blobs == ()
+    assert [c.parent_checkpoint_id for c in bundle.checkpoints] == ["gone"]
+    assert [w.checkpoint_id for w in bundle.writes] == ["never-saved"]
+
+    await aimport_thread(saver, bundle, target_thread_id="dst")
+    assert await read_back(saver, "dst") == await read_back(saver, "src")
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        cur = await conn.execute(
+            "SELECT head_id FROM opc_thread_head WHERE thread_id = 'dst'"
+        )
+        assert await cur.fetchone() == ("c2",)
+
+
+async def test_import_refuses_a_repeated_row_key(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    app = big_graph().compile(checkpointer=saver)
+    await run_turns(app, "src", 2)
+    bundle = await aexport_thread(saver, "src")
+    assert bundle is not None
+    repeated = dataclasses.replace(bundle, blobs=(*bundle.blobs, bundle.blobs[0]))
+
+    with pytest.raises(ValueError, match="repeats a row key"):
+        await aimport_thread(saver, repeated, target_thread_id="dst")
+    assert not any((await counts(db, "dst")).values())
+
+
 def test_export_import_sync_parity(fresh_db: str) -> None:
     with OpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
         saver.setup()

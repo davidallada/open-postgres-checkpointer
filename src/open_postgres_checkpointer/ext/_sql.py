@@ -417,9 +417,14 @@ FROM unnest(
 ) AS r(checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob)
 """
 
+# The head as COPY_THREAD_SQL picks it: max() in the database's collation, over the rows
+# the statements before this one inserted.
 IMPORT_HEAD_SQL: LiteralString = """
 INSERT INTO opc_thread_head (thread_id, head_id, seq)
-VALUES (%(target)s, %(head_id)s, nextval('opc_head_seq'))
+SELECT %(target)s,
+       (SELECT max(checkpoint_id) FROM checkpoints
+        WHERE thread_id = %(target)s AND checkpoint_ns = ''),
+       nextval('opc_head_seq')
 ON CONFLICT (thread_id) DO UPDATE
 SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
 """
