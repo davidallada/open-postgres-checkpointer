@@ -1036,10 +1036,11 @@ async def supervisor(
                 await gf.drop_db(base_uri, gf.bench_db_name(f"core_b7-{kind}_{name}"))
                 continue  # a DeltaChannel root stores no messages copy to patch against
             # What the subgraph's full copies would take as patches against
-            # the root's copy; a patch is kept by encode's own rule (PATCH_FRACTION).
+            # the root's copy; a patch is kept by encode's own rule (patch_fraction).
             async with await AsyncConnection.connect(uri, autocommit=True) as conn:
                 rows = await (await conn.execute(XNS_SQL)).fetchall()
             full = estimate = patched = 0
+            cfg = _patch.DEFAULT_PATCH_CONFIG  # what open_saver's saver writes with
             for typ, blob, base_typ, base_blob in rows:
                 full += len(blob)
                 stored = len(blob)
@@ -1051,11 +1052,12 @@ async def supervisor(
                     # encode's own gates: no patch of a small value or against a huge base
                     patch = (
                         _patch.make_patch(base_raw, raw)
-                        if len(raw) >= _patch.MIN_PATCH_BYTES
-                        and len(base_raw) <= _patch.max_base_len(len(raw))
+                        if len(raw) >= cfg.min_patch_bytes
+                        and len(base_raw)
+                        <= _patch.max_base_len(len(raw), cfg.patch_fraction)
                         else None
                     )
-                    if patch is not None and len(patch) <= _patch.PATCH_FRACTION * len(
+                    if patch is not None and len(patch) <= cfg.patch_fraction * len(
                         base_blob
                     ):
                         stored, patched = len(patch), patched + 1
