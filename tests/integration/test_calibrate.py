@@ -147,6 +147,39 @@ async def test_calibrate_max_bytes_cuts_a_single_large_thread(db: str) -> None:
     assert capped.corpus.raw_blob_bytes < budget + capped.corpus.max_blob_bytes
 
 
+async def test_calibrate_max_bytes_cuts_pending_writes(db: str) -> None:
+    """``max_bytes`` also bounds a thread whose bytes are mostly pending writes."""
+    tid = "opc-writes"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        largest_write = 0
+        for step in range(10):
+            writes = [
+                (f"c{i}", f"step-{step}-{i} " + "pending write text. " * 200)
+                for i in range(4)
+            ]
+            largest_write = max(
+                largest_write, *(len(saver.serde.dumps_typed(v)[1]) for _, v in writes)
+            )
+            await saver.aput_writes(
+                {
+                    "configurable": {
+                        "thread_id": tid,
+                        "checkpoint_ns": "",
+                        "checkpoint_id": f"1ef00000-0000-6000-8000-{step:012d}",
+                    }
+                },
+                writes,
+                "task",
+            )
+    whole = await calibrate(db, thread_ids=[tid])
+    budget = whole.corpus.raw_write_bytes // 4
+
+    capped = await calibrate(db, thread_ids=[tid], max_bytes=budget)
+
+    assert capped.corpus.truncated_by_bytes is True
+    assert capped.corpus.raw_write_bytes < budget + largest_write
+
+
 async def test_custom_patch_config_controls_stored_row_forms_and_reads_cross_config(
     db: str,
 ) -> None:

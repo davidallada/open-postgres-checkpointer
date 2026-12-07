@@ -887,17 +887,18 @@ async def _fetch_rows(
         return await cur.fetchall()
 
 
-async def _fetch_blob_rows(
+async def _fetch_budgeted_rows(
     conn: AsyncConnection[Any],
     query: LiteralString,
     params: Mapping[str, Any],
     budget: int,
-) -> tuple[list[DictRow], bool]:
-    """Fetch one thread's blob rows until their decoded bytes reach ``budget``, returning
-    the rows and whether rows were left unread."""
+) -> tuple[list[DictRow], int, bool]:
+    """Fetch one thread's blob or pending-write rows until their decoded bytes reach
+    ``budget``, returning the rows, their decoded bytes and whether rows were left unread."""
     rows: list[DictRow] = []
     total = 0
-    # A named (server-side) cursor needs a transaction on this autocommit connection.
+    # A named (server-side) cursor needs a transaction on this autocommit connection;
+    # calls run one after another, so they never hold two cursors of this name at once.
     async with (
         conn.transaction(),
         conn.cursor(
@@ -915,8 +916,9 @@ async def _fetch_blob_rows(
                     else len(blob)
                 )
                 if total >= budget:
-                    return rows, i + 1 < len(batch) or bool(await cur.fetchmany(1))
-        return rows, False
+                    more = i + 1 < len(batch) or bool(await cur.fetchmany(1))
+                    return rows, total, more
+        return rows, total, False
 
 
 async def _sample_threads_by_query(
@@ -1081,13 +1083,16 @@ async def calibrate(
             checkpoint_rows = await _fetch_rows(
                 conn, _sql.CALIBRATE_THREAD_CHECKPOINTS_SQL, params
             )
-            blob_rows, cut = await _fetch_blob_rows(
+            blob_rows, blob_bytes, cut = await _fetch_budgeted_rows(
                 conn, blobs_sql, params, max_bytes - sampled_raw_bytes
             )
+            write_rows: list[DictRow] = []
+            write_budget = max_bytes - sampled_raw_bytes - blob_bytes
+            if not cut and write_budget > 0:
+                write_rows, _, cut = await _fetch_budgeted_rows(
+                    conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params, write_budget
+                )
             truncated_by_bytes = truncated_by_bytes or cut
-            write_rows = await _fetch_rows(
-                conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params
-            )
             thread_bytes = await asyncio.to_thread(
                 calibrator.process_thread, tid, checkpoint_rows, blob_rows, write_rows
             )

@@ -1079,4 +1079,5 @@ CALIBRATE_THREAD_WRITES_SQL: LiteralString = """
 SELECT checkpoint_ns, checkpoint_id, task_id, idx, type, blob
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type IS NOT NULL AND blob IS NOT NULL
+ORDER BY checkpoint_id, checkpoint_ns, task_id, idx
 """
