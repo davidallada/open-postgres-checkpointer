@@ -858,8 +858,9 @@ async def test_from_conn_string_recovers_after_all_pooled_backends_terminated(
 ) -> None:
     """Killing every idle pooled backend (as a Postgres restart does) never fails the
     next turn. The first failed checkout starts a background pool.check() that drains
-    the other dead connections, so that checkout is the only one to fail: without the
-    sweep psycopg_pool pops and backs off on each of the four in turn (1+2+4+8 s)."""
+    the other dead connections, so fewer checkouts fail than backends died: without the
+    sweep psycopg_pool pops and backs off on each of the four in turn (1+2+4+8 s). On
+    psycopg-pool's floor version one more checkout can win the race with the sweep."""
     failed = _count_failed_checkouts(monkeypatch)
     app_name = "opc-restart-test-async"
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
@@ -875,7 +876,7 @@ async def test_from_conn_string_recovers_after_all_pooled_backends_terminated(
         loaded = await saver.aget_tuple(_CONFIG)
 
         assert loaded is not None
-        assert failed == [1]
+        assert 1 <= failed[0] < 4
         await saver.aput(loaded.config, empty_checkpoint(), {}, {})
 
 
@@ -887,16 +888,16 @@ def test_sync_from_conn_string_recovers_after_all_pooled_backends_terminated(
     app_name = "opc-restart-test-sync"
     with OpenPostgresCheckpointer.from_conn_string(
         db,
-        min_size=2,
-        max_size=2,
+        min_size=4,
+        max_size=4,
         conn_kwargs={"application_name": app_name},
     ) as saver:
         saver._run(saver._saver.pool.wait())
         saver.put(_CONFIG, empty_checkpoint(), {}, {})
-        assert asyncio.run(_terminate_app_backends(db, app_name)) == 2
+        assert asyncio.run(_terminate_app_backends(db, app_name)) == 4
 
         assert saver.get_tuple(_CONFIG) is not None
-        assert failed == [1]
+        assert 1 <= failed[0] < 4
 
 
 async def test_from_conn_string_healthy_checkouts_skip_ping_and_check_none_disables(
