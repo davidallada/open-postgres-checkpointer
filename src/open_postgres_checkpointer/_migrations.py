@@ -481,3 +481,35 @@ async def check_head(conn: AsyncConnection[Any]) -> None:
             "behind. Call the saver's setup() once to apply the remaining migrations."
         )
         raise MigrationError(msg)
+
+
+#: Earliest upstream migration version that has checkpoints, checkpoint_blobs and
+#: checkpoint_writes.
+_MIN_CALIBRATE_UPSTREAM_HEAD: Final = 3
+
+
+async def check_calibrate_schema(conn: AsyncConnection[Any]) -> bool:
+    """Verify upstream checkpoint tables exist for read-only calibration and report whether
+    ``opc_blob_patch`` is present (i.e. an OPC-migrated database).
+
+    Works on both upstream ``langgraph-checkpoint-postgres`` databases (no ``opc_migrations``
+    table) and OPC databases. Raises ``MigrationError`` when ``checkpoint_migrations`` is
+    missing, too old to hold the checkpoint tables, or ahead of ``HEAD`` / ``OPC_HEAD``.
+    """
+    upstream_head = await _recorded_head(conn, "checkpoint_migrations")
+    if upstream_head is None:
+        msg = (
+            "checkpoint_migrations does not exist: no LangGraph checkpoint tables "
+            "were found in this database."
+        )
+        raise MigrationError(msg)
+    opc_head = await _recorded_head(conn, "opc_migrations")
+    _refuse_newer(upstream_head, -1 if opc_head is None else opc_head)
+    if upstream_head < _MIN_CALIBRATE_UPSTREAM_HEAD:
+        up_label = "no versions" if upstream_head < 0 else f"version {upstream_head}"
+        msg = (
+            f"checkpoint_migrations records {up_label}, which is missing the checkpoint "
+            "tables needed for calibration (migrations 0-3). Run setup() first."
+        )
+        raise MigrationError(msg)
+    return opc_head is not None and opc_head >= 1

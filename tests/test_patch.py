@@ -13,17 +13,21 @@ import pytest
 
 from open_postgres_checkpointer import PatchError, _patch, _sql
 from open_postgres_checkpointer._patch import (
+    DEFAULT_PATCH_CONFIG,
     FULL_PREFIX,
     MIN_COMPRESS_BYTES,
     MIN_PATCH_BYTES,
+    PATCH_FRACTION,
     PATCH_PREFIX,
     Base,
     BaseCache,
     Encoded,
     Key,
+    PatchConfig,
     Stored,
     compress,
     decode,
+    default_patch_config,
     encode,
     frame_len,
     make_patch,
@@ -583,3 +587,117 @@ def test_base_cache_scope_bases_tracks_puts_evictions_drops_and_clears() -> None
 
     cache.clear()
     assert cache.scope_bases("t2", "") == {}
+
+
+# ── PatchConfig ─────────────────────────────────────────────────────────────────────────
+
+
+def test_patch_config_defaults_and_validation() -> None:
+    assert (
+        PatchConfig(
+            min_compress_bytes=MIN_COMPRESS_BYTES,
+            min_patch_bytes=MIN_PATCH_BYTES,
+            patch_fraction=PATCH_FRACTION,
+        )
+        == DEFAULT_PATCH_CONFIG
+    )
+    assert DEFAULT_PATCH_CONFIG.min_base_bytes == MIN_COMPRESS_BYTES
+    # zstd refuses prefixes under 8 bytes even when min_compress_bytes is lower
+    assert PatchConfig(min_compress_bytes=0, min_patch_bytes=0).min_base_bytes == 8
+    assert PatchConfig(min_compress_bytes=4, min_patch_bytes=8).min_base_bytes == 8
+    # int patch_fraction=1 is normalized to float 1.0
+    one = PatchConfig(patch_fraction=1)
+    assert one.patch_fraction == 1.0
+    assert type(one.patch_fraction) is float
+
+    for bad_kwargs, pattern in (
+        ({"min_compress_bytes": -1}, "min_compress_bytes"),
+        ({"min_compress_bytes": True}, "min_compress_bytes"),
+        ({"min_patch_bytes": True}, "min_patch_bytes"),
+        ({"min_compress_bytes": 2048, "min_patch_bytes": 1024}, "min_patch_bytes"),
+        ({"patch_fraction": 0.0}, "patch_fraction"),
+        ({"patch_fraction": -0.1}, "patch_fraction"),
+        ({"patch_fraction": 1.01}, "patch_fraction"),
+        ({"patch_fraction": float("nan")}, "patch_fraction"),
+        ({"patch_fraction": float("inf")}, "patch_fraction"),
+        ({"patch_fraction": True}, "patch_fraction"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            PatchConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+
+def test_encode_respects_custom_patch_config() -> None:
+    small_rep = b"alpha-beta-gamma-" * 10  # 170 bytes (< 256, >= 128)
+    assert encode("msgpack", small_rep, None, version="1").typ == "msgpack"
+    low_compress = PatchConfig(min_compress_bytes=128, min_patch_bytes=512)
+    enc_small = encode("msgpack", small_rep, None, version="1", config=low_compress)
+    assert enc_small.typ == FULL_PREFIX + "msgpack"
+    assert decode(enc_small.typ, enc_small.blob, None, "small") == (
+        "msgpack",
+        small_rep,
+    )
+
+    # Custom min_patch_bytes: 700-byte append patches under min_patch_bytes=512, not 1024.
+    base_raw = _text(650)
+    enc_base = encode("msgpack", base_raw, None, version="1", config=low_compress)
+    base = Base.from_raw("1", base_raw, len(enc_base.blob))
+    grown = base_raw + b" trailing edit"
+    assert encode("msgpack", grown, base, version="2").base_version is None
+    patched = encode("msgpack", grown, base, version="2", config=low_compress)
+    assert patched.base_version == "1"
+    assert patched.typ == PATCH_PREFIX + "msgpack"
+    assert decode(patched.typ, patched.blob, base.prefix, "grown") == ("msgpack", grown)
+
+    # Custom patch_fraction: a ~35% change is rejected at 0.25 but accepted at 0.50.
+    base_large = _text(8000)
+    enc_large = encode("msgpack", base_large, None, version="1")
+    large_base = Base.from_raw("1", base_large, len(enc_large.blob))
+    rng = random.Random(42)
+    extra = rng.randbytes(int(len(enc_large.blob) * 0.35))
+    mid_raw = base_large + extra
+    at_default = encode("msgpack", mid_raw, large_base, version="2")
+    at_half = encode(
+        "msgpack",
+        mid_raw,
+        large_base,
+        version="2",
+        config=PatchConfig(patch_fraction=0.50),
+    )
+    assert at_default.base_version is None
+    assert at_half.base_version == "1"
+    assert decode(at_half.typ, at_half.blob, large_base.prefix, "mid") == (
+        "msgpack",
+        mid_raw,
+    )
+
+
+def test_default_patch_config_reflects_monkeypatched_constants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert default_patch_config() is DEFAULT_PATCH_CONFIG
+    monkeypatch.setattr(_patch, "MIN_PATCH_BYTES", 4096)
+    cfg = default_patch_config()
+    assert cfg.min_patch_bytes == 4096
+    assert cfg.min_compress_bytes == MIN_COMPRESS_BYTES
+
+
+def test_base_cache_and_stored_as_base_respect_min_base_bytes() -> None:
+    cache = BaseCache(bound=4096, min_base_bytes=128)
+    small = Base.from_raw("1", b"a" * 160, 40)
+    tiny = Base.from_raw("2", b"b" * 64, 64)
+    cache.put(("t1", "", "m"), small)
+    assert cache.get(("t1", "", "m")) is small
+    cache.put(("t1", "", "m"), tiny)
+    assert cache.get(("t1", "", "m")) is None
+
+    # Clamps at 8 bytes even when min_base_bytes=0
+    clamped = BaseCache(bound=4096, min_base_bytes=0)
+    assert clamped._min_base_bytes == 8
+
+    k = ("t1", "", "m", "1")
+    raw = b"a" * 160
+    stored = Stored({k: Encoded("msgpack", raw, None)})
+    assert stored.as_base(k, 4096) is None
+    built = stored.as_base(k, 4096, min_base_bytes=128)
+    assert built is not None
+    assert built.raw_len == 160

@@ -16,6 +16,7 @@ base's fails the checksum instead of returning a wrong value.
 
 from __future__ import annotations
 
+import math
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -41,6 +42,81 @@ MIN_PATCH_BYTES: Final = 1024
 #: base's stored size. A base may be at most 1 / this (4 times) the value's size
 #: (:func:`max_base_len`), since every read of the value decodes the whole base.
 PATCH_FRACTION: Final = 0.25
+#: zstd refuses raw prefix dictionaries shorter than 8 bytes.
+_MIN_PREFIX_BYTES: Final = 8
+
+
+@dataclass(frozen=True, slots=True)
+class PatchConfig:
+    """Write-side compression and patching thresholds for the saver.
+
+    Every read decodes stored values from their type tags regardless of the writer's
+    configuration, so changing these settings never breaks reads of existing rows.
+    """
+
+    min_compress_bytes: int = MIN_COMPRESS_BYTES
+    """Minimum serialized byte length to attempt zstd compression on blobs and pending
+    writes (default 256)."""
+    min_patch_bytes: int = MIN_PATCH_BYTES
+    """Minimum serialized byte length to attempt patching against a base (default 1024).
+    Must be at least ``min_compress_bytes``."""
+    patch_fraction: float = PATCH_FRACTION
+    """Maximum patch size as a fraction of its base's stored size, in ``(0, 1]`` (default
+    0.25). Also bounds how much larger a base may be than the value (at most
+    ``1 / patch_fraction`` times the value's raw size)."""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.min_compress_bytes, bool) or self.min_compress_bytes < 0:
+            msg = (
+                "min_compress_bytes must be a non-negative integer; "
+                f"got {self.min_compress_bytes!r}"
+            )
+            raise ValueError(msg)
+        if (
+            isinstance(self.min_patch_bytes, bool)
+            or self.min_patch_bytes < self.min_compress_bytes
+        ):
+            msg = (
+                f"min_patch_bytes ({self.min_patch_bytes!r}) must be an integer "
+                f"at least min_compress_bytes ({self.min_compress_bytes!r})"
+            )
+            raise ValueError(msg)
+        if (
+            isinstance(self.patch_fraction, bool)
+            or not math.isfinite(self.patch_fraction)
+            or not 0.0 < self.patch_fraction <= 1.0
+        ):
+            msg = (
+                "patch_fraction must be a finite number in (0, 1]; "
+                f"got {self.patch_fraction!r}"
+            )
+            raise ValueError(msg)
+        if type(self.patch_fraction) is not float:
+            object.__setattr__(self, "patch_fraction", float(self.patch_fraction))
+
+    @property
+    def min_base_bytes(self) -> int:
+        """Smallest raw full copy eligible to be held or fetched as a patch base."""
+        return max(_MIN_PREFIX_BYTES, self.min_compress_bytes)
+
+
+#: Default write-side patching and compression thresholds.
+DEFAULT_PATCH_CONFIG: Final = PatchConfig()
+#: Default bound on base bytes held per saver, counted as the serde's bytes of each base.
+DEFAULT_BASE_CACHE_BYTES: Final = 64 * 1024 * 1024
+
+
+def default_patch_config() -> PatchConfig:
+    """Return ``DEFAULT_PATCH_CONFIG`` (or a config reflecting monkeypatched module constants)."""
+    if (
+        DEFAULT_PATCH_CONFIG.min_compress_bytes == MIN_COMPRESS_BYTES
+        and DEFAULT_PATCH_CONFIG.min_patch_bytes == MIN_PATCH_BYTES
+        and DEFAULT_PATCH_CONFIG.patch_fraction == PATCH_FRACTION
+    ):
+        return DEFAULT_PATCH_CONFIG
+    return PatchConfig(MIN_COMPRESS_BYTES, MIN_PATCH_BYTES, PATCH_FRACTION)
+
+
 #: Every type tag of ours starts with this; upstream's never do.
 OUR_PREFIX: Final = "opc:"
 #: The type tag of a patch and of a full copy the saver compressed: this prefix, then the
@@ -82,10 +158,10 @@ def compress(raw: bytes) -> bytes:
     return zstd.compress(raw, options=_FULL_OPTIONS)
 
 
-def max_base_len(raw_len: int) -> int:
+def max_base_len(raw_len: int, patch_fraction: float = PATCH_FRACTION) -> int:
     """The largest base a value of ``raw_len`` bytes is patched against: one that fits
-    zstd's window with the value and is at most ``1 / PATCH_FRACTION`` times the value."""
-    return min(WINDOW - raw_len, int(raw_len / PATCH_FRACTION))
+    zstd's window with the value and is at most ``1 / patch_fraction`` times the value."""
+    return min(WINDOW - raw_len, int(raw_len / patch_fraction))
 
 
 def make_patch(base: bytes | Base, raw: bytes) -> bytes | None:
@@ -294,17 +370,24 @@ class Stored:
         self._base_lens[key] = len(raw)
         return base_dict
 
-    def as_base(self, key: Key, bound: int) -> Base | None:
+    def as_base(
+        self,
+        key: Key,
+        bound: int,
+        *,
+        min_base_bytes: int = MIN_COMPRESS_BYTES,
+    ) -> Base | None:
         """Build a :class:`Base` for full copy ``key`` if its size fits ``bound``, reusing
         an already-built dictionary when a patch on this read used it."""
+        floor = max(_MIN_PREFIX_BYTES, min_base_bytes)
         stored_len = len(self.rows[key].blob)
         if (existing := self._dicts.get(key)) is not None:
             raw_len = self._base_lens[key]
-            if not MIN_COMPRESS_BYTES <= raw_len <= bound:
+            if not floor <= raw_len <= bound:
                 return None
             return Base(key[3], existing, raw_len, stored_len)
         _, raw = self.raw(key)
-        if not MIN_COMPRESS_BYTES <= len(raw) <= bound:
+        if not floor <= len(raw) <= bound:
             return None
         return Base.from_raw(key[3], raw, stored_len)
 
@@ -330,29 +413,37 @@ class Encoded(NamedTuple):
     """The version of the full copy a patch applies to; None for anything else."""
 
 
-def encode(typ: str, raw: bytes, base: Base | None, version: str) -> Encoded:
+def encode(
+    typ: str,
+    raw: bytes,
+    base: Base | None,
+    version: str,
+    *,
+    config: PatchConfig | None = None,
+) -> Encoded:
     """How to store the serde's ``(typ, raw)`` at ``version``. The first that applies:
 
-    1. under :data:`MIN_COMPRESS_BYTES`: ``(typ, raw)`` as is, as upstream stores it;
+    1. under ``config.min_compress_bytes``: ``(typ, raw)`` as is, as upstream stores it;
     2. a patch against ``base``, when a base is given, passes the checks below, and the
-       patch is at most :data:`PATCH_FRACTION` of the base's stored size;
+       patch is at most ``config.patch_fraction`` of the base's stored size;
     3. a compressed full copy, when that is smaller than ``raw``;
     4. ``(typ, raw)`` as is.
     """
-    if len(raw) < MIN_COMPRESS_BYTES:
+    cfg = default_patch_config() if config is None else config
+    if len(raw) < cfg.min_compress_bytes:
         return Encoded(typ, raw, None)
     if (
         base is not None
-        and len(raw) >= MIN_PATCH_BYTES
+        and len(raw) >= cfg.min_patch_bytes
         # a version patched against itself would be a row whose base is the row
         and base.version != version
         # A value far smaller than its base (a summary, a trimmed window) patches to
         # almost nothing, but every read of it would decode the whole base, and the base
         # would stay stored.
-        and base.raw_len <= max_base_len(len(raw))
+        and base.raw_len <= max_base_len(len(raw), cfg.patch_fraction)
     ):
         patch = make_patch(base, raw)
-        if patch is not None and len(patch) <= PATCH_FRACTION * base.stored_len:
+        if patch is not None and len(patch) <= cfg.patch_fraction * base.stored_len:
             return Encoded(PATCH_PREFIX + typ, patch, base.version)
     full = compress(raw)
     # an encrypting serde's output does not compress; upstream's form is then smaller
@@ -395,11 +486,12 @@ class BaseCache:
     :data:`MIN_COMPRESS_BYTES` is held at all. Used from the event loop only.
     """
 
-    def __init__(self, bound: int) -> None:
+    def __init__(self, bound: int, *, min_base_bytes: int = MIN_COMPRESS_BYTES) -> None:
         if bound < 0:
             msg = f"base_cache_bytes must be non-negative; got {bound!r}"
             raise ValueError(msg)
         self.bound = bound
+        self._min_base_bytes = max(_MIN_PREFIX_BYTES, min_base_bytes)
         self.held = 0
         self._bases: OrderedDict[ChannelKey, Base] = OrderedDict()
         # O(1) lookup of cached bases per (thread_id, checkpoint_ns) for warm reads.
@@ -421,7 +513,7 @@ class BaseCache:
         """Hold ``base`` for ``key``. It replaces the old base even when it is not held."""
         self.drop(key)
         # zstd refuses a prefix under 8 bytes, and a patch on a tiny base is never kept
-        if not MIN_COMPRESS_BYTES <= base.raw_len <= self.bound:
+        if not self._min_base_bytes <= base.raw_len <= self.bound:
             return
         self._bases[key] = base
         self._by_scope.setdefault((key[0], key[1]), {})[key[2]] = base

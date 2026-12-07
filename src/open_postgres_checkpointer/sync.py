@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     )
     from langgraph.checkpoint.serde.base import SerializerProtocol
 
+    from open_postgres_checkpointer._patch import PatchConfig
     from open_postgres_checkpointer.aio import SweepReport
 
 _T = TypeVar("_T")
@@ -112,6 +113,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         serde: SerializerProtocol | None = None,
         full_copies_only: bool = False,
         base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
+        patch_config: PatchConfig | None = None,
         min_size: int | None = None,
         max_size: int | None = None,
         pool_kwargs: Mapping[str, Any] | None = None,
@@ -138,6 +140,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 serde=serde,
                 full_copies_only=full_copies_only,
                 base_cache_bytes=base_cache_bytes,
+                patch_config=patch_config,
                 min_size=min_size,
                 max_size=max_size,
                 pool_kwargs=pool_kwargs,

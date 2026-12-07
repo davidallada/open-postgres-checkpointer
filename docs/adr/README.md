@@ -86,7 +86,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0028](0028-listing-filter-order.md) | Listing's filter and order | Accepted |
 | [0029](0029-listing-index.md) | The listing index | Superseded by [ADR-0040](0040-listing-index-tie-breaker.md) |
 | [0030](0030-large-thread-put-bar-pool.md) | The large-thread `put` bar is judged on one saver | Accepted |
-| [0031](0031-patch-floor.md) | A floor below which values are never patched | Accepted |
+| [0031](0031-patch-floor.md) | A floor below which values are never patched | Superseded by [ADR-0044](0044-configurable-patch-thresholds-and-calibration.md) |
 | [0032](0032-base-cache-default.md) | The base cache stays at 64 MiB | Accepted |
 | [0033](0033-cross-namespace-bases.md) | Cross-namespace bases, deferred | Accepted |
 | [0034](0034-channel-history-to-build.md) | History of one channel, to be built | Accepted (not yet implemented) |
@@ -99,3 +99,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0041](0041-default-pool-connection-check.md) | Default zero-RTT pool checkout check in `from_conn_string` | Accepted |
 | [0042](0042-pool-only-constructors.md) | The savers take a pool, not a connection, a pipeline or a sync pool | Accepted |
 | [0043](0043-migration-lock-timeout.md) | Migration statements wait one second for a table lock, then retry | Accepted |
+| [0044](0044-configurable-patch-thresholds-and-calibration.md) | Configurable patch thresholds (`PatchConfig`) and corpus calibration | Accepted |

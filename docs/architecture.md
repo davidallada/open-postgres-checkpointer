@@ -36,6 +36,7 @@ upstream on disk by construction.
 | `list` fetches each distinct stored value once | Ships |
 | Delta-channel history by walking the real parent chain | Ships |
 | Patch storage, the loud guard against upstream, `rehydrate` | Ships |
+| Configurable patch thresholds (`PatchConfig`) and corpus calibration (`opc-calibrate`) | Ships |
 | `copy_thread` | Ships |
 | `prune` that works on `DeltaChannel` threads | Ships |
 | Thinning retention: keep last N, keep the last checkpoint of each run | Ships |
@@ -76,10 +77,13 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
 1. A run starts with `get_tuple`, which has just loaded each channel's value. The saver keeps the
    bytes and version of the latest full copy per `(thread, namespace, channel)`, so the writes of
    that run find their base in memory.
-2. On `put`, each changed channel of at least `MIN_PATCH_BYTES` is patched against its base
-   ([ADR-0031](adr/0031-patch-floor.md)). If the patch is at most `PATCH_FRACTION` (`0.25`) of the
-   base's stored size, the patch is stored; otherwise a compressed full copy is stored and becomes
-   the new base. The fraction is a constant, not a setting.
+2. On `put`, each changed channel of at least `min_patch_bytes` (default `MIN_PATCH_BYTES`,
+   `1024`) is patched against its base. If the patch is at most `patch_fraction` (default
+   `PATCH_FRACTION`, `0.25`) of the base's stored size, the patch is stored; otherwise a compressed
+   full copy is stored and becomes the new base. Values under `min_compress_bytes` (default
+   `MIN_COMPRESS_BYTES`, `256`) stay plain. All three thresholds are configurable via
+   `PatchConfig` and can be calibrated against an existing database with `opc-calibrate`
+   ([ADR-0044](adr/0044-configurable-patch-thresholds-and-calibration.md)).
 3. One statement, array parameters, `ON CONFLICT`. A retried `put` is a no-op.
 4. Serializing, compressing, patching and decoding run on one thread per saver, never on the event
    loop.

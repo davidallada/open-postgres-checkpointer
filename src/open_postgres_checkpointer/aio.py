@@ -148,7 +148,7 @@ _LIST_PAGE_SIZE = 100
 
 
 #: The default bound on base bytes held per saver, counted as the serde's bytes of each base.
-DEFAULT_BASE_CACHE_BYTES = 64 * 1024 * 1024
+DEFAULT_BASE_CACHE_BYTES: Final = _patch.DEFAULT_BASE_CACHE_BYTES
 
 #: The ``configurable`` key a read's fence token rides in. LangGraph merges the read's
 #: ``configurable`` into every put of the run; the ``__`` prefix keeps it out of checkpoint
@@ -244,14 +244,14 @@ def _is_cacheable_channel(channel: str) -> bool:
 
 
 def _encode_with_base(
-    v: _Value, base: _patch.Base | None, bound: int
+    v: _Value, base: _patch.Base | None, bound: int, config: _patch.PatchConfig
 ) -> tuple[_patch.Encoded, _patch.Base | None]:
     """Encode v against base; also the full-copy base to cache when it was stored whole."""
-    enc = _patch.encode(v.typ, v.raw, base, v.version)
+    enc = _patch.encode(v.typ, v.raw, base, v.version, config=config)
     if (
         enc.base_version is None
         and _is_cacheable_channel(v.channel)
-        and _patch.MIN_COMPRESS_BYTES <= len(v.raw) <= bound
+        and config.min_base_bytes <= len(v.raw) <= bound
     ):
         return enc, _patch.Base.from_raw(v.version, v.raw, len(enc.blob))
     return enc, None
@@ -261,12 +261,15 @@ def _encode_values(
     values: Sequence[_Value],
     bases: Mapping[str, _patch.Base],
     bound: int,
+    config: _patch.PatchConfig,
 ) -> tuple[dict[str, _patch.Encoded], dict[str, _patch.Base]]:
     """Encode each value against its base in ``bases`` (if any) and collect new bases."""
     done: dict[str, _patch.Encoded] = {}
     built_bases: dict[str, _patch.Base] = {}
     for v in values:
-        done[v.channel], built = _encode_with_base(v, bases.get(v.channel), bound)
+        done[v.channel], built = _encode_with_base(
+            v, bases.get(v.channel), bound, config
+        )
         if built is not None:
             built_bases[v.channel] = built
     return done, built_bases
@@ -323,6 +326,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             (useful during rolling deploys) while still reading patches.
         base_cache_bytes: Byte bound on the in-memory LRU cache of full-copy bases
             (default 64 MiB; 0 disables caching).
+        patch_config: Write-side compression and patching thresholds
+            ([`PatchConfig`][open_postgres_checkpointer.PatchConfig]; defaults to
+            `DEFAULT_PATCH_CONFIG`).
     """
 
     def __init__(
@@ -332,6 +338,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         serde: SerializerProtocol | None = None,
         full_copies_only: bool = False,
         base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
+        patch_config: _patch.PatchConfig | None = None,
     ) -> None:
         # Upstream's saver also takes one connection or a sync pool, so a swapped class
         # name reaches here.
@@ -346,11 +353,16 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         super().__init__(serde=serde)
         self.pool = pool
         self.full_copies_only = full_copies_only
+        self.patch_config = (
+            _patch.default_patch_config() if patch_config is None else patch_config
+        )
 
         # The latest full copy per channel, to patch new values against; LRU, byte-bounded.
         # A per-process speed-up only: every patch names its base row, which the database
         # must hold.
-        self._base_cache = _patch.BaseCache(base_cache_bytes)
+        self._base_cache = _patch.BaseCache(
+            base_cache_bytes, min_base_bytes=self.patch_config.min_base_bytes
+        )
 
         # Shared mutable state across this saver and with_allowlist() clones: the single
         # codec thread (keeps zstd off the event loop and in one malloc arena), closed
@@ -433,6 +445,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         serde: SerializerProtocol | None = None,
         full_copies_only: bool = False,
         base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
+        patch_config: _patch.PatchConfig | None = None,
         min_size: int | None = None,
         max_size: int | None = None,
         pool_kwargs: Mapping[str, Any] | None = None,
@@ -476,6 +489,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 serde=serde,
                 full_copies_only=full_copies_only,
                 base_cache_bytes=base_cache_bytes,
+                patch_config=patch_config,
             ) as saver,
         ):
             yield saver
@@ -615,6 +629,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # (BaseCache is event-loop-only).
             full_copies = self._full_copies
             bound = self._base_cache.bound
+            patch_config = self.patch_config
             cached_bases: dict[str, _patch.Base] = {}
             if not full_copies:
                 for k in changed:
@@ -645,13 +660,20 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                         base is None
                         and _is_cacheable_channel(k)
                         and parent_id is not None
-                        and len(raw) >= _patch.MIN_PATCH_BYTES
-                        and (limit := min(bound, _patch.max_base_len(len(raw))))
-                        >= _patch.MIN_COMPRESS_BYTES
+                        and len(raw) >= patch_config.min_patch_bytes
+                        and (
+                            limit := min(
+                                bound,
+                                _patch.max_base_len(
+                                    len(raw), patch_config.patch_fraction
+                                ),
+                            )
+                        )
+                        >= patch_config.min_base_bytes
                     ):
                         missing_limits[k] = limit
                         continue
-                    done[k], built = _encode_with_base(v, base, bound)
+                    done[k], built = _encode_with_base(v, base, bound, patch_config)
                     if built is not None:
                         built_bases[k] = built
                 return vals, done, missing_limits, built_bases
@@ -670,6 +692,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     [v for v in values if v.channel in missing_limits],
                     missing_limits,
                     bound,
+                    patch_config,
                 )
                 done |= missing_done
                 ready_bases |= missing_bases
@@ -709,8 +732,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 self._base_cache.drop((thread_id, checkpoint_ns, v.channel))
             if values and not self._full_copies:
                 retry_bound = self._base_cache.bound
+                retry_config = self.patch_config
                 retry_done, ready_bases = await self._on_codec_thread(
-                    lambda: _encode_values(values, {}, retry_bound)
+                    lambda: _encode_values(values, {}, retry_bound, retry_config)
                 )
                 retry_encoded = [(v, retry_done[v.channel]) for v in values]
             else:
@@ -755,6 +779,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         missing_values: Sequence[_Value],
         missing_limits: Mapping[str, int],
         bound: int,
+        config: _patch.PatchConfig,
     ) -> tuple[dict[str, _patch.Encoded], dict[str, _patch.Base]]:
         """Fetch parent bases for ``missing_values``, decode them and encode the values in
         one codec-thread hop."""
@@ -784,15 +809,15 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 if typ.startswith(_patch.PATCH_PREFIX):
                     continue  # a base is always a full copy
                 full_len = _patch.full_len(typ, blob)
-                # The same 256-byte floor BaseCache.put keeps: zstd refuses a prefix under
-                # 8 bytes, and a patch on a base this small is never kept.
-                too_small = full_len < _patch.MIN_COMPRESS_BYTES
+                # The same floor BaseCache.put keeps: zstd refuses a prefix under
+                # 8 bytes, and a patch on a tiny base is never kept.
+                too_small = full_len < config.min_base_bytes
                 if too_small or full_len > missing_limits[channel]:
                     continue
                 raw = _patch.decode(typ, blob, None, "a base")[1]
                 fetched[channel] = _patch.Base.from_raw(r["version"], raw, len(blob))
 
-            done, built_bases = _encode_values(missing_values, fetched, bound)
+            done, built_bases = _encode_values(missing_values, fetched, bound, config)
             return list(fetched.items()), done, built_bases
 
         fetched_list, done, built_bases = await self._on_codec_thread(decode_and_encode)
@@ -892,6 +917,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             if upsert or idx not in by_idx:
                 by_idx[idx] = (channel, value)
         full_copies = self._full_copies
+        patch_config = self.patch_config
 
         def dump() -> tuple[list[tuple[str, bytes]], list[_patch.Encoded]]:
             """Each write in upstream's exact form, and in the form to write now."""
@@ -901,7 +927,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # A write has no base, so it is never a patch: compressed as a full copy when
             # that is smaller. The version only matters against a base.
             return dumped, [
-                _patch.encode(t, raw, None, version="") for t, raw in dumped
+                _patch.encode(t, raw, None, version="", config=patch_config)
+                for t, raw in dumped
             ]
 
         dumped, encoded = await self._on_codec_thread(dump)
@@ -1349,7 +1376,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # skip priming channels whose base is already held.
         prime_bound = (
             None
-            if self._full_copies or self._base_cache.bound < _patch.MIN_COMPRESS_BYTES
+            if self._full_copies
+            or self._base_cache.bound < self.patch_config.min_base_bytes
             else self._base_cache.bound
         )
         cached_bases = (
@@ -1775,7 +1803,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 held_base = held.get(channel)
                 if held_base is not None and held_base.version == base_key[3]:
                     continue
-                if (base := stored.as_base(base_key, prime_bound)) is not None:
+                if (
+                    base := stored.as_base(
+                        base_key,
+                        prime_bound,
+                        min_base_bytes=self.patch_config.min_base_bytes,
+                    )
+                ) is not None:
                     primed.append(((t_id, ns, channel), base))
         return tuples, primed
 
