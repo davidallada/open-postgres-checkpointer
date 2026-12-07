@@ -369,13 +369,19 @@ def _band_index(raw_len: int) -> int:
     return idx
 
 
-def _select_min_compress_bytes(bands: Sequence[_BandStats]) -> tuple[int, list[str]]:
-    """Choose ``min_compress_bytes`` from per-band net compression economics.
+def _select_min_compress_bytes(
+    bands: Sequence[_BandStats],
+    estimates: Sequence[StorageEstimate],
+) -> tuple[int, list[str]]:
+    """Choose ``min_compress_bytes`` from per-band net compression economics and full-grid
+    patch economics.
 
-    Starts at default ``256`` and moves only when observed data in adjacent bands justifies it:
+    Starts at default ``256`` and moves only when observed data justifies it:
     - lowers below 256 when a lower band saves >= 10% net AND >= 0.5% of total raw bytes;
-    - raises above 256 across contiguous observed bands with < 3% net savings (never jumping
-      over unobserved bands).
+    - raises above 256 across contiguous observed bands with < 3% net full-copy savings
+      (never jumping over unobserved bands), capped at the highest threshold whose best
+      achievable total storage (including patching) remains within 1% of any lower
+      threshold so individually incompressible but patchable values keep patching.
     """
     notes: list[str] = []
     total_raw = sum(b.raw_bytes for b in bands)
@@ -413,6 +419,23 @@ def _select_min_compress_bytes(bands: Sequence[_BandStats]) -> tuple[int, list[s
                 break
 
     chosen = _BAND_BOUNDS[chosen_idx]
+
+    # Do not raise min_compress_bytes past a threshold that forfeits > 1% of total savings
+    # (for example, individually incompressible values that patch well across checkpoints).
+    if chosen > _patch.MIN_COMPRESS_BYTES and estimates:
+        best_by_mc: dict[int, int] = {}
+        for est in estimates:
+            mc = est.config.min_compress_bytes
+            if mc <= chosen:
+                prev = best_by_mc.get(mc)
+                if prev is None or est.total_bytes < prev:
+                    best_by_mc[mc] = est.total_bytes
+        best_overall = min(best_by_mc.values())
+        if best_overall > 0 and best_by_mc[chosen] > best_overall * 1.01:
+            chosen = max(
+                mc for mc, total in best_by_mc.items() if total <= best_overall * 1.01
+            )
+
     top_band = bands[-1]
     if (
         top_band.count > 0
@@ -781,11 +804,10 @@ class _Calibrator:
                 + "keeping default settings."
             )
         else:
-            chosen_mc, mc_notes = _select_min_compress_bytes(self._bands)
+            all_estimates = list(estimates.values())
+            chosen_mc, mc_notes = _select_min_compress_bytes(self._bands, all_estimates)
             notes.extend(mc_notes)
-            chosen_est, patch_notes = _select_patch_config(
-                list(estimates.values()), chosen_mc
-            )
+            chosen_est, patch_notes = _select_patch_config(all_estimates, chosen_mc)
             notes.extend(patch_notes)
 
         rec_cfg = chosen_est.config

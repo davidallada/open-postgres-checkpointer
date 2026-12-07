@@ -230,6 +230,39 @@ def test_incompressible_corpus_raises_min_compress_bytes() -> None:
     assert any("incompressible" in n for n in report.notes)
 
 
+def test_incompressible_but_patchable_values_do_not_disable_patching() -> None:
+    """Individually incompressible values that repeat/append across steps must not have
+    patching disabled by raising min_compress_bytes above their size."""
+    rng = random.Random(2026)
+    cal = _Calibrator(active_threads=64)
+    # Populate every band below 4096 with individually incompressible random bytes,
+    # where the 1400 B and 2600 B channels evolve with tiny 32-byte appends across steps.
+    base_320 = rng.randbytes(320)
+    base_700 = rng.randbytes(700)
+    base_1400 = rng.randbytes(1400)
+    base_2600 = rng.randbytes(2600)
+    for t in range(3):
+        for ch, base_raw in (
+            ("c320", base_320),
+            ("c700", base_700),
+            ("c1400", base_1400),
+            ("c2600", base_2600),
+        ):
+            payloads = [base_raw + f"-step-{i:04d}".encode() for i in range(12)]
+            cps, blobs, writes = _make_thread(f"bin-{t}-{ch}", ch, payloads)
+            cal.process_thread(f"bin-{t}-{ch}", cps, blobs, writes)
+
+    report = cal.build_report(
+        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
+    )
+    assert report.recommended_estimate.patched_blobs > 0
+    assert (
+        report.recommended_estimate.total_bytes
+        <= report.default_estimate.total_bytes * 1.01
+    )
+    assert report.recommended_config.min_compress_bytes <= 1024
+
+
 def test_small_values_with_long_namespace_raise_min_patch_bytes() -> None:
     """When patch side-row + index overhead exceeds blob savings on ~1.2 KB values,
     calibration raises min_patch_bytes past 1024."""
