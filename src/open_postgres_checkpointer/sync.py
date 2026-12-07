@@ -280,10 +280,18 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         )
 
     def sweep_expired(
-        self, idle_for: timedelta, *, max_threads: int = 100
+        self,
+        idle_for: timedelta,
+        *,
+        max_threads: int = 100,
+        dry_run: bool = False,
     ) -> SweepReport:
         """[`AsyncOpenPostgresCheckpointer.asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]."""
-        return self._run(self._saver.asweep_expired(idle_for, max_threads=max_threads))
+        return self._run(
+            self._saver.asweep_expired(
+                idle_for, max_threads=max_threads, dry_run=dry_run
+            )
+        )
 
     def get_next_version(self, current: str | None, channel: None) -> str:
         """[`AsyncOpenPostgresCheckpointer.get_next_version`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.get_next_version]."""

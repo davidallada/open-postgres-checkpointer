@@ -156,6 +156,10 @@ async def test_list_threads_lists_as_alist_threads_does(
 def test_sweep_expired_deletes_an_idle_thread(saver: OpenPostgresCheckpointer) -> None:
     _put(saver, config("t"), "01")
 
+    preview = saver.sweep_expired(timedelta(0), dry_run=True)
+    assert preview == SweepReport(swept=1, skipped=0, failed=0, more=False)
+    assert saver.get_tuple(config("t")) is not None
+
     report = saver.sweep_expired(timedelta(0))
 
     assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)

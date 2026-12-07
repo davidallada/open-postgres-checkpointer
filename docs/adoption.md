@@ -180,6 +180,11 @@ refuses calls in child processes with `CheckpointerError`.
   while (await saver.asweep_expired(idle_for)).more:
       pass
   ```
+
+  Pass `dry_run=True` to preview one call: it locks and deletes nothing and reports how many of
+  its first `max_threads` idle threads a sweep would delete or skip. Do not loop a dry run on
+  `report.more`, which it never clears; for a full count, pass a `max_threads` above your thread
+  count.
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
@@ -329,14 +334,13 @@ never regenerated to match the code; a new format adds files beside them.
 
 **Python API stability.** From 1.0.0 on, the public Python API is everything listed in
 `open_postgres_checkpointer.__all__` together with `open_postgres_checkpointer.rehydrate`
-(`rehydrate`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`), the `opc-rehydrate` CLI,
-`open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
+(`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`), the `opc-rehydrate`
+CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
 `StorageEstimate`, `DEFAULT_MAX_THREADS`, `DEFAULT_MAX_BYTES`, `DEFAULT_ACTIVE_THREADS`), and the
-`opc-calibrate` CLI. Everything in
-`_`-prefixed modules (`_connection`, `_sql`, `_patch`, `_migrations`, `_errors`) and any
-`_`-prefixed attribute is internal and may change in any release. Public breaking changes happen
-only in a major release; deprecations emit `DeprecationWarning` for at least one minor release
-before removal.
+`opc-calibrate` CLI. Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
+`_migrations`, `_errors`) and any `_`-prefixed attribute is internal and may change in any release.
+Public breaking changes happen only in a major release; deprecations emit `DeprecationWarning` for
+at least one minor release before removal.
 
 A later 1.x release may add migrations of its own. A saver checks both ledgers on its first
 operation and raises `MigrationError` when either records a version newer than it knows, so an

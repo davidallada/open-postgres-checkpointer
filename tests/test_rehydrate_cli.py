@@ -165,6 +165,7 @@ def test_cli_conninfo_is_optional_and_defaults_to_empty_string(
         *,
         batch_bytes: int = rehydrate_module.DEFAULT_BATCH_BYTES,
         dry_run: bool = False,
+        conn_kwargs: object = None,
     ) -> rehydrate_module.RehydrateReport:
         seen.append((conn_string, batch_bytes, dry_run))
         return rehydrate_module.RehydrateReport()
@@ -219,3 +220,35 @@ def test_rehydrate_forwards_conn_kwargs_and_rejects_autocommit_false(
                 conn_kwargs={"autocommit": False},
             )
         )
+
+
+def test_rehydrate_sync_forwards_its_arguments_and_returns_the_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, int, bool, Any]] = []
+    expected = rehydrate_module.RehydrateReport(patches=2, stored_bytes=100)
+
+    async def fake_rehydrate(
+        conn_string: str, *, batch_bytes: int, dry_run: bool, conn_kwargs: Any
+    ) -> rehydrate_module.RehydrateReport:
+        seen.append((conn_string, batch_bytes, dry_run, conn_kwargs))
+        return expected
+
+    monkeypatch.setattr(rehydrate_module, "rehydrate", fake_rehydrate)
+
+    report = rehydrate_module.rehydrate_sync(
+        "postgresql://fake",
+        batch_bytes=4096,
+        dry_run=True,
+        conn_kwargs={"application_name": "sync-rehyd"},
+    )
+
+    assert report == expected
+    assert seen == [
+        ("postgresql://fake", 4096, True, {"application_name": "sync-rehyd"})
+    ]
+
+
+async def test_rehydrate_sync_refuses_running_event_loop() -> None:
+    with pytest.raises(RuntimeError, match="running event loop"):
+        rehydrate_module.rehydrate_sync("postgresql://fake", dry_run=True)

@@ -175,8 +175,9 @@ database's clock ([fence and expiry design](design/fence-and-expiry.md)).
   database clock, re-checking each against the checkpoint table before it deletes, so a thread
   deleted and re-created is never swept ([ADR-0019](adr/0019-expiry-model.md)). One call deletes at
   most `max_threads` (100 by default) and returns a `SweepReport` whose `more` says idle threads
-  remain, so the application calls again while it is true. A thread that
-  expires under a live run is deleted, and the run's next `put` is refused
+  remain, so the application calls again while it is true. With `dry_run=True` it locks and
+  deletes nothing and counts, from the same candidate query, what a sweep would delete or skip.
+  A thread that expires under a live run is deleted, and the run's next `put` is refused
   ([ADR-0023](adr/0023-expiry-under-live-run.md)). The last-write time has no index, so head
   updates stay HOT ([ADR-0024](adr/0024-no-head-time-index.md)).
 - **Adopted databases.** `setup()` backfills a head row per existing thread; a thread upstream
