@@ -66,14 +66,17 @@ class PatchConfig:
     ``1 / patch_fraction`` times the value's raw size)."""
 
     def __post_init__(self) -> None:
-        if isinstance(self.min_compress_bytes, bool) or self.min_compress_bytes < 0:
+        if (
+            # not isinstance: bool is an int
+            type(self.min_compress_bytes) is not int or self.min_compress_bytes < 0
+        ):
             msg = (
                 "min_compress_bytes must be a non-negative integer; "
                 f"got {self.min_compress_bytes!r}"
             )
             raise ValueError(msg)
         if (
-            isinstance(self.min_patch_bytes, bool)
+            type(self.min_patch_bytes) is not int
             or self.min_patch_bytes < self.min_compress_bytes
         ):
             msg = (
@@ -82,7 +85,8 @@ class PatchConfig:
             )
             raise ValueError(msg)
         if (
-            isinstance(self.patch_fraction, bool)
+            not isinstance(cast("object", self.patch_fraction), (int, float))
+            or isinstance(self.patch_fraction, bool)
             or not math.isfinite(self.patch_fraction)
             or not 0.0 < self.patch_fraction <= 1.0
         ):

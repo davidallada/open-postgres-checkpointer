@@ -621,6 +621,12 @@ def test_patch_config_defaults_and_validation() -> None:
         ({"patch_fraction": float("nan")}, "patch_fraction"),
         ({"patch_fraction": float("inf")}, "patch_fraction"),
         ({"patch_fraction": True}, "patch_fraction"),
+        ({"min_compress_bytes": 256.5}, "min_compress_bytes"),
+        ({"min_compress_bytes": None}, "min_compress_bytes"),
+        ({"min_patch_bytes": 1024.5}, "min_patch_bytes"),
+        ({"min_patch_bytes": None}, "min_patch_bytes"),
+        ({"patch_fraction": None}, "patch_fraction"),
+        ({"patch_fraction": "0.5"}, "patch_fraction"),
     ):
         with pytest.raises(ValueError, match=pattern):
             PatchConfig(**bad_kwargs)  # type: ignore[arg-type]
