@@ -368,6 +368,39 @@ def _page_sql(where: LiteralString) -> LiteralString:
     LIMIT %(limit)s"""  # noqa: S608 -- interpolates this module's ORDER and callers' fixed predicates
 
 
+def _with_bases(*, skip: bool) -> LiteralString:
+    """The CTEs ``vals`` and ``wanted``: every value a ``keys`` CTE names, which the caller
+    defines first with ``thread_id``, ``checkpoint_ns``, ``channel`` and ``version``, plus
+    each patch's base; a base is a full copy, so one step finds them all. ``skip`` is
+    `_read_sql`'s, and adds the ``is_base_only`` column it needs.
+    """
+    # With one checkpoint each channel is in `vals` once, so a patch's base is never also
+    # a named value of that channel: UNION ALL loses nothing and keeps the flag exact.
+    union: LiteralString = "UNION ALL" if skip else "UNION"
+    named: LiteralString = ", FALSE AS is_base_only" if skip else ""
+    base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
+    return f"""-- each named value with its base's version when it is a patch (NULL for a full copy).
+-- LIMIT 1 for the reason the blobs lateral below gives.
+vals AS MATERIALIZED (
+    SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
+    FROM keys k
+    LEFT JOIN LATERAL (
+        SELECT base_version FROM opc_blob_patch
+        WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
+          AND channel = k.channel AND version = k.version
+        LIMIT 1
+    ) s ON TRUE
+),
+-- every value to fetch: the named values and their bases, each once. A base is a full
+-- copy, so it names no base of its own: one step finds them all.
+wanted AS (
+    SELECT thread_id, checkpoint_ns, channel, version, base_version{named} FROM vals
+    {union}
+    SELECT thread_id, checkpoint_ns, channel, base_version, NULL{base_only} FROM vals
+    WHERE base_version IS NOT NULL
+)"""  # noqa: S608 -- interpolates only this function's fixed fragments
+
+
 def _read_sql(page: LiteralString, *, skip: bool = False) -> LiteralString:
     """The statement `select_sql` describes, over the checkpoint rows ``page`` selects.
 
@@ -382,11 +415,6 @@ def _read_sql(page: LiteralString, *, skip: bool = False) -> LiteralString:
     it (the caller holds it in ``BaseCache``), which saves detoasting and sending it while
     still checking that the row exists and reading its type.
     """
-    # With one checkpoint each channel is in `vals` once, so a patch's base is never also
-    # a named value of that channel: UNION ALL loses nothing and keeps the flag exact.
-    union: LiteralString = "UNION ALL" if skip else "UNION"
-    named: LiteralString = ", FALSE AS is_base_only" if skip else ""
-    base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
     skip_cte: LiteralString = (
         """,
 skip AS MATERIALIZED (
@@ -410,26 +438,7 @@ keys AS (
     SELECT DISTINCT p.thread_id, p.checkpoint_ns, v.key AS channel, v.value AS version
     FROM page p CROSS JOIN LATERAL jsonb_each_text(p.checkpoint -> 'channel_versions') v
 ),
--- each named value with its base's version when it is a patch (NULL for a full copy).
--- LIMIT 1 for the reason the blobs lateral below gives.
-vals AS MATERIALIZED (
-    SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
-    FROM keys k
-    LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
-        WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
-          AND channel = k.channel AND version = k.version
-        LIMIT 1
-    ) s ON TRUE
-),
--- every value to fetch: the named values and their bases, each once. A base is a full
--- copy, so it names no base of its own: one step finds them all.
-wanted AS (
-    SELECT thread_id, checkpoint_ns, channel, version, base_version{named} FROM vals
-    {union}
-    SELECT thread_id, checkpoint_ns, channel, base_version, NULL{base_only} FROM vals
-    WHERE base_version IS NOT NULL
-){skip_cte}
+{_with_bases(skip=skip)}{skip_cte}
 -- 1. one row per checkpoint of the page. Numbered here, not in `page`: a window there
 -- would run before LIMIT, over every matching row
 SELECT row_number() OVER (ORDER BY {ORDER}) AS n,

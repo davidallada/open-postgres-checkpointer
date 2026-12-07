@@ -27,6 +27,8 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
 
 # ── aget_channel_values ─────────────────────────────────────────────────────────────────
 
+_BASES = _core_sql._with_bases(skip=False)  # pyright: ignore[reportPrivateUsage]
+
 
 def _channel_values_sql(target: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
@@ -53,30 +55,17 @@ vers AS MATERIALIZED (
     FROM cp c
     CROSS JOIN wanted_ch w
 ),
-blob_keys AS MATERIALIZED (
-    SELECT v.thread_id, v.checkpoint_ns, v.channel, v.version, p.base_version
-    FROM vers v
-    LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
-        WHERE thread_id = v.thread_id AND checkpoint_ns = v.checkpoint_ns
-          AND channel = v.channel AND version = v.version
-        LIMIT 1
-    ) p ON TRUE
-    WHERE v.version IS NOT NULL
+keys AS (
+    SELECT thread_id, checkpoint_ns, channel, version FROM vers WHERE version IS NOT NULL
 ),
-fetch_keys AS (
-    SELECT thread_id, checkpoint_ns, channel, version, base_version FROM blob_keys
-    UNION
-    SELECT thread_id, checkpoint_ns, channel, base_version, NULL FROM blob_keys
-    WHERE base_version IS NOT NULL
-)
+{_BASES}
 SELECT 'c'::text AS kind, v.channel, v.version, v.inline, v.has_inline, v.is_delta,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version
 FROM vers v
 UNION ALL
 SELECT 'b'::text AS kind, k.channel, bl.version, NULL::jsonb, FALSE, FALSE,
        bl.type, bl.blob, k.base_version
-FROM fetch_keys k
+FROM wanted k
 CROSS JOIN LATERAL (
     SELECT version, type, blob FROM checkpoint_blobs
     WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
