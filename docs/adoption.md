@@ -170,7 +170,10 @@ refuses calls in child processes with `CheckpointerError`.
   first run's next `put` raises `ThreadConflictError` and writes nothing. The saver does not
   retry it; the application decides whether to read the thread again and re-run. Under the
   default `durability="async"`, the refused run's nodes have all run by the time the error
-  surfaces; with `durability="sync"`, no node runs after the refused put.
+  surfaces; with `durability="sync"`, no node runs after the refused put. The fence guards root
+  `put`, not `aput_writes`: two concurrent resumes that each stop at another interrupt without
+  writing a checkpoint are not refused and can overwrite each other's pending writes — serialize
+  resumes per `thread_id` in the application if your graph has sequential interrupts.
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
   `sweep_expired` on the sync saver) on a schedule: it deletes whole threads no put of ours
   touched for `idle_for`, on the database's clock. Make `idle_for` longer than your longest run;
