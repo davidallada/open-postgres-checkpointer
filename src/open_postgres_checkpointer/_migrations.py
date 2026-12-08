@@ -351,11 +351,23 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     #    holds an open transaction, and CREATE INDEX CONCURRENTLY waits for it, so the
     #    holder and the waiters deadlock.
     deadline = time.monotonic() + _LOCK_WAIT_S
-    # Inside the try: a cancellation landing once the server granted the lock must still
-    # unlock, or the pooled connection keeps it. Unlocking a lock not held only returns false.
+    # Inside the try: a cancellation landing once the server granted the lock or cleared
+    # statement_timeout must still clean up, or the pooled connection keeps it. Unlocking
+    # a lock not held only returns false.
     exiting_normally = False
+    prev_statement_timeout: str | None = None
     try:
         async with conn.cursor(row_factory=tuple_row) as cur:
+            # Clear any session/role statement_timeout for the migration pass so a short
+            # app timeout neither preempts _SET_DDL_LOCK_TIMEOUT's retry loop nor cancels
+            # a backfill or CREATE INDEX CONCURRENTLY on a large adopted database
+            # (ADR-0046). Saved via current_setting and restored via set_config (not
+            # RESET, which would lose a timeout installed by a pool's configure callback).
+            await cur.execute("SELECT current_setting('statement_timeout')")
+            timeout_row = await cur.fetchone()
+            if timeout_row is not None and str(timeout_row[0]) != "0":
+                prev_statement_timeout = str(timeout_row[0])
+                await cur.execute("SELECT set_config('statement_timeout', '0', false)")
             while True:
                 await cur.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))
                 got_lock = await cur.fetchone() == (True,)
@@ -449,10 +461,18 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     finally:
         if not conn.closed:
             try:
+                # Unlock while statement_timeout is still 0 so a short caller timeout
+                # cannot cancel the unlock before restoring the session setting.
                 await conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                if prev_statement_timeout is not None:
+                    await conn.execute(
+                        "SELECT set_config('statement_timeout', %s, false)",
+                        (prev_statement_timeout,),
+                    )
             except BaseException:
                 # Kill the libpq session directly so a pooled connection can never carry a
-                # leaked advisory lock back into the pool (even with close_returns=True).
+                # leaked advisory lock or cleared statement_timeout back into the pool
+                # (even with close_returns=True).
                 conn.pgconn.finish()
                 if exiting_normally:
                     raise
