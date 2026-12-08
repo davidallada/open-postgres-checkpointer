@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
-from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
+from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.graph import END, START, StateGraph
-from psycopg import AsyncConnection
-
-if TYPE_CHECKING:
-    from langgraph.checkpoint.base import ChannelVersions
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -29,43 +25,21 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    META,
     _content,
     barrier,
     big_graph,
     config,
     counts,
+    execute,
     install_barrier,
+    put_values,
     read_back,
     run_turns,
 )
 from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
 
 pytestmark = pytest.mark.integration
-
-_META: CheckpointMetadata = {"source": "loop", "step": 0, "parents": {}}
-
-
-async def _put_values(
-    saver: AsyncOpenPostgresCheckpointer,
-    thread_id: str,
-    checkpoint_id: str,
-    values: dict[str, Any],
-    *,
-    parent_id: str | None = None,
-    checkpoint_ns: str = "",
-) -> None:
-    cp = empty_checkpoint()
-    cp["id"] = checkpoint_id
-    cp["channel_values"] = values
-    versions: ChannelVersions = {k: f"v-{checkpoint_id}-{k}" for k in values}
-    cp["channel_versions"] = versions
-    configurable: dict[str, Any] = {
-        "thread_id": thread_id,
-        "checkpoint_ns": checkpoint_ns,
-    }
-    if parent_id is not None:
-        configurable["checkpoint_id"] = parent_id
-    await saver.aput({"configurable": configurable}, cp, _META, versions)
 
 
 def _own_history_graph(schema: type[Any]) -> Any:
@@ -93,11 +67,11 @@ async def _run_exit_turns(app: Any, thread: str, turns: int) -> None:
 async def test_aget_latest_tuples_matches_aget_tuple_and_skips_missing(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    await _put_values(saver, "t1", "01", {"big": ["a" * 2048], "n": 1})
-    await _put_values(
-        saver, "t1", "02", {"big": ["a" * 2048, "b" * 128], "n": 2}, parent_id="01"
+    await put_values(saver, "t1", "01", {"big": ["a" * 2048], "n": 1})
+    await put_values(
+        saver, "t1", "02", {"big": ["a" * 2048, "b" * 128], "n": 2}, parent="01"
     )
-    await _put_values(saver, "t2", "01", {"big": ["c" * 2048], "n": 10})
+    await put_values(saver, "t2", "01", {"big": ["c" * 2048], "n": 10})
     await saver.aput_writes(config("t2", "01"), [("pw", {"k": "v"})], "task-1")
     saver._base_cache.clear()
 
@@ -115,10 +89,8 @@ async def test_aget_latest_tuples_matches_aget_tuple_and_skips_missing(
 async def test_aget_latest_tuples_reads_non_root_namespace(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    await _put_values(saver, "t1", "01", {"x": 1}, checkpoint_ns="sub:1")
-    await _put_values(
-        saver, "t1", "02", {"x": 2}, parent_id="01", checkpoint_ns="sub:1"
-    )
+    await put_values(saver, "t1", "01", {"x": 1}, ns="sub:1")
+    await put_values(saver, "t1", "02", {"x": 2}, parent="01", ns="sub:1")
 
     got = await aget_latest_tuples(saver, ["t1"], checkpoint_ns="sub:1")
 
@@ -134,7 +106,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
 ) -> None:
     base = [_content(i) for i in range(20)]
     patched = [*base, _content(20)]
-    await _put_values(
+    await put_values(
         saver,
         "t",
         "01",
@@ -148,7 +120,7 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
             "explicit_none": None,
         },
     )
-    await _put_values(
+    await put_values(
         saver,
         "t",
         "02",
@@ -161,16 +133,16 @@ async def test_aget_channel_values_reads_inline_and_patched_without_touching_oth
             "empty_str": "",
             "explicit_none": None,
         },
-        parent_id="01",
+        parent="01",
     )
     # the fixture reaches what the read must decode: a patch (when patching is on)
     assert ((await counts(db, "t"))["opc_blob_patch"] > 0) is not saver.full_copies_only
     # Corrupt the unrequested channel's blob; aget_channel_values must never read it.
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            """UPDATE checkpoint_blobs SET type = 'opc:zstd:msgpack', blob = '\\xdeadbeef'
-               WHERE thread_id = 't' AND channel = 'other'"""
-        )
+    await execute(
+        db,
+        """UPDATE checkpoint_blobs SET type = 'opc:zstd:msgpack', blob = '\\xdeadbeef'
+           WHERE thread_id = 't' AND channel = 'other'""",
+    )
 
     latest = await aget_channel_values(
         saver,
@@ -228,11 +200,9 @@ async def test_aget_channel_values_reads_a_subgraph_namespace_where_versions_coi
     base = [_content(i) for i in range(20)]
     want: dict[str, list[str]] = {}
     for ns in ("", "sub"):
-        await _put_values(saver, "t", "01", {"big": base}, checkpoint_ns=ns)
+        await put_values(saver, "t", "01", {"big": base}, ns=ns)
         want[ns] = [*base, f"{ns or 'root'}-tail"]
-        await _put_values(
-            saver, "t", "02", {"big": want[ns]}, parent_id="01", checkpoint_ns=ns
-        )
+        await put_values(saver, "t", "02", {"big": want[ns]}, parent="01", ns=ns)
 
     got = {
         ns: await aget_channel_values(saver, config("t", checkpoint_ns=ns), ["big"])
@@ -245,7 +215,7 @@ async def test_aget_channel_values_reads_a_subgraph_namespace_where_versions_coi
 async def test_aget_channel_values_at_a_checkpoint_id_that_does_not_exist_is_empty(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    await _put_values(saver, "t", "01", {"big": ["a" * 2048], "k": 1})
+    await put_values(saver, "t", "01", {"big": ["a" * 2048], "k": 1})
 
     assert await aget_channel_values(saver, config("t", "00"), ["big", "k"]) == {}
 
@@ -440,9 +410,9 @@ async def test_afork_thread_stops_at_an_ancestor_newer_than_the_fork_point(
 ) -> None:
     # The base lineage walk's rule: an overwritten checkpoint can name a newer one as its
     # parent, and upstream's walk pages downwards from the target, so it never reaches it.
-    await _put_values(saver, "src", "03", {"tag": "c"})
-    await _put_values(saver, "src", "01", {"tag": "a"}, parent_id="03")
-    await _put_values(saver, "src", "02", {"tag": "b"}, parent_id="01")
+    await put_values(saver, "src", "03", {"tag": "c"})
+    await put_values(saver, "src", "01", {"tag": "a"}, parent="03")
+    await put_values(saver, "src", "02", {"tag": "b"}, parent="01")
 
     await afork_thread(saver, "src", "forked", checkpoint_id="02")
 
@@ -454,8 +424,8 @@ async def test_afork_thread_stops_at_an_ancestor_newer_than_the_fork_point(
 
 
 async def _two_step_source(saver: AsyncOpenPostgresCheckpointer) -> None:
-    await _put_values(saver, "src", "01", {"big": ["a" * 2048]})
-    await _put_values(saver, "src", "02", {"big": ["a" * 2048, "b"]}, parent_id="01")
+    await put_values(saver, "src", "01", {"big": ["a" * 2048]})
+    await put_values(saver, "src", "02", {"big": ["a" * 2048, "b"]}, parent="01")
 
 
 @pytest.mark.parametrize(
@@ -469,7 +439,7 @@ async def test_afork_thread_from_a_missing_checkpoint_raises_and_writes_nothing(
     """A fork point is a root checkpoint of the source: one that exists only in a
     subgraph namespace is as missing as one that does not exist."""
     await _two_step_source(saver)
-    await _put_values(saver, "src", "05", {"x": 1}, checkpoint_ns="sub")
+    await put_values(saver, "src", "05", {"x": 1}, ns="sub")
 
     with pytest.raises(LookupError, match="not found"):
         await afork_thread(saver, source, "dst", checkpoint_id=checkpoint_id)
@@ -534,7 +504,7 @@ async def test_a_put_committed_onto_the_fork_target_mid_fork_refuses_the_fork(
     await install_barrier(db, "opc_thread_head", "dst")
     async with barrier(db) as gate:
         put = asyncio.create_task(
-            saver.aput(config("dst"), _checkpoint("ff"), _META, {})
+            saver.aput(config("dst"), _checkpoint("ff"), META, {})
         )
         await gate.reached()
         fork = asyncio.create_task(
@@ -566,13 +536,12 @@ async def test_afork_thread_refuses_mid_rehydrate_then_succeeds_after(
 ) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
         await saver.setup()
-        await _put_values(saver, "src", "01", {"big": ["a" * 2048]})
-        await _put_values(
-            saver, "src", "02", {"big": ["a" * 2048, "delta"]}, parent_id="01"
+        await put_values(saver, "src", "01", {"big": ["a" * 2048]})
+        await put_values(
+            saver, "src", "02", {"big": ["a" * 2048, "delta"]}, parent="01"
         )
         # Flip patching off without rewriting yet (simulates mid-rehydrate).
-        async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
-            await conn.execute("INSERT INTO opc_patching_off DEFAULT VALUES")
+        await execute(fresh_db, "INSERT INTO opc_patching_off DEFAULT VALUES")
 
         with pytest.raises(CheckpointerError, match="rehydrate"):
             await afork_thread(saver, "src", "dst", checkpoint_id="02")
@@ -597,9 +566,9 @@ async def _parity_source(db: str) -> tuple[str, str]:
             async for t in saver.alist(config("t1"))
         ]
         base = [_content(i) for i in range(20)]
-        await _put_values(saver, "t2", "01", {"big": base, "k": "v1"})
-        await _put_values(
-            saver, "t2", "02", {"big": [*base, _content(20)], "k": "v2"}, parent_id="01"
+        await put_values(saver, "t2", "01", {"big": base, "k": "v1"})
+        await put_values(
+            saver, "t2", "02", {"big": [*base, _content(20)], "k": "v2"}, parent="01"
         )
     return min(sub_nss), roots[len(roots) // 2]
 

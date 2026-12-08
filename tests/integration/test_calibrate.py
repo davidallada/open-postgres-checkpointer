@@ -24,7 +24,7 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer.calibrate import calibrate, main
 
-from ._lifecycle import META, config, messages, new_checkpoint
+from ._lifecycle import META, config, execute, fetch, messages, new_checkpoint
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-class _Chat(TypedDict):
+class _LongChat(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
 
 
@@ -45,8 +45,8 @@ async def _long_reply(state: dict[str, Any]) -> dict[str, list[AIMessage]]:
     return {"messages": [AIMessage(content=body)]}
 
 
-def _chat_graph() -> Any:
-    g: Any = StateGraph(_Chat)
+def _long_reply_graph() -> Any:
+    g: Any = StateGraph(_LongChat)
     g.add_node("model", _long_reply)
     g.add_edge(START, "model")
     g.add_edge("model", END)
@@ -68,12 +68,9 @@ async def test_calibrate_on_upstream_written_database_is_read_only(
     assert report.recommended_estimate.patched_blobs > 0
 
     # Confirm no OPC tables were created on the upstream database.
-    async with await AsyncConnection.connect(
-        upstream_written_db.uri, autocommit=True
-    ) as conn:
-        cur = await conn.execute("SELECT to_regclass('opc_migrations')")
-        row = await cur.fetchone()
-        assert row == (None,)
+    assert await fetch(
+        upstream_written_db.uri, "SELECT to_regclass('opc_migrations')"
+    ) == [(None,)]
 
 
 async def test_calibrate_on_opc_database_and_apply_recommended_config(
@@ -81,7 +78,7 @@ async def test_calibrate_on_opc_database_and_apply_recommended_config(
 ) -> None:
     """Calibrate an already-adopted OPC database, then construct both async and sync savers
     using the recommended PatchConfig and base_cache_bytes."""
-    app_builder = _chat_graph()
+    app_builder = _long_reply_graph()
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         app = app_builder.compile(checkpointer=saver)
         for t in range(3):
@@ -139,7 +136,7 @@ async def test_calibrate_max_bytes_cuts_a_single_large_thread(db: str) -> None:
     whole."""
     tid = "opc-big"
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        app = _chat_graph().compile(checkpointer=saver)
+        app = _long_reply_graph().compile(checkpointer=saver)
         cfg = {"configurable": {"thread_id": tid}}
         for turn in range(30):
             await app.ainvoke(
@@ -194,7 +191,7 @@ async def test_calibrate_writes_past_an_exactly_spent_budget_are_truncated(
     tid = "opc-exact"
     cfg: RunnableConfig = {"configurable": {"thread_id": tid}}
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        app = _chat_graph().compile(checkpointer=saver)
+        app = _long_reply_graph().compile(checkpointer=saver)
         for turn in range(3):
             await app.ainvoke(
                 {"messages": [{"role": "user", "content": f"turn-{turn} hello"}]}, cfg
@@ -237,19 +234,17 @@ async def _pending(saver: BaseCheckpointSaver[Any], thread: str) -> None:
 async def _row_forms(uri: str, thread: str) -> tuple[int, int, int]:
     """``thread``'s patches, rows this saver compressed (patches included), and plain rows,
     across its stored values and pending writes."""
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        cur = await conn.execute(
-            """SELECT (SELECT count(*) FROM opc_blob_patch WHERE thread_id = %(t)s),
-                      count(*) FILTER (WHERE type LIKE 'opc:%%'),
-                      count(*) FILTER (WHERE type NOT LIKE 'opc:%%')
-               FROM (SELECT type FROM checkpoint_blobs WHERE thread_id = %(t)s
-                     UNION ALL
-                     SELECT type FROM checkpoint_writes WHERE thread_id = %(t)s) r""",
-            {"t": thread},
-        )
-        row = await cur.fetchone()
-    assert row is not None
-    return row
+    ((patches, ours, plain),) = await fetch(
+        uri,
+        """SELECT (SELECT count(*) FROM opc_blob_patch WHERE thread_id = %(t)s),
+                  count(*) FILTER (WHERE type LIKE 'opc:%%'),
+                  count(*) FILTER (WHERE type NOT LIKE 'opc:%%')
+           FROM (SELECT type FROM checkpoint_blobs WHERE thread_id = %(t)s
+                 UNION ALL
+                 SELECT type FROM checkpoint_writes WHERE thread_id = %(t)s) r""",
+        {"t": thread},
+    )
+    return patches, ours, plain
 
 
 # Single-letter thread ids throughout: the side-row estimate counts the thread id's bytes,
@@ -257,16 +252,13 @@ async def _row_forms(uri: str, thread: str) -> tuple[int, int, int]:
 
 
 async def test_calibrate_reads_a_full_copies_thread_as_the_same_values_stored_as_patches(
-    db: str,
+    db: str, ours_full: AsyncOpenPostgresCheckpointer
 ) -> None:
     """Calibration decodes every row back to its value, so a thread a full_copies_only
     saver wrote, all plain rows, reports exactly as the same values stored as patches: the
     same numbers and the same recommendation."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        db, full_copies_only=True
-    ) as full:
-        await _chain(full, "f", range(8))
-        await _pending(full, "f")
+    await _chain(ours_full, "f", range(8))
+    await _pending(ours_full, "f")
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as patched:
         await _chain(patched, "p", range(8))
         await _pending(patched, "p")
@@ -352,7 +344,7 @@ async def test_custom_patch_config_controls_stored_row_forms_and_reads_cross_con
     high_floor = PatchConfig(
         min_compress_bytes=128, min_patch_bytes=1_000_000, patch_fraction=0.25
     )
-    app_builder = _chat_graph()
+    app_builder = _long_reply_graph()
     tid_no_patch = f"no-patch-{uuid.uuid4().hex[:8]}"
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, patch_config=high_floor
@@ -401,14 +393,12 @@ async def test_custom_patch_config_controls_stored_row_forms_and_reads_cross_con
             {"configurable": {"thread_id": tid_plain}},
         )
 
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            """SELECT count(*) FROM checkpoint_blobs
-               WHERE thread_id = %s AND type LIKE 'opc:%%'""",
-            (tid_plain,),
-        )
-        row = await cur.fetchone()
-        assert row == (0,)
+    assert await fetch(
+        db,
+        """SELECT count(*) FROM checkpoint_blobs
+           WHERE thread_id = %s AND type LIKE 'opc:%%'""",
+        (tid_plain,),
+    ) == [(0,)]
 
 
 async def test_calibrate_refuses_unmigrated_db(fresh_db: str) -> None:
@@ -466,12 +456,12 @@ async def test_calibrate_refuses_a_ledger_newer_than_this_saver(
     db: str, ledger: str, match: str
 ) -> None:
     """A newer saver's tables may differ from the ones calibration reads."""
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            sql.SQL("INSERT INTO {0} (v) SELECT max(v) + 1 FROM {0}").format(
-                sql.Identifier(ledger)
-            )
-        )
+    await execute(
+        db,
+        sql.SQL("INSERT INTO {0} (v) SELECT max(v) + 1 FROM {0}").format(
+            sql.Identifier(ledger)
+        ),
+    )
 
     with pytest.raises(MigrationError, match=match):
         await calibrate(db)
@@ -517,7 +507,7 @@ async def test_calibrate_custom_thread_query_filtering_and_read_only_guard(
 ) -> None:
     """``thread_query`` lets developers sample by metadata/agent, date range, or joins,
     deduplicates and bounds results, rejects multi-column queries, and blocks writes."""
-    app_builder = _chat_graph()
+    app_builder = _long_reply_graph()
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         app = app_builder.compile(checkpointer=saver)
         for tid, agent in (
@@ -589,9 +579,9 @@ SELECT thread_id FROM d""",
             thread_query="SELECT nextval('opc_head_seq')::text",
         )
     # Confirm nothing was deleted.
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute("SELECT count(DISTINCT thread_id) FROM checkpoints")
-        assert await cur.fetchone() == (3,)
+    assert await fetch(db, "SELECT count(DISTINCT thread_id) FROM checkpoints") == [
+        (3,)
+    ]
 
 
 async def test_calibrate_thread_query_skips_nulls_and_caps_on_distinct_ids(
@@ -601,7 +591,7 @@ async def test_calibrate_thread_query_skips_nulls_and_caps_on_distinct_ids(
     are no thread, and three distinct ids under max_threads=3 fill the cap exactly
     without saying more are waiting."""
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        app = _chat_graph().compile(checkpointer=saver)
+        app = _long_reply_graph().compile(checkpointer=saver)
         for thread in ("a", "b", "c"):
             for turn in range(2):
                 cfg: RunnableConfig = {"configurable": {"thread_id": thread}}

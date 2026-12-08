@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
 from langgraph.channels.delta import DeltaChannel
-from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
 from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import (
@@ -21,39 +20,13 @@ from open_postgres_checkpointer.ext import (
     get_channel_history,
 )
 
-from ._lifecycle import big_graph, config, run_turns
+from ._lifecycle import big_graph, config, put_values, run_turns
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from langgraph.checkpoint.base import ChannelVersions
 
 pytestmark = pytest.mark.integration
-
-_META: CheckpointMetadata = {"source": "loop", "step": 0, "parents": {}}
-
-
-async def _put_step(
-    saver: AsyncOpenPostgresCheckpointer,
-    thread_id: str,
-    checkpoint_id: str,
-    values: dict[str, Any],
-    versions: ChannelVersions,
-    new_versions: ChannelVersions,
-    *,
-    parent_id: str | None = None,
-    checkpoint_ns: str = "",
-) -> None:
-    cp = empty_checkpoint()
-    cp["id"] = checkpoint_id
-    cp["channel_values"] = values
-    cp["channel_versions"] = versions
-    await saver.aput(
-        config(thread_id, parent_id, checkpoint_ns=checkpoint_ns),
-        cp,
-        _META,
-        new_versions,
-    )
 
 
 async def test_plain_channel_history_emits_only_changed_versions_newest_first(
@@ -63,41 +36,38 @@ async def test_plain_channel_history_emits_only_changed_versions_newest_first(
     v2 = ["base-" + "x" * 2048, "turn-2"]
     v3 = ["base-" + "x" * 2048, "turn-2", "turn-3"]
 
-    await _put_step(
+    await put_values(
         saver,
         "t",
         "01",
         {"notes": v1, "step_tag": "a"},
-        {"notes": "1", "step_tag": "1"},
-        {"notes": "1", "step_tag": "1"},
+        versions={"notes": "1", "step_tag": "1"},
     )
     # Checkpoint 02 does NOT change `notes` (version stays "1").
-    await _put_step(
+    await put_values(
         saver,
         "t",
         "02",
         {"notes": v1, "step_tag": "b"},
-        {"notes": "1", "step_tag": "2"},
-        {"step_tag": "2"},
-        parent_id="01",
+        versions={"notes": "1", "step_tag": "2"},
+        new_versions={"step_tag": "2"},
+        parent="01",
     )
-    await _put_step(
+    await put_values(
         saver,
         "t",
         "03",
         {"notes": v2, "step_tag": "c"},
-        {"notes": "2", "step_tag": "3"},
-        {"notes": "2", "step_tag": "3"},
-        parent_id="02",
+        versions={"notes": "2", "step_tag": "3"},
+        parent="02",
     )
-    await _put_step(
+    await put_values(
         saver,
         "t",
         "04",
         {"notes": v3, "step_tag": "d"},
-        {"notes": "3", "step_tag": "4"},
-        {"notes": "3", "step_tag": "4"},
-        parent_id="03",
+        versions={"notes": "3", "step_tag": "4"},
+        parent="03",
     )
 
     entries = [e async for e in aget_channel_history(saver, config("t"), "notes")]
@@ -291,13 +261,9 @@ async def test_history_stops_at_an_ancestor_newer_than_the_target(
 ) -> None:
     """The base lineage walk's rule: upstream pages downwards from the target, so a parent
     id newer than the target (an overwritten checkpoint can name one) is never reached."""
-    await _put_step(saver, "t", "03", {"tag": "c"}, {"tag": "3"}, {"tag": "3"})
-    await _put_step(
-        saver, "t", "01", {"tag": "a"}, {"tag": "1"}, {"tag": "1"}, parent_id="03"
-    )
-    await _put_step(
-        saver, "t", "02", {"tag": "b"}, {"tag": "2"}, {"tag": "2"}, parent_id="01"
-    )
+    await put_values(saver, "t", "03", {"tag": "c"}, versions={"tag": "3"})
+    await put_values(saver, "t", "01", {"tag": "a"}, versions={"tag": "1"}, parent="03")
+    await put_values(saver, "t", "02", {"tag": "b"}, versions={"tag": "2"}, parent="01")
 
     entries = [e async for e in aget_channel_history(saver, config("t", "02"), "tag")]
     assert [e.value for e in entries] == ["b", "a"]
@@ -345,8 +311,8 @@ async def test_base_put_and_get_complete_while_a_history_replay_is_in_progress(
     try:
         assert await asyncio.to_thread(_replay_started.wait, 30)
         async with asyncio.timeout(10):
-            await _put_step(
-                saver, "other", "01", {"n": "x" * 2048}, {"n": "1"}, {"n": "1"}
+            await put_values(
+                saver, "other", "01", {"n": "x" * 2048}, versions={"n": "1"}
             )
             assert await saver.aget_tuple(config("other")) is not None
     finally:
@@ -365,15 +331,14 @@ async def test_history_of_a_subgraph_namespace_reads_its_own_values_where_versio
         parent: str | None = None
         for step in range(1, 4):
             value = [*base, *(f"{ns or 'root'}-{i}" for i in range(step))]
-            await _put_step(
+            await put_values(
                 saver,
                 "t",
                 f"0{step}",
                 {"notes": value},
-                {"notes": str(step)},
-                {"notes": str(step)},
-                parent_id=parent,
-                checkpoint_ns=ns,
+                versions={"notes": str(step)},
+                parent=parent,
+                ns=ns,
             )
             parent = f"0{step}"
             want[ns].insert(0, value)
@@ -394,7 +359,7 @@ async def test_history_of_a_subgraph_namespace_reads_its_own_values_where_versio
 async def test_history_from_a_checkpoint_id_that_does_not_exist_is_empty(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    await _put_step(saver, "t", "01", {"tag": "a"}, {"tag": "1"}, {"tag": "1"})
+    await put_values(saver, "t", "01", {"tag": "a"}, versions={"tag": "1"})
 
     assert [
         e async for e in aget_channel_history(saver, config("t", "00"), "tag")

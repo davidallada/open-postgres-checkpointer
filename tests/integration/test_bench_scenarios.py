@@ -20,6 +20,8 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import PatchConfig, _patch, _sql
 
+from ._lifecycle import fetch
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
 gf = importlib.import_module("_greenfield")
 s1 = importlib.import_module("four_arm")
@@ -261,11 +263,12 @@ async def test_run_cell_drops_its_database_once_measured(postgres_uri: str) -> N
     r = await gf.run_cell(postgres_uri, "W-graph", gf.ARMS["upstream"], 2, 0)
     assert r.m.total_bytes > 0
     slug = gf.bench_db_name("gf_W-graph_upstream_2_0")
-    async with await AsyncConnection.connect(postgres_uri, autocommit=True) as conn:
-        cur = await conn.execute(
-            "SELECT 1 FROM pg_database WHERE datname = %s", (slug,)
+    assert (
+        await fetch(
+            postgres_uri, "SELECT 1 FROM pg_database WHERE datname = %s", (slug,)
         )
-        assert await cur.fetchone() is None
+        == []
+    )
 
 
 async def test_open_saver_closes_the_core_savers_codec_thread(fresh_db: str) -> None:
@@ -277,11 +280,10 @@ async def test_open_saver_closes_the_core_savers_codec_thread(fresh_db: str) -> 
 
 
 async def _database_exists(base_uri: str, name: str) -> bool:
-    async with await AsyncConnection.connect(base_uri, autocommit=True) as conn:
-        cur = await conn.execute(
-            "SELECT 1 FROM pg_database WHERE datname = %s", (name,)
-        )
-        return await cur.fetchone() is not None
+    rows = await fetch(
+        base_uri, "SELECT 1 FROM pg_database WHERE datname = %s", (name,)
+    )
+    return bool(rows)
 
 
 async def test_s6_listing_drops_its_database(

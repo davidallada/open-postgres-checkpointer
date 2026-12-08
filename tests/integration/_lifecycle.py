@@ -1,7 +1,8 @@
 # pyright: reportPrivateUsage=false
-"""Shared integration helpers: configs, hand-built checkpoints and message values; for the
-lifecycle tests, a graph whose values patch, read-back snapshots that a lifecycle operation
-must leave unchanged, row counts, and a barrier.
+"""Shared integration helpers: configs, hand-built checkpoints and threads, message values,
+statements run straight on the database and the rows they read; for the lifecycle tests, a
+graph whose values patch, read-back snapshots that a lifecycle operation must leave
+unchanged, row counts, and a barrier.
 
 The graph keeps three large values: ``notes``, a plain list that grows each step (patched
 against its last full copy), and two ``DeltaChannel`` lists that snapshot at different
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, AsyncCursor, sql
 
@@ -35,13 +37,16 @@ if TYPE_CHECKING:
         ChannelVersions,
         Checkpoint,
         CheckpointMetadata,
+        CheckpointTuple,
     )
-    from psycopg.abc import Query
+    from psycopg.abc import Params, Query, QueryNoTemplate
 
     from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 
 #: Metadata for a hand-built checkpoint whose test is not about metadata.
 META: CheckpointMetadata = {"source": "loop", "step": 1, "parents": {}}
+#: (checkpoint_ns, channel, version): one stored value of a thread.
+Blob = tuple[str, str, str]
 
 #: The graph's `DeltaChannel`s: the channels LangGraph rebuilds from history.
 DELTA_CHANNELS = ("messages", "log")
@@ -151,6 +156,152 @@ async def run_turns(
         )
 
 
+async def put_values(
+    saver: BaseCheckpointSaver[Any],
+    thread_id: str,
+    checkpoint_id: str,
+    values: dict[str, Any],
+    *,
+    versions: ChannelVersions | None = None,
+    new_versions: ChannelVersions | None = None,
+    parent: str | None = None,
+    ns: str = "",
+) -> RunnableConfig:
+    """Checkpoint ``checkpoint_id`` of ``thread_id`` holding ``values``, a child of
+    ``parent``. Its channels are at ``versions``, by default a version of each one's own;
+    the put writes ``new_versions``, by default all of them."""
+    if versions is None:
+        versions = {k: f"v-{checkpoint_id}-{k}" for k in values}
+    return await saver.aput(
+        config(thread_id, parent, checkpoint_ns=ns),
+        new_checkpoint(checkpoint_id, values, versions),
+        META,
+        versions if new_versions is None else new_versions,
+    )
+
+
+def step_value(step: int) -> list[HumanMessage]:
+    """What checkpoint ``step`` of :func:`grow` holds: 20 messages, plus one per step."""
+    return messages(20 + step)
+
+
+def run_value(run: str, step: int) -> list[HumanMessage]:
+    """What checkpoint ``step`` of run ``run`` holds: :func:`step_value` plus the run's tag."""
+    return [*step_value(step), HumanMessage(content=f"run {run}", id=f"run-{run}")]
+
+
+async def put_step(
+    saver: AsyncOpenPostgresCheckpointer,
+    parent: RunnableConfig,
+    step: int,
+    value: Any,
+    *,
+    run: str = "",
+) -> RunnableConfig:
+    """Checkpoint ``c{run}{step}`` holding ``value`` in channel ``m`` at version
+    ``{run}{step}``; ``run`` keeps two runs on one thread apart, as LangGraph's random
+    version suffix does."""
+    version = f"{run}{step:02}"
+    versions: ChannelVersions = {"m": version}
+    return await saver.aput(
+        parent, new_checkpoint(f"c{version}", {"m": value}, versions), META, versions
+    )
+
+
+async def grow(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread: str,
+    steps: int,
+    *,
+    delta: bool = False,
+) -> RunnableConfig:
+    """``steps`` checkpoints in a chain; checkpoint ``i`` holds ``step_value(i)``."""
+    last = config(thread)
+    for i in range(1, steps + 1):
+        value = _DeltaSnapshot(step_value(i)) if delta else step_value(i)
+        last = await put_step(saver, last, i, value)
+    return last
+
+
+def _expected(t: CheckpointTuple) -> list[HumanMessage]:
+    """The value :func:`put_step` stored in checkpoint ``t``, from its id ``c{run}{step}``."""
+    checkpoint_id: str = t.config.get("configurable", {})["checkpoint_id"]
+    run, step = checkpoint_id[1:-2], int(checkpoint_id[-2:])
+    return run_value(run, step) if run else step_value(step)
+
+
+async def all_read_back(
+    saver: AsyncOpenPostgresCheckpointer, thread: str, checkpoint_ns: str = ""
+) -> int:
+    """Assert every checkpoint :func:`put_step` wrote to ``thread`` in ``checkpoint_ns``
+    reads back as put, by list and by id; returns how many there are."""
+    listed = [t async for t in saver.alist(config(thread, checkpoint_ns=checkpoint_ns))]
+    for t in listed:
+        assert t.checkpoint["channel_values"]["m"] == _expected(t), t.config
+        got = await saver.aget_tuple(t.config)
+        assert got is not None
+        assert got.checkpoint["channel_values"]["m"] == _expected(t), t.config
+    return len(listed)
+
+
+class HandBuiltThread:
+    """A hand-built thread whose checkpoints hold one growing message list, ``m``, each at
+    its own version, and the bookkeeping the oracle needs: each checkpoint's versions."""
+
+    def __init__(self, saver: AsyncOpenPostgresCheckpointer, thread: str) -> None:
+        self.saver = saver
+        self.thread = thread
+        self.versions: dict[tuple[str, str], dict[str, str]] = {}
+        self._n = 0
+
+    async def put(
+        self,
+        n_messages: int,
+        *,
+        parent: str | None = None,
+        ns: str = "",
+        checkpoint_id: str | None = None,
+        run_id: str | None = None,
+    ) -> str:
+        """A checkpoint holding ``n_messages`` messages, by default under a random uuid4
+        id; ``run_id`` goes into its metadata. Returns its id."""
+        cp = empty_checkpoint()
+        cp["id"] = checkpoint_id or str(uuid.uuid4())
+        self._n += 1
+        version = f"{self._n:04}"
+        cp["channel_values"] = {"m": messages(n_messages)}
+        cp["channel_versions"] = {"m": version}
+        metadata: Any = {"source": "loop", "step": self._n, "parents": {}}
+        if run_id is not None:
+            metadata["run_id"] = run_id
+        await self.saver.aput(
+            config(self.thread, parent, checkpoint_ns=ns),
+            cp,
+            metadata,
+            {"m": version},
+        )
+        self.versions[ns, cp["id"]] = {"m": version}
+        return cp["id"]
+
+
+def blobs_read(
+    kept: set[tuple[str, str]],
+    versions: dict[tuple[str, str], dict[str, str]],
+    stored: set[Blob],
+    bases: dict[Blob, str],
+) -> set[Blob]:
+    """The oracle: every stored value a kept checkpoint names, and each one's base."""
+    named = {
+        (ns, ch, v)
+        for ns, cid in kept
+        for ch, v in versions[ns, cid].items()
+        if (ns, ch, v) in stored
+    }
+    return named | {
+        (ns, ch, bases[ns, ch, v]) for ns, ch, v in named if (ns, ch, v) in bases
+    }
+
+
 async def read_back(
     saver: BaseCheckpointSaver[Any], thread: str
 ) -> dict[tuple[str, str], Any]:
@@ -195,6 +346,161 @@ async def counts(uri: str, thread: str) -> dict[str, int]:
             assert row is not None
             out[table] = row[0]
         return out
+
+
+async def execute(
+    uri: str, query: QueryNoTemplate, params: Params | None = None
+) -> None:
+    """Run ``query`` on a connection of its own, autocommitted."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        await conn.execute(query, params)
+
+
+async def fetch(
+    uri: str, query: QueryNoTemplate, params: Params | None = None
+) -> list[tuple[Any, ...]]:
+    """The rows ``query`` returns, run on a connection of its own, autocommitted."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(query, params)
+        return await cur.fetchall()
+
+
+async def blob_rows(uri: str, thread: str) -> list[tuple[Any, ...]]:
+    """``(checkpoint_ns, channel, version, type, base version)`` of each stored value of
+    ``thread``, by version; the base version is a patch's, else ``None``."""
+    return await fetch(
+        uri,
+        """SELECT b.checkpoint_ns, b.channel, b.version, b.type, p.base_version
+           FROM checkpoint_blobs b LEFT JOIN opc_blob_patch p
+           USING (thread_id, checkpoint_ns, channel, version)
+           WHERE b.thread_id = %s ORDER BY b.version""",
+        (thread,),
+    )
+
+
+async def blobs(uri: str, thread: str) -> tuple[set[Blob], dict[Blob, str]]:
+    """The thread's stored values, and each patch's base version."""
+    rows = await blob_rows(uri, thread)
+    return (
+        {(ns, ch, v) for ns, ch, v, _, _ in rows},
+        {(ns, ch, v): base for ns, ch, v, _, base in rows if base is not None},
+    )
+
+
+async def namespaces(uri: str, thread: str) -> set[str]:
+    """The namespaces holding a row of ``thread`` in any of :data:`TABLES`."""
+    rows = await fetch(
+        uri,
+        sql.SQL(" UNION ").join(
+            sql.SQL("SELECT checkpoint_ns FROM {} WHERE thread_id = %(t)s").format(
+                sql.Identifier(table)
+            )
+            for table in TABLES
+        ),
+        {"t": thread},
+    )
+    return {r[0] for r in rows}
+
+
+async def schema_of(uri: str) -> dict[str, list[tuple[Any, ...]]]:
+    """Columns, indexes and recorded migrations: everything a migration can change."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        columns = await conn.execute(
+            """SELECT table_name, column_name, ordinal_position, data_type,
+                      is_nullable, column_default
+               FROM information_schema.columns WHERE table_schema = 'public'
+               ORDER BY 1, 3"""
+        )
+        # indisvalid: a CREATE INDEX CONCURRENTLY that loses a race can leave its index
+        # behind invalid, which pg_indexes alone does not show
+        indexes = await conn.execute(
+            """SELECT x.indexname, x.indexdef, i.indisvalid
+               FROM pg_indexes x
+               JOIN pg_index i ON i.indexrelid = format('%I.%I', x.schemaname, x.indexname)::regclass
+               WHERE x.schemaname = 'public' ORDER BY 1"""
+        )
+        ledger = await conn.execute("SELECT v FROM checkpoint_migrations ORDER BY v")
+        return {
+            "columns": await columns.fetchall(),
+            "indexes": await indexes.fetchall(),
+            "ledger": await ledger.fetchall(),
+        }
+
+
+async def wait_for_lock(
+    uri: str, *, table: str | None = None, marker: str | None = None
+) -> None:
+    """Until some session waits for a lock on ``table`` it has not been granted or, with
+    ``marker``, waits for any lock in a statement containing ``marker``."""
+    query: QueryNoTemplate
+    if table is not None:
+        query, params = (
+            """SELECT 1 FROM pg_locks
+               WHERE NOT granted AND relation = to_regclass(%s)""",
+            (table,),
+        )
+    else:
+        assert marker is not None
+        query, params = (
+            """SELECT 1 FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND datname = current_database()
+                 AND query LIKE %s""",
+            (f"%{marker}%",),
+        )
+    async with (
+        asyncio.timeout(30),  # a hang guard, not a latency claim
+        await AsyncConnection.connect(uri, autocommit=True) as conn,
+    ):
+        while not await (await conn.execute(query, params)).fetchall():
+            await asyncio.sleep(0.02)
+
+
+#: The head checkpoint of the corpus thread :func:`pre_v4_head` cuts.
+PRE_V4_HEAD = "1f1dcb4c-5c8d-6066-8001-dfb133006967"
+
+
+async def pre_v4_head(uri: str) -> None:
+    """Cut the corpus thread whose second checkpoint holds `__pregel_tasks` writes back to
+    its third checkpoint and mark that format v3: the head reads its sends from its parent."""
+    await execute(
+        uri,
+        """DELETE FROM checkpoints WHERE thread_id = 'pregel-tasks-01'
+           AND checkpoint_ns = '' AND checkpoint_id = %s""",
+        ("1f1dcb4c-5d16-6002-8002-116d3f60bdc0",),
+    )
+    await execute(
+        uri,
+        """UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{v}', '3')
+           WHERE thread_id = 'pregel-tasks-01' AND checkpoint_id = %s""",
+        (PRE_V4_HEAD,),
+    )
+
+
+# Stored metadata of typed values, and filters whose matches JSON containment decides by
+# type: true is not 1, 1 is 1.0, a nested object and an array match by containment, null
+# is a value. Each pairs with the checkpoints it should and should not match.
+TYPED_METADATA: list[dict[str, Any]] = [
+    {"a": {"b": 1, "c": 2}, "x": None, "f": 1, "n": 1.0, "tags": ["x", "y"]},
+    {"a": {"b": 2}, "f": True, "n": 1, "tags": ["y"]},
+    {"a": {"b": 1}, "x": "None", "f": "true", "n": "1", "tags": "x"},
+    {"deep": {"l1": {"l2": [1, {"k": "v"}]}}},
+]
+TYPED_FILTERS: list[dict[str, Any]] = [
+    {},
+    {"a": {"b": 1}},
+    {"a": {}},
+    {"x": None},
+    {"f": True},
+    {"f": 1},
+    {"n": 1},
+    {"n": 1.0},
+    {"tags": ["x"]},
+    {"tags": "x"},
+    {"tags": []},
+    {"missing": None},
+    {"a": {"b": 1}, "tags": ["x"]},
+    {"deep": {"l1": {"l2": [{"k": "v"}]}}},
+]
 
 
 #: The advisory lock a barrier trigger waits on.

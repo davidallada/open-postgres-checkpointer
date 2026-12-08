@@ -10,7 +10,7 @@ verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:32:10Z, commit: 64a390cebd3b}
 sources:
   - {id: s1, resource: tests/corpus/generate.py, title: Bump langgraph to 1.2.20 and recapture the upstream corpus}
-  - {id: s2, resource: tests/integration/test_upstream_corpus.py, title: test_blob_and_write_bodies_round_trip_byte_stable plus the legacy load-only test}
+  - {id: s2, resource: tests/test_corpus_files.py, title: test_blob_and_write_bodies_round_trip_byte_stable plus the legacy load-only test}
   - {id: s3, resource: tests/corpus/generate.py, title: corpus generator; regenerate at the pinned upstream versions}
   - {id: s4, resource: tests/corpus/README.md, title: Special channels — the __interrupt__ row}
   - {id: s5, resource: tests/corpus/ours/generate.py, title: "ours-corpus generator; writes only missing scenarios, opened with mode x (commit 3e1285e)"}
@@ -58,6 +58,6 @@ guard[^s4].
 
 ## Verify
 
-- `tests/integration/test_upstream_corpus.py` :: `test_pre_response_schema_interrupt_bodies_still_load`
+- `tests/test_corpus_files.py` :: `test_pre_response_schema_interrupt_bodies_still_load`
 - `pyproject.toml` :: `"langgraph>=1.2.20"`
 - `tests/corpus/ours/generate.py` :: `target.open("x"`

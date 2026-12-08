@@ -37,8 +37,8 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer.rehydrate import rehydrate
 
+from ._lifecycle import TYPED_FILTERS, TYPED_METADATA, fetch
 from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
-from .test_core_ops import _TYPED_FILTERS, _TYPED_METADATA
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -319,13 +319,12 @@ async def test_a_write_between_pages_is_never_listed_twice(
 
 async def _index_valid(db: str) -> bool | None:
     """Whether the listing index is valid; None when it does not exist."""
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            """SELECT i.indisvalid FROM pg_index i
-               WHERE i.indexrelid = to_regclass('opc_checkpoints_root_latest')"""
-        )
-        row = await cur.fetchone()
-    return None if row is None else row[0]
+    rows = await fetch(
+        db,
+        """SELECT i.indisvalid FROM pg_index i
+           WHERE i.indexrelid = to_regclass('opc_checkpoints_root_latest')""",
+    )
+    return rows[0][0] if rows else None
 
 
 async def test_setup_rebuilds_a_listing_index_an_interrupted_build_left_invalid(
@@ -358,23 +357,6 @@ async def test_rehydrate_leaves_the_listing_index(
     await rehydrate(db)
 
     assert await _index_valid(db) is True
-
-
-async def test_alist_threads_with_limit_zero_sends_no_statements(
-    db: str,
-) -> None:
-    from .conftest import counted_saver
-
-    async with counted_saver(db) as (saver, statements):
-        await saver.aput(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}},
-            empty_checkpoint(),
-            {},
-            {},
-        )
-        statements.rowcounts.clear()
-        assert [t async for t in alist_threads(saver, limit=0)] == []
-        assert statements.rowcounts == []
 
 
 def _root(thread: str, checkpoint_id: str | None = None) -> RunnableConfig:
@@ -413,14 +395,14 @@ async def test_listing_with_typed_filters_equals_upstreams_filter_on_each_latest
     upstream's ``alist`` with the same filter returns it. Each thread's older checkpoint
     holds another thread's metadata, so a filter matching only it must not list the
     thread."""
-    n = len(_TYPED_METADATA)
-    for i, meta in enumerate(_TYPED_METADATA):
-        await _put_root(ours, f"t{i}", "00", _TYPED_METADATA[(i + 1) % n])
+    n = len(TYPED_METADATA)
+    for i, meta in enumerate(TYPED_METADATA):
+        await _put_root(ours, f"t{i}", "00", TYPED_METADATA[(i + 1) % n])
         await _put_root(ours, f"t{i}", "01", meta)
 
     partial = 0
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        for f in _TYPED_FILTERS:
+        for f in TYPED_FILTERS:
             want: list[tuple[str, str]] = []
             for thread in sorted((f"t{i}" for i in range(n)), reverse=True):
                 latest = await ours.aget_tuple(_root(thread))

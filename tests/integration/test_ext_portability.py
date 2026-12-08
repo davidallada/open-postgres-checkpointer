@@ -6,10 +6,9 @@ import asyncio
 import dataclasses
 
 import pytest
-from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
+from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -29,6 +28,8 @@ from ._lifecycle import (
     big_graph,
     config,
     counts,
+    execute,
+    fetch,
     install_barrier,
     messages,
     new_checkpoint,
@@ -38,8 +39,6 @@ from ._lifecycle import (
 from .conftest import _subgraph_graph
 
 pytestmark = pytest.mark.integration
-
-_META: CheckpointMetadata = {"source": "loop", "step": 0, "parents": {}}
 
 
 @dataclasses.dataclass
@@ -114,7 +113,7 @@ async def test_export_import_subgraphs_and_empty_blobs_without_allowlist(
         cp["id"] = "c1"
         cp["channel_values"] = {"custom": _CustomRecord("k", "v" * 2048)}
         cp["channel_versions"] = {"custom": "1"}
-        await writer.aput(config("custom-t"), cp, _META, {"custom": "1"})
+        await writer.aput(config("custom-t"), cp, META, {"custom": "1"})
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         fresh_db, serde=strict
@@ -126,8 +125,7 @@ async def test_export_import_subgraphs_and_empty_blobs_without_allowlist(
         assert await aexport_thread(strict_saver, "does-not-exist") is None
 
         # Even with opc_patching_off set, importing plain bundles succeeds.
-        async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
-            await conn.execute("INSERT INTO opc_patching_off DEFAULT VALUES")
+        await execute(fresh_db, "INSERT INTO opc_patching_off DEFAULT VALUES")
 
         await aimport_thread(strict_saver, sub_bundle, target_thread_id="sub-copy")
         await aimport_thread(
@@ -173,7 +171,7 @@ async def test_import_takes_the_sparse_threads_the_saver_writes(
     cp["channel_values"] = {"inline": "x"}
     cp["channel_versions"] = {"inline": "1", "no_value": "1"}
     await saver.aput(
-        config("src", checkpoint_id="gone"), cp, _META, {"inline": "1", "no_value": "1"}
+        config("src", checkpoint_id="gone"), cp, META, {"inline": "1", "no_value": "1"}
     )
     await saver.aput_writes(config("src", checkpoint_id="never-saved"), [("a", 1)], "t")
 
@@ -185,11 +183,9 @@ async def test_import_takes_the_sparse_threads_the_saver_writes(
 
     await aimport_thread(saver, bundle, target_thread_id="dst")
     assert await read_back(saver, "dst") == await read_back(saver, "src")
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            "SELECT head_id FROM opc_thread_head WHERE thread_id = 'dst'"
-        )
-        assert await cur.fetchone() == ("c2",)
+    assert await fetch(
+        db, "SELECT head_id FROM opc_thread_head WHERE thread_id = 'dst'"
+    ) == [("c2",)]
 
 
 async def test_import_refuses_a_repeated_row_key(
@@ -270,13 +266,13 @@ async def test_an_export_is_the_same_whether_the_thread_was_stored_as_patches_or
 
 async def _stored_types(uri: str, thread: str) -> set[str]:
     """Every stored type of ``thread``'s values and pending writes."""
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        cur = await conn.execute(
-            """SELECT type FROM checkpoint_blobs WHERE thread_id = %(t)s
-               UNION SELECT type FROM checkpoint_writes WHERE thread_id = %(t)s""",
-            {"t": thread},
-        )
-        return {t for (t,) in await cur.fetchall()}
+    rows = await fetch(
+        uri,
+        """SELECT type FROM checkpoint_blobs WHERE thread_id = %(t)s
+           UNION SELECT type FROM checkpoint_writes WHERE thread_id = %(t)s""",
+        {"t": thread},
+    )
+    return {t for (t,) in rows}
 
 
 async def test_import_without_a_target_lands_at_the_bundle_thread(

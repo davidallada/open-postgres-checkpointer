@@ -131,7 +131,7 @@ class _Jittered(AsyncOpenPostgresCheckpointer):
 
 
 @pytest.fixture
-async def saver(fresh_db: str) -> AsyncIterator[_Jittered]:
+async def jittered(fresh_db: str) -> AsyncIterator[_Jittered]:
     async with _Jittered.from_conn_string(fresh_db) as s:
         await s.setup()
         yield s
@@ -154,9 +154,9 @@ async def _differing_runs(
 @pytest.mark.parametrize("durability", ["sync", "async", "exit"])
 @pytest.mark.parametrize("scenario", _SINGLE_RUN)
 async def test_a_single_run_history_matches_the_ordered_savers(
-    saver: _Jittered, scenario: str, durability: Durability
+    jittered: _Jittered, scenario: str, durability: Durability
 ) -> None:
-    differing = await _differing_runs(saver, scenario, durability)
+    differing = await _differing_runs(jittered, scenario, durability)
     print(f"[ordering-pg] {scenario}/{durability}: {differing}/{len(_SEEDS)} differ")  # noqa: T201
 
     assert differing == 0
@@ -165,7 +165,7 @@ async def test_a_single_run_history_matches_the_ordered_savers(
 @pytest.mark.parametrize("durability", ["sync", "async", "exit"])
 @pytest.mark.parametrize("scenario", ["concurrent", "concurrent_interrupts"])
 async def test_concurrent_runs_on_one_thread_complete_without_unexpected_errors(
-    saver: _Jittered, scenario: str, durability: Durability
+    jittered: _Jittered, scenario: str, durability: Durability
 ) -> None:
     """Every run finishes or is refused by the fence; any other error fails the test,
     and each seed's run must reach the database. Both runs start on an empty thread, so
@@ -174,7 +174,7 @@ async def test_concurrent_runs_on_one_thread_complete_without_unexpected_errors(
     test_a_run_refused_by_the_fence_is_recorded_not_raised). How many histories differ
     from the ordered saver's is printed, not asserted: a graph-level interleaving no
     saver orders."""
-    differing = await _differing_runs(saver, scenario, durability)
+    differing = await _differing_runs(jittered, scenario, durability)
     # recorded, not asserted: a graph-level interleaving, which no saver orders
     print(f"[ordering-pg] {scenario}/{durability}: {differing}/{len(_SEEDS)} differ")  # noqa: T201
 

@@ -20,11 +20,25 @@ from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
 from psycopg.pq import TransactionStatus
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _sql
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    PatchError,
+    _patch,
+    _sql,
+)
 from open_postgres_checkpointer import rehydrate as rehydrate_module
 from open_postgres_checkpointer.rehydrate import rehydrate
 
-from ._lifecycle import config, messages
+from ._lifecycle import (
+    all_read_back,
+    config,
+    execute,
+    fetch,
+    grow,
+    messages,
+    put_step,
+    step_value,
+)
 from .conftest import (
     _Chat,
     _chat_graph,
@@ -33,7 +47,6 @@ from .conftest import (
     checkpoint_key,
     without_token,
 )
-from .test_patch_storage import _all_read_back, _grow, _put, _value
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -48,22 +61,15 @@ _GRAPHS: dict[str, Any] = {
 }
 
 
-async def _one(uri: str, query: Any, params: Any = None) -> Any:
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        cur = await conn.execute(query, params)
-        row = await cur.fetchone()
-        assert row is not None
-        return row
-
-
 async def _ours_left(uri: str) -> tuple[int, int]:
     """Side rows, and stored values and pending writes under a tag of ours."""
-    return await _one(
+    ((patches, tagged),) = await fetch(
         uri,
         """SELECT (SELECT count(*) FROM opc_blob_patch),
                   (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')
                   + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%%')""",
     )
+    return patches, tagged
 
 
 # every head row, in a form one comparison checks whole
@@ -95,7 +101,7 @@ async def test_after_rehydrate_upstream_reads_every_checkpoint_state_and_history
             await app.ainvoke(
                 {"messages": [{"role": "user", "content": content}]}, config
             )
-    await _grow(ours, "t", 12)
+    await grow(ours, "t", 12)
     listed = [t async for t in ours.alist(None)]
     states = {
         thread: [
@@ -110,8 +116,8 @@ async def test_after_rehydrate_upstream_reads_every_checkpoint_state_and_history
     patches, tagged = await _ours_left(db)
     assert patches > 10
     assert tagged > patches  # full copies of ours too
-    heads = await _one(db, _HEADS)
-    assert heads[0] == len(_GRAPHS) + 1  # the graph threads and "t"
+    heads = await fetch(db, _HEADS)
+    assert heads[0][0] == len(_GRAPHS) + 1  # the graph threads and "t"
 
     report = await rehydrate(db, batch_bytes=16 * 1024)
 
@@ -123,7 +129,7 @@ async def test_after_rehydrate_upstream_reads_every_checkpoint_state_and_history
     assert report.batches > 5  # the byte bound split the work
     assert await _ours_left(db) == (0, 0)
     # head rows stay (ADR-0021): a running saver's tokens still match
-    assert await _one(db, _HEADS) == heads
+    assert await fetch(db, _HEADS) == heads
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         assert [t async for t in upstream.alist(None)] == [
             without_token(t) for t in listed
@@ -145,12 +151,12 @@ async def test_after_rehydrate_upstream_reads_every_checkpoint_state_and_history
 async def test_a_base_many_patches_share_is_fetched_once_per_batch(
     db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _grow(ours, "t", 12)
-    shared = await _one(
+    await grow(ours, "t", 12)
+    ((shared,),) = await fetch(
         db,
         "SELECT count(*) - count(DISTINCT base_version) FROM opc_blob_patch",
     )
-    assert shared[0] > 0  # several patches rest on one base
+    assert shared > 0  # several patches rest on one base
     real = AsyncCursor.execute
     fetched: list[list[Any]] = []
 
@@ -174,7 +180,7 @@ class _Interrupted(Exception):
 async def test_an_interrupted_rehydrate_resumes_and_every_value_reads_throughout(
     db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _grow(ours, "t", 12)
+    await grow(ours, "t", 12)
     real = rehydrate_module._rewrite
     calls = 0
 
@@ -190,7 +196,7 @@ async def test_an_interrupted_rehydrate_resumes_and_every_value_reads_throughout
         await rehydrate(db, batch_bytes=1)  # one value per batch
     monkeypatch.undo()
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as reader:
-        assert await _all_read_back(reader, "t") == 12  # half rewritten
+        assert await all_read_back(reader, "t") == 12  # half rewritten
     assert 0 < (await _ours_left(db))[1] < 12
 
     await rehydrate(db, batch_bytes=1)
@@ -201,16 +207,16 @@ async def test_an_interrupted_rehydrate_resumes_and_every_value_reads_throughout
             t.checkpoint["channel_values"]["m"]
             async for t in upstream.alist(config("t"))
         ]
-    assert values == [_value(i) for i in range(12, 0, -1)]
+    assert values == [step_value(i) for i in range(12, 0, -1)]
 
 
 async def test_a_dry_run_reports_what_the_rewrite_takes_and_changes_nothing(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    await _grow(ours, "t", 12)
+    await grow(ours, "t", 12)
     rows = "SELECT md5(string_agg(row_to_json(b)::text, ',' ORDER BY version)) FROM checkpoint_blobs b"
-    before = await _one(db, rows)
-    ours_now = await _one(
+    before = await fetch(db, rows)
+    (ours_now,) = await fetch(
         db,
         """SELECT count(*) FILTER (WHERE type LIKE 'opc:zstd-patch:%%'),
                   count(*) FILTER (WHERE type LIKE 'opc:zstd:%%'),
@@ -221,15 +227,15 @@ async def test_a_dry_run_reports_what_the_rewrite_takes_and_changes_nothing(
 
     report = await rehydrate(db, dry_run=True)
 
-    assert await _one(db, rows) == before
-    assert await _one(db, "SELECT count(*) FROM opc_patching_off") == (0,)
+    assert await fetch(db, rows) == before
+    assert await fetch(db, "SELECT count(*) FROM opc_patching_off") == [(0,)]
     assert (report.patches, report.full_copies, report.stored_bytes) == ours_now[:3]
     await rehydrate(db)
-    assert await _one(
+    assert await fetch(
         db,
         "SELECT sum(octet_length(blob)) FROM checkpoint_blobs WHERE version = ANY (%s)",
         (ours_now[3],),
-    ) == (report.rewritten_bytes,)
+    ) == [(report.rewritten_bytes,)]
     assert report.rewritten_bytes > report.stored_bytes
 
 
@@ -237,26 +243,26 @@ async def test_a_running_saver_writes_upstreams_rows_once_patching_is_off(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
     # `ours` holds a base and would patch the next value
-    last = await _grow(ours, "t", 5)
+    last = await grow(ours, "t", 5)
     await rehydrate(db)
 
-    sixth = await _put(ours, last, 6, _value(6))
-    await _put(ours, sixth, 7, _value(7))
+    sixth = await put_step(ours, last, 6, step_value(6))
+    await put_step(ours, sixth, 7, step_value(7))
 
     assert await _ours_left(db) == (0, 0)
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         read = await upstream.aget_tuple(config("t", "c07"))
     assert read is not None
-    assert read.checkpoint["channel_values"]["m"] == _value(7)
+    assert read.checkpoint["channel_values"]["m"] == step_value(7)
 
 
 async def test_a_saver_that_finds_patching_off_in_a_put_holds_no_base(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    last = await _grow(ours, "t", 5)
+    last = await grow(ours, "t", 5)
     await rehydrate(db)
 
-    await _put(ours, last, 6, _value(6))
+    await put_step(ours, last, 6, step_value(6))
 
     # no later put patches, so a held base is memory spent for nothing
     assert ours._base_cache.held == 0
@@ -265,11 +271,11 @@ async def test_a_saver_that_finds_patching_off_in_a_put_holds_no_base(
 async def test_rehydrate_rewrites_compressed_pending_writes_as_upstreams(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    last = await _grow(ours, "t", 2)
+    last = await grow(ours, "t", 2)
     for task in ("a", "b", "c"):
         await ours.aput_writes(last, [("m", messages(10)), ("n", task)], task)
     tagged = "SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:zstd:%%'"
-    assert await _one(db, tagged) == (3,)
+    assert await fetch(db, tagged) == [(3,)]
 
     dry = await rehydrate(db, dry_run=True)
     report = await rehydrate(db, batch_bytes=1)
@@ -286,16 +292,14 @@ async def test_rehydrate_rewrites_compressed_pending_writes_as_upstreams(
 async def test_rehydrate_names_the_pending_write_it_cannot_decode(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    from open_postgres_checkpointer import PatchError
-
-    last = await _grow(ours, "t", 2)
+    last = await grow(ours, "t", 2)
     await ours.aput_writes(last, [("m", messages(10))], "task")
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            # keep the frame header, which the scan reads; the decode is what fails
-            """UPDATE checkpoint_writes SET blob = substring(blob FROM 1 FOR 12)
-               WHERE type LIKE 'opc:%%'"""
-        )
+    await execute(
+        db,
+        # keep the frame header, which the scan reads; the decode is what fails
+        """UPDATE checkpoint_writes SET blob = substring(blob FROM 1 FOR 12)
+           WHERE type LIKE 'opc:%%'""",
+    )
 
     with pytest.raises(PatchError, match="task_id="):
         await rehydrate(db)
@@ -304,7 +308,7 @@ async def test_rehydrate_names_the_pending_write_it_cannot_decode(
 async def test_a_running_saver_writes_plain_pending_writes_once_patching_is_off(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    last = await _grow(ours, "t", 2)
+    last = await grow(ours, "t", 2)
     await rehydrate(db)
 
     await ours.aput_writes(last, [("m", messages(10))], "task")
@@ -320,7 +324,7 @@ async def test_a_running_saver_writes_plain_pending_writes_once_patching_is_off(
 async def test_a_saver_that_finds_patching_off_in_put_writes_holds_no_base(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    last = await _grow(ours, "t", 5)
+    last = await grow(ours, "t", 5)
     assert ours._base_cache.held > 0
     await rehydrate(db)
 
@@ -437,7 +441,7 @@ async def test_rehydrate_names_the_sessions_it_waits_for(
 async def test_rehydrate_waits_for_a_put_that_started_before_patching_was_off(
     db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _grow(ours, "t", 3)
+    await grow(ours, "t", 3)
     # a put of ours in flight: its transaction began before the switch and has not ended
     async with await AsyncConnection.connect(db) as late:
         await late.execute(
@@ -459,14 +463,14 @@ async def test_the_command_line_runs_a_dry_run(
 
     assert capsys.readouterr().out.startswith("RehydrateReport(patches=0,")
     # a real run sets the switch even on an empty database
-    assert await _one(db, "SELECT count(*) FROM opc_patching_off") == (0,)
+    assert await fetch(db, "SELECT count(*) FROM opc_patching_off") == [(0,)]
 
 
 async def test_the_command_line_reports_rows_it_left_without_a_traceback(
     db: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # a patch-tagged value with no side row: no pass selects it, so it is left
-    await _one(
+    await execute(
         db,
         """INSERT INTO checkpoint_blobs VALUES ('t', '', 'm', '01', 'opc:zstd-patch:msgpack', 'x')
            RETURNING 1""",
@@ -499,7 +503,7 @@ class _RacingConn:
 async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
     db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _grow(ours, "t", 3)
+    await grow(ours, "t", 3)
     real = rehydrate_module._rewrite
     replaced: list[tuple[str, ...]] = []
 
@@ -510,7 +514,7 @@ async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
                     batch[0][c]
                     for c in ("thread_id", "checkpoint_ns", "channel", "version")
                 )
-                await _one(
+                await execute(
                     db,
                     """WITH gone AS (
                            DELETE FROM checkpoint_blobs WHERE (thread_id, checkpoint_ns,
@@ -518,7 +522,7 @@ async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
                        SELECT count(*) FROM gone""",
                     key,
                 )
-                await _one(
+                await execute(
                     db,
                     """INSERT INTO checkpoint_blobs VALUES (%s, %s, %s, %s, 'msgpack', 'new')
                        RETURNING 1""",
@@ -531,20 +535,20 @@ async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
     monkeypatch.setattr(rehydrate_module, "_rewrite", replace_first)
     await rehydrate(db, batch_bytes=1)
 
-    assert await _one(
+    assert await fetch(
         db,
         """SELECT type, blob FROM checkpoint_blobs
            WHERE (thread_id, checkpoint_ns, channel, version) = (%s, %s, %s, %s)""",
         replaced[0],
-    ) == ("msgpack", b"new")
+    ) == [("msgpack", b"new")]
     assert await _ours_left(db) == (0, 0)
 
 
 async def test_a_thread_deleted_during_rehydrate_is_skipped(
     db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await _grow(ours, "gone", 3)
-    await _grow(ours, "t", 3)
+    await grow(ours, "gone", 3)
+    await grow(ours, "t", 3)
     real = rehydrate_module._rewrite
 
     async def delete_first(conn: Any, batch: Any) -> None:
@@ -566,8 +570,8 @@ async def test_rehydrate_skips_a_value_deleted_between_its_scan_and_its_fetch(
 ) -> None:
     """One row a batch, so a batch of the deleted thread's fetches nothing at all:
     rehydrate skips it without a rewrite and goes on to the other thread."""
-    await _grow(ours, "gone", 3)
-    await _grow(ours, "t", 3)
+    await grow(ours, "gone", 3)
+    await grow(ours, "t", 3)
     real = rehydrate_module._rewrite
     emptied: list[str] = []
 
@@ -591,7 +595,7 @@ async def test_rehydrate_skips_a_value_deleted_between_its_scan_and_its_fetch(
 async def test_the_rollback_guides_python_call_rehydrates_as_written(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    await _grow(ours, "t", 3)
+    await grow(ours, "t", 3)
     guide = (Path(__file__).parents[2] / "docs" / "rollback.md").read_text(
         encoding="utf-8"
     )
@@ -607,57 +611,44 @@ async def test_the_rollback_guides_python_call_rehydrates_as_written(
     assert await _ours_left(db) == (0, 0)
 
 
-async def test_rehydrate_refuses_non_positive_batch_bytes(db: str) -> None:
-    for bad in (0, -1):
-        with pytest.raises(ValueError, match="batch_bytes"):
-            await rehydrate(db, batch_bytes=bad)
-    with pytest.raises(SystemExit) as exited:
-        rehydrate_module.main([db, "--batch-bytes", "0"])
-    assert exited.value.code == 2
-
-
 async def test_rehydrate_is_idempotent_on_already_rehydrated_db(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    await _grow(ours, "t", 4)
+    await grow(ours, "t", 4)
     first = await rehydrate(db)
     assert first.patches + first.full_copies > 0
 
     second = await rehydrate(db)
     assert second == rehydrate_module.RehydrateReport()
-    assert await _one(db, "SELECT count(*) FROM opc_patching_off") == (1,)
+    assert await fetch(db, "SELECT count(*) FROM opc_patching_off") == [(1,)]
 
 
 async def test_rehydrate_accounts_for_plain_base_bytes_in_batch_budget(
-    db: str,
+    db: str, ours_full: AsyncOpenPostgresCheckpointer
 ) -> None:
     """When patches rest on distinct plain (uncompressed) full copies, _batch adds each
     base's ``base_stored`` to the batch budget so two patches split into two batches."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        db, full_copies_only=True
-    ) as plain:
-        first1 = await _put(plain, config("t1"), 1, _value(1))
-        first2 = await _put(plain, config("t2"), 1, _value(1))
+    first1 = await put_step(ours_full, config("t1"), 1, step_value(1))
+    first2 = await put_step(ours_full, config("t2"), 1, step_value(1))
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        await _put(saver, first1, 2, _value(2))
-        await _put(saver, first2, 2, _value(2))
+        await put_step(saver, first1, 2, step_value(2))
+        await put_step(saver, first2, 2, step_value(2))
 
     # Measure exact decoded patch sizes (p1, p2) and plain base sizes (b1, b2).
     # Setting budget = p1 + p2 + b1 fits both patches WITHOUT base_stored (1 batch) and
     # fits patch 1 + base 1, but exceeds budget when base 2's base_stored is included (2 batches).
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            """SELECT p.thread_id, substring(b.blob FROM 1 FOR 18), octet_length(f.blob)
-               FROM opc_blob_patch p
-               JOIN checkpoint_blobs b
-                 ON b.thread_id = p.thread_id AND b.checkpoint_ns = p.checkpoint_ns
-                AND b.channel = p.channel AND b.version = p.version
-               JOIN checkpoint_blobs f
-                 ON f.thread_id = p.thread_id AND f.checkpoint_ns = p.checkpoint_ns
-                AND f.channel = p.channel AND f.version = p.base_version
-               ORDER BY p.thread_id"""
-        )
-        rows = await cur.fetchall()
+    rows = await fetch(
+        db,
+        """SELECT p.thread_id, substring(b.blob FROM 1 FOR 18), octet_length(f.blob)
+           FROM opc_blob_patch p
+           JOIN checkpoint_blobs b
+             ON b.thread_id = p.thread_id AND b.checkpoint_ns = p.checkpoint_ns
+            AND b.channel = p.channel AND b.version = p.version
+           JOIN checkpoint_blobs f
+             ON f.thread_id = p.thread_id AND f.checkpoint_ns = p.checkpoint_ns
+            AND f.channel = p.channel AND f.version = p.base_version
+           ORDER BY p.thread_id""",
+    )
     assert len(rows) == 2
 
     p1 = _patch.frame_len(bytes(rows[0][1]))
@@ -679,7 +670,7 @@ async def test_rehydrate_accounts_for_plain_base_bytes_in_batch_budget(
 async def test_rehydrate_skips_pending_writes_deleted_between_scan_and_fetch(
     db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    last = await _put(ours, config("t"), 1, _value(1))
+    last = await put_step(ours, config("t"), 1, step_value(1))
     await ours.aput_writes(last, [("m", "x" * 2000)], "task1")
     real_rewrite_writes = rehydrate_module._rewrite_writes
 
@@ -708,14 +699,12 @@ async def test_rehydrate_cli_reports_patch_error_cleanly(
     ours: AsyncOpenPostgresCheckpointer,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from open_postgres_checkpointer import PatchError
-
-    await _grow(ours, "t", 2)
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            """UPDATE checkpoint_blobs SET blob = '\\xdeadbeef'
-               WHERE thread_id = 't' AND type LIKE 'opc:%%'"""
-        )
+    await grow(ours, "t", 2)
+    await execute(
+        db,
+        """UPDATE checkpoint_blobs SET blob = '\\xdeadbeef'
+           WHERE thread_id = 't' AND type LIKE 'opc:%%'""",
+    )
     with pytest.raises(PatchError):
         await rehydrate(db)
     with pytest.raises(SystemExit) as exited:
@@ -741,14 +730,14 @@ async def test_the_rollback_guides_drop_leaves_no_relation_of_ours_and_upstream_
     """docs/rollback.md's SQL, run as written once no saver of ours runs, drops every
     relation our migrations made: a table a later migration adds fails this until the
     guide names it."""
-    await _grow(ours, "t", 6)
+    await grow(ours, "t", 6)
     listed = [t async for t in ours.alist(None)]
     await rehydrate(db)
 
     await _drop_as_the_rollback_guide_says(db)
 
-    left = await _one(db, "SELECT count(*) FROM pg_class WHERE relname LIKE 'opc%%'")
-    assert left == (0,)
+    left = await fetch(db, "SELECT count(*) FROM pg_class WHERE relname LIKE 'opc%%'")
+    assert left == [(0,)]
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         assert [t async for t in upstream.alist(None)] == [
             without_token(t) for t in listed
@@ -760,7 +749,7 @@ async def test_the_rollback_guides_drop_leaves_no_relation_of_ours_and_upstream_
 async def test_rehydrate_sync_dry_run_and_rollback(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    await _grow(ours, "t", 4)
+    await grow(ours, "t", 4)
     before = await _ours_left(db)
     assert before[0] > 0
 
@@ -783,20 +772,20 @@ async def test_after_a_full_rollback_our_setup_adopts_the_database_again(
 ) -> None:
     """rehydrate, then the guide's drop, then our setup() again: the threads get head
     rows back, read as before, and a put on them patches again."""
-    await _grow(ours, "t", 6)
+    await grow(ours, "t", 6)
     listed = [without_token(t) async for t in ours.alist(None)]
     await rehydrate(db)
     await _drop_as_the_rollback_guide_says(db)
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as again:
         await again.setup()
-        heads = await _one(db, _HEADS)
+        heads = await fetch(db, _HEADS)
         assert [without_token(t) async for t in again.alist(None)] == listed
         head = await again.aget_tuple(config("t"))
         assert head is not None
-        await _put(again, head.config, 7, _value(7))
+        await put_step(again, head.config, 7, step_value(7))
 
-    assert heads == (1, [["t", "c06", "0"]])
+    assert heads == [(1, [["t", "c06", "0"]])]
     assert (await _ours_left(db))[0] == 1  # the new put's patch
 
 
@@ -805,11 +794,11 @@ async def test_a_saver_started_after_rehydrate_writes_no_patch(
 ) -> None:
     """It finds the switch on at its first put that would patch, and writes upstream's
     rows from then on, as a saver running through the rehydrate does."""
-    await _grow(ours, "t", 3)
+    await grow(ours, "t", 3)
     await rehydrate(db)
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as late:
-        await _grow(late, "u", 6)
+        await grow(late, "u", 6)
         await late.aput_writes(config("u", "c06"), [("m", messages(30))], "task")
 
     assert await _ours_left(db) == (0, 0)

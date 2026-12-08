@@ -252,3 +252,13 @@ def test_rehydrate_sync_forwards_its_arguments_and_returns_the_report(
 async def test_rehydrate_sync_refuses_running_event_loop() -> None:
     with pytest.raises(RuntimeError, match="running event loop"):
         rehydrate_module.rehydrate_sync("postgresql://fake", dry_run=True)
+
+
+async def test_rehydrate_refuses_non_positive_batch_bytes() -> None:
+    """Refused before connecting: the conninfo names no server."""
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="batch_bytes"):
+            await rehydrate_module.rehydrate("dbname=x", batch_bytes=bad)
+    with pytest.raises(SystemExit) as exited:
+        rehydrate_module.main(["dbname=x", "--batch-bytes", "0"])
+    assert exited.value.code == 2

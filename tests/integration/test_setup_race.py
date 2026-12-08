@@ -28,9 +28,8 @@ import open_postgres_checkpointer._migrations as _migrations
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 from open_postgres_checkpointer._errors import MigrationError
 
-from ._lifecycle import config
+from ._lifecycle import config, schema_of
 from .conftest import _new_database, saver_with_cursor
-from .test_setup_and_pool import _schema
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -178,7 +177,7 @@ def reference(postgres_uri: str) -> dict[str, dict[str, list[tuple[Any, ...]]]]:
         for arm in _ARMS:
             async with _new_database(postgres_uri, "reference") as uri:
                 await _setup_one_by_one(uri, arm)
-                out[arm] = await _schema(uri)
+                out[arm] = await schema_of(uri)
         return out
 
     return asyncio.run(build())
@@ -197,7 +196,7 @@ async def test_replicas_racing_setup_all_succeed(
     outcomes = await _race(fresh_db, arm)
 
     assert outcomes == [None] * len(_ARMS[arm])
-    assert await _schema(fresh_db) == reference[arm]
+    assert await schema_of(fresh_db) == reference[arm]
     assert await _round_trips(fresh_db, arm) == [True] * len(_ARMS[arm])
 
 
@@ -216,7 +215,7 @@ async def test_a_replica_that_lost_the_setup_race_recovers_on_restart(
         DuplicateObject,
         DuplicateTable,
     }
-    assert await _schema(fresh_db) == reference[arm]
+    assert await schema_of(fresh_db) == reference[arm]
     assert await _round_trips(fresh_db, arm) == [True] * len(_ARMS[arm])
 
 
@@ -226,7 +225,7 @@ async def test_our_setup_retries_after_a_unique_violation(
     cursor = _raises_unique(1)
     async with _replica(fresh_db, "ours", cursor) as saver:
         await saver.setup()
-    assert await _schema(fresh_db) == reference["ours"]
+    assert await schema_of(fresh_db) == reference["ours"]
     assert cursor.raised == 1
 
 
@@ -248,5 +247,5 @@ async def test_in_a_race_with_upstream_our_setup_never_raises(
     outcomes = await _race(fresh_db, "mixed")
     assert outcomes[1] is None
     await _setup_one_by_one(fresh_db, "mixed")
-    assert await _schema(fresh_db) == reference["mixed"]
+    assert await schema_of(fresh_db) == reference["mixed"]
     assert await _round_trips(fresh_db, "mixed") == [True, True]
