@@ -16,7 +16,6 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import TASKS
-from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -26,19 +25,23 @@ from open_postgres_checkpointer._errors import CheckpointerError
 from ._lifecycle import (
     barrier,
     big_graph,
+    blobs,
     config,
     counts,
+    execute,
+    fetch,
     install_barrier,
+    pre_v4_head,
     read_back,
     run_turns,
 )
 from .conftest import _subgraph_graph
-from .test_prune import _blobs, _pre_v4_head
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from langgraph.checkpoint.base import CheckpointTuple
+    from psycopg import AsyncConnection
 
     from .conftest import UpstreamWrittenDb
 
@@ -107,7 +110,7 @@ async def test_copy_reads_back_subgraph_calls_and_their_patches(
     assert await read_back(saver, "dst") == source
     assert await counts(db, "dst") == await counts(db, "src")
     assert len({ns for ns, _ in source if ns}) == 3  # a call namespace per turn
-    patched = {ns for ns, _, _ in (await _blobs(db, "src"))[1]}
+    patched = {ns for ns, _, _ in (await blobs(db, "src"))[1]}
     # the calls hold patches, when on
     assert bool(patched - {""}) is not saver.full_copies_only
 
@@ -122,23 +125,11 @@ async def test_a_writes_only_source_gives_its_copy_its_writes_and_a_new_generati
     await saver.acopy_thread("src", "dst")
 
     assert await counts(db, "dst") == await counts(db, "src")
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            "SELECT thread_id, head_id, seq FROM opc_thread_head ORDER BY thread_id"
-        )
-        (_, dst_head, dst_seq), (_, _, src_seq) = await cur.fetchall()
+    (_, dst_head, dst_seq), (_, _, src_seq) = await fetch(
+        db, "SELECT thread_id, head_id, seq FROM opc_thread_head ORDER BY thread_id"
+    )
     assert dst_head is None
     assert dst_seq != src_seq
-
-
-async def test_copy_to_an_existing_destination_raises(
-    saver: AsyncOpenPostgresCheckpointer,
-) -> None:
-    await _source(saver, "src")
-    await saver.acopy_thread("src", "dst")
-
-    with pytest.raises(ValueError, match="already exists"):
-        await saver.acopy_thread("src", "dst")
 
 
 async def test_copy_of_a_missing_source_leaves_the_destination_empty(
@@ -213,13 +204,12 @@ async def test_concurrent_copies_to_one_destination_one_wins_the_loser_gets_valu
         second = asyncio.create_task(other.acopy_thread("src-b", "dst"))
         await held.reached(2)
         # the second waits on the copy lock (`_sql.COPY_LOCK_SQL`'s two-key advisory lock)
-        async with await AsyncConnection.connect(db, autocommit=True) as conn:
-            cur = await conn.execute(
-                """SELECT count(*) FROM pg_locks
-                   WHERE locktype = 'advisory' AND NOT granted
-                     AND classid = 1869636468 AND objsubid = 2"""
-            )
-            assert await cur.fetchone() == (1,)
+        assert await fetch(
+            db,
+            """SELECT count(*) FROM pg_locks
+               WHERE locktype = 'advisory' AND NOT granted
+                 AND classid = 1869636468 AND objsubid = 2""",
+        ) == [(1,)]
         await held.release()
         await first
         with pytest.raises(ValueError, match="already exists"):
@@ -304,15 +294,14 @@ async def _head_is_newest(db: str, thread: str) -> bool:
     """Whether ``thread``'s head row names its newest root checkpoint, as every put leaves
     it: a head behind it fences the run that wrote the newer one, and the sweeper reads a
     newer checkpoint as upstream's activity and never expires the thread."""
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            """SELECT h.head_id = (SELECT max(checkpoint_id) FROM checkpoints
-                                  WHERE thread_id = h.thread_id AND checkpoint_ns = '')
-               FROM opc_thread_head h WHERE h.thread_id = %s""",
-            (thread,),
-        )
-        row = await cur.fetchone()
-        return row is not None and row[0] is True
+    rows = await fetch(
+        db,
+        """SELECT h.head_id = (SELECT max(checkpoint_id) FROM checkpoints
+                              WHERE thread_id = h.thread_id AND checkpoint_ns = '')
+           FROM opc_thread_head h WHERE h.thread_id = %s""",
+        (thread,),
+    )
+    return bool(rows) and rows[0][0] is True
 
 
 async def test_a_put_to_the_destination_committing_during_the_copy_makes_it_refuse(
@@ -394,8 +383,7 @@ async def test_copy_refuses_a_patched_source_while_rehydrate_has_patching_off(
 ) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await _source(saver, "src")
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute("INSERT INTO opc_patching_off DEFAULT VALUES")
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         with pytest.raises(CheckpointerError, match="rehydrate"):
             await saver.acopy_thread("src", "dst")
@@ -404,16 +392,12 @@ async def test_copy_refuses_a_patched_source_while_rehydrate_has_patching_off(
 
 
 async def test_copy_refuses_a_source_with_compressed_writes_while_rehydrate_has_patching_off(
-    db: str,
+    db: str, ours_full: AsyncOpenPostgresCheckpointer
 ) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        db, full_copies_only=True
-    ) as plain:
-        last = await plain.aput(config("src"), empty_checkpoint(), {}, {})
+    last = await ours_full.aput(config("src"), empty_checkpoint(), {}, {})
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await saver.aput_writes(last, [("m", "x" * 2000)], "task")
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute("INSERT INTO opc_patching_off DEFAULT VALUES")
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         with pytest.raises(CheckpointerError, match="compressed pending writes"):
             await saver.acopy_thread("src", "dst")
@@ -480,7 +464,7 @@ async def test_copies_of_adopted_upstream_threads_read_back_as_their_sources(
     checkpoint reading its sends from its parent's writes: each copy reads back, through
     upstream's saver and through a graph on ours, as its source does."""
     uri = upstream_written_db.uri
-    await _pre_v4_head(uri)
+    await pre_v4_head(uri)
     threads = sorted({key[0] for key in upstream_written_db.checkpoints})
     async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as ours:
         await ours.setup()

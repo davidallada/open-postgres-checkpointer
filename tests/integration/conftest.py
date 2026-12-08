@@ -15,7 +15,6 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, TypeVar
 
 import pytest
@@ -37,8 +36,11 @@ from psycopg_pool import AsyncConnectionPool
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 
+from ..corpus._rows import CORPUS
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+    from pathlib import Path
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
@@ -154,7 +156,6 @@ async def assert_conformance(
 
 # ───────────────────── a database only upstream has written ─────────────────────
 
-_CORPUS = Path(__file__).resolve().parents[1] / "corpus"
 # corpus line kind -> the table its rows go to; other kinds (ledgers, recorded reads) are
 # not rows to insert
 _CORPUS_TABLES = {
@@ -326,6 +327,15 @@ async def ours(db: str) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
         yield saver
 
 
+@pytest.fixture
+async def ours_full(db: str) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
+    """Our saver on ``db`` in full-copies mode: it writes only rows upstream reads."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, full_copies_only=True
+    ) as saver:
+        yield saver
+
+
 @pytest.fixture(params=["upstream", "ours"])
 async def upstream_or_ours(
     fresh_db: str, request: Any
@@ -373,7 +383,7 @@ async def upstream_written_template(
             # the committed corpus (tests/corpus/*.jsonl), inserted row for row; setup()
             # recorded the same migration versions
             async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-                for path in sorted(_CORPUS.glob("*.jsonl")):
+                for path in sorted(CORPUS.glob("*.jsonl")):
                     await insert_corpus_rows(conn, path)
             checkpoints = {checkpoint_key(t): t async for t in saver.alist(None)}
         yield UpstreamWrittenDb(uri, checkpoints, states)

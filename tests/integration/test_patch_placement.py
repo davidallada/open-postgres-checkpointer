@@ -29,9 +29,7 @@ from psycopg import AsyncConnection
 from psycopg.errors import ForeignKeyViolation
 from psycopg.rows import dict_row
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
-
-from ._lifecycle import META, config, new_checkpoint
+from ._lifecycle import META, TABLES, config, counts, new_checkpoint
 from .conftest import _Chat, _chat_graph
 
 if TYPE_CHECKING:
@@ -40,6 +38,8 @@ if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
     from psycopg.rows import DictRow
 
+    from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+
 pytestmark = pytest.mark.integration
 
 # The accepted format (patch-placement.md): our prefix, then the serde's own type tag. Spelled
@@ -47,47 +47,28 @@ pytestmark = pytest.mark.integration
 PATCH_TAG = "opc:zstd-patch:"
 FULL_TAG = "opc:zstd:"
 
-_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes", "opc_blob_patch")
-
 
 @pytest.fixture
-async def db(fresh_db: str) -> AsyncIterator[AsyncConnection[Any]]:
-    """A connection to a database with upstream's tables and the side table."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        await saver.setup()
-    async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
+async def conn(db: str) -> AsyncIterator[AsyncConnection[Any]]:
+    """A connection to ``db``, for the SQL that turns rows into patches."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
         yield conn
 
 
 @pytest.fixture
-async def ours(
-    fresh_db: str, db: AsyncConnection[Any]
-) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
-    """Full copies only: each test turns exactly the rows it names into patches."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        fresh_db, full_copies_only=True
-    ) as saver:
-        yield saver
-
-
-@pytest.fixture
-async def upstream(
-    fresh_db: str, db: AsyncConnection[Any]
-) -> AsyncIterator[AsyncPostgresSaver]:
+async def upstream(db: str) -> AsyncIterator[AsyncPostgresSaver]:
     """Upstream's saver on the same database, as ``from_conn_string`` builds it."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as saver:
+    async with AsyncPostgresSaver.from_conn_string(db) as saver:
         yield saver
 
 
 @pytest.fixture
-async def upstream_pipeline(
-    fresh_db: str, db: AsyncConnection[Any]
-) -> AsyncIterator[AsyncPostgresSaver]:
+async def upstream_pipeline(db: str) -> AsyncIterator[AsyncPostgresSaver]:
     """Upstream's saver in pipeline mode, the other way its docs build it."""
     conn = cast(
         "AsyncConnection[DictRow]",
         await AsyncConnection.connect(
-            fresh_db,
+            db,
             autocommit=True,
             prepare_threshold=0,
             row_factory=dict_row,  # pyright: ignore[reportArgumentType]
@@ -163,57 +144,43 @@ async def _tag(conn: AsyncConnection[Any], thread: str, version: str, tag: str) 
     )
 
 
-async def _rows(conn: AsyncConnection[Any], thread: str) -> dict[str, int]:
-    """Rows of ``thread`` in each of the four tables."""
-    counts: dict[str, int] = {}
-    for table in _TABLES:
-        cur = await conn.execute(
-            f"SELECT count(*) FROM {table} WHERE thread_id = %s",  # noqa: S608 -- fixed names
-            (thread,),
-        )
-        row = await cur.fetchone()
-        assert row is not None
-        counts[table] = int(row[0])
-    return counts
-
-
 # ── claim 1: upstream reading a thread we wrote raises ─────────────────────
 
 
 @pytest.mark.parametrize("tag", [PATCH_TAG, FULL_TAG])
 async def test_upstream_get_tuple_raises_on_our_tag(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
     tag: str,
 ) -> None:
-    await _thread(ours, "t", 3)
-    await _tag(db, "t", "03", tag)
+    await _thread(ours_full, "t", 3)
+    await _tag(conn, "t", "03", tag)
 
     with pytest.raises(NotImplementedError, match=f"Unknown serialization type: {tag}"):
         await upstream.aget_tuple(config("t"))
 
 
 async def test_upstream_list_raises_on_a_patch(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
 ) -> None:
-    versions = await _thread(ours, "t", 3)
-    await _patch(db, "t", versions[1], versions[0])
+    versions = await _thread(ours_full, "t", 3)
+    await _patch(conn, "t", versions[1], versions[0])
 
     with pytest.raises(NotImplementedError, match="Unknown serialization type"):
         _ = [t async for t in upstream.alist(config("t"))]
 
 
 async def test_upstream_delta_history_raises_on_a_patched_snapshot(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
 ) -> None:
     """The history of ``c03`` is seeded from its parent's snapshot, which is a patch."""
-    versions = await _thread(ours, "t", 3, delta=True)
-    await _patch(db, "t", versions[1], versions[0])
+    versions = await _thread(ours_full, "t", 3, delta=True)
+    await _patch(conn, "t", versions[1], versions[0])
 
     with pytest.raises(NotImplementedError, match="Unknown serialization type"):
         await upstream.aget_delta_channel_history(
@@ -222,8 +189,8 @@ async def test_upstream_delta_history_raises_on_a_patched_snapshot(
 
 
 async def test_a_graph_on_upstream_raises_reading_our_thread(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
 ) -> None:
     """What an application sees: ``get_state`` and the next turn both raise."""
@@ -231,18 +198,18 @@ async def test_a_graph_on_upstream_raises_reading_our_thread(
     for turn in range(3):
         await (
             _chat_graph(_Chat)
-            .compile(checkpointer=ours)
+            .compile(checkpointer=ours_full)
             .ainvoke(
                 {"messages": [{"role": "user", "content": f"turn-{turn}"}]}, config
             )
         )
-    cur = await db.execute(
+    cur = await conn.execute(
         """SELECT version FROM checkpoint_blobs
            WHERE thread_id = 'g' AND channel = 'messages' ORDER BY version"""
     )
     first, *rest = [str(r[0]) for r in await cur.fetchall()]
     for version in rest:
-        await _patch(db, "g", version, first, channel="messages")
+        await _patch(conn, "g", version, first, channel="messages")
     graph = _chat_graph(_Chat).compile(checkpointer=upstream)
 
     with pytest.raises(NotImplementedError, match="Unknown serialization type"):
@@ -255,84 +222,72 @@ async def test_a_graph_on_upstream_raises_reading_our_thread(
 
 
 async def test_upstream_delete_thread_removes_our_rows_with_its_own(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
 ) -> None:
-    versions = await _thread(ours, "t", 4)
+    versions = await _thread(ours_full, "t", 4)
     for version in versions[1:]:
-        await _patch(db, "t", version, versions[0])
-    await _thread(ours, "other", 2)
+        await _patch(conn, "t", version, versions[0])
+    await _thread(ours_full, "other", 2)
 
     await upstream.adelete_thread("t")
 
-    assert await _rows(db, "t") == dict.fromkeys(_TABLES, 0)
-    assert (await _rows(db, "other"))["checkpoints"] == 2
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+    assert (await counts(db, "other"))["checkpoints"] == 2
 
 
 async def test_upstream_prune_delete_removes_our_rows_with_its_own(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
 ) -> None:
-    versions = await _thread(ours, "t", 4)
+    versions = await _thread(ours_full, "t", 4)
     for version in versions[1:]:
-        await _patch(db, "t", version, versions[0])
+        await _patch(conn, "t", version, versions[0])
 
     await upstream.aprune(["t"], strategy="delete")
 
-    assert await _rows(db, "t") == dict.fromkeys(_TABLES, 0)
-
-
-async def test_upstream_prune_keep_latest_fails_whole_when_it_would_drop_a_kept_base(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
-    upstream: AsyncPostgresSaver,
-) -> None:
-    """The kept checkpoint's value is a patch whose base only a dropped checkpoint names."""
-    versions = await _thread(ours, "t", 4)
-    await _patch(db, "t", versions[-1], versions[0])
-    before = await _rows(db, "t")
-
-    with pytest.raises(ForeignKeyViolation, match="opc_blob_patch"):
-        await upstream.aprune(["t"], strategy="keep_latest")
-
-    assert await _rows(db, "t") == before
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
 
 
 async def test_upstream_in_pipeline_mode_fails_the_same_prune_whole_and_stays_usable(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream_pipeline: AsyncPostgresSaver,
 ) -> None:
     """The deferred key fails at COMMIT; a pipelined connection must not hang on it."""
-    versions = await _thread(ours, "t", 4)
-    await _patch(db, "t", versions[-1], versions[0])
-    before = await _rows(db, "t")
+    versions = await _thread(ours_full, "t", 4)
+    await _patch(conn, "t", versions[-1], versions[0])
+    before = await counts(db, "t")
 
     with pytest.raises(ForeignKeyViolation, match="opc_blob_patch"):
         await asyncio.wait_for(
             upstream_pipeline.aprune(["t"], strategy="keep_latest"), 30
         )
 
-    assert await _rows(db, "t") == before
+    assert await counts(db, "t") == before
     with pytest.raises(NotImplementedError, match="Unknown serialization type"):
         await asyncio.wait_for(upstream_pipeline.aget_tuple(config("t")), 30)
 
 
 async def test_upstream_prune_keep_latest_drops_unkept_patches_with_their_base(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
 ) -> None:
     """The kept value is a full copy; the dropped ones are a base and its patches."""
-    versions = await _thread(ours, "t", 4)
+    versions = await _thread(ours_full, "t", 4)
     for version in versions[1:-1]:
-        await _patch(db, "t", version, versions[0])
+        await _patch(conn, "t", version, versions[0])
 
     await upstream.aprune(["t"], strategy="keep_latest")
 
-    assert await _rows(db, "t") == {
+    assert await counts(db, "t") == {
         "checkpoints": 1,
         "checkpoint_blobs": 1,
         "checkpoint_writes": 1,
@@ -341,18 +296,19 @@ async def test_upstream_prune_keep_latest_drops_unkept_patches_with_their_base(
 
 
 async def test_upstream_prune_keep_latest_refuses_our_delta_thread_untouched(
-    db: AsyncConnection[Any],
-    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    conn: AsyncConnection[Any],
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
 ) -> None:
-    versions = await _thread(ours, "t", 3, delta=True)
-    await _patch(db, "t", versions[-1], versions[0])
-    before = await _rows(db, "t")
+    versions = await _thread(ours_full, "t", 3, delta=True)
+    await _patch(conn, "t", versions[-1], versions[0])
+    before = await counts(db, "t")
 
     with pytest.raises(NotImplementedError, match="DeltaChannel"):
         await upstream.aprune(["t"], strategy="keep_latest")
 
-    assert await _rows(db, "t") == before
+    assert await counts(db, "t") == before
 
 
 # ── claim 3: the database refuses a patch without its base ─────────────────
@@ -368,25 +324,25 @@ VALUES ('t', '', 'm', '09', %(base)s)
 
 
 async def test_a_patch_and_its_side_row_in_one_statement_are_accepted(
-    db: AsyncConnection[Any], ours: AsyncOpenPostgresCheckpointer
+    db: str, conn: AsyncConnection[Any], ours_full: AsyncOpenPostgresCheckpointer
 ) -> None:
     """The write path's shape: the foreign keys see a row a sibling CTE inserted."""
-    await _thread(ours, "t", 1)
+    await _thread(ours_full, "t", 1)
 
-    await db.execute(_WRITE_PATCH_SQL, {"tag": PATCH_TAG, "base": "01"})
+    await conn.execute(_WRITE_PATCH_SQL, {"tag": PATCH_TAG, "base": "01"})
 
-    assert (await _rows(db, "t"))["opc_blob_patch"] == 1
+    assert (await counts(db, "t"))["opc_blob_patch"] == 1
 
 
 async def test_a_patch_whose_base_does_not_exist_is_refused(
-    db: AsyncConnection[Any], ours: AsyncOpenPostgresCheckpointer
+    db: str, conn: AsyncConnection[Any], ours_full: AsyncOpenPostgresCheckpointer
 ) -> None:
-    await _thread(ours, "t", 1)
+    await _thread(ours_full, "t", 1)
 
     with pytest.raises(ForeignKeyViolation, match="opc_blob_patch"):
-        await db.execute(_WRITE_PATCH_SQL, {"tag": PATCH_TAG, "base": "02"})
+        await conn.execute(_WRITE_PATCH_SQL, {"tag": PATCH_TAG, "base": "02"})
 
-    assert await _rows(db, "t") == {
+    assert await counts(db, "t") == {
         "checkpoints": 1,
         "checkpoint_blobs": 1,
         "checkpoint_writes": 1,
@@ -400,16 +356,16 @@ async def test_a_patch_whose_base_does_not_exist_is_refused(
     ids=["other-thread", "other-namespace", "other-channel"],
 )
 async def test_a_base_with_the_same_version_elsewhere_does_not_satisfy_the_key(
-    db: AsyncConnection[Any],
+    conn: AsyncConnection[Any],
     thread: str,
     ns: str,
     channel: str,
 ) -> None:
     """Rule 5: the key is thread, namespace, channel and version, not the version alone."""
-    await db.execute(
+    await conn.execute(
         "INSERT INTO checkpoint_blobs VALUES (%s, %s, %s, '01', 'msgpack', '\\x00')",
         (thread, ns, channel),
     )
 
     with pytest.raises(ForeignKeyViolation, match="opc_blob_patch"):
-        await db.execute(_WRITE_PATCH_SQL, {"tag": PATCH_TAG, "base": "01"})
+        await conn.execute(_WRITE_PATCH_SQL, {"tag": PATCH_TAG, "base": "01"})

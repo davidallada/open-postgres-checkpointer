@@ -12,7 +12,7 @@ verified:
 sources:
   - {id: s1, resource: tests/integration/test_differential.py, title: Sabotage tests proving the differential oracle fails when a defect is injected}
   - {id: s2, resource: .devcontainer/devcontainer.json, title: Container-only .venv named volume}
-  - {id: s3, resource: tests/integration/test_core_ops.py, title: _TYPED_METADATA and test_typed_metadata_filters_match_upstream}
+  - {id: s3, resource: tests/integration/test_core_ops.py, title: test_typed_metadata_filters_match_upstream (TYPED_METADATA is in tests/integration/_lifecycle.py)}
 ---
 
 # Guard tests and fuzz oracles must be able to fail

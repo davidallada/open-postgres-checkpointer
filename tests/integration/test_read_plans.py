@@ -16,7 +16,7 @@ from langgraph.checkpoint.base import empty_checkpoint
 from psycopg import AsyncConnection, sql
 from psycopg_pool import AsyncConnectionPool
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _sql
 from open_postgres_checkpointer.aio import _LIST_PAGE_SIZE
 
 pytestmark = pytest.mark.integration
@@ -313,8 +313,6 @@ async def test_warm_aget_tuple_recovers_from_stale_wire_skipped_base(db: str) ->
     """If BaseCache holds stale bytes for a wire-skipped base version, aget_tuple detects
     the zstd checksum mismatch, drops the stale entry, re-fetches full blobs, and returns
     the exact stored value."""
-    from open_postgres_checkpointer import _patch
-
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(250)]
         cp1 = empty_checkpoint()
@@ -430,8 +428,6 @@ async def test_stale_base_recovery_on_a_thread_deleted_meanwhile_returns_none(
 ) -> None:
     """The stale-base recovery re-reads the checkpoint; a thread another process deleted
     after the first read is then gone, which reads as None, not an error."""
-    from open_postgres_checkpointer import _patch
-
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await _three_step_thread(saver)
         cached = saver._base_cache.get(("t", "", "m"))

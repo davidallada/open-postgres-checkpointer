@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -39,7 +38,7 @@ from open_postgres_checkpointer import (
     list_threads,
 )
 
-from ._lifecycle import META, big_graph, config, counts, read_back
+from ._lifecycle import META, big_graph, config, counts, execute, fetch, read_back
 from ._sync import AsAsync
 from .conftest import assert_conformance
 
@@ -53,7 +52,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def saver(db: str) -> Iterator[OpenPostgresCheckpointer]:
+def sync_saver(db: str) -> Iterator[OpenPostgresCheckpointer]:
     with OpenPostgresCheckpointer.from_conn_string(db) as saver:
         yield saver
 
@@ -91,35 +90,33 @@ def _sync_turns(saver: OpenPostgresCheckpointer, *, delta: bool) -> None:
 
 
 async def test_a_sync_graph_on_plain_channels_stores_patches(
-    saver: OpenPostgresCheckpointer, db: str
+    sync_saver: OpenPostgresCheckpointer, db: str
 ) -> None:
     # on the DeltaChannel graph only `notes` is a stored value, too small to patch
-    _sync_turns(saver, delta=False)
+    _sync_turns(sync_saver, delta=False)
 
     assert (await counts(db, "t"))["opc_blob_patch"] > 0
 
 
 async def test_a_sync_graph_on_delta_channels_reads_back_as_through_the_async_saver(
-    saver: OpenPostgresCheckpointer, db: str
+    sync_saver: OpenPostgresCheckpointer, db: str
 ) -> None:
-    _sync_turns(saver, delta=True)
+    _sync_turns(sync_saver, delta=True)
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
         expected = await read_back(async_saver, "t")
 
-    assert await read_back(AsAsync(saver), "t") == expected
+    assert await read_back(AsAsync(sync_saver), "t") == expected
 
 
 async def _ours(uri: str) -> tuple[int, int]:
     """Patches, and stored values this saver compressed (patches included)."""
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        cur = await conn.execute(
-            """SELECT (SELECT count(*) FROM opc_blob_patch),
-                      (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')"""
-        )
-        row = await cur.fetchone()
-    assert row is not None
-    return row
+    ((patches, compressed),) = await fetch(
+        uri,
+        """SELECT (SELECT count(*) FROM opc_blob_patch),
+                  (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')""",
+    )
+    return patches, compressed
 
 
 async def test_sync_from_conn_string_forwards_patch_config(db: str) -> None:
@@ -152,15 +149,15 @@ def test_sync_from_conn_string_forwards_base_cache_bytes(db: str) -> None:
 
 
 def test_puts_from_many_threads_on_one_read_admit_exactly_one(
-    saver: OpenPostgresCheckpointer,
+    sync_saver: OpenPostgresCheckpointer,
 ) -> None:
-    _put(saver, config("t"), "01")
-    read = saver.get_tuple(config("t"))
+    _put(sync_saver, config("t"), "01")
+    read = sync_saver.get_tuple(config("t"))
     assert read is not None
 
     def put(i: int) -> str:
         try:
-            _put(saver, read.config, f"a{i}")
+            _put(sync_saver, read.config, f"a{i}")
         except ThreadConflictError:
             return "refused"
         return "admitted"
@@ -172,12 +169,12 @@ def test_puts_from_many_threads_on_one_read_admit_exactly_one(
 
 
 async def test_list_threads_lists_as_alist_threads_does(
-    saver: OpenPostgresCheckpointer, db: str
+    sync_saver: OpenPostgresCheckpointer, db: str
 ) -> None:
     for thread, tag in (("a", "keep"), ("b", "drop"), ("c", "keep"), ("d", "keep")):
         cp = empty_checkpoint()
         cp["id"] = f"0{thread}"
-        saver.put(config(thread), cp, cast("Any", {**META, "tag": tag}), {})
+        sync_saver.put(config(thread), cp, cast("Any", {**META, "tag": tag}), {})
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
         expected = [t async for t in alist_threads(async_saver, limit=2)]
@@ -191,26 +188,28 @@ async def test_list_threads_lists_as_alist_threads_does(
             )
         ]
 
-    assert list(list_threads(saver, limit=2)) == expected
-    page1 = list(list_threads(saver, filter={"tag": "keep"}, limit=1))
+    assert list(list_threads(sync_saver, limit=2)) == expected
+    page1 = list(list_threads(sync_saver, filter={"tag": "keep"}, limit=1))
     assert page1 == expected_filtered
     assert (
-        list(list_threads(saver, filter={"tag": "keep"}, before=page1[-1].config))
+        list(list_threads(sync_saver, filter={"tag": "keep"}, before=page1[-1].config))
         == expected_page2
     )
 
 
-def test_sweep_expired_deletes_an_idle_thread(saver: OpenPostgresCheckpointer) -> None:
-    _put(saver, config("t"), "01")
+def test_sweep_expired_deletes_an_idle_thread(
+    sync_saver: OpenPostgresCheckpointer,
+) -> None:
+    _put(sync_saver, config("t"), "01")
 
-    preview = saver.sweep_expired(timedelta(0), dry_run=True)
+    preview = sync_saver.sweep_expired(timedelta(0), dry_run=True)
     assert preview == SweepReport(swept=1, skipped=0, failed=0, more=False)
-    assert saver.get_tuple(config("t")) is not None
+    assert sync_saver.get_tuple(config("t")) is not None
 
-    report = saver.sweep_expired(timedelta(0))
+    report = sync_saver.sweep_expired(timedelta(0))
 
     assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
-    assert saver.get_tuple(config("t")) is None
+    assert sync_saver.get_tuple(config("t")) is None
 
 
 #: Calls the async saver refuses, by id: the sync method's name (the async one's is ``a``
@@ -317,8 +316,7 @@ async def test_a_sync_copy_refuses_a_patched_source_while_rehydrate_has_patching
 ) -> None:
     with OpenPostgresCheckpointer.from_conn_string(db) as saver:
         _sync_turns(saver, delta=False)
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute("INSERT INTO opc_patching_off DEFAULT VALUES")
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
     message = (
         "thread 't' still holds rows in this saver's format (patches, compressed values "
         "or compressed pending writes), but rehydrate has turned patching off; "
@@ -335,10 +333,10 @@ async def test_a_sync_copy_refuses_a_patched_source_while_rehydrate_has_patching
 
 
 async def test_a_sync_copy_of_a_missing_source_leaves_the_destination_empty(
-    saver: OpenPostgresCheckpointer, db: str
+    sync_saver: OpenPostgresCheckpointer, db: str
 ) -> None:
     """As the async saver: an absent source is no error, it copies nothing."""
-    saver.copy_thread("no-such-thread", "dst")
+    sync_saver.copy_thread("no-such-thread", "dst")
 
     assert set((await counts(db, "dst")).values()) == {0}
 
@@ -374,10 +372,13 @@ def test_with_allowlist_reaches_the_async_saver(fresh_db: str) -> None:
 
 
 def test_sync_with_allowlist_returns_self_when_serde_unchanged(
-    saver: OpenPostgresCheckpointer,
+    sync_saver: OpenPostgresCheckpointer,
 ) -> None:
     # Default JsonPlusSerializer already allows everything, so with_allowlist is a no-op.
-    assert saver.with_allowlist({(_Payload.__module__, _Payload.__qualname__)}) is saver
+    assert (
+        sync_saver.with_allowlist({(_Payload.__module__, _Payload.__qualname__)})
+        is sync_saver
+    )
 
 
 def test_a_saver_used_after_its_block_says_it_is_closed(db: str) -> None:
@@ -451,27 +452,27 @@ def test_sync_list_batches_cross_thread_hops_by_page(
 
 
 def test_early_break_from_a_multi_page_sync_list_returns_cleanly(
-    saver: OpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+    sync_saver: OpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With one item per page, the first next() leaves the async listing unfinished.
     Dropping the iterator on the caller's thread closes the listing there and then,
     rather than leaving it suspended for the loop's finalizer to close later."""
     monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
     for i in range(5):
-        _put(saver, config("t"), f"{i:04}")
+        _put(sync_saver, config("t"), f"{i:04}")
     listings: list[AsyncGeneratorType[Any, Any]] = []
-    real_alist = saver._saver.alist
+    real_alist = sync_saver._saver.alist
 
     def spy(*args: Any, **kwargs: Any) -> AsyncGeneratorType[Any, Any]:
         listing = cast("AsyncGeneratorType[Any, Any]", real_alist(*args, **kwargs))
         listings.append(listing)
         return listing
 
-    monkeypatch.setattr(saver._saver, "alist", spy)
+    monkeypatch.setattr(sync_saver._saver, "alist", spy)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        it = saver.list(config("t"))
+        it = sync_saver.list(config("t"))
         assert next(it) is not None
         del it
         gc.collect()
@@ -479,7 +480,7 @@ def test_early_break_from_a_multi_page_sync_list_returns_cleanly(
     (listing,) = listings
     assert listing.ag_frame is None  # closed: the spy's reference keeps it alive
     assert [str(w.message) for w in caught] == []
-    assert saver.get_tuple(config("t")) is not None
+    assert sync_saver.get_tuple(config("t")) is not None
 
 
 def test_cyclic_gc_of_abandoned_sync_iterator_on_loop_thread_never_deadlocks(
@@ -535,7 +536,7 @@ def _waits_on_a_future(thread_id: int) -> bool:
     not hasattr(signal, "pthread_kill"), reason="POSIX pthread_kill required"
 )
 def test_an_interrupted_call_cancels_its_work_on_the_loop(
-    saver: OpenPostgresCheckpointer,
+    sync_saver: OpenPostgresCheckpointer,
 ) -> None:
     cancelled = threading.Event()
     main = threading.main_thread().ident or 0
@@ -555,7 +556,7 @@ def test_an_interrupted_call_cancels_its_work_on_the_loop(
             raise
 
     with pytest.raises(KeyboardInterrupt):
-        saver._run(blocked())
+        sync_saver._run(blocked())
 
     assert cancelled.wait(timeout=10)
 

@@ -4,11 +4,12 @@ does, instead of the pool's timeout that hides it."""
 from __future__ import annotations
 
 import dataclasses
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from psycopg import OperationalError
+from psycopg import AsyncConnection, OperationalError
 from psycopg_pool import PoolTimeout
 
 from open_postgres_checkpointer import (
@@ -21,7 +22,6 @@ from open_postgres_checkpointer import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
 
@@ -121,12 +121,19 @@ async def test_aclose_is_idempotent_and_safe_with_allowlist_clones() -> None:
 
 
 async def test_asweep_expired_rejects_negative_idle_for() -> None:
-    from datetime import timedelta
-
     pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
     async with AsyncOpenPostgresCheckpointer(pool) as saver:
         with pytest.raises(ValueError, match="idle_for must be non-negative"):
             await saver.asweep_expired(timedelta(seconds=-1))
+
+
+@pytest.mark.parametrize("max_threads", [0, -1, -2])
+async def test_a_sweep_refuses_max_threads_below_one(max_threads: int) -> None:
+    """Below 1 a sweep could never make progress, so a `while report.more` loop would spin."""
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="max_threads must be at least 1"):
+            await saver.asweep_expired(timedelta(0), max_threads=max_threads)
 
 
 async def test_with_allowlist_clones_share_patching_off_and_migrations_checked() -> (
@@ -173,6 +180,39 @@ async def test_aprune_deduplicates_thread_ids_preserving_order(
         await saver.aprune(["t1", "t2", "t1", "t3", "t2"])
 
     assert seen == ["t1", "t2", "t3"]
+
+
+@pytest.mark.parametrize("full_copies", [False, True], ids=["patches", "full-copies"])
+async def test_prune_rejects_keep_last_below_one_or_with_delete(
+    full_copies: bool,
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    async with AsyncOpenPostgresCheckpointer(
+        pool, full_copies_only=full_copies
+    ) as saver:
+        with pytest.raises(ValueError, match="keep_last"):
+            await saver.aprune(["t"], keep_last=0)
+        with pytest.raises(ValueError, match="keep_last"):
+            await saver.aprune(["t"], strategy="delete", keep_last=2)
+
+
+@pytest.mark.parametrize("full_copies", [False, True], ids=["patches", "full-copies"])
+async def test_prune_and_delete_for_runs_refuse_a_str_or_an_unknown_strategy(
+    full_copies: bool,
+) -> None:
+    """A str is refused, not taken one character per thread or run: ``"t"`` would prune
+    thread ``t``; an unknown strategy is refused, not run as keep_latest. The pool has no
+    connections, so each is refused before it sends a statement."""
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    async with AsyncOpenPostgresCheckpointer(
+        pool, full_copies_only=full_copies
+    ) as saver:
+        with pytest.raises(TypeError, match="not a str"):
+            await saver.aprune("t")
+        with pytest.raises(TypeError, match="not a str"):
+            await saver.adelete_for_runs("r-0")
+        with pytest.raises(ValueError, match="Unknown prune strategy"):
+            await saver.aprune(["t"], strategy="keep_last")
 
 
 async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
@@ -631,6 +671,13 @@ def test_constructor_refuses_sync_connection_and_sync_pool() -> None:
     sync_conn = object.__new__(Connection)
     with pytest.raises(TypeError, match="AsyncConnectionPool"):
         AsyncOpenPostgresCheckpointer(sync_conn)  # pyright: ignore[reportArgumentType]
+
+
+def test_a_bare_connection_is_refused_at_construction() -> None:
+    """Upstream's saver takes one; a swapped class name must not fail later, obscurely."""
+    conn = object.__new__(AsyncConnection)
+    with pytest.raises(TypeError, match="AsyncConnectionPool"):
+        AsyncOpenPostgresCheckpointer(conn)  # pyright: ignore[reportArgumentType]
 
 
 async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None:

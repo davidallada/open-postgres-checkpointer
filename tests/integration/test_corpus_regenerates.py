@@ -12,16 +12,17 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from ..corpus import generate
+from ..corpus._rows import CORPUS
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = pytest.mark.integration
-
-_CORPUS = Path(__file__).resolve().parents[1] / "corpus"
 
 
 def _shape(path: Path) -> Counter[tuple[Any, ...]]:
@@ -55,7 +56,7 @@ async def test_upstream_generator_still_writes_the_committed_shapes(
     monkeypatch.setattr(generate, "_THIS_DIR", tmp_path)
     await generate.main()
 
-    committed = sorted(_CORPUS.glob("*.jsonl"))
+    committed = sorted(CORPUS.glob("*.jsonl"))
     assert committed
     diffs = [
         f"{f.name}: committed-only={dict(a - b)} fresh-only={dict(b - a)}"

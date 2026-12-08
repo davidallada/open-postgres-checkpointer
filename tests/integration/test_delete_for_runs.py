@@ -19,21 +19,26 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import TASKS
-from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
 
 from ._lifecycle import (
+    PRE_V4_HEAD,
+    HandBuiltThread,
     big_graph,
+    blobs,
+    blobs_read,
     config,
     counts,
+    execute,
     messages,
+    namespaces,
     paused_before,
+    pre_v4_head,
     read_back,
     run_turns,
 )
-from .conftest import _subgraph_graph, checkpoint_key, without_token
-from .test_prune import _HEAD, _blobs, _namespaces, _pre_v4_head, _reads
+from .conftest import _subgraph_graph, checkpoint_key, counted_saver, without_token
 
 if TYPE_CHECKING:
     from .conftest import UpstreamWrittenDb
@@ -41,46 +46,25 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-class _Runs:
-    """Hand-built checkpoints of one thread, each in a run, holding a growing list ``m``."""
-
-    def __init__(self, saver: AsyncOpenPostgresCheckpointer, thread: str) -> None:
-        self.saver = saver
-        self.thread = thread
-        self.versions: dict[tuple[str, str], dict[str, str]] = {}
-
-    async def put(self, run: str, n_messages: int, parent: str | None) -> str:
-        cp = empty_checkpoint()
-        cp["id"] = f"{len(self.versions):03}"  # ordered: the latest is the largest
-        version = f"{len(self.versions):04}"
-        cp["channel_values"] = {"m": messages(n_messages)}
-        cp["channel_versions"] = {"m": version}
-        await self.saver.aput(
-            config(self.thread, parent),
-            cp,
-            {"source": "loop", "step": len(self.versions), "run_id": run},
-            {"m": version},
-        )
-        self.versions["", cp["id"]] = {"m": version}
-        return cp["id"]
-
-
 async def _severed_thread(
     saver: AsyncOpenPostgresCheckpointer,
-) -> tuple[_Runs, set[str]]:
+) -> tuple[HandBuiltThread, set[str]]:
     """Run A (5 checkpoints), run B stacked on A's head (3), a fork of run C rooted inside
-    A, then run D at the head; pending writes on B's last. Returns A's ids."""
-    t = _Runs(saver, "t")
+    A, then run D at the head; pending writes on B's last. Returns A's ids, which like
+    every id here are in order: the latest is the largest."""
+    t = HandBuiltThread(saver, "t")
     parent = None
     a: list[str] = []
     for i in range(5):
-        parent = await t.put("A", 20 + i, parent)
+        parent = await t.put(20 + i, parent=parent, checkpoint_id=f"{i:03}", run_id="A")
         a.append(parent)
     for i in range(3):
-        parent = await t.put("B", 25 + i, parent)
+        parent = await t.put(
+            25 + i, parent=parent, checkpoint_id=f"{5 + i:03}", run_id="B"
+        )
     await saver.aput_writes(config("t", parent), [("m", ["survives"])], "task-b")
-    await t.put("C", 22, a[1])
-    await t.put("D", 29, parent)
+    await t.put(22, parent=a[1], checkpoint_id="008", run_id="C")
+    await t.put(29, parent=parent, checkpoint_id="009", run_id="D")
     return t, set(a)
 
 
@@ -89,14 +73,14 @@ async def test_survivors_of_a_deleted_run_read_back_their_values_and_writes(
 ) -> None:
     t, run_a = await _severed_thread(saver)
     before = await read_back(saver, "t")
-    stored, bases = await _blobs(db, "t")
+    stored, bases = await blobs(db, "t")
     survivors = {k for k in before if k[1] not in run_a}
 
     await saver.adelete_for_runs(["A"])
 
     after = await read_back(saver, "t")
     assert after == {k: before[k] for k in survivors}
-    assert (await _blobs(db, "t"))[0] == _reads(survivors, t.versions, stored, bases)
+    assert (await blobs(db, "t"))[0] == blobs_read(survivors, t.versions, stored, bases)
 
 
 async def test_a_deleted_runs_full_copy_stays_while_a_survivors_patch_rests_on_it(
@@ -109,7 +93,7 @@ async def test_a_deleted_runs_full_copy_stays_while_a_survivors_patch_rests_on_i
 
     await saver.adelete_for_runs(["A"])
 
-    left, _ = await _blobs(db, "t")
+    left, _ = await blobs(db, "t")
     assert bool(left & a_versions) is not full_copies
 
 
@@ -137,10 +121,12 @@ async def test_deleting_a_run_reaches_its_copies(
 ) -> None:
     """A copy carries its source's run ids, so deleting the run takes both threads'
     checkpoints and writes; each keeps only its deleted head's stored values (docs/architecture.md §7)."""
-    t = _Runs(saver, "src")
+    t = HandBuiltThread(saver, "src")
     parent = None
     for i in range(4):
-        parent = await t.put("only", 20 + i, parent)
+        parent = await t.put(
+            20 + i, parent=parent, checkpoint_id=f"{i:03}", run_id="only"
+        )
     await saver.aput_writes(config("src", parent), [("m", ["pending"])], "task")
     await saver.acopy_thread("src", "dst")
     assert await counts(db, "dst") == await counts(db, "src")
@@ -164,14 +150,14 @@ async def test_a_deleted_runs_subgraph_call_goes_with_it_in_the_thread_and_its_c
     before = await read_back(saver, "t")
     kept = {k for k, v in before.items() if v[1]["run_id"] != "r-1"}
     assert len({ns for ns, _ in before if ns}) == 3  # a call namespace per turn
-    patched = {ns for ns, _, _ in (await _blobs(db, "t"))[1]}
+    patched = {ns for ns, _, _ in (await blobs(db, "t"))[1]}
     assert bool(patched - {""}) is not full_copies  # the calls hold patches, when on
 
     await saver.adelete_for_runs(["r-1"])
 
     for thread in ("t", "dst"):
         assert await read_back(saver, thread) == {k: before[k] for k in kept}, thread
-        assert await _namespaces(db, thread) == {ns for ns, _ in kept}, thread
+        assert await namespaces(db, thread) == {ns for ns, _ in kept}, thread
 
 
 async def test_unmatched_runs_and_other_threads_are_untouched(
@@ -194,10 +180,10 @@ async def test_a_checkpoint_committed_from_the_deleted_head_inside_the_snapshot_
     """A run continues from the deleted run's head after the delete took its snapshot. Its
     channel did not change, so its checkpoint names the head's stored value and writes none;
     the delete must keep that value (docs/architecture.md §7), or the channel silently reads as missing."""
-    t = _Runs(saver, "t")
-    head = await t.put("A", 20, None)
-    for n_messages in (21, 22):
-        head = await t.put("A", n_messages, head)
+    t = HandBuiltThread(saver, "t")
+    head = await t.put(20, checkpoint_id="000", run_id="A")
+    for i, n_messages in enumerate((21, 22), start=1):
+        head = await t.put(n_messages, parent=head, checkpoint_id=f"{i:03}", run_id="A")
     async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (deleter, arrived, go):
         delete = asyncio.create_task(deleter.adelete_for_runs(["A"]))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
@@ -231,8 +217,6 @@ async def test_the_matched_and_deleted_counts_are_logged(
 async def test_delete_for_runs_with_empty_run_ids_is_a_silent_noop(
     db: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from .conftest import counted_saver
-
     with caplog.at_level(logging.INFO, logger="open_postgres_checkpointer.aio"):
         async with counted_saver(db) as (saver, statements):
             await saver.adelete_for_runs([])
@@ -327,14 +311,14 @@ async def test_a_pre_v4_heads_sends_parent_in_a_deleted_run_stays_for_upstreams_
     when its run is deleted, as upstream's prune keeps it: the head reads back through
     upstream unchanged, its parent included."""
     uri = upstream_written_db.uri
-    await _pre_v4_head(uri)
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        await conn.execute(
-            """UPDATE checkpoints SET metadata = metadata || jsonb_build_object(
-                   'run_id', CASE WHEN checkpoint_id = %s THEN 'new' ELSE 'old' END)
-               WHERE thread_id = 'pregel-tasks-01'""",
-            (_HEAD,),
-        )
+    await pre_v4_head(uri)
+    await execute(
+        uri,
+        """UPDATE checkpoints SET metadata = metadata || jsonb_build_object(
+               'run_id', CASE WHEN checkpoint_id = %s THEN 'new' ELSE 'old' END)
+           WHERE thread_id = 'pregel-tasks-01'""",
+        (PRE_V4_HEAD,),
+    )
     async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
         before = await upstream.aget_tuple(config("pregel-tasks-01"))
         async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as ours:

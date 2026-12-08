@@ -31,7 +31,15 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 
-from ._lifecycle import META, config, messages, new_checkpoint
+from ._lifecycle import (
+    META,
+    TYPED_FILTERS,
+    TYPED_METADATA,
+    config,
+    fetch,
+    messages,
+    new_checkpoint,
+)
 from .conftest import (
     Statements,
     _chat_graph,
@@ -55,31 +63,18 @@ _LIST_PAGE_ATTR = "open_postgres_checkpointer.aio._LIST_PAGE_SIZE"
 
 
 @pytest.fixture
-async def ours_full_copies(
-    fresh_db: str,
-) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
-    """Full copies only: these tests compare our reads with upstream's of the same rows."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        fresh_db, full_copies_only=True
-    ) as saver:
-        await saver.setup()
-        yield saver
-
-
-@pytest.fixture
-async def upstream(fresh_db: str) -> AsyncIterator[AsyncPostgresSaver]:
-    """Upstream's saver reading the same database as ``ours_full_copies``."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as saver:
+async def upstream(db: str) -> AsyncIterator[AsyncPostgresSaver]:
+    """Upstream's saver reading the same database as ``ours_full``."""
+    async with AsyncPostgresSaver.from_conn_string(db) as saver:
         yield saver
 
 
 @pytest.fixture
 async def counted(
-    fresh_db: str, ours_full_copies: AsyncOpenPostgresCheckpointer
+    db: str,
 ) -> AsyncIterator[tuple[AsyncOpenPostgresCheckpointer, Statements]]:
-    """A second saver on the set-up database whose statements are counted; warmed up. Its
-    patches are on: it takes ``ours_full_copies`` only for the database's setup()."""
-    async with counted_saver(fresh_db) as pair:
+    """A saver on the set-up database whose statements are counted; warmed up, patches on."""
+    async with counted_saver(db) as pair:
         yield pair
 
 
@@ -112,7 +107,7 @@ async def _table_rows(uri: str) -> dict[str, list[tuple[Any, ...]]]:
 # ── feature 2: one round trip, safe to retry ───────────────────────────────
 
 
-async def test_each_operation_is_one_statement(
+async def test_each_operation_is_one_statement_but_delete_thread_takes_two(
     counted: tuple[AsyncOpenPostgresCheckpointer, Statements],
 ) -> None:
     saver, statements = counted
@@ -151,24 +146,22 @@ async def test_empty_put_writes_sends_no_statements_and_creates_no_head_row(
     await saver.aput_writes(config("empty-w", "01"), [], "task")
 
     assert statements.rowcounts == []
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            "SELECT count(*) FROM opc_thread_head WHERE thread_id = 'empty-w'"
-        )
-        assert await cur.fetchone() == (0,)
+    assert await fetch(
+        db, "SELECT count(*) FROM opc_thread_head WHERE thread_id = 'empty-w'"
+    ) == [(0,)]
 
 
 async def test_a_retried_put_and_put_writes_change_nothing(
-    fresh_db: str, ours_full_copies: AsyncOpenPostgresCheckpointer
+    fresh_db: str, ours_full: AsyncOpenPostgresCheckpointer
 ) -> None:
     checkpoint = new_checkpoint("01", {"m": ["a"]}, {"m": "1"})
     writes = [("m", ["b"]), ("__interrupt__", "i")]
-    written = await ours_full_copies.aput(config("t"), checkpoint, META, {"m": "1"})
-    await ours_full_copies.aput_writes(written, writes, "task", "~0")
+    written = await ours_full.aput(config("t"), checkpoint, META, {"m": "1"})
+    await ours_full.aput_writes(written, writes, "task", "~0")
     once = await _table_rows(fresh_db)
 
-    await ours_full_copies.aput(config("t"), checkpoint, META, {"m": "1"})
-    await ours_full_copies.aput_writes(written, writes, "task", "~0")
+    await ours_full.aput(config("t"), checkpoint, META, {"m": "1"})
+    await ours_full.aput_writes(written, writes, "task", "~0")
 
     assert await _table_rows(fresh_db) == once
 
@@ -177,7 +170,7 @@ async def test_a_retried_put_and_put_writes_change_nothing(
 
 
 async def test_list_pages_match_upstreams_listing_across_threads_and_namespaces(
-    ours_full_copies: AsyncOpenPostgresCheckpointer,
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -189,14 +182,14 @@ async def test_list_pages_match_upstreams_listing_across_threads_and_namespaces(
         for ns in ("", "child:1"):
             for i in range(10):
                 await _put(
-                    ours_full_copies,
+                    ours_full,
                     config(thread, checkpoint_ns=ns),
                     f"{i:04}",
                     {"m": [i]},
                     {"m": f"{i}"},
                 )
 
-    ours_all = [t async for t in ours_full_copies.alist(None)]
+    ours_all = [t async for t in ours_full.alist(None)]
     theirs_all = [t async for t in upstream.alist(None)]
     ids = [t.config.get("configurable", {})["checkpoint_id"] for t in ours_all]
 
@@ -208,14 +201,14 @@ async def test_list_pages_match_upstreams_listing_across_threads_and_namespaces(
 
 
 async def test_list_honours_limit_before_filter_and_id_like_upstream(
-    ours_full_copies: AsyncOpenPostgresCheckpointer,
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(_LIST_PAGE_ATTR, 4)
     for i in range(15):
         cp = new_checkpoint(f"{i:04}", {"m": [i]}, {"m": f"{i}"})
-        await ours_full_copies.aput(
+        await ours_full.aput(
             config("t"), cp, {"source": "loop", "step": i % 3}, {"m": f"{i}"}
         )
     cases: list[tuple[RunnableConfig, dict[str, Any]]] = [
@@ -228,9 +221,9 @@ async def test_list_honours_limit_before_filter_and_id_like_upstream(
         (config("t", "0007"), {}),
     ]
     for where, kwargs in cases:
-        assert [
-            without_token(t) async for t in ours_full_copies.alist(where, **kwargs)
-        ] == [t async for t in upstream.alist(where, **kwargs)], (where, kwargs)
+        assert [without_token(t) async for t in ours_full.alist(where, **kwargs)] == [
+            t async for t in upstream.alist(where, **kwargs)
+        ], (where, kwargs)
 
 
 async def test_list_with_limit_zero_sends_no_statements(
@@ -246,14 +239,14 @@ async def test_list_with_limit_zero_sends_no_statements(
 
 
 async def test_a_negative_list_limit_fails_in_postgres_as_upstreams_does(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
-    await _put(ours_full_copies, config("t"), "01", {"m": [1]}, {"m": "1"})
+    await _put(ours_full, config("t"), "01", {"m": [1]}, {"m": "1"})
 
     with pytest.raises(InvalidRowCountInLimitClause):
         _ = [t async for t in upstream.alist(config("t"), limit=-1)]
     with pytest.raises(InvalidRowCountInLimitClause):
-        _ = [t async for t in ours_full_copies.alist(config("t"), limit=-1)]
+        _ = [t async for t in ours_full.alist(config("t"), limit=-1)]
 
 
 async def test_list_reads_a_value_shared_by_many_checkpoints_once(
@@ -280,7 +273,7 @@ async def test_list_reads_a_value_shared_by_many_checkpoints_once(
 
 
 async def test_list_pages_without_a_namespace_match_one_unpaged_read(
-    ours_full_copies: AsyncOpenPostgresCheckpointer,
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -291,7 +284,7 @@ async def test_list_pages_without_a_namespace_match_one_unpaged_read(
         for n, ns in enumerate(namespaces):
             for i in [*range(10), 20 + n]:
                 cp = new_checkpoint(f"{i:04}", {"m": [i]}, {"m": f"{i}"})
-                await ours_full_copies.aput(
+                await ours_full.aput(
                     config(thread, checkpoint_ns=ns),
                     cp,
                     {"source": "loop", "step": i % 3},
@@ -314,9 +307,9 @@ async def test_list_pages_without_a_namespace_match_one_unpaged_read(
     ]
     for where, kwargs in cases:
         monkeypatch.setattr(_LIST_PAGE_ATTR, 10_000)
-        unpaged = [t async for t in ours_full_copies.alist(where, **kwargs)]
+        unpaged = [t async for t in ours_full.alist(where, **kwargs)]
         monkeypatch.setattr(_LIST_PAGE_ATTR, 4)
-        paged = [t async for t in ours_full_copies.alist(where, **kwargs)]
+        paged = [t async for t in ours_full.alist(where, **kwargs)]
         theirs = [t async for t in upstream.alist(where, **kwargs)]
 
         assert paged == unpaged, (where, kwargs)
@@ -332,7 +325,7 @@ async def test_list_pages_without_a_namespace_match_one_unpaged_read(
 
 async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times(
     fresh_db: str,
-    ours_full_copies: AsyncOpenPostgresCheckpointer,
+    ours_full: AsyncOpenPostgresCheckpointer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No index orders a thread's checkpoints across namespaces, so a listing that pages
@@ -404,32 +397,28 @@ def _checkpoint_rows_read(plan: dict[str, Any]) -> int:
 
 
 async def test_delta_history_follows_the_parent_chain_and_skips_a_fork(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
     # As a DeltaChannel does: a value stored at c1 (`a` inline, `b` as a blob), then only
     # new versions with no stored value, the updates kept as writes.
     root = config("t")
     c1 = await _put(
-        ours_full_copies, root, "01", {"a": 5, "b": ["seed"]}, {"a": "1", "b": "1"}
+        ours_full, root, "01", {"a": 5, "b": ["seed"]}, {"a": "1", "b": "1"}
     )
-    c2 = await _put(ours_full_copies, c1, "02", {}, {"a": "2", "b": "2"})
-    await ours_full_copies.aput_writes(
-        c2, [("a", 1), ("b", ["x"]), ("c", "c1")], "t1", "~0"
-    )
-    c3 = await _put(ours_full_copies, c2, "03", {}, {"a": "3", "b": "3"})
-    await ours_full_copies.aput_writes(c3, [("a", 3)], "tA", "~1")
-    await ours_full_copies.aput_writes(c3, [("a", 2)], "tB", "~0")
-    fork = await _put(ours_full_copies, c2, "03b", {}, {"a": "3", "b": "3"})
-    await ours_full_copies.aput_writes(fork, [("a", 99)], "tF", "~0")
-    c4 = await _put(ours_full_copies, c3, "04", {}, {"a": "4", "b": "4"})
-    await ours_full_copies.aput_writes(
+    c2 = await _put(ours_full, c1, "02", {}, {"a": "2", "b": "2"})
+    await ours_full.aput_writes(c2, [("a", 1), ("b", ["x"]), ("c", "c1")], "t1", "~0")
+    c3 = await _put(ours_full, c2, "03", {}, {"a": "3", "b": "3"})
+    await ours_full.aput_writes(c3, [("a", 3)], "tA", "~1")
+    await ours_full.aput_writes(c3, [("a", 2)], "tB", "~0")
+    fork = await _put(ours_full, c2, "03b", {}, {"a": "3", "b": "3"})
+    await ours_full.aput_writes(fork, [("a", 99)], "tF", "~0")
+    c4 = await _put(ours_full, c3, "04", {}, {"a": "4", "b": "4"})
+    await ours_full.aput_writes(
         c4, [("a", 100)], "tT", "~0"
     )  # the target's own: pending
     channels = ["a", "b", "c", "missing"]
 
-    history = await ours_full_copies.aget_delta_channel_history(
-        config=c4, channels=channels
-    )
+    history = await ours_full.aget_delta_channel_history(config=c4, channels=channels)
 
     assert history == {
         "a": {"writes": [("t1", "a", 1), ("tB", "a", 2), ("tA", "a", 3)], "seed": 5},
@@ -438,73 +427,63 @@ async def test_delta_history_follows_the_parent_chain_and_skips_a_fork(
         "missing": {"writes": []},
     }
     for target in (c1, c2, c3, fork, c4, root, config("absent", "01")):
-        assert await ours_full_copies.aget_delta_channel_history(
+        assert await ours_full.aget_delta_channel_history(
             config=target, channels=channels
         ) == await upstream.aget_delta_channel_history(config=target, channels=channels)
 
 
 async def test_delta_history_stops_at_an_ancestor_newer_than_the_target_like_upstream(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
     # c1 names c3 as its parent before c3 exists (a thread deleted and written again
     # reuses ids this way): c3 -> c2 -> c1 -> c3 is a loop
-    c1 = await _put(ours_full_copies, config("t", "03"), "01", {}, {"a": "1"})
-    c2 = await _put(ours_full_copies, c1, "02", {}, {"a": "2"})
-    await ours_full_copies.aput_writes(c2, [("a", 2)], "t2")
-    c3 = await _put(ours_full_copies, c2, "03", {}, {"a": "3"})
-    await ours_full_copies.aput_writes(c3, [("a", 3)], "t3")
-    c4 = await _put(ours_full_copies, c3, "04", {}, {"a": "4"})
+    c1 = await _put(ours_full, config("t", "03"), "01", {}, {"a": "1"})
+    c2 = await _put(ours_full, c1, "02", {}, {"a": "2"})
+    await ours_full.aput_writes(c2, [("a", 2)], "t2")
+    c3 = await _put(ours_full, c2, "03", {}, {"a": "3"})
+    await ours_full.aput_writes(c3, [("a", 3)], "t3")
+    c4 = await _put(ours_full, c3, "04", {}, {"a": "4"})
 
     # from c2 the walk reaches c1, whose parent c3 is newer than c2: it stops there
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
-        from_c2 = await ours_full_copies.aget_delta_channel_history(
-            config=c2, channels=["a"]
-        )
+        from_c2 = await ours_full.aget_delta_channel_history(config=c2, channels=["a"])
     assert from_c2 == await upstream.aget_delta_channel_history(
         config=c2, channels=["a"]
     )
     # from c4 every ancestor is older, and the loop comes back to c3: upstream's walk
     # never returns here; ours ends at the loop
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
-        history = await ours_full_copies.aget_delta_channel_history(
-            config=c4, channels=["a"]
-        )
+        history = await ours_full.aget_delta_channel_history(config=c4, channels=["a"])
     assert history == {"a": {"writes": [("t2", "a", 2), ("t3", "a", 3)]}}
 
 
 async def test_delta_history_reads_each_checkpoint_of_a_loop_once(
-    ours_full_copies: AsyncOpenPostgresCheckpointer,
+    ours_full: AsyncOpenPostgresCheckpointer,
 ) -> None:
     # c1 names c2 as its parent before c2 exists: c2 -> c1 -> c2, a loop through every
     # checkpoint of the thread, back to the target itself
-    c1 = await _put(ours_full_copies, config("t", "02"), "01", {}, {"a": "1"})
-    await ours_full_copies.aput_writes(c1, [("a", 1)], "t1")
-    c2 = await _put(ours_full_copies, c1, "02", {}, {"a": "2"})
-    await ours_full_copies.aput_writes(
-        c2, [("a", 2)], "t2"
-    )  # the target's own: pending
+    c1 = await _put(ours_full, config("t", "02"), "01", {}, {"a": "1"})
+    await ours_full.aput_writes(c1, [("a", 1)], "t1")
+    c2 = await _put(ours_full, c1, "02", {}, {"a": "2"})
+    await ours_full.aput_writes(c2, [("a", 2)], "t2")  # the target's own: pending
 
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
-        history = await ours_full_copies.aget_delta_channel_history(
-            config=c2, channels=["a"]
-        )
+        history = await ours_full.aget_delta_channel_history(config=c2, channels=["a"])
 
     # upstream's walk never returns here; ours ends at the loop, before c2 comes round
     assert history == {"a": {"writes": [("t1", "a", 1)]}}
 
 
 async def test_an_inline_value_without_a_version_stops_the_walk_but_seeds_nothing(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
     # upstream's rule (base.py:671, 756): the walk ends at c1, and no seed is returned
-    c1 = await _put(ours_full_copies, config("t"), "01", {"a": 5}, {})
-    c2 = await _put(ours_full_copies, c1, "02", {}, {"a": "2"})
-    await ours_full_copies.aput_writes(c2, [("a", 1)], "t1", "~0")
-    c3 = await _put(ours_full_copies, c2, "03", {}, {"a": "3"})
+    c1 = await _put(ours_full, config("t"), "01", {"a": 5}, {})
+    c2 = await _put(ours_full, c1, "02", {}, {"a": "2"})
+    await ours_full.aput_writes(c2, [("a", 1)], "t1", "~0")
+    c3 = await _put(ours_full, c2, "03", {}, {"a": "3"})
 
-    history = await ours_full_copies.aget_delta_channel_history(
-        config=c3, channels=["a"]
-    )
+    history = await ours_full.aget_delta_channel_history(config=c3, channels=["a"])
 
     assert history == {"a": {"writes": [("t1", "a", 1)]}}
     assert history == await upstream.aget_delta_channel_history(
@@ -513,9 +492,9 @@ async def test_an_inline_value_without_a_version_stops_the_walk_but_seeds_nothin
 
 
 async def test_a_forked_delta_channel_graph_reads_back_as_through_upstream(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
-    app = _chat_graph(_DeltaChat).compile(checkpointer=ours_full_copies)
+    app = _chat_graph(_DeltaChat).compile(checkpointer=ours_full)
     thread = config("fork")
     for turn in range(4):
         await app.ainvoke(
@@ -528,13 +507,13 @@ async def test_a_forked_delta_channel_graph_reads_back_as_through_upstream(
     await app.ainvoke({"messages": [{"role": "user", "content": "after"}]}, forked)
     via_upstream = _chat_graph(_DeltaChat).compile(checkpointer=upstream)
 
-    configs = [t.config async for t in ours_full_copies.alist(thread)]
-    parents = [t.parent_config async for t in ours_full_copies.alist(thread)]
+    configs = [t.config async for t in ours_full.alist(thread)]
+    parents = [t.parent_config async for t in ours_full.alist(thread)]
 
     # a fork: two checkpoints share a parent
     assert len({repr(p) for p in parents if p}) < len([p for p in parents if p])
     for c in configs:
-        assert await ours_full_copies.aget_delta_channel_history(
+        assert await ours_full.aget_delta_channel_history(
             config=c, channels=["messages"]
         ) == await upstream.aget_delta_channel_history(config=c, channels=["messages"])
         assert without_token(await app.aget_state(c)) == await via_upstream.aget_state(
@@ -546,21 +525,21 @@ async def test_a_forked_delta_channel_graph_reads_back_as_through_upstream(
 
 
 async def test_a_pre_v4_checkpoint_reads_its_parents_pending_sends_like_upstream(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
-    parent = await _put(ours_full_copies, config("t"), "01", {"m": ["a"]}, {"m": "1"})
-    await ours_full_copies.aput_writes(parent, [(TASKS, "send-b")], "tb", "~1")
-    await ours_full_copies.aput_writes(parent, [(TASKS, "send-a")], "ta", "~0")
+    parent = await _put(ours_full, config("t"), "01", {"m": ["a"]}, {"m": "1"})
+    await ours_full.aput_writes(parent, [(TASKS, "send-b")], "tb", "~1")
+    await ours_full.aput_writes(parent, [(TASKS, "send-a")], "ta", "~0")
     old = new_checkpoint("02", {}, {"m": "1"})
     old["v"] = 3
-    child = await ours_full_copies.aput(parent, old, META, {})
+    child = await ours_full.aput(parent, old, META, {})
 
-    ours_tuple = await ours_full_copies.aget_tuple(child)
+    ours_tuple = await ours_full.aget_tuple(child)
 
     assert ours_tuple is not None
     assert ours_tuple.checkpoint["channel_values"][TASKS] == ["send-a", "send-b"]
     assert without_token(ours_tuple) == await upstream.aget_tuple(child)
-    assert [without_token(t) async for t in ours_full_copies.alist(config("t"))] == [
+    assert [without_token(t) async for t in ours_full.alist(config("t"))] == [
         t async for t in upstream.alist(config("t"))
     ]
 
@@ -767,74 +746,46 @@ async def test_unicode_and_odd_strings_round_trip_through_every_operation(
     assert [t async for t in saver.alist(None)] == []
 
 
-# Stored metadata of typed values, and filters whose matches JSON containment decides by
-# type: true is not 1, 1 is 1.0, a nested object and an array match by containment, null
-# is a value. Each pairs with the checkpoints it should and should not match.
-_TYPED_METADATA: list[dict[str, Any]] = [
-    {"a": {"b": 1, "c": 2}, "x": None, "f": 1, "n": 1.0, "tags": ["x", "y"]},
-    {"a": {"b": 2}, "f": True, "n": 1, "tags": ["y"]},
-    {"a": {"b": 1}, "x": "None", "f": "true", "n": "1", "tags": "x"},
-    {"deep": {"l1": {"l2": [1, {"k": "v"}]}}},
-]
-_TYPED_FILTERS: list[dict[str, Any]] = [
-    {},
-    {"a": {"b": 1}},
-    {"a": {}},
-    {"x": None},
-    {"f": True},
-    {"f": 1},
-    {"n": 1},
-    {"n": 1.0},
-    {"tags": ["x"]},
-    {"tags": "x"},
-    {"tags": []},
-    {"missing": None},
-    {"a": {"b": 1}, "tags": ["x"]},
-    {"deep": {"l1": {"l2": [{"k": "v"}]}}},
-]
-
-
 async def _put_typed(saver: BaseCheckpointSaver[Any], thread: str) -> None:
-    for i, extra in enumerate(_TYPED_METADATA):
+    for i, extra in enumerate(TYPED_METADATA):
         cp = new_checkpoint(f"{i:02}", {}, {})
         meta: Any = {**META, **extra}
         await saver.aput(config(thread), cp, meta, {})
 
 
 async def test_typed_metadata_filters_match_upstream(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
-    await _put_typed(ours_full_copies, "ours")
+    await _put_typed(ours_full, "ours")
     await _put_typed(upstream, "theirs")
 
     matched: list[list[str]] = []
-    for f in _TYPED_FILTERS:
+    for f in TYPED_FILTERS:
         ours = [
-            without_token(t)
-            async for t in ours_full_copies.alist(config("ours"), filter=f)
+            without_token(t) async for t in ours_full.alist(config("ours"), filter=f)
         ]
         assert ours == [t async for t in upstream.alist(config("ours"), filter=f)], f
         # and the rows upstream wrote match the same checkpoints
         theirs = [
             checkpoint_key(t)[2]
-            async for t in ours_full_copies.alist(config("theirs"), filter=f)
+            async for t in ours_full.alist(config("theirs"), filter=f)
         ]
         assert theirs == [checkpoint_key(t)[2] for t in ours], f
         matched.append(theirs)
 
     # the filters split the checkpoints: neither all nor none match most of them
-    assert sum(0 < len(m) < len(_TYPED_METADATA) for m in matched) >= 8
-    assert matched[_TYPED_FILTERS.index({"f": True})] == ["01"]
-    assert matched[_TYPED_FILTERS.index({"n": 1})] == ["01", "00"]
+    assert sum(0 < len(m) < len(TYPED_METADATA) for m in matched) >= 8
+    assert matched[TYPED_FILTERS.index({"f": True})] == ["01"]
+    assert matched[TYPED_FILTERS.index({"n": 1})] == ["01", "00"]
 
 
 # ── reads that find nothing, and list's bounds ───────────────────────────────
 
 
 async def test_reads_of_a_missing_thread_checkpoint_or_namespace_find_nothing_like_upstream(
-    ours_full_copies: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
-    await _put(ours_full_copies, config("t"), "01", {"m": [1]}, {"m": "1"})
+    await _put(ours_full, config("t"), "01", {"m": [1]}, {"m": "1"})
     misses: list[RunnableConfig] = [
         config("absent"),
         config("t", "02"),
@@ -842,20 +793,20 @@ async def test_reads_of_a_missing_thread_checkpoint_or_namespace_find_nothing_li
         config("t", "01", checkpoint_ns="child:1"),
     ]
     for miss in misses:
-        assert await ours_full_copies.aget_tuple(miss) is None, miss
+        assert await ours_full.aget_tuple(miss) is None, miss
         assert await upstream.aget_tuple(miss) is None, miss
-        assert [t async for t in ours_full_copies.alist(miss)] == [], miss
+        assert [t async for t in ours_full.alist(miss)] == [], miss
         assert [t async for t in upstream.alist(miss)] == [], miss
 
 
 async def test_list_before_and_limit_at_their_bounds_match_upstream(
-    ours_full_copies: AsyncOpenPostgresCheckpointer,
+    ours_full: AsyncOpenPostgresCheckpointer,
     upstream: AsyncPostgresSaver,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(_LIST_PAGE_ATTR, 4)
     for i in range(1, 9):  # 8: exactly two pages
-        await _put(ours_full_copies, config("t"), f"{i:02}", {"m": [i]}, {"m": f"{i}"})
+        await _put(ours_full, config("t"), f"{i:02}", {"m": [i]}, {"m": f"{i}"})
     cases: list[dict[str, Any]] = [
         {"limit": 1},
         {"limit": 4},  # one page exactly
@@ -870,13 +821,10 @@ async def test_list_before_and_limit_at_their_bounds_match_upstream(
         {"filter": {}},
     ]
     for kwargs in cases:
-        ours = [
-            without_token(t)
-            async for t in ours_full_copies.alist(config("t"), **kwargs)
-        ]
+        ours = [without_token(t) async for t in ours_full.alist(config("t"), **kwargs)]
         theirs = [t async for t in upstream.alist(config("t"), **kwargs)]
         assert ours == theirs, kwargs
-    assert len([t async for t in ours_full_copies.alist(config("t"), limit=9)]) == 8
+    assert len([t async for t in ours_full.alist(config("t"), limit=9)]) == 8
 
 
 async def test_a_put_with_hundreds_of_channels_is_one_statement(
@@ -903,8 +851,6 @@ async def test_a_put_with_hundreds_of_channels_is_one_statement(
     assert read_child is not None
     assert read_parent.checkpoint["channel_values"] == {**stored, **inline}
     assert read_child.checkpoint["channel_values"] == {**grown, **inline}
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            "SELECT count(*) FROM opc_blob_patch WHERE thread_id = 't'"
-        )
-        assert await cur.fetchone() == (0 if full_copies else 300,)
+    assert await fetch(
+        db, "SELECT count(*) FROM opc_blob_patch WHERE thread_id = 't'"
+    ) == [(0 if full_copies else 300,)]

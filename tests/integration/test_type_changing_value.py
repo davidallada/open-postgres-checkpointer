@@ -20,8 +20,7 @@ from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 
-from ._lifecycle import config, messages
-from .test_patch_storage import _stored
+from ._lifecycle import blob_rows, config, messages
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -109,10 +108,10 @@ async def test_ours_stores_the_bytes_value_as_a_patch_on_a_msgpack_base(
         app = _graph(_Plain).compile(checkpointer=saver)
         for step in range(len(_VALUES)):
             await app.ainvoke({"step": step}, config("t"))
-    rows = await _stored(fresh_db, "t")
-    types = {version: typ for version, typ, _ in rows}
+    rows = await blob_rows(fresh_db, "t")
+    types = {version: typ for _, _, version, typ, _ in rows}
 
-    patched_on = {(typ, types[base]) for _, typ, base in rows if base is not None}
+    patched_on = {(typ, types[base]) for *_, typ, base in rows if base is not None}
 
     assert ("opc:zstd-patch:bytes", "opc:zstd:msgpack") in patched_on
 

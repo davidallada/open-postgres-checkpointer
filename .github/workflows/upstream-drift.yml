@@ -74,12 +74,13 @@ jobs:
         run: uv run --no-sync pytest -q tests/test_migrations.py tests/contract tests/ordering
       # Upstream's own behaviour: the corpus must still round-trip through its
       # serializer, its saver must still write rows shaped like the corpus, and must
-      # still pass the conformance suite on our rig.
+      # still pass the conformance suite on our rig. The corpus file checks are unit
+      # tests and the rest integration tests, so the marker filter selects both.
       - id: upstream
         name: Corpus, corpus regeneration and upstream baseline conformance against the newest upstream
         run: >
-          uv run --no-sync pytest -m integration -q
-          tests/integration/test_upstream_corpus.py
+          uv run --no-sync pytest -m "integration or not integration" -q
+          tests/test_corpus_files.py
           tests/integration/test_corpus_regenerates.py
           tests/integration/test_conformance_baseline.py
       # Our saver on the newest upstream: what a fresh install of this package resolves.

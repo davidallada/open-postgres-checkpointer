@@ -18,9 +18,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from psycopg import AsyncConnection
 
-from ._lifecycle import config
+from ._lifecycle import config, fetch
 from .conftest import _chat_graph, _DeltaChat
 
 if TYPE_CHECKING:
@@ -39,15 +38,13 @@ _DEEP_UNSEEDED, _DEEP_SEEDED, _CONTROL = 2, 60, _TURNS - 5
 
 
 async def _newer_rows(uri: str, thread: str, checkpoint_id: str) -> int:
-    async with await AsyncConnection.connect(uri) as conn:
-        cur = await conn.execute(
-            """SELECT count(*) FROM checkpoints
-            WHERE thread_id = %s AND checkpoint_ns = '' AND checkpoint_id > %s""",
-            (thread, checkpoint_id),
-        )
-        row = await cur.fetchone()
-    assert row is not None
-    return int(row[0])
+    ((newer,),) = await fetch(
+        uri,
+        """SELECT count(*) FROM checkpoints
+        WHERE thread_id = %s AND checkpoint_ns = '' AND checkpoint_id > %s""",
+        (thread, checkpoint_id),
+    )
+    return int(newer)
 
 
 def _messages(values: dict[str, Any]) -> list[tuple[str | None, Any]]:

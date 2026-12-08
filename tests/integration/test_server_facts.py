@@ -13,7 +13,6 @@ Each test creates and drops its own scratch table, so a behaviour change shows u
 
 from __future__ import annotations
 
-import os
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -62,25 +61,4 @@ async def test_on_conflict_duplicates_in_one_statement(
     finally:
         await conn.execute(
             sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(tag))
-        )
-
-
-async def test_server_facts_captured(conn: AsyncConnection[Any]) -> None:
-    """Record the server version and its TOAST compression default."""
-
-    async def _show(name: str) -> Any:
-        cur = await conn.execute(sql.SQL("SHOW {}").format(sql.Identifier(name)))
-        row = await cur.fetchone()
-        assert row is not None
-        return row[0]
-
-    version_num = await _show("server_version_num")
-    compression = await _show("default_toast_compression")
-    print(  # noqa: T201 — evidence side-channel, read with `pytest -s`
-        f"[server-facts] server_version_num={version_num} default_toast_compression={compression}"
-    )
-    requested = os.environ.get("OPC_POSTGRES_VERSION", "")
-    if requested:
-        assert str(version_num).startswith(requested), (
-            f"expected server_version_num to start with requested {requested!r}, got {version_num!r}"
         )
