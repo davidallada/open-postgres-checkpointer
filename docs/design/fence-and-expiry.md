@@ -181,6 +181,17 @@ exists, so admitting none means the row is gone. Test:
 3. **Puts without a token** (by design, U7).
 4. **Subgraph namespaces.** Not fenced; a race is caught at the root namespace's next put.
 5. **Double execution.** The fence picks the winner; it does not stop the loser's nodes (U5).
+6. **Concurrent resumes that both stop at an interrupt (`aput_writes`).** The fence checks root
+   `put`, not `aput_writes`. Two concurrent `Command(resume=...)` runs from an interrupted
+   checkpoint share the same read token and write `__resume__` / `__interrupt__` rows directly onto
+   that checkpoint via `UPSERT_WRITES_SQL`; if both stop at a subsequent interrupt without calling
+   `aput`, neither raises `ThreadConflictError` and the second overwrites the first's pending
+   writes. Because LangGraph reuses one read token across all `aput_writes` of a run (U1, including
+   parallel `Send` tasks), skips the upfront `__resume__` write on dict-form
+   `Command(resume={id: val})`, and can issue `aput_writes` before `aput` (U6), fencing
+   `aput_writes` cannot reuse the `PUT_SQL` token rule without per-run ownership or run leases
+   ([ADR-0039](../adr/0039-out-of-scope.md)). Applications with multi-interrupt graphs should
+   serialize resumes per `thread_id` above the checkpointer.
 
 ### 2.5 What the loser sees
 

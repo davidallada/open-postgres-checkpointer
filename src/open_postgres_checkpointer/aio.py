@@ -904,6 +904,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         A thread with no head row gets one, so a thread whose only rows are writes still
         expires ([`asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]);
         an existing head row is left as it is.
+
+        Unlike ``aput``, ``aput_writes`` is not fenced: two concurrent resumes from an
+        interrupted checkpoint that both stop at another interrupt without calling
+        ``aput`` are not refused and can overwrite each other's pending writes on that
+        checkpoint. Serialize resumes per ``thread_id`` above the checkpointer for graphs
+        with sequential interrupts.
         """
         if not writes:
             return

@@ -170,7 +170,10 @@ database's clock ([fence and expiry design](design/fence-and-expiry.md)).
   that still exists), idempotently, or as a thread's first write; a `put` without a token is
   admitted. A refused `put` writes nothing and
   raises `ThreadConflictError` ([ADR-0017](adr/0017-fence-scope.md)). The check runs inside the
-  `put` statement, so `put` stays one round trip.
+  `put` statement, so `put` stays one round trip. `aput_writes` is not fenced: two concurrent
+  resumes from an interrupt that both stop at another interrupt without writing a checkpoint are
+  not refused — serialize resumes per `thread_id` above the checkpointer
+  ([fence and expiry design §2.4](design/fence-and-expiry.md#24-what-the-fence-does-not-cover)).
 - **Expiry.** `asweep_expired(idle_for=…)` deletes whole threads idle longer than `idle_for` on the
   database clock, re-checking each against the checkpoint table before it deletes, so a thread
   deleted and re-created is never swept ([ADR-0019](adr/0019-expiry-model.md)). One call deletes at
