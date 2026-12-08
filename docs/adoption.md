@@ -195,7 +195,10 @@ refuses calls in child processes with `CheckpointerError`.
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
-  `base_cache_bytes` (64 MiB by default). By default (`DEFAULT_PATCH_CONFIG`), values under 256
+  `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
+  on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
+  zstd-compressed full copies while still reading existing patches, unlike `full_copies_only=True`,
+  which writes plain upstream-readable rows). By default (`DEFAULT_PATCH_CONFIG`), values under 256
   bytes stay plain (`min_compress_bytes=256`), values under 1 KiB are compressed but never patched
   (`min_patch_bytes=1024`), and patches are kept when at most 25% of their base's stored size
   (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
@@ -262,7 +265,8 @@ on PostgreSQL 16, run before the first release.
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
-- A value larger than `base_cache_bytes` is stored as full copies: no base that size is held.
+- A value larger than `base_cache_bytes` is stored as compressed full copies: no base over the
+  bound is held or fetched (`base_cache_bytes=0` disables patching altogether).
   Raising the bound lets such a value patch up to about 128 MB, past which a value and
   its base no longer fit zstd's window; set it per saver for threads of 64–128 MB values.
 - With a 16, 64 and 256 MiB base cache, 50 threads of about 1 MB on one saver grew RSS by 28 MB,

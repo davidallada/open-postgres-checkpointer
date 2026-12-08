@@ -302,7 +302,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     Patches are on by default. ``full_copies_only=True`` writes only rows
     upstream's saver can read, and still reads patches: a fleet deploys with it everywhere,
     then turns patches on. ``base_cache_bytes`` bounds the full copies
-    held in memory to patch against.
+    held in memory (and fetched on a cache miss) to patch against; ``0`` disables both
+    base caching and patching while still compressing full copies and pending writes.
 
     Serializing stored values and writes, compressing, patching and decoding them run on
     one thread per saver, never on the event loop, so zstd's large, short-lived buffers
@@ -327,8 +328,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         serde: Optional checkpoint serializer (defaults to LangGraph's `JsonPlusSerializer`).
         full_copies_only: When True, write only plain `langgraph-checkpoint-postgres` rows
             (useful during rolling deploys) while still reading patches.
-        base_cache_bytes: Byte bound on the in-memory LRU cache of full-copy bases
-            (default 64 MiB; 0 disables caching).
+        base_cache_bytes: Byte bound on the in-memory LRU cache of full-copy bases and
+            on the largest base fetched on a cache miss (default 64 MiB). ``0`` disables
+            both base caching and patching: writes store zstd-compressed full copies
+            (unlike ``full_copies_only=True``, which writes plain upstream-readable rows),
+            while reads still decode existing patches without building cached bases.
         patch_config: Write-side compression and patching thresholds
             ([`PatchConfig`][open_postgres_checkpointer.PatchConfig]; defaults to
             `DEFAULT_PATCH_CONFIG`).

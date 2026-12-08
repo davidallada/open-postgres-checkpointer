@@ -501,6 +501,33 @@ async def test_a_reader_whose_cache_holds_no_base_builds_none(
         assert saver._base_cache.held == 0
 
 
+async def test_base_cache_bytes_zero_disables_patching_while_still_compressing_and_reading(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``base_cache_bytes=0`` disables both base caching and patching: writes fetch no
+    base and store zstd-compressed full copies, while reads still decode existing patches."""
+    last = await grow(ours, "t", 3)
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, base_cache_bytes=0
+    ) as saver:
+        read = await saver.aget_tuple(last)
+        assert read is not None
+        assert read.checkpoint["channel_values"]["m"] == step_value(3)
+
+        rows = await _base_rows_fetched(saver, monkeypatch, last, 4, step_value(4))
+        assert rows == []
+        assert saver._base_cache.held == 0
+
+    assert (await stored_forms(db, "t"))[-1] == ("04", FULL_TYPE, None)
+    reread = await fresh_reader.aget_tuple(config("t"))
+    assert reread is not None
+    assert reread.checkpoint["channel_values"]["m"] == step_value(4)
+
+
 async def test_a_writer_fetches_no_base_for_a_value_far_smaller_than_it(
     db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
