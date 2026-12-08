@@ -31,4 +31,4 @@ one on our first `put` or `put_writes` to it.
 
 ## References
 
-- [fence-and-expiry.md §3.1](../design/fence-and-expiry.md), `tests/integration/test_fence_expiry.py`
+- [fence-and-expiry.md §3.1](../design/fence-and-expiry.md), `tests/integration/test_fence.py`, `test_sweep.py` and `test_setup.py`

@@ -53,5 +53,5 @@ upstream's other constructor shapes.
 ## References
 
 - `src/open_postgres_checkpointer/aio.py` (`AsyncOpenPostgresCheckpointer.__init__`)
-- `tests/integration/test_setup_and_pool.py`
+- `tests/integration/test_pool.py`
 - [Compatibility promise](../compatibility.md#constructors)

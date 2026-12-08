@@ -16,7 +16,7 @@ in the format of the upstream corpus one directory up (`../README.md`), plus:
 | `delta.jsonl` | `ours-delta` | a `DeltaChannel` chat: compressed deltas in `checkpoint_writes`, no `messages` blob |
 | `subgraph.jsonl` | `ours-subgraph` | a compiled subgraph node: patches inside `child:<id>` namespaces too |
 
-`tests/integration/test_our_corpus.py` builds each file's database at the migration versions
+`tests/integration/test_stored_format.py` builds each file's database at the migration versions
 it records, inserts the rows, runs HEAD's `setup()`, and asserts every read equals the
 recorded one. From 1.0.0rc1 on this corpus is the on-disk format's regression guard: a
 failure means HEAD cannot read what a released version stored. Fix the reader; never

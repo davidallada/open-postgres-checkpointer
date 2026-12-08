@@ -47,7 +47,7 @@ it.
 ## Consequences
 
 - `list_threads` keyset pages push `(checkpoint_id, thread_id) < (...)` directly into the index
-  condition without incremental sorting on ties (`measured` by `tests/integration/test_read_plans.py`).
+  condition without incremental sorting on ties (`measured` by `tests/integration/test_query_plans.py`).
 - Unfiltered `list_threads` can satisfy `c.thread_id` from the index during `NOT EXISTS` checks on
   non-latest root checkpoints (`inferred` from the index key columns).
 - Existing version-7 databases upgrade automatically on the next `setup()` call, with a brief drop

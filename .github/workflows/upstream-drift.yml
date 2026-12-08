@@ -84,13 +84,14 @@ jobs:
           tests/integration/test_corpus_regenerates.py
           tests/integration/test_conformance_baseline.py
       # Our saver on the newest upstream: what a fresh install of this package resolves.
+      # The deselected tests share these files but were never part of this step.
       - id: ours
         name: Our saver against the newest upstream
         run: >
           uv run --no-sync pytest -m integration -q
           tests/integration/test_conformance.py
-          tests/integration/test_our_corpus.py
-          tests/integration/test_read_upstream_written.py
+          tests/integration/test_stored_format.py
+          tests/integration/test_upstream_written.py
       - name: Name an install failure
         if: failure() && (steps.sync.outcome == 'failure' || steps.upgrade.outcome == 'failure' || steps.versions.outcome == 'failure' || steps.imports.outcome == 'failure')
         run: |

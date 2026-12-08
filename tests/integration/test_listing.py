@@ -35,9 +35,8 @@ from open_postgres_checkpointer import (
     aio,
     alist_threads,
 )
-from open_postgres_checkpointer.rehydrate import rehydrate
 
-from ._lifecycle import TYPED_FILTERS, TYPED_METADATA, fetch
+from ._lifecycle import TYPED_FILTERS, TYPED_METADATA
 from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
 
 if TYPE_CHECKING:
@@ -45,10 +44,19 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.integration
 
+
 _TENANTS = ("acme", "globex", "initech")
+
+
 _TIERS = ("free", "paid")
+
+
 _USERS = ("u1", "u2")
+
+
 _UNLISTED = {"only-writes", "only-subgraph"}
+
+
 _Entry = tuple[str, str, dict[str, Any], str]
 
 
@@ -60,13 +68,28 @@ async def _inner(state: dict[str, Any]) -> dict[str, list[AIMessage]]:
 # A subgraph that interrupts: the root's latest checkpoint is then older than the
 # subgraph namespace's checkpoints.
 _paused_sub: Any = StateGraph(_Chat)
+
+
 _paused_sub.add_node("inner", _inner)
+
+
 _paused_sub.add_edge(START, "inner")
+
+
 _paused_sub.add_edge("inner", END)
+
+
 _paused: Any = StateGraph(_Chat)
+
+
 _paused.add_node("child", _paused_sub.compile())
+
+
 _paused.add_edge(START, "child")
+
+
 _paused.add_edge("child", END)
+
 
 _GRAPHS: dict[str, Any] = {
     "plain": _chat_graph(_Chat),
@@ -74,6 +97,8 @@ _GRAPHS: dict[str, Any] = {
     "subgraph": _subgraph_graph(),
     "paused": _paused,
 }
+
+
 _WRITERS = ("upstream", "ours", "full", "adopted")
 
 
@@ -315,48 +340,6 @@ async def test_a_write_between_pages_is_never_listed_twice(
         "t1",
         "t5",
     ]
-
-
-async def _index_valid(db: str) -> bool | None:
-    """Whether the listing index is valid; None when it does not exist."""
-    rows = await fetch(
-        db,
-        """SELECT i.indisvalid FROM pg_index i
-           WHERE i.indexrelid = to_regclass('opc_checkpoints_root_latest')""",
-    )
-    return rows[0][0] if rows else None
-
-
-async def test_setup_rebuilds_a_listing_index_an_interrupted_build_left_invalid(
-    db: str,
-) -> None:
-    """An interrupted ``CREATE INDEX CONCURRENTLY`` leaves an invalid index and no ledger
-    row; ``IF NOT EXISTS`` alone would keep it (design §5 item 5)."""
-    assert await _index_valid(db) is True
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            """UPDATE pg_index SET indisvalid = false
-               WHERE indexrelid = 'opc_checkpoints_root_latest'::regclass"""
-        )
-        await conn.execute("DELETE FROM opc_migrations WHERE v = 8")
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        await saver.setup()
-
-    assert await _index_valid(db) is True
-
-
-async def test_rehydrate_leaves_the_listing_index(
-    ours: AsyncOpenPostgresCheckpointer, db: str
-) -> None:
-    """docs/compatibility.md: the index stays after a rollback, dropped by hand with our tables."""
-    app = _chat_graph(_Chat).compile(checkpointer=ours)
-    await app.ainvoke(
-        {"messages": [{"role": "user", "content": "hi"}]},
-        {"configurable": {"thread_id": "t"}},
-    )
-    await rehydrate(db)
-
-    assert await _index_valid(db) is True
 
 
 def _root(thread: str, checkpoint_id: str | None = None) -> RunnableConfig:

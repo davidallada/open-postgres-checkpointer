@@ -9,7 +9,7 @@ verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:16Z, commit: c10cfc9e06e1}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_sql.py}
-  - {id: s2, resource: tests/integration/test_read_plans.py}
+  - {id: s2, resource: tests/integration/test_query_plans.py}
   - {id: s3, resource: docs/design/pg18-floor.md}
   - {id: s4, resource: docs/design/s6-thread-listing.md}
 ---
@@ -45,4 +45,4 @@ this: at about 100 rows the table fits one page and a scan is legitimate.
 ## Verify
 
 - `src/open_postgres_checkpointer/_sql.py` :: `without the LIMIT 1 the planner flattens the lateral`
-- `tests/integration/test_read_plans.py` :: `Seq Scan on opc_blob_patch`
+- `tests/integration/test_query_plans.py` :: `Seq Scan on opc_blob_patch`

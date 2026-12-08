@@ -24,7 +24,7 @@ writes and reads it, and the choices that are not in [architecture.md](../archit
   `opc_patching_off`, `opc_thread_head`, `opc_head_seq` and `opc_checkpoints_root_latest`; see
   [Adopting the saver](../adoption.md#storage-format-and-versioning)). A database upstream set up
   therefore needs one `setup()` call before this saver uses it; that call adds only our own
-  objects (`tests/integration/test_setup_and_pool.py`, `measured`). Upstream's ledger is untouched.
+  objects (`tests/integration/test_setup.py`, `measured`). Upstream's ledger is untouched.
 
 ## Write path
 

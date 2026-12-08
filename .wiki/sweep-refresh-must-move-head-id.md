@@ -8,7 +8,7 @@ verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:08Z, commit: 64a390cebd3b}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "SWEEP_THREAD_SQL: refreshed CTE sets touched_at and head_id = c.newer_root; seq unchanged"}
-  - {id: s2, resource: tests/integration/test_fence_expiry.py, title: test_a_thread_upstream_wrote_last_expires_one_idle_period_later and its tokenless-put and lagging-clock siblings}
+  - {id: s2, resource: tests/integration/test_sweep.py, title: test_a_thread_upstream_wrote_last_expires_one_idle_period_later and its tokenless-put and lagging-clock siblings}
   - {id: s3, resource: docs/design/s5-fence-expiry.md, title: fence expiry design; commit 83e691d made the sweep refresh the clock of a thread with a newer upstream checkpoint}
 ---
 

@@ -44,7 +44,7 @@ jobs:
           - {pg: "18", required: false}
     env:
       # Read by the postgres_uri fixture (tests/integration/conftest.py) and asserted
-      # by the smoke test, so a cell proves it ran on the server it asked for.
+      # by tests/integration/test_server_facts.py, so a cell proves it ran on the server it asked for.
       OPC_POSTGRES_VERSION: ${{ matrix.pg }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -67,5 +67,10 @@ jobs:
       # would otherwise rewrite the lock's index URLs and trip a --locked check).
       # Only the test group; --no-sync below keeps `uv run` from re-adding the default `dev` group.
       - run: uv sync --frozen --no-default-groups --group test
+      # Skipped here, run by ci.yml: corpus regeneration starts its own postgres:16 and
+      # ignores the matrix version (upstream-drift runs it too); bench scenarios test harness code.
       - name: Integration suite on PostgreSQL ${{ matrix.pg }}
-        run: uv run --no-sync pytest tests/integration -m integration --maxfail=1 -q
+        run: >
+          uv run --no-sync pytest tests/integration -m integration --maxfail=1 -q
+          --ignore=tests/integration/test_corpus_regenerates.py
+          --ignore=tests/integration/test_bench_scenarios.py

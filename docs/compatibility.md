@@ -4,7 +4,7 @@ Two-way compatibility with upstream's `langgraph-checkpoint-postgres` saver is g
 ([ADR-0037](adr/0037-patches-on-by-default.md)). The promise is:
 
 - **Adopt in place.** The saver reads every row upstream's saver wrote. Pointing it at an existing
-  database needs no data migration. `tests/integration/test_read_upstream_written.py` checks it
+  database needs no data migration. `tests/integration/test_upstream_written.py` checks it
   against rows upstream's own saver wrote (`tests/corpus/`).
 - **Upstream cannot read what we write.** Once this saver has written to a thread, upstream's saver
   must not be used on that thread. A rolling deploy avoids that window with full-copies mode

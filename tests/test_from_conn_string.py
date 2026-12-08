@@ -4,7 +4,6 @@ does, instead of the pool's timeout that hides it."""
 from __future__ import annotations
 
 import dataclasses
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -18,6 +17,8 @@ from open_postgres_checkpointer import (
     OpenPostgresCheckpointer,
     PoolConfigError,
 )
+
+from .conftest import OpenPool
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -88,13 +89,8 @@ class _Item:
     value: int
 
 
-class _OpenPool:
-    closed = False
-    name = "stub-pool"
-
-
 async def test_aclose_is_idempotent_and_safe_with_allowlist_clones() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
     saver = AsyncOpenPostgresCheckpointer(pool, serde=strict)
     clone = cast(
@@ -120,26 +116,10 @@ async def test_aclose_is_idempotent_and_safe_with_allowlist_clones() -> None:
         await clone._on_codec_thread(lambda: 1)
 
 
-async def test_asweep_expired_rejects_negative_idle_for() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
-        with pytest.raises(ValueError, match="idle_for must be non-negative"):
-            await saver.asweep_expired(timedelta(seconds=-1))
-
-
-@pytest.mark.parametrize("max_threads", [0, -1, -2])
-async def test_a_sweep_refuses_max_threads_below_one(max_threads: int) -> None:
-    """Below 1 a sweep could never make progress, so a `while report.more` loop would spin."""
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
-        with pytest.raises(ValueError, match="max_threads must be at least 1"):
-            await saver.asweep_expired(timedelta(0), max_threads=max_threads)
-
-
 async def test_with_allowlist_clones_share_patching_off_and_migrations_checked() -> (
     None
 ):
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
     async with AsyncOpenPostgresCheckpointer(pool, serde=strict) as saver:
         clone_a = cast(
@@ -168,7 +148,7 @@ async def test_with_allowlist_clones_share_patching_off_and_migrations_checked()
 async def test_aprune_deduplicates_thread_ids_preserving_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     seen: list[str] = []
 
     async def fake_retain(thread_id: str, _policy: object) -> int:
@@ -182,45 +162,12 @@ async def test_aprune_deduplicates_thread_ids_preserving_order(
     assert seen == ["t1", "t2", "t3"]
 
 
-@pytest.mark.parametrize("full_copies", [False, True], ids=["patches", "full-copies"])
-async def test_prune_rejects_keep_last_below_one_or_with_delete(
-    full_copies: bool,
-) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
-    async with AsyncOpenPostgresCheckpointer(
-        pool, full_copies_only=full_copies
-    ) as saver:
-        with pytest.raises(ValueError, match="keep_last"):
-            await saver.aprune(["t"], keep_last=0)
-        with pytest.raises(ValueError, match="keep_last"):
-            await saver.aprune(["t"], strategy="delete", keep_last=2)
-
-
-@pytest.mark.parametrize("full_copies", [False, True], ids=["patches", "full-copies"])
-async def test_prune_and_delete_for_runs_refuse_a_str_or_an_unknown_strategy(
-    full_copies: bool,
-) -> None:
-    """A str is refused, not taken one character per thread or run: ``"t"`` would prune
-    thread ``t``; an unknown strategy is refused, not run as keep_latest. The pool has no
-    connections, so each is refused before it sends a statement."""
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
-    async with AsyncOpenPostgresCheckpointer(
-        pool, full_copies_only=full_copies
-    ) as saver:
-        with pytest.raises(TypeError, match="not a str"):
-            await saver.aprune("t")
-        with pytest.raises(TypeError, match="not a str"):
-            await saver.adelete_for_runs("r-0")
-        with pytest.raises(ValueError, match="Unknown prune strategy"):
-            await saver.aprune(["t"], strategy="keep_last")
-
-
 async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from open_postgres_checkpointer import _patch
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     async with AsyncOpenPostgresCheckpointer(pool) as saver:
         serde = saver.serde
         base_items = [f"turn-{i}: payload-{i * 7919}" for i in range(200)]
@@ -683,7 +630,7 @@ def test_a_bare_connection_is_refused_at_construction() -> None:
 async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None:
     import gc
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _OpenPool())
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
 
     # An owning saver dropped without closing emits ResourceWarning.
     def _drop_unclosed() -> None:

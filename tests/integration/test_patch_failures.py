@@ -1,0 +1,405 @@
+"""Patch storage (docs/architecture.md §4-§5) under failure and concurrency against real
+Postgres: upstream's prune and a base pruned under a writer, version strings that
+coincide, a failure at each statement, cancellation, concurrent runs and readers, and a
+corrupted patch or missing side row raising ``PatchError``.
+
+Values are message lists that grow by one message per checkpoint, as in
+``test_patch_storage.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Any, Literal
+
+import pytest
+from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
+from psycopg.errors import ForeignKeyViolation
+
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, PatchError, _sql
+
+from ._lifecycle import (
+    FULL_TYPE,
+    META,
+    PATCH_TYPE,
+    all_read_back,
+    config,
+    fetch,
+    grow,
+    put_step,
+    run_value,
+    step_value,
+    stored_forms,
+    versioned_checkpoint,
+)
+
+if TYPE_CHECKING:
+    from langchain_core.runnables import RunnableConfig
+
+pytestmark = pytest.mark.integration
+
+
+# ── upstream's prune, a base pruned under a writer, coinciding versions ──────
+
+
+async def test_an_upstream_prune_that_would_drop_a_kept_patchs_base_fails_whole(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await grow(ours, "t", 6)  # the latest value is a patch on checkpoint 1's full copy
+    before = await stored_forms(db, "t")
+
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        with pytest.raises(ForeignKeyViolation):
+            await upstream.aprune(["t"], strategy="keep_latest")
+
+    assert await stored_forms(db, "t") == before
+    assert await all_read_back(fresh_reader, "t") == 6
+
+
+async def test_a_writer_whose_base_was_pruned_by_another_process_writes_a_full_copy(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    # `ours` holds checkpoint 1's full copy as its base
+    last = await grow(ours, "t", 5)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, full_copies_only=True
+    ) as other:
+        handed = await put_step(other, last, 6, step_value(6))
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aprune(["t"], strategy="keep_latest")  # takes 1-5 and their rows
+
+    await put_step(ours, handed, 7, step_value(7))
+
+    assert [(v, t) for v, t, _ in await stored_forms(db, "t")] == [
+        ("06", "msgpack"),
+        ("07", FULL_TYPE),
+    ]
+    assert await all_read_back(ours, "t") == 2
+    assert await all_read_back(fresh_reader, "t") == 2
+
+
+async def test_threads_whose_version_strings_coincide_read_their_own_values(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    configs = {"t1": config("t1"), "t2": config("t2")}
+    for step in range(1, 6):
+        for thread, run in (("t1", ""), ("t2", "x")):
+            # the same version strings in both threads, different contents
+            value = run_value(run, step) if run else step_value(step)
+            configs[thread] = await ours.aput(
+                configs[thread],
+                versioned_checkpoint(f"c{run}{step:02}", value, f"{step:02}"),
+                META,
+                {"m": f"{step:02}"},
+            )
+
+    for reader in (ours, fresh_reader):
+        for thread in ("t1", "t2"):
+            assert await all_read_back(reader, thread) == 5
+    for thread in ("t1", "t2"):
+        assert any(t == PATCH_TYPE for _, t, _ in await stored_forms(db, thread))
+
+
+async def _put_coinciding(
+    saver: AsyncOpenPostgresCheckpointer,
+    parent: RunnableConfig,
+    step: int,
+    run: str,
+) -> RunnableConfig:
+    """Checkpoint ``c{run}{step}`` holding ``run_value(run, step)`` (``step_value(step)``
+    with no run) at version ``{step}``, the same string whatever the run."""
+    value = run_value(run, step) if run else step_value(step)
+    return await saver.aput(
+        parent,
+        versioned_checkpoint(f"c{run}{step:02}", value, f"{step:02}"),
+        META,
+        {"m": f"{step:02}"},
+    )
+
+
+async def test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinciding_versions(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Deleting a thread forgets its cached bases. Another saver recreates the thread with
+    the same version strings, so a base kept from before the delete would carry the
+    version of the new full copy but the deleted content: the next patch would be made
+    against the wrong bytes and the database could not tell."""
+    await grow(ours, "t", 5)
+    await ours.adelete_thread("t")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        last = await _put_coinciding(other, config("t"), 1, "x")
+
+    for step in range(2, 6):
+        last = await _put_coinciding(ours, last, step, "x")
+
+    assert await all_read_back(ours, "t") == 5
+    assert await all_read_back(fresh_reader, "t") == 5
+    assert await stored_forms(db, "t") == [
+        ("01", FULL_TYPE, None),
+        *[(f"{i:02}", PATCH_TYPE, "01") for i in range(2, 6)],
+    ]
+
+
+async def test_root_and_subgraph_namespaces_with_coinciding_versions_read_their_own_values(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """One thread, one channel, equal versions in the root and a subgraph namespace: each
+    namespace patches against, and reads, its own base (rule 5)."""
+    root, sub = config("t"), config("t", checkpoint_ns="sub")
+    for step in range(1, 6):
+        root = await _put_coinciding(ours, root, step, "")
+        sub = await _put_coinciding(ours, sub, step, "x")
+
+    for reader in (ours, fresh_reader):
+        assert await all_read_back(reader, "t") == 5
+        assert await all_read_back(reader, "t", "sub") == 5
+    assert await fetch(
+        db,
+        """SELECT checkpoint_ns, count(*) FROM opc_blob_patch WHERE thread_id = 't'
+           GROUP BY checkpoint_ns ORDER BY checkpoint_ns""",
+    ) == [("", 4), ("sub", 4)]
+
+
+# ── failures, retries and cancellation ───────────────────────────────────────
+
+
+class _Crash(Exception):
+    """A connection lost before or after one statement ran."""
+
+
+async def _run_failing_at(
+    db: str,
+    thread: str,
+    k: int,
+    when: Literal["before", "after"],
+    recovery: Literal["retry", "restart"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> bool:
+    """Puts 4-7 on ``thread`` through a fresh saver whose ``k``-th statement fails, then
+    the recovery; returns whether the failure fired."""
+    fired = False
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        real = saver._fetch
+        sent = 0
+
+        async def fail_at_k(query: Any, params: Any) -> Any:
+            nonlocal sent, fired
+            sent += 1
+            if sent - 1 == k and when == "before":
+                fired = True
+                raise _Crash
+            rows = await real(query, params)
+            if sent - 1 == k:
+                fired = True
+                raise _Crash
+            return rows
+
+        monkeypatch.setattr(saver, "_fetch", fail_at_k)
+        parent, step = config(thread, "c03"), 4
+        while step < 8:
+            try:
+                parent = await put_step(saver, parent, step, step_value(step))
+                step += 1
+            except _Crash:
+                if recovery == "restart":
+                    break  # `retry` sends the same put again
+        monkeypatch.undo()
+    if step < 8:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as restarted:
+            latest = await restarted.aget_tuple(config(thread))
+            assert latest is not None
+            parent = latest.config
+            step = int(parent.get("configurable", {})["checkpoint_id"][-2:]) + 1
+            while step < 8:
+                parent = await put_step(restarted, parent, step, step_value(step))
+                step += 1
+    return fired
+
+
+@pytest.mark.parametrize("recovery", ["retry", "restart"])
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("k", range(5))
+async def test_a_failure_at_any_statement_of_a_run_leaves_every_value_readable(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+    k: int,
+    when: Literal["before", "after"],
+    recovery: Literal["retry", "restart"],
+) -> None:
+    """The crash test, at statement ``k`` of a run on a fresh saver.
+
+    The run (puts 4-7 on a 3-checkpoint thread) sends 5 statements: put 4 fetches its
+    base first. ``after`` loses the reply of a statement that committed. ``retry`` repeats
+    the failed put on the same saver, as a client does after a lost reply; ``restart``
+    resumes from the thread's latest checkpoint in a new saver, as a restarted process does.
+    """
+    await grow(ours, "t", 3)
+
+    fired = await _run_failing_at(db, "t", k, when, recovery, monkeypatch)
+
+    assert fired
+    assert await all_read_back(fresh_reader, "t") == 7
+    assert any(t == PATCH_TYPE for _, t, _ in await stored_forms(db, "t"))
+
+
+async def test_a_put_cancelled_between_dump_and_execute_leaves_the_next_put_working(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    last = await grow(ours, "t", 3)
+    real = ours._fetch
+    stalled = asyncio.Event()
+
+    async def stall_the_put(query: Any, params: Any) -> Any:
+        if query is _sql.PUT_SQL:
+            stalled.set()
+            await asyncio.Event().wait()  # values serialized and encoded, never sent
+        return await real(query, params)
+
+    monkeypatch.setattr(ours, "_fetch", stall_the_put)
+    task = asyncio.create_task(put_step(ours, last, 4, step_value(4)))
+    await stalled.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    monkeypatch.undo()
+
+    fourth = await put_step(ours, last, 4, step_value(4))
+    await put_step(ours, fourth, 5, step_value(5))
+
+    assert await all_read_back(fresh_reader, "t") == 5
+    assert any(t == PATCH_TYPE for _, t, _ in await stored_forms(db, "t"))
+
+
+# ── concurrency ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("savers", ["one-saver", "two-savers"])
+async def test_two_concurrent_runs_on_one_thread_both_read_back(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    savers: str,
+) -> None:
+    """Two runs fork one thread at the same checkpoint (docs/architecture.md §6)."""
+    last = await grow(ours, "t", 3)
+
+    async def run(saver: AsyncOpenPostgresCheckpointer, tag: str) -> None:
+        parent = last
+        for step in range(4, 12):
+            parent = await put_step(saver, parent, step, run_value(tag, step), run=tag)
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as second:
+        other = ours if savers == "one-saver" else second
+        await asyncio.gather(run(ours, "a"), run(other, "b"))
+
+    assert await all_read_back(fresh_reader, "t") == 3 + 2 * 8
+
+
+async def test_readers_on_other_savers_read_one_bases_patches_while_a_run_writes(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """Lockstep, not timing: after each put the writer waits until every reader has
+    finished a pass that started after it, while readers keep reading into the next put."""
+    last = await grow(ours, "t", 2)
+    puts = 0  # puts done so far
+    seen = [0, 0, 0]  # per reader: puts done when its latest finished pass started
+    passes = 0
+    progress = asyncio.Condition()
+
+    async def write() -> None:
+        nonlocal puts, last
+        for step in range(3, 15):
+            last = await put_step(ours, last, step, step_value(step))
+            async with progress:
+                puts += 1
+                await progress.wait_for(lambda done=puts: min(seen) >= done)
+        async with progress:
+            puts = -1  # done
+            progress.notify_all()
+
+    async def read(reader: AsyncOpenPostgresCheckpointer, i: int) -> None:
+        nonlocal passes
+        while (started := puts) >= 0:
+            await all_read_back(reader, "t")
+            async with progress:
+                seen[i] = started
+                passes += 1
+                progress.notify_all()
+
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as r1,
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as r2,
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as r3,
+    ):
+        await asyncio.gather(write(), read(r1, 0), read(r2, 1), read(r3, 2))
+
+    assert any(t == PATCH_TYPE for _, t, _ in await stored_forms(db, "t"))
+    assert passes >= 3 * 12  # each reader read after every one of the 12 puts
+
+
+async def test_corrupted_patch_or_missing_side_row_raises_patch_error_across_all_reads(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """End-to-end PatchError coverage on aget_tuple, alist, and aget_delta_channel_history."""
+    last = await grow(ours, "t", 3)
+    # Also attach a child checkpoint whose delta-history walk reads checkpoint '02' as seed.
+    child_cp = empty_checkpoint()
+    child_cp["id"] = "c04"
+    child_cp["channel_versions"] = {"m": "03"}
+    child = await ours.aput(last, child_cp, {"source": "loop", "step": 4}, {})
+
+    # 1. Corrupt the patch's blob bytes -> PatchError on all 3 read paths.
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        cur = await conn.execute(
+            "SELECT blob FROM checkpoint_blobs WHERE thread_id = 't' AND version = '03'"
+        )
+        orig_row = await cur.fetchone()
+        assert orig_row is not None
+        orig_patch = bytes(orig_row[0])
+        damaged = bytearray(orig_patch)
+        damaged[-1] ^= 0xFF
+        await conn.execute(
+            "UPDATE checkpoint_blobs SET blob = %s WHERE thread_id = 't' AND version = '03'",
+            (bytes(damaged),),
+        )
+    with pytest.raises(PatchError, match="does not apply"):
+        await fresh_reader.aget_tuple(last)
+    with pytest.raises(PatchError, match="does not apply"):
+        _ = [t async for t in fresh_reader.alist(config("t"))]
+    with pytest.raises(PatchError, match="does not apply"):
+        await fresh_reader.aget_delta_channel_history(config=child, channels=["m"])
+
+    # 2. Restore patch and delete its opc_blob_patch side row -> PatchError naming side row.
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute(
+            "UPDATE checkpoint_blobs SET blob = %s WHERE thread_id = 't' AND version = '03'",
+            (orig_patch,),
+        )
+        await conn.execute(
+            "DELETE FROM opc_blob_patch WHERE thread_id = 't' AND version = '03'"
+        )
+    with pytest.raises(PatchError, match="opc_blob_patch names no base"):
+        await fresh_reader.aget_tuple(last)
+    with pytest.raises(PatchError, match="opc_blob_patch names no base"):
+        _ = [t async for t in fresh_reader.alist(config("t"))]
+    with pytest.raises(PatchError, match="opc_blob_patch names no base"):
+        await fresh_reader.aget_delta_channel_history(config=child, channels=["m"])
