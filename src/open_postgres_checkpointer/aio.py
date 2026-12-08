@@ -314,8 +314,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     allocator settings itself).
 
     Lifecycle: use `async with` (or [`from_conn_string`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.from_conn_string])
-    or call `await saver.aclose()` on shutdown so the codec worker thread is drained and
-    closed. Closing the saver does not close a caller-owned `pool`.
+    or call `await saver.aclose()` on shutdown after active runs have finished. `aclose()`
+    marks the saver closed immediately (refusing new calls and any in-flight call's next
+    codec or database step with [`CheckpointerError`][open_postgres_checkpointer.CheckpointerError]
+    without partial writes or bare `CancelledError`), drains already-queued codec jobs, and
+    leaves a caller-owned `pool` open.
 
     Args:
         pool: `psycopg_pool.AsyncConnectionPool` handing out autocommit connections.
@@ -416,6 +419,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
     async def aclose(self) -> None:
         """Shut down this saver's codec thread and release its cached bases.
+
+        Marks the saver closed immediately and drains already-queued codec jobs instead of
+        cancelling them: finish active runs before closing. Any later call, and any
+        in-flight call that reaches another codec or database step, raises
+        [`CheckpointerError`][open_postgres_checkpointer.CheckpointerError] having written
+        nothing (never a bare ``CancelledError``); a call already past its final check
+        finishes atomically without repopulating the base cache.
 
         Idempotent: calling it more than once is a no-op. Leaves ``self.pool`` open,
         since callers who passed a pool own its lifecycle. Calling it on a clone returned

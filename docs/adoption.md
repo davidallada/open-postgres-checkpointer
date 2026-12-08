@@ -36,8 +36,10 @@ the same database, without migrating data. The way back is [Rolling back](rollba
             ...
     ```
 
-  Closing the saver (`async with`, or `await saver.aclose()`) stops its codec thread and leaves
-  the pool open. Keep this pool dedicated to checkpointer traffic: its connections run with
+  Closing the saver (`async with`, or `await saver.aclose()`) marks it closed immediately, drains
+  queued codec work, and leaves the pool open; finish active runs before closing (in-flight calls
+  either complete atomically or raise `CheckpointerError` without partial writes). Keep this pool
+  dedicated to checkpointer traffic: its connections run with
   `autocommit=True`, `prepare_threshold=0` (preparing every statement on first use), and
   `application_name="open-postgres-checkpointer"`. Sharing it with general application queries
   would make statements outside an explicit `async with conn.transaction():` commit on their own,
