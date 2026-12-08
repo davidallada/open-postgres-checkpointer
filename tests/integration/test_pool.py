@@ -23,6 +23,7 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer._errors import (
     CheckpointerError,
+    MigrationError,
     PoolConfigError,
 )
 from open_postgres_checkpointer.aio import (
@@ -45,6 +46,7 @@ from ._lifecycle import (
     new_checkpoint,
     opc_ledger,
     run_turns,
+    wait_for_lock,
 )
 
 if TYPE_CHECKING:
@@ -436,24 +438,75 @@ async def test_a_statement_timeout_fails_an_operation_atomically(
     assert {thread: await counts(db, thread) for thread in ("t", "dst")} != before
 
 
-async def test_a_setup_a_statement_timeout_cancelled_completes_when_run_again(
+async def test_setup_clears_and_restores_short_statement_timeout_across_lock_wait(
     upstream_written_db: UpstreamWrittenDb,
 ) -> None:
-    """A session statement_timeout below setup()'s own 1 s lock wait cancels a migration
-    queued behind an open writer. setup() does not retry that (seen 2026-12-07: the
-    QueryCanceled propagates); what it applied stays applied, and a later setup() in the
-    same session settings completes."""
+    """A session statement_timeout below setup()'s 1 s DDL lock wait is cleared for the
+    migration pass (so ADR-0043's lock_timeout retry loop runs instead of raising
+    QueryCanceled) and restored on the pooled connection afterwards (ADR-0046)."""
     uri = upstream_written_db.uri
-    async with _timing_out(uri) as saver:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        uri,
+        min_size=1,
+        max_size=1,
+        conn_kwargs={"options": "-c statement_timeout=200"},
+    ) as saver:
         async with await AsyncConnection.connect(uri) as open_writer:
             await open_writer.execute(INSERT_BLOB, ("open",))
+            setup = asyncio.create_task(saver.setup())
+            await wait_for_lock(uri, table="checkpoint_blobs")
+            await asyncio.sleep(0.4)  # past the caller's 200 ms statement_timeout
+            assert not setup.done()
+            await open_writer.rollback()
+            await setup
+
+        assert await opc_ledger(uri) == list(range(_migrations.OPC_HEAD + 1))
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute("SHOW statement_timeout")
+            assert await cur.fetchone() == ("200ms",)
             with pytest.raises(QueryCanceled):
-                await saver.setup()
-        assert await opc_ledger(uri) != list(range(_migrations.OPC_HEAD + 1))
+                await conn.execute("SELECT pg_sleep(0.4)")
 
+
+async def test_setup_restores_configure_callback_statement_timeout(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    """A timeout installed by a pool's ``configure`` callback (which bare ``RESET``
+    would wipe back to the server default) is preserved by ``set_config``."""
+    uri = upstream_written_db.uri
+
+    async def configure(conn: AsyncConnection[Any]) -> None:
+        await conn.execute("SET statement_timeout = '250ms'")
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        uri, min_size=1, max_size=1, pool_kwargs={"configure": configure}
+    ) as saver:
         await saver.setup()
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute("SHOW statement_timeout")
+            assert await cur.fetchone() == ("250ms",)
 
-    assert await opc_ledger(uri) == list(range(_migrations.OPC_HEAD + 1))
+
+async def test_setup_restores_statement_timeout_when_migration_deadline_expires(
+    upstream_written_db: UpstreamWrittenDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even when setup() gives up with MigrationError under a short statement_timeout,
+    the pooled connection still gets its original statement_timeout back."""
+    monkeypatch.setattr(_migrations, "_LOCK_WAIT_S", 0.3)
+    uri = upstream_written_db.uri
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        uri,
+        min_size=1,
+        max_size=1,
+        conn_kwargs={"options": "-c statement_timeout=200"},
+    ) as saver:
+        async with await AsyncConnection.connect(uri) as open_writer:
+            await open_writer.execute(INSERT_BLOB, ("open",))
+            with pytest.raises(MigrationError, match="open transaction"):
+                await saver.setup()
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute("SHOW statement_timeout")
+            assert await cur.fetchone() == ("200ms",)
 
 
 async def test_hot_write_statements_prepare_once_per_connection(db: str) -> None:

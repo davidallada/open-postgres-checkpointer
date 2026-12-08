@@ -421,6 +421,32 @@ async def test_setup_kills_the_session_when_unlock_fails_after_migrating(
     assert await opc_ledger(fresh_db) == list(range(_migrations.OPC_HEAD + 1))
 
 
+class _FailRestoreTimeout(AsyncCursor[Any]):
+    """Fails only the restore ``set_config('statement_timeout', ...)`` call in finally."""
+
+    async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+        if "set_config('statement_timeout', %s" in str(query):
+            raise RuntimeError("boom-in-restore-timeout")
+        return await super().execute(query, *args, **kwargs)
+
+
+async def test_setup_kills_the_session_when_statement_timeout_restore_fails(
+    fresh_db: str,
+) -> None:
+    """If restoring statement_timeout fails after migrating, migrate() closes the libpq
+    session so a pooled connection never returns with statement_timeout = 0."""
+    async with await AsyncConnection.connect(
+        fresh_db,
+        autocommit=True,
+        options="-c statement_timeout=200",
+        cursor_factory=_FailRestoreTimeout,
+    ) as conn:
+        with pytest.raises(RuntimeError, match="boom-in-restore-timeout"):
+            await _migrations.migrate(conn)
+        assert conn.closed
+    assert await opc_ledger(fresh_db) == list(range(_migrations.OPC_HEAD + 1))
+
+
 async def test_setup_retry_keeps_already_valid_listing_index(db: str) -> None:
     """If version 8's index already succeeded before its ledger row was written, retrying
     setup() keeps the valid index instead of dropping and rebuilding it."""

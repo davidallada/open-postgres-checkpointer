@@ -101,3 +101,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0043](0043-migration-lock-timeout.md) | Migration statements wait one second for a table lock, then retry | Accepted |
 | [0044](0044-ext-module.md) | Opt-in `ext` submodule for extended operations | Accepted |
 | [0045](0045-configurable-patch-thresholds-and-calibration.md) | Configurable patch thresholds (`PatchConfig`) and corpus calibration | Accepted |
+| [0046](0046-migration-statement-timeout.md) | Clear and restore `statement_timeout` during migrations | Accepted |
