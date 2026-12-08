@@ -191,7 +191,8 @@ exists, so admitting none means the row is gone. Test:
    `Command(resume={id: val})`, and can issue `aput_writes` before `aput` (U6), fencing
    `aput_writes` cannot reuse the `PUT_SQL` token rule without per-run ownership or run leases
    ([ADR-0039](../adr/0039-out-of-scope.md)). Applications with multi-interrupt graphs should
-   serialize resumes per `thread_id` above the checkpointer.
+   serialize resumes per `thread_id` above the checkpointer. Whether to fence `aput_writes` is
+   tracked in [issue #36](https://github.com/davidallada/open-postgres-checkpointer/issues/36).
 
 ### 2.5 What the loser sees
 
