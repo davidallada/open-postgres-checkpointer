@@ -1,6 +1,6 @@
 # ADR-0046 — Clear and restore `statement_timeout` during migrations
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-07
 - **Supersedes:** _none_
 - **Authors:** project maintainers
