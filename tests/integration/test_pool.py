@@ -1,0 +1,548 @@
+"""Pool handling against real Postgres: the pools the saver refuses, closed, null and
+single-connection pools, ``from_conn_string`` options, backend restarts and checkout
+checks, prepared statements, ``aclose``, statement timeouts and a non-public schema.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, LiteralString
+
+import pytest
+from langgraph.checkpoint.base import empty_checkpoint
+from psycopg import AsyncConnection, OperationalError
+from psycopg.errors import QueryCanceled
+from psycopg_pool import AsyncConnectionPool, AsyncNullConnectionPool, PoolClosed
+
+from open_postgres_checkpointer import (
+    OpenPostgresCheckpointer,
+    _connection,
+    _migrations,
+    open_pool,
+)
+from open_postgres_checkpointer._errors import (
+    CheckpointerError,
+    PoolConfigError,
+)
+from open_postgres_checkpointer.aio import (
+    AsyncOpenPostgresCheckpointer,
+    SweepReport,
+)
+
+from ._lifecycle import (
+    INSERT_BLOB,
+    META,
+    T_CONFIG,
+    barrier,
+    big_graph,
+    config,
+    counts,
+    execute,
+    fetch,
+    install_barrier,
+    messages,
+    new_checkpoint,
+    opc_ledger,
+    run_turns,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from .conftest import UpstreamWrittenDb
+
+pytestmark = pytest.mark.integration
+
+
+async def test_a_pool_without_autocommit_is_refused(fresh_db: str) -> None:
+    """Refused before any query: on a database with no tables, a query would raise
+    MigrationError instead."""
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        fresh_db, kwargs={"autocommit": False}, open=False
+    )
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(PoolConfigError):
+            await saver.adelete_thread("t")
+        with pytest.raises(PoolConfigError):
+            await saver.setup()
+
+
+async def test_writes_after_from_conn_string_exits_raise_pool_closed(db: str) -> None:
+    """Writes run the codec thread, which leaves with the pool, before they take a
+    connection; they must still say the saver is closed, as reads do."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        pass
+    config: Any = {"configurable": {**T_CONFIG["configurable"], "checkpoint_id": "c"}}
+
+    with pytest.raises(PoolClosed):
+        await saver.aput_writes(config, [("channel", 1)], "task")
+
+
+async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps_pool_open(
+    db: str,
+) -> None:
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db, kwargs={"autocommit": True}, open=False
+    )
+    async with pool:
+        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+            await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+            assert await saver.aget_tuple(T_CONFIG) is not None
+
+        assert not pool.closed
+        with pytest.raises(CheckpointerError, match="closed"):
+            await saver.aget_tuple(T_CONFIG)
+        with pytest.raises(CheckpointerError, match="closed"):
+            await saver.adelete_thread("t")
+        with pytest.raises(CheckpointerError, match="closed"):
+            await saver.setup()
+        # The external pool remains healthy and usable by another saver.
+        async with AsyncOpenPostgresCheckpointer(pool) as second:
+            assert await second.aget_tuple(T_CONFIG) is not None
+
+
+async def test_a_null_pool_runs_setup_and_a_round_trip(fresh_db: str) -> None:
+    """The pool for a deployment behind an external pooler: it keeps no connection."""
+    pool: AsyncNullConnectionPool[AsyncConnection[Any]] = AsyncNullConnectionPool(
+        fresh_db, kwargs={"autocommit": True}, open=False
+    )
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        await saver.setup()
+        await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+
+        assert await saver.aget_tuple(T_CONFIG) is not None
+
+
+async def test_open_pool_outlives_the_saver_it_was_passed_to(db: str) -> None:
+    async with open_pool(db) as pool:
+        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+            await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+
+        assert not pool.closed
+        async with AsyncOpenPostgresCheckpointer(pool) as second:
+            assert await second.aget_tuple(T_CONFIG) is not None
+    assert pool.closed
+
+
+async def test_from_conn_string_forwards_pool_and_conn_options(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PGAPPNAME", raising=False)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db,
+        min_size=1,
+        max_size=6,
+        pool_kwargs={"timeout": 15.0},
+        conn_kwargs={"application_name": "opc-pool-test"},
+    ) as saver:
+        assert saver.pool.min_size == 1
+        assert saver.pool.max_size == 6
+        assert saver.pool.timeout == 15.0
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute("SHOW application_name")
+            assert await cur.fetchone() == ("opc-pool-test",)
+
+    # max_size < 4 without min_size auto-caps min_size instead of raising ValueError,
+    # and default application_name applies when unset by URI/conn_kwargs/PGAPPNAME.
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, max_size=2
+    ) as small_saver:
+        assert small_saver.pool.min_size == 2
+        assert small_saver.pool.max_size == 2
+        async with small_saver.pool.connection() as conn:
+            cur = await conn.execute("SHOW application_name")
+            assert await cur.fetchone() == ("open-postgres-checkpointer",)
+
+
+async def _terminate_app_backends(db: str, app_name: str) -> int:
+    """Terminate every Postgres backend tagged with ``app_name`` (simulates a restart)."""
+    # The timeout makes Postgres wait until each backend has exited. Without it the call
+    # returns once the signal is sent, up to a millisecond before the client socket shows
+    # it, and a checkout inside that gap passes the socket check.
+    ((terminated,),) = await fetch(
+        db,
+        """SELECT count(*) FROM (
+               SELECT pg_terminate_backend(pid, 10000)
+               FROM pg_stat_activity
+               WHERE datname = current_database()
+                 AND application_name = %s
+                 AND pid <> pg_backend_pid()
+           ) t""",
+        (app_name,),
+    )
+    return int(terminated)
+
+
+def _count_failed_checkouts(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count the pool's checkout checks that found a dead connection; the background
+    sweep's own checks go through ``AsyncConnectionPool.check_connection``, not this."""
+    failed = [0]
+    real = _connection.check_connection_fast
+
+    async def counting(conn: AsyncConnection[Any]) -> None:
+        try:
+            await real(conn)
+        except Exception:
+            failed[0] += 1
+            raise
+
+    monkeypatch.setattr(_connection, "check_connection_fast", counting)
+    return failed
+
+
+async def test_from_conn_string_recovers_after_all_pooled_backends_terminated(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Killing every idle pooled backend (as a Postgres restart does) never fails the
+    next turn. The first failed checkout starts a background pool.check() that drains
+    the other dead connections, so fewer checkouts fail than backends died: without the
+    sweep psycopg_pool pops and backs off on each of the four in turn (1+2+4+8 s). On
+    psycopg-pool's floor version one more checkout can win the race with the sweep."""
+    failed = _count_failed_checkouts(monkeypatch)
+    app_name = "opc-restart-test-async"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db,
+        min_size=4,
+        max_size=4,
+        conn_kwargs={"application_name": app_name},
+    ) as saver:
+        await saver.pool.wait()
+        await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+        assert await _terminate_app_backends(db, app_name) == 4
+
+        loaded = await saver.aget_tuple(T_CONFIG)
+
+        assert loaded is not None
+        assert 1 <= failed[0] < 4
+        await saver.aput(loaded.config, empty_checkpoint(), {}, {})
+
+
+def test_sync_from_conn_string_recovers_after_all_pooled_backends_terminated(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sync saver's pool is the async saver's, so it has the same default check."""
+    failed = _count_failed_checkouts(monkeypatch)
+    app_name = "opc-restart-test-sync"
+    with OpenPostgresCheckpointer.from_conn_string(
+        db,
+        min_size=4,
+        max_size=4,
+        conn_kwargs={"application_name": app_name},
+    ) as saver:
+        saver._run(saver._saver.pool.wait())
+        saver.put(T_CONFIG, empty_checkpoint(), {}, {})
+        assert asyncio.run(_terminate_app_backends(db, app_name)) == 4
+
+        assert saver.get_tuple(T_CONFIG) is not None
+        assert 1 <= failed[0] < 4
+
+
+async def test_from_conn_string_healthy_checkouts_skip_ping_and_check_none_disables(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Healthy idle sockets pay 0 network pings on checkout; passing check=None disables
+    the default check so a terminated backend fails the next operation as psycopg_pool
+    does by default."""
+    pings = 0
+    real_check = AsyncConnectionPool.check_connection
+
+    async def spy_check(conn: AsyncConnection[Any]) -> None:
+        nonlocal pings
+        pings += 1
+        await real_check(conn)
+
+    monkeypatch.setattr(
+        AsyncConnectionPool, "check_connection", staticmethod(spy_check)
+    )
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, min_size=1, max_size=1
+    ) as saver:
+        await saver.pool.wait()
+        await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+        pings = 0
+        for _ in range(5):
+            assert await saver.aget_tuple(T_CONFIG) is not None
+        assert pings == 0
+
+    app_name = "opc-nocheck-test"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db,
+        min_size=1,
+        max_size=1,
+        pool_kwargs={"check": None},
+        conn_kwargs={"application_name": app_name},
+    ) as saver:
+        await saver.pool.wait()
+        await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+        assert await _terminate_app_backends(db, app_name) == 1
+        with pytest.raises(OperationalError):
+            await saver.aget_tuple(T_CONFIG)
+
+
+async def test_a_single_connection_pool_runs_a_graph_and_iterates_history_while_writing(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """max_size=1 is the configuration the constructor's TypeError recommends for one
+    connection: a listing takes the connection a page at a time, so a write between two
+    pages gets it. One item a page, so every item is a page."""
+    monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, max_size=1, pool_kwargs={"timeout": 5.0}
+    ) as saver:
+        app = big_graph().compile(checkpointer=saver)
+        await run_turns(app, "t", 3)
+        checkpoints = len([t async for t in saver.alist(config("t"))])
+
+        listed = 0
+        async for _ in app.aget_state_history(
+            config("t")
+        ):  # one namespace, keyset pages
+            await app.aupdate_state(config("t"), {"notes": [f"history-{listed}"]})
+            listed += 1
+        across = 0
+        async for _ in saver.alist(
+            {"configurable": {"thread_id": "t"}}
+        ):  # keys, then pages
+            await app.aupdate_state(config("t"), {"notes": [f"keys-{across}"]})
+            across += 1
+
+    assert listed == checkpoints
+    assert across == checkpoints + listed
+
+
+async def test_aclose_ends_started_operations_without_cancelling_them(db: str) -> None:
+    """aclose() drains the codec thread's queued jobs instead of cancelling them, which
+    would surface as a bare CancelledError. Each started operation either finishes or
+    raises CheckpointerError having written nothing (seen 2026-12-07: all of them raise,
+    refused at their next step), and every later call is refused."""
+    async with open_pool(db) as pool:
+        saver = AsyncOpenPostgresCheckpointer(pool)
+        await saver.aput(config("r"), new_checkpoint("00", {}, {}), META, {})
+        puts: list[asyncio.Task[Any]] = [
+            asyncio.create_task(
+                saver.aput(
+                    config(f"t{i}"),
+                    new_checkpoint(f"0{i}", {"v": messages(30)}, {"v": "1"}),
+                    META,
+                    {"v": "1"},
+                )
+            )
+            for i in range(5)
+        ]
+        read = asyncio.create_task(saver.aget_tuple(config("r")))
+        await asyncio.sleep(0)  # each has started and queued its codec job
+        await saver.aclose()
+        outcomes: list[Any] = await asyncio.gather(*puts, read, return_exceptions=True)
+
+        assert {type(o) for o in outcomes if isinstance(o, BaseException)} <= {
+            CheckpointerError
+        }, outcomes
+        async with AsyncOpenPostgresCheckpointer(pool) as reader:
+            stored = [await reader.aget_tuple(config(f"t{i}")) for i in range(5)]
+        assert [t is not None for t in stored] == [
+            not isinstance(o, BaseException) for o in outcomes[:5]
+        ]
+        with pytest.raises(CheckpointerError, match="closed"):
+            await saver.aget_tuple(config("r"))
+
+
+async def test_setup_and_ops_on_a_non_public_schema(fresh_db: str) -> None:
+    """Two savers in one database, each on its own schema through search_path: each
+    sets up its own tables there and sees only its own threads."""
+    await execute(fresh_db, "CREATE SCHEMA s1; CREATE SCHEMA s2")
+
+    def on(schema: str) -> Any:
+        return AsyncOpenPostgresCheckpointer.from_conn_string(
+            fresh_db, conn_kwargs={"options": f"-c search_path={schema}"}
+        )
+
+    async with on("s1") as one, on("s2") as two:
+        for saver, thread in ((one, "a"), (two, "b")):
+            await saver.setup()
+            await saver.setup()
+            await saver.aput(config(thread), new_checkpoint("01", {}, {}), META, {})
+        listed = {
+            schema: [
+                t.config["configurable"]["thread_id"] async for t in saver.alist(None)
+            ]
+            for schema, saver in (("s1", one), ("s2", two))
+        }
+        swept = await one.asweep_expired(timedelta(0))
+
+    assert listed == {"s1": ["a"], "s2": ["b"]}
+    assert swept == SweepReport(swept=1, skipped=0, failed=0, more=False)
+    assert await fetch(
+        fresh_db,
+        """SELECT table_schema, count(*) FROM information_schema.tables
+           WHERE table_name IN ('checkpoints', 'checkpoint_blobs', 'checkpoint_writes',
+                                'checkpoint_migrations', 'opc_blob_patch',
+                                'opc_thread_head', 'opc_migrations', 'opc_patching_off')
+           GROUP BY table_schema ORDER BY table_schema""",
+    ) == [("s1", 8), ("s2", 8)]
+    assert await fetch(fresh_db, "SELECT thread_id FROM s2.checkpoints") == [("b",)]
+
+
+def _timing_out(uri: str) -> Any:
+    """Our saver whose sessions cancel any statement running past 200 ms."""
+    return AsyncOpenPostgresCheckpointer.from_conn_string(
+        uri, conn_kwargs={"options": "-c statement_timeout=200"}
+    )
+
+
+async def _copy(saver: AsyncOpenPostgresCheckpointer) -> None:
+    await saver.acopy_thread("t", "dst")
+
+
+async def _prune(saver: AsyncOpenPostgresCheckpointer) -> None:
+    await saver.aprune(["t"])
+
+
+async def _sweep(saver: AsyncOpenPostgresCheckpointer) -> None:
+    await saver.asweep_expired(timedelta(0))
+
+
+@pytest.mark.parametrize(
+    ("operation", "table", "event"),
+    [
+        (_copy, "checkpoints", "INSERT"),
+        (_prune, "checkpoints", "DELETE"),
+        (_sweep, "checkpoints", "DELETE"),
+    ],
+    ids=["copy", "prune", "sweep"],
+)
+async def test_a_statement_timeout_fails_an_operation_atomically(
+    db: str,
+    operation: Callable[[AsyncOpenPostgresCheckpointer], Awaitable[None]],
+    table: str,
+    event: LiteralString,
+) -> None:
+    """Held inside its statement past the session's statement_timeout, the operation
+    raises QueryCanceled and changes nothing; with the barrier gone it succeeds."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await run_turns(big_graph(delta=False).compile(checkpointer=saver), "t", 3)
+    before = {thread: await counts(db, thread) for thread in ("t", "dst")}
+    await install_barrier(db, table, "dst" if event == "INSERT" else "t", event)
+
+    async with _timing_out(db) as saver:
+        async with barrier(db):
+            with pytest.raises(QueryCanceled):
+                await operation(saver)
+        assert {thread: await counts(db, thread) for thread in ("t", "dst")} == before
+
+        await operation(saver)
+
+    assert {thread: await counts(db, thread) for thread in ("t", "dst")} != before
+
+
+async def test_a_setup_a_statement_timeout_cancelled_completes_when_run_again(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    """A session statement_timeout below setup()'s own 1 s lock wait cancels a migration
+    queued behind an open writer. setup() does not retry that (seen 2026-12-07: the
+    QueryCanceled propagates); what it applied stays applied, and a later setup() in the
+    same session settings completes."""
+    uri = upstream_written_db.uri
+    async with _timing_out(uri) as saver:
+        async with await AsyncConnection.connect(uri) as open_writer:
+            await open_writer.execute(INSERT_BLOB, ("open",))
+            with pytest.raises(QueryCanceled):
+                await saver.setup()
+        assert await opc_ledger(uri) != list(range(_migrations.OPC_HEAD + 1))
+
+        await saver.setup()
+
+    assert await opc_ledger(uri) == list(range(_migrations.OPC_HEAD + 1))
+
+
+async def test_hot_write_statements_prepare_once_per_connection(db: str) -> None:
+    """PUT_SQL, BASES_SQL and writes statements must not split across multiple prepared
+    names as nullable tokens, empty/non-empty blobs or integer magnitudes vary."""
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db,
+        min_size=1,
+        max_size=1,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+        open=False,
+    )
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        # 1. Tokenless put with empty blobs (no changed blob values).
+        cp0 = empty_checkpoint()
+        cp0["id"] = "0001"
+        c0 = await saver.aput(
+            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}, cp0, {}, {}
+        )
+        # 2. Tokenless put with non-empty blobs.
+        cp1 = empty_checkpoint()
+        cp1["id"] = "0002"
+        cp1["channel_values"] = {"m": ["a" * 2000]}
+        cp1["channel_versions"] = {"m": "01"}
+        await saver.aput(c0, cp1, {}, {"m": "01"})
+
+        # 3. Fenced put (small seq < 32768) with patch blob.
+        read = await saver.aget_tuple(
+            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        )
+        assert read is not None
+        cp2 = empty_checkpoint()
+        cp2["id"] = "0003"
+        cp2["channel_values"] = {"m": ["a" * 2000, "b"]}
+        cp2["channel_versions"] = {"m": "02"}
+        await saver.aput(read.config, cp2, {}, {"m": "02"})
+
+        # 4. Move the sequence past 2^31, write a checkpoint to store seq > 2^31 in
+        # opc_thread_head, then read that token and put again with it (exercising int8).
+        async with pool.connection() as conn:
+            await conn.execute("SELECT setval('opc_head_seq', 5000000000)")
+        read2 = await saver.aget_tuple(
+            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        )
+        assert read2 is not None
+        cp3 = empty_checkpoint()
+        cp3["id"] = "0004"
+        await saver.aput(read2.config, cp3, {}, {})
+        read_high = await saver.aget_tuple(
+            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        )
+        assert read_high is not None
+        token_raw = read_high.config.get("configurable", {})["__opc_head"]
+        assert '"t"' in token_raw
+        assert "5000000001" in token_raw
+        cp3b = empty_checkpoint()
+        cp3b["id"] = "0004b"
+        c3 = await saver.aput(read_high.config, cp3b, {}, {})
+
+        # 5. Cold BASES_SQL lookups at two different value sizes (int2 vs int4 limit range).
+        saver._base_cache.clear()
+        cp4 = empty_checkpoint()
+        cp4["id"] = "0005"
+        cp4["channel_values"] = {"m": ["a" * 2000, "c" * 10]}
+        cp4["channel_versions"] = {"m": "03"}
+        c4 = await saver.aput(c3, cp4, {}, {"m": "03"})
+
+        saver._base_cache.clear()
+        cp5 = empty_checkpoint()
+        cp5["id"] = "0006"
+        cp5["channel_values"] = {"m": ["a" * 2000, "d" * 15000]}
+        cp5["channel_versions"] = {"m": "04"}
+        await saver.aput(c4, cp5, {}, {"m": "04"})
+
+        # 6. Pending writes (insert and upsert).
+        await saver.aput_writes(c4, [("m", ["w1"])], "task1")
+        await saver.aput_writes(c4, [("__error__", "boom")], "task1")
+
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT statement FROM pg_prepared_statements ORDER BY name"
+            )
+            prepared = [str(r[0]) for r in await cur.fetchall()]
+
+    put_stmts = [s for s in prepared if "INSERT INTO checkpoints" in s]
+    bases_stmts = [s for s in prepared if "octet_length(blob) <= w.max_len" in s]
+    writes_stmts = [s for s in prepared if "INSERT INTO checkpoint_writes" in s]
+    assert len(put_stmts) == 1, f"PUT_SQL split into {len(put_stmts)} prepared plans"
+    assert len(bases_stmts) == 1, f"BASES_SQL split into {len(bases_stmts)} plans"
+    assert len(writes_stmts) == 2, (
+        f"expected 1 INSERT + 1 UPSERT writes plan, got {len(writes_stmts)}"
+    )

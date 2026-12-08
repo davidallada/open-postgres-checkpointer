@@ -1,0 +1,672 @@
+# pyright: reportPrivateUsage=false
+"""The fence (docs/design/fence-and-expiry.md §7): two racing writers cannot both win.
+
+The saver-level cases mirror the design's experiment E2 (E2.1-E2.6); the Pregel races run
+real graphs. A race is made deterministic, not timed: either a barrier holds the first put
+inside its statement, or :class:`~.conftest.Racing` holds each run's first put until both
+runs have read the thread.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.types import Command
+from psycopg import AsyncCursor
+
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    ThreadConflictError,
+    _sql,
+)
+from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY, _mint_head_token
+
+from ._lifecycle import (
+    META,
+    barrier,
+    config,
+    continuing_config,
+    execute,
+    fetch,
+    head_row,
+    id_versioned_checkpoint,
+    install_barrier,
+    messages,
+    newest_root_id,
+    paused_before,
+    put_checkpoint,
+    read_config,
+    root_ids,
+    user_message,
+    wait_for_lock,
+)
+from .conftest import (
+    Racing,
+    _Chat,
+    _chat_graph,
+    _DeltaChat,
+    _interrupt_graph,
+    saver_with_cursor,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
+    from langchain_core.runnables import RunnableConfig
+    from psycopg.abc import Query
+
+pytestmark = pytest.mark.integration
+
+
+async def _barrier_race(
+    db: str, saver: AsyncOpenPostgresCheckpointer, read: RunnableConfig, thread: str
+) -> None:
+    """Two runs' first puts from one read: the first is held inside its statement (head
+    row moved, not committed) until the second waits on it; the first must win."""
+    await install_barrier(db, "checkpoints", thread)
+    async with barrier(db) as held:
+        first = asyncio.create_task(put_checkpoint(saver, read, "a1"))
+        await held.reached()
+        second = asyncio.create_task(put_checkpoint(saver, read, "b1"))
+        await held.reached(2)  # the second waits on the first's head row
+        await held.release()
+        await first
+        with pytest.raises(ThreadConflictError):
+            await second
+
+
+# ── the fence, saver level (E2.1-E2.6) ──────────────────────────────────────────────────
+
+
+async def test_e2_1_two_first_puts_from_one_read_the_second_waits_then_is_refused(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    read = await read_config(racing, "t")
+
+    await _barrier_race(db, racing, read, "t")
+
+    assert await root_ids(db, "t") == ["01", "a1"]
+
+
+async def test_e2_2_after_a_race_the_winner_goes_on_and_the_loser_is_refused(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    read = await read_config(racing, "t")
+    await put_checkpoint(racing, read, "a1")
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, read, "b1")
+
+    await put_checkpoint(racing, continuing_config(read, "a1"), "a2")
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, continuing_config(read, "b1"), "b2")
+
+    assert await root_ids(db, "t") == ["01", "a1", "a2"]
+
+
+async def test_e2_3_the_same_race_on_an_adopted_thread_with_no_head_row(
+    racing: Racing, db: str
+) -> None:
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
+    assert await head_row(db, "t") is None
+    read = await read_config(racing, "t")
+
+    await _barrier_race(db, racing, read, "t")
+
+    assert await root_ids(db, "t") == ["01", "a1"]
+    assert (await head_row(db, "t") or (None,))[0] == "a1"
+
+
+async def test_e2_4_a_run_resuming_from_a_checkpoint_upstream_wrote_after_our_head_is_admitted(
+    racing: Racing, db: str
+) -> None:
+    """A rolling deploy: upstream's saver wrote past our head, our run read that."""
+    await put_checkpoint(racing, config("t"), "01")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t", "01"), id_versioned_checkpoint("02"), META, {})
+    read = await read_config(racing, "t")
+
+    await put_checkpoint(racing, read, "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
+async def test_e2_5_a_run_that_read_before_delete_thread_is_refused_before_and_after_re_creation(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    stale = await read_config(racing, "t")
+    await racing.adelete_thread("t")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, stale, "a1")
+    await put_checkpoint(racing, config("t"), "10")  # a new run re-creates the thread
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, stale, "a1")
+
+    assert await root_ids(db, "t") == ["10"]
+
+
+async def test_a_run_that_read_an_adopted_thread_is_refused_after_delete_thread(
+    racing: Racing, db: str
+) -> None:
+    """Generation 0 cannot tell a deleted thread from one only upstream wrote; the read
+    checkpoint being gone can. The run's writes land first and re-create a row (U6)."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
+    stale = await read_config(racing, "t")
+    await racing.adelete_thread("t")
+    await racing.aput_writes(stale, [("m", "v")], "task-1")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, stale, "a1")
+
+    assert await root_ids(db, "t") == []
+
+
+async def test_a_run_that_read_before_upstreams_delete_thread_is_refused(
+    racing: Racing, db: str
+) -> None:
+    """Upstream's ``adelete_thread`` leaves our head row naming the deleted checkpoint, so
+    the run that read it must not get its next put admitted through ``head = parent``."""
+    await put_checkpoint(racing, config("t"), "01")
+    read = await read_config(racing, "t")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.adelete_thread("t")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, continuing_config(read, "01"), "02")
+
+    assert await root_ids(db, "t") == []
+
+
+async def test_a_fork_from_a_checkpoint_upstreams_delete_thread_removed_is_refused(
+    racing: Racing, db: str
+) -> None:
+    """The from-the-read arm alone: the head moved past the checkpoint the run read, so only
+    an unchanged generation and ``P = A`` admit it, and ``A`` is gone."""
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+    read = await read_config(racing, "t", "01")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.adelete_thread("t")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, read, "03")
+
+    assert await root_ids(db, "t") == []
+
+
+async def test_a_run_whose_parent_delete_for_runs_removed_is_refused_at_its_next_put(
+    racing: Racing, db: str
+) -> None:
+    """The head row stays when ``adelete_for_runs`` deletes the head, so the forward arm
+    also needs the parent: the run goes on only onto a checkpoint that still exists."""
+    cp = id_versioned_checkpoint("01")
+    await racing.aput(
+        config("t"), cp, {**META, "run_id": "A"}, dict(cp["channel_versions"])
+    )
+    read = await read_config(racing, "t")
+    await racing.adelete_for_runs(["A"])
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, continuing_config(read, "01"), "02")
+
+    assert await root_ids(db, "t") == []
+
+
+async def test_a_run_on_an_adopted_thread_deleted_mid_run_is_refused_at_its_next_put(
+    racing: Racing, db: str
+) -> None:
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
+    read = await read_config(racing, "t")
+    await put_checkpoint(racing, read, "a1")
+    await racing.adelete_thread("t")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, continuing_config(read, "a1"), "a2")
+
+    assert await root_ids(db, "t") == []
+
+
+async def test_e2_6_a_put_with_no_token_from_a_non_head_parent_is_admitted(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+
+    await put_checkpoint(racing, config("t", "01"), "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
+async def test_two_first_puts_without_a_token_on_a_new_thread_are_both_admitted(
+    racing: Racing, db: str
+) -> None:
+    """Their reads found nothing, so neither carries a token (spec §2.4 item 1): the
+    second's head row insert meets the first's and, having no token, is admitted."""
+    await install_barrier(db, "checkpoints", "t")
+    async with barrier(db) as held:
+        first = asyncio.create_task(put_checkpoint(racing, config("t"), "a1"))
+        await held.reached()
+        second = asyncio.create_task(put_checkpoint(racing, config("t"), "b1"))
+        await held.reached(2)  # the second waits on the first's head row insert
+        await held.release()
+        await first
+        await second
+
+    assert await root_ids(db, "t") == ["a1", "b1"]
+
+
+async def test_a_retried_put_that_already_committed_is_admitted_and_leaves_the_head(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    read = await read_config(racing, "t")
+    await put_checkpoint(racing, read, "02")
+    head = await head_row(db, "t")
+
+    await put_checkpoint(racing, read, "02")  # its reply was lost, say
+
+    assert await head_row(db, "t") == head
+    assert await root_ids(db, "t") == ["01", "02"]
+
+
+async def test_a_retry_overlapping_its_first_attempt_on_a_thread_with_no_head_row_is_admitted(
+    racing: Racing, db: str
+) -> None:
+    """The retry's snapshot predates the first attempt's head row, so it meets that row
+    only as its insert's conflict; it is admitted there and keeps the first's generation."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
+    read = await read_config(racing, "t")
+    await install_barrier(db, "checkpoints", "t")
+    async with barrier(db) as held:
+        first = asyncio.create_task(put_checkpoint(racing, read, "a1"))
+        await held.reached()
+        retry = asyncio.create_task(put_checkpoint(racing, read, "a1"))
+        await held.reached(2)  # the retry waits on the first's head row
+        await held.release()
+        await first
+        await retry
+
+    (drawn,) = (await fetch(db, "SELECT last_value FROM opc_head_seq"))[0]
+    assert await head_row(db, "t") == (
+        "a1",
+        drawn - 1,
+    )  # the retry drew `drawn`, unused
+    assert await root_ids(db, "t") == ["01", "a1"]
+
+
+async def test_a_time_travel_put_from_the_checkpoint_read_is_admitted(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+    read = await read_config(racing, "t", "01")
+
+    await put_checkpoint(racing, read, "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
+async def test_a_token_for_another_thread_is_treated_as_absent(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+    foreign: RunnableConfig = {
+        "configurable": {
+            "thread_id": "t",
+            "checkpoint_ns": "",
+            "checkpoint_id": "01",
+            HEAD_TOKEN_KEY: _mint_head_token("other", 999, "zz"),
+        }
+    }
+
+    await put_checkpoint(racing, foreign, "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
+def _token_config(thread: str, seq: int, at: str) -> RunnableConfig:
+    """A put's config from ``at`` carrying a token of generation ``seq``."""
+    return {
+        "configurable": {
+            "thread_id": thread,
+            "checkpoint_ns": "",
+            "checkpoint_id": at,
+            HEAD_TOKEN_KEY: _mint_head_token(thread, seq, at),
+        }
+    }
+
+
+@pytest.mark.parametrize("seq", [2**63, -(2**63) - 1], ids=["above", "below"])
+async def test_a_token_whose_generation_is_outside_bigint_is_treated_as_absent(
+    racing: Racing, db: str, seq: int
+) -> None:
+    """The put casts the generation to bigint: one outside it must not reach the cast."""
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+
+    await put_checkpoint(racing, _token_config("t", seq, "01"), "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
+async def test_a_stale_token_at_the_bigint_maximum_is_still_checked(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, _token_config("t", 2**63 - 1, "01"), "03")
+
+    assert await root_ids(db, "t") == ["01", "02"]
+
+
+async def test_subgraph_namespace_puts_are_not_fenced_and_leave_the_head_row(
+    racing: Racing, db: str
+) -> None:
+    """A subgraph's first put inherits the root read's config (and so its token)."""
+    await put_checkpoint(racing, config("t"), "01")
+    read = await read_config(racing, "t")
+    await put_checkpoint(racing, read, "02")  # the token is stale from here on
+    head = await head_row(db, "t")
+    token = read.get("configurable", {})[HEAD_TOKEN_KEY]
+    child: RunnableConfig = {
+        "configurable": {
+            "thread_id": "t",
+            "checkpoint_ns": "sub:1",
+            HEAD_TOKEN_KEY: token,
+        }
+    }
+
+    await put_checkpoint(racing, child, "c1")
+    await put_checkpoint(racing, config("t", checkpoint_ns="sub:1"), "c2")
+
+    assert await head_row(db, "t") == head
+
+
+async def test_a_refused_put_names_its_parent_and_the_head_and_points_to_sync_durability(
+    racing: Racing,
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    read = await read_config(racing, "t")
+    await put_checkpoint(racing, read, "02")
+
+    with pytest.raises(ThreadConflictError) as refused:
+        await put_checkpoint(racing, read, "03")
+
+    message = str(refused.value)
+    assert "'01'" in message
+    assert "'02'" in message
+    assert 'durability="sync"' in message
+
+
+async def test_a_fenced_put_while_patching_is_off_raises_after_the_full_copy_retry(
+    racing: Racing, db: str
+) -> None:
+    """The switch's refusal retries with full copies; that retry meets the fence."""
+    big = ["x" * 5000]
+    await put_checkpoint(racing, config("t"), "01", big)
+    read = await read_config(racing, "t")
+    await put_checkpoint(racing, read, "02", big)
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, read, "03", big)
+
+    assert racing._codec_state.patching_off
+    assert await root_ids(db, "t") == ["01", "02"]
+
+
+class _Died(Exception):
+    """The process dies between the switch's refusal and the full-copy retry."""
+
+
+async def test_a_put_the_patching_off_switch_refuses_leaves_the_head_where_it_was(
+    racing: Racing, db: str
+) -> None:
+    """The retry would hide a head moved by the refused statement; a process dying in
+    between would leave the head at a checkpoint never written, refusing every run."""
+    big = ["x" * 5000]
+    await put_checkpoint(racing, config("t"), "01", big)
+    read = await read_config(racing, "t")
+    head = await head_row(db, "t")
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+    sent: list[Query] = []
+
+    class DiesBeforeRetry(AsyncCursor[Any]):
+        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+            if query is _sql.PUT_SQL:
+                sent.append(query)
+                if len(sent) == 2:
+                    raise _Died
+            return await super().execute(query, *args, **kwargs)
+
+    async with saver_with_cursor(db, DiesBeforeRetry) as dying:
+        with pytest.raises(_Died):
+            await put_checkpoint(dying, read, "02", big)
+
+    assert await head_row(db, "t") == head
+    assert await root_ids(db, "t") == ["01"]
+
+
+async def test_a_copy_gives_its_target_a_new_generation_at_the_sources_head(
+    racing: Racing, db: str
+) -> None:
+    """Upstream's delete leaves the target's head row; the copy replaces it, so a run that
+    read the target's old thread is refused even from a checkpoint id the copy brings."""
+    await put_checkpoint(racing, config("dst"), "01")
+    await put_checkpoint(racing, config("dst", "01"), "02")
+    stale = await read_config(racing, "dst", "01")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.adelete_thread("dst")
+    await put_checkpoint(racing, config("src"), "01")
+    await put_checkpoint(racing, config("src", "01"), "03")
+
+    await racing.acopy_thread("src", "dst")
+
+    assert (await head_row(db, "dst") or (None,))[0] == "03"
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, stale, "04")
+
+
+# ── the fence through Pregel ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("first_full", "second_full"),
+    [(True, True), (True, False), (False, True)],
+    ids=["full-vs-full", "full-vs-patching", "patching-vs-full"],
+)
+async def test_a_full_copies_saver_fences_a_racing_put(
+    db: str, first_full: bool, second_full: bool
+) -> None:
+    """Full-copies mode writes upstream's rows but keeps the fence: two savers, at least
+    one in that mode, read one head and both put from it; the first is held inside its
+    statement until the second waits on it, and only the first is admitted."""
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=first_full
+        ) as first,
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=second_full
+        ) as second,
+    ):
+        await put_checkpoint(first, config("t"), "01", messages(30))
+        first_read, second_read = (
+            await read_config(first, "t"),
+            await read_config(second, "t"),
+        )
+        await install_barrier(db, "checkpoints", "t")
+        async with barrier(db) as held:
+            winner = asyncio.create_task(
+                put_checkpoint(first, first_read, "a1", messages(31))
+            )
+            await held.reached()
+            loser = asyncio.create_task(
+                put_checkpoint(second, second_read, "b1", messages(32))
+            )
+            await held.reached(2)  # the second waits on the first's head row
+            await held.release()
+            await winner
+            with pytest.raises(ThreadConflictError):
+                await loser
+
+    assert await root_ids(db, "t") == ["01", "a1"]
+    assert (await head_row(db, "t") or (None,))[0] == "a1"
+
+
+async def _race(saver: Racing, first: Awaitable[Any], second: Awaitable[Any]) -> None:
+    """Run both with their first puts held until both have read; exactly one may win."""
+    saver.go, saver.held = asyncio.Event(), 0
+    async with asyncio.timeout(60):  # a hang guard, not a latency claim
+        results = await asyncio.gather(first, second, return_exceptions=True)
+    losers = [r for r in results if isinstance(r, BaseException)]
+    assert len(losers) == 1, results
+    assert isinstance(losers[0], ThreadConflictError), results
+
+
+async def _parents(db: str, thread: str) -> dict[str, str | None]:
+    rows = await fetch(
+        db,
+        """SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
+           WHERE thread_id = %s AND checkpoint_ns = ''""",
+        (thread,),
+    )
+    return {r[0]: r[1] for r in rows}
+
+
+async def _assert_one_new_branch(
+    db: str, thread: str, before: dict[str, str | None], start: str
+) -> None:
+    """The checkpoints written since ``before`` are one chain off ``start``: one run's."""
+    new = {k: v for k, v in (await _parents(db, thread)).items() if k not in before}
+    parents = list(new.values())
+    assert parents.count(start) == 1, new
+    assert len(set(parents)) == len(parents), new  # no checkpoint has two children
+    assert set(parents) <= {start, *new}, new
+
+
+@pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
+async def test_two_invokes_from_one_head_one_wins(
+    racing: Racing, db: str, schema: type[Any]
+) -> None:
+    app = _chat_graph(schema).compile(checkpointer=racing)
+    await app.ainvoke(user_message("hi"), config("t"))
+    start, before = await newest_root_id(db, "t"), await _parents(db, "t")
+
+    await _race(
+        racing,
+        app.ainvoke(user_message("a"), config("t")),
+        app.ainvoke(user_message("b"), config("t")),
+    )
+
+    await _assert_one_new_branch(db, "t", before, start)
+
+
+async def test_two_update_states_from_one_head_one_wins(
+    racing: Racing, db: str
+) -> None:
+    app = _chat_graph(_Chat).compile(checkpointer=racing)
+    await app.ainvoke(user_message("hi"), config("t"))
+    start, before = await newest_root_id(db, "t"), await _parents(db, "t")
+
+    await _race(
+        racing,
+        app.aupdate_state(config("t"), user_message("a"), as_node="model"),
+        app.aupdate_state(config("t"), user_message("b"), as_node="model"),
+    )
+
+    await _assert_one_new_branch(db, "t", before, start)
+
+
+async def test_two_copies_of_one_checkpoint_one_wins(racing: Racing, db: str) -> None:
+    """``__copy__`` forks from the head's parent, through the read's parent config."""
+    app = _chat_graph(_Chat).compile(checkpointer=racing)
+    await app.ainvoke(user_message("hi"), config("t"))
+    before = await _parents(db, "t")
+    start = before[await newest_root_id(db, "t")]
+    assert start is not None
+
+    await _race(
+        racing,
+        app.aupdate_state(config("t"), None, as_node="__copy__"),
+        app.aupdate_state(config("t"), None, as_node="__copy__"),
+    )
+
+    await _assert_one_new_branch(db, "t", before, start)
+
+
+async def test_two_time_travel_invokes_from_one_checkpoint_one_wins(
+    racing: Racing, db: str
+) -> None:
+    app = _chat_graph(_Chat).compile(checkpointer=racing)
+    await app.ainvoke(user_message("one"), config("t"))
+    await app.ainvoke(user_message("two"), config("t"))
+    history = [s async for s in app.aget_state_history(config("t"))]
+    old = [s for s in history if s.next == ("model",)][-1]
+    start = old.config.get("configurable", {})["checkpoint_id"]
+    before = await _parents(db, "t")
+    travel = {"configurable": {"thread_id": "t", "checkpoint_id": start}}
+
+    await _race(racing, app.ainvoke(None, travel), app.ainvoke(None, travel))
+
+    await _assert_one_new_branch(db, "t", before, start)
+
+
+async def test_a_resume_racing_an_invoke_one_wins(racing: Racing, db: str) -> None:
+    app = _interrupt_graph().compile(checkpointer=racing)
+    await app.ainvoke(user_message("hi"), config("t"))  # stops at the interrupt
+    start, before = await newest_root_id(db, "t"), await _parents(db, "t")
+
+    await _race(
+        racing,
+        app.ainvoke(Command(resume="yes"), config("t")),
+        app.ainvoke(user_message("again"), config("t")),
+    )
+
+    await _assert_one_new_branch(db, "t", before, start)
+
+
+@pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
+async def test_a_run_whose_writes_give_an_upstream_thread_its_head_row_first_is_admitted(
+    db: str, schema: type[Any]
+) -> None:
+    """ADR-0020 in a rolling deploy: upstream created the thread after our
+    setup(), so it has no head row. The run's writes create one (generation 0) while its
+    first put is in flight (U6); the put must still be admitted from the read."""
+    builder = _chat_graph(schema)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await builder.compile(checkpointer=upstream).ainvoke(
+            user_message("u"), config("t")
+        )
+    assert await head_row(db, "t") is None
+    await install_barrier(db, "checkpoint_writes", "t")
+
+    async with (
+        paused_before(db, _sql.PUT_SQL) as (ours, arrived, go),
+        barrier(db) as held,
+    ):
+        run = asyncio.create_task(
+            builder.compile(checkpointer=ours).ainvoke(user_message("o"), config("t"))
+        )
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()  # the run's first put, not yet sent
+        await held.reached()  # a write holds the new head row, not committed
+        go.set()
+        # the put, past its snapshot, waits on that row: `opc_head_seq` is only in a put's
+        await wait_for_lock(db, marker="opc_head_seq")
+        await held.release()
+        await run
+
+    assert (await head_row(db, "t") or (None,))[0] == await newest_root_id(db, "t")

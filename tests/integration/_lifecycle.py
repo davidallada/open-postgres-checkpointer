@@ -586,3 +586,96 @@ async def paused_before(
 
     async with saver_with_cursor(uri, Pausing) as saver:
         yield saver, arrived, go
+
+
+def id_versioned_checkpoint(checkpoint_id: str, value: Any = None) -> Checkpoint:
+    if value is None:
+        return new_checkpoint(checkpoint_id, {}, {})
+    return new_checkpoint(checkpoint_id, {"m": value}, {"m": checkpoint_id})
+
+
+async def put_checkpoint(
+    saver: AsyncOpenPostgresCheckpointer,
+    conf: RunnableConfig,
+    checkpoint_id: str,
+    value: Any = None,
+) -> RunnableConfig:
+    cp = id_versioned_checkpoint(checkpoint_id, value)
+    return await saver.aput(conf, cp, META, dict(cp["channel_versions"]))
+
+
+async def read_config(
+    saver: AsyncOpenPostgresCheckpointer, thread: str, checkpoint_id: str | None = None
+) -> RunnableConfig:
+    """The config a run's read hands to its puts, token included."""
+    t = await saver.aget_tuple(config(thread, checkpoint_id))
+    assert t is not None
+    return t.config
+
+
+def continuing_config(read: RunnableConfig, parent_id: str) -> RunnableConfig:
+    """A later put of the run that read ``read``: LangGraph keeps the read's configurable,
+    token included, and names the run's previous put as the parent."""
+    return {
+        "configurable": {**read.get("configurable", {}), "checkpoint_id": parent_id}
+    }
+
+
+async def head_row(uri: str, thread: str) -> tuple[str | None, int] | None:
+    rows = await fetch(
+        uri, "SELECT head_id, seq FROM opc_thread_head WHERE thread_id = %s", (thread,)
+    )
+    return (rows[0][0], rows[0][1]) if rows else None
+
+
+async def root_ids(uri: str, thread: str) -> list[str]:
+    rows = await fetch(
+        uri,
+        """SELECT checkpoint_id FROM checkpoints
+           WHERE thread_id = %s AND checkpoint_ns = '' ORDER BY checkpoint_id""",
+        (thread,),
+    )
+    return [r[0] for r in rows]
+
+
+def user_message(text: str) -> dict[str, Any]:
+    return {"messages": [{"role": "user", "content": text}]}
+
+
+async def newest_root_id(db: str, thread: str) -> str:
+    return (await root_ids(db, thread))[-1]
+
+
+T_CONFIG: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+
+
+INSERT_BLOB: LiteralString = """INSERT INTO checkpoint_blobs
+    (thread_id, checkpoint_ns, channel, version, type) VALUES (%s, '', 'c', '1', 'empty')"""
+
+
+async def opc_ledger(uri: str) -> list[int]:
+    return [v for (v,) in await fetch(uri, "SELECT v FROM opc_migrations ORDER BY v")]
+
+
+# Spelled out, not imported: a change to the stored format must fail these tests.
+PATCH_TYPE = "opc:zstd-patch:msgpack"
+FULL_TYPE = "opc:zstd:msgpack"
+
+
+def versioned_checkpoint(checkpoint_id: str, value: Any, version: str) -> Checkpoint:
+    return new_checkpoint(checkpoint_id, {"m": value}, {"m": version})
+
+
+async def stored_forms(uri: str, thread: str) -> list[tuple[str, str, str | None]]:
+    """``(version, type, base version)`` of each stored value of ``thread``."""
+    return [(v, t, base) for _, _, v, t, base in await blob_rows(uri, thread)]
+
+
+async def listing_index_valid(db: str) -> bool | None:
+    """Whether the listing index is valid; None when it does not exist."""
+    rows = await fetch(
+        db,
+        """SELECT i.indisvalid FROM pg_index i
+           WHERE i.indexrelid = to_regclass('opc_checkpoints_root_latest')""",
+    )
+    return rows[0][0] if rows else None

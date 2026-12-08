@@ -39,11 +39,18 @@ from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 from ..corpus._rows import CORPUS
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from langchain_core.runnables import RunnableConfig
-    from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
+    from langgraph.checkpoint.base import (
+        BaseCheckpointSaver,
+        ChannelVersions,
+        Checkpoint,
+        CheckpointMetadata,
+        CheckpointTuple,
+    )
     from langgraph.types import StateSnapshot
 
 _Read = TypeVar("_Read", "CheckpointTuple", "StateSnapshot")
@@ -333,6 +340,41 @@ async def ours_full(db: str) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, full_copies_only=True
     ) as saver:
+        yield saver
+
+
+class Racing(AsyncOpenPostgresCheckpointer):
+    """Once ``go`` is set to a fresh event, holds each put until two are held: a run
+    reads the thread before its first put, so both runs have read before either writes."""
+
+    go: asyncio.Event | None = None
+    held = 0
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        if self.go is not None and not self.go.is_set():
+            self.held += 1
+            if self.held == 2:
+                self.go.set()
+            await self.go.wait()
+        return await super().aput(config, checkpoint, metadata, new_versions)
+
+
+@pytest.fixture
+async def racing(db: str) -> AsyncIterator[Racing]:
+    async with Racing.from_conn_string(db) as saver:
+        yield saver
+
+
+@pytest.fixture
+async def fresh_reader(db: str) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
+    """A second saver on the same database that holds no base in memory."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         yield saver
 
 

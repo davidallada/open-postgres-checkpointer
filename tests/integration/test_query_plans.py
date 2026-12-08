@@ -14,12 +14,12 @@ from typing import Any
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from psycopg import AsyncConnection, sql
-from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _sql
 from open_postgres_checkpointer.aio import _LIST_PAGE_SIZE
 
 pytestmark = pytest.mark.integration
+
 
 # Side rows of other threads. Without the probe's LIMIT the planner scans the whole table
 # from a few hundred rows; with it, a probe beats a scan from somewhere under a thousand.
@@ -92,98 +92,6 @@ async def test_patch_lookup_probes_the_key(db: str) -> None:
                 if "Seq Scan on opc_blob_patch" in plan:
                     scans.append(f"{mode}, limit {limit}:\n{plan}")
         assert not scans, "\n\n".join(scans)
-
-
-async def test_hot_write_statements_prepare_once_per_connection(db: str) -> None:
-    """PUT_SQL, BASES_SQL and writes statements must not split across multiple prepared
-    names as nullable tokens, empty/non-empty blobs or integer magnitudes vary."""
-    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
-        db,
-        min_size=1,
-        max_size=1,
-        kwargs={"autocommit": True, "prepare_threshold": 0},
-        open=False,
-    )
-    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
-        # 1. Tokenless put with empty blobs (no changed blob values).
-        cp0 = empty_checkpoint()
-        cp0["id"] = "0001"
-        c0 = await saver.aput(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}, cp0, {}, {}
-        )
-        # 2. Tokenless put with non-empty blobs.
-        cp1 = empty_checkpoint()
-        cp1["id"] = "0002"
-        cp1["channel_values"] = {"m": ["a" * 2000]}
-        cp1["channel_versions"] = {"m": "01"}
-        await saver.aput(c0, cp1, {}, {"m": "01"})
-
-        # 3. Fenced put (small seq < 32768) with patch blob.
-        read = await saver.aget_tuple(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        )
-        assert read is not None
-        cp2 = empty_checkpoint()
-        cp2["id"] = "0003"
-        cp2["channel_values"] = {"m": ["a" * 2000, "b"]}
-        cp2["channel_versions"] = {"m": "02"}
-        await saver.aput(read.config, cp2, {}, {"m": "02"})
-
-        # 4. Move the sequence past 2^31, write a checkpoint to store seq > 2^31 in
-        # opc_thread_head, then read that token and put again with it (exercising int8).
-        async with pool.connection() as conn:
-            await conn.execute("SELECT setval('opc_head_seq', 5000000000)")
-        read2 = await saver.aget_tuple(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        )
-        assert read2 is not None
-        cp3 = empty_checkpoint()
-        cp3["id"] = "0004"
-        await saver.aput(read2.config, cp3, {}, {})
-        read_high = await saver.aget_tuple(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        )
-        assert read_high is not None
-        token_raw = read_high.config.get("configurable", {})["__opc_head"]
-        assert '"t"' in token_raw
-        assert "5000000001" in token_raw
-        cp3b = empty_checkpoint()
-        cp3b["id"] = "0004b"
-        c3 = await saver.aput(read_high.config, cp3b, {}, {})
-
-        # 5. Cold BASES_SQL lookups at two different value sizes (int2 vs int4 limit range).
-        saver._base_cache.clear()
-        cp4 = empty_checkpoint()
-        cp4["id"] = "0005"
-        cp4["channel_values"] = {"m": ["a" * 2000, "c" * 10]}
-        cp4["channel_versions"] = {"m": "03"}
-        c4 = await saver.aput(c3, cp4, {}, {"m": "03"})
-
-        saver._base_cache.clear()
-        cp5 = empty_checkpoint()
-        cp5["id"] = "0006"
-        cp5["channel_values"] = {"m": ["a" * 2000, "d" * 15000]}
-        cp5["channel_versions"] = {"m": "04"}
-        await saver.aput(c4, cp5, {}, {"m": "04"})
-
-        # 6. Pending writes (insert and upsert).
-        await saver.aput_writes(c4, [("m", ["w1"])], "task1")
-        await saver.aput_writes(c4, [("__error__", "boom")], "task1")
-
-        async with pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT statement FROM pg_prepared_statements ORDER BY name"
-            )
-            prepared = [str(r[0]) for r in await cur.fetchall()]
-
-    put_stmts = [s for s in prepared if "INSERT INTO checkpoints" in s]
-    bases_stmts = [s for s in prepared if "octet_length(blob) <= w.max_len" in s]
-    writes_stmts = [s for s in prepared if "INSERT INTO checkpoint_writes" in s]
-    assert len(put_stmts) == 1, f"PUT_SQL split into {len(put_stmts)} prepared plans"
-    assert len(bases_stmts) == 1, f"BASES_SQL split into {len(bases_stmts)} plans"
-    assert len(writes_stmts) == 2, (
-        f"expected 1 INSERT + 1 UPSERT writes plan, got {len(writes_stmts)}"
-    )
 
 
 async def test_delta_history_short_walk_skips_thread_count_initplan(db: str) -> None:
@@ -307,44 +215,6 @@ async def test_skip_read_probes_the_key(db: str) -> None:
             plan = "\n".join(str(r[0]) for r in await cur.fetchall())
             assert "Seq Scan on opc_blob_patch" not in plan, f"{mode}:\n{plan}"
             assert "Seq Scan on checkpoint_blobs" not in plan, f"{mode}:\n{plan}"
-
-
-async def test_warm_aget_tuple_recovers_from_stale_wire_skipped_base(db: str) -> None:
-    """If BaseCache holds stale bytes for a wire-skipped base version, aget_tuple detects
-    the zstd checksum mismatch, drops the stale entry, re-fetches full blobs, and returns
-    the exact stored value."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(250)]
-        cp1 = empty_checkpoint()
-        cp1["id"] = "0001"
-        cp1["channel_values"] = {"m": items}
-        cp1["channel_versions"] = {"m": "01"}
-        c1 = await saver.aput(
-            {"configurable": {"thread_id": "t-stale", "checkpoint_ns": ""}},
-            cp1,
-            {},
-            {"m": "01"},
-        )
-        items2 = [*items, "turn-0250-appended"]
-        cp2 = empty_checkpoint()
-        cp2["id"] = "0002"
-        cp2["channel_values"] = {"m": items2}
-        cp2["channel_versions"] = {"m": "02"}
-        c2 = await saver.aput(c1, cp2, {}, {"m": "02"})
-
-        # Poison BaseCache with wrong bytes under the real base version "01".
-        cached = saver._base_cache.get(("t-stale", "", "m"))
-        assert cached is not None
-        assert cached.version == "01"
-        wrong_raw = b"wrong-base-bytes-" * 400
-        saver._base_cache.put(
-            ("t-stale", "", "m"),
-            _patch.Base.from_raw("01", wrong_raw, cached.stored_len),
-        )
-
-        loaded = await saver.aget_tuple(c2)
-        assert loaded is not None
-        assert loaded.checkpoint["channel_values"]["m"] == items2
 
 
 def _record_reads(

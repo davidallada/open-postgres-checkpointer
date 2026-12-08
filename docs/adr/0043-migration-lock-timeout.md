@@ -18,7 +18,7 @@ Nothing bounded that wait. With one transaction left open after an insert into
 `checkpoint_blobs`, a later insert was cancelled by its own 3-second `lock_timeout` while
 `setup()` waited, and `setup()` never returned: its 120-second deadline covered the migration
 lock and the retries, not a statement waiting inside PostgreSQL
-(`tests/integration/test_setup_and_pool.py`, both tests failed before this decision).
+(`tests/integration/test_setup.py`, both tests failed before this decision).
 
 ## Decision
 
@@ -52,5 +52,5 @@ retries, until the existing 120-second deadline, then raises `MigrationError` na
 ## References
 
 - `src/open_postgres_checkpointer/_migrations.py` (`_apply`, `migrate`)
-- `tests/integration/test_setup_and_pool.py`
+- `tests/integration/test_setup.py`
 - [PostgreSQL: `lock_timeout`](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT)

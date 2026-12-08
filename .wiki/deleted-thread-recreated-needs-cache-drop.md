@@ -7,7 +7,7 @@ generated: {by: okf-wiki/unknown, at: 2026-12-07T22:32:12Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-07T22:32:12Z, commit: dc6f4d410cc0}
 sources:
-  - {id: s1, resource: tests/integration/test_patch_storage.py, title: test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinciding_versions}
+  - {id: s1, resource: tests/integration/test_patch_failures.py, title: test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinciding_versions}
   - {id: s2, resource: src/open_postgres_checkpointer/aio.py, title: "delete, delete_for_runs and sweep each call self._base_cache.drop_threads"}
   - {id: s3, resource: src/open_postgres_checkpointer/_patch.py, title: BaseCache.drop_threads}
 ---

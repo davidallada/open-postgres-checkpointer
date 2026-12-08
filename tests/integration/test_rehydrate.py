@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """``rehydrate`` (docs/compatibility.md, ADR-0010): every row of ours becomes a row upstream reads.
 
 The rehearsal test is the CI rehearsal ADR-0010 asks for: real graph threads and a patched
@@ -35,6 +36,7 @@ from ._lifecycle import (
     execute,
     fetch,
     grow,
+    listing_index_valid,
     messages,
     put_step,
     step_value,
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.base import CheckpointTuple
 
 pytestmark = pytest.mark.integration
+
 
 _GRAPHS: dict[str, Any] = {
     "g-plain": _chat_graph(_Chat),
@@ -802,3 +805,17 @@ async def test_a_saver_started_after_rehydrate_writes_no_patch(
         await late.aput_writes(config("u", "c06"), [("m", messages(30))], "task")
 
     assert await _ours_left(db) == (0, 0)
+
+
+async def test_rehydrate_leaves_the_listing_index(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """docs/compatibility.md: the index stays after a rollback, dropped by hand with our tables."""
+    app = _chat_graph(_Chat).compile(checkpointer=ours)
+    await app.ainvoke(
+        {"messages": [{"role": "user", "content": "hi"}]},
+        {"configurable": {"thread_id": "t"}},
+    )
+    await rehydrate(db)
+
+    assert await listing_index_valid(db) is True

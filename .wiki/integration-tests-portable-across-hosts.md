@@ -9,7 +9,7 @@ verified:
   - {by: okf-wiki/unknown, at: 2026-11-22T18:11:08Z, commit: fda8dcad99f7}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:17Z, commit: c10cfc9e06e1}
 sources:
-  - {id: s1, resource: tests/integration/test_smoke_integration.py, title: "Assert the server the matrix asked for, not the fixture's default"}
+  - {id: s1, resource: tests/integration/test_server_facts.py, title: "Assert the server the matrix asked for, not the fixture's default"}
   - {id: s2, resource: tests/integration/conftest.py, title: "Resolve container URL via get_connection_url()"}
   - {id: s3, resource: benchmarks/_server.py, title: "Resolve benchmark server via DATABASE_URI or testcontainer"}
   - {id: s4, resource: "just test-int in the dev container on Docker Desktop", title: Docker Desktop bridge gateway refuses published ports; TESTCONTAINERS_HOST_OVERRIDE fixes the run}
@@ -43,13 +43,13 @@ runners rejects single-file and single-directory bind mounts.
 
 ## Example
 
-`tests/integration/test_smoke_integration.py` asserts the server version starts with
+`tests/integration/test_server_facts.py` asserts the server version starts with
 `OPC_POSTGRES_VERSION` only when a version was requested, and otherwise accepts any server
 `>= 150000`; `conftest.py` yields `get_connection_url(driver=None)`.
 
 ## Verify
 
-- `tests/integration/test_smoke_integration.py` :: `os.environ.get("OPC_POSTGRES_VERSION", "")`
+- `tests/integration/test_server_facts.py` :: `os.environ.get("OPC_POSTGRES_VERSION", "")`
 - `tests/integration/conftest.py` :: `pg.get_connection_url(driver=None)`
 - `tests/integration/conftest.py` :: `PostgresContainer(f"postgres:{version}")`
 - `benchmarks/_server.py` :: `os.environ.get("DATABASE_URI")`

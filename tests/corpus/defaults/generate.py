@@ -9,7 +9,7 @@ copies, patches, a rewrite that rebases to a full copy, and plain and compressed
 writes. :func:`dump` returns every row of ``checkpoint_migrations``, ``checkpoints``,
 ``checkpoint_blobs``, ``checkpoint_writes`` and every ``opc_*`` table, ``type`` and blob
 bytes exact; only the server clock's ``touched_at`` and ``since`` are blanked.
-tests/integration/test_default_rows.py drives HEAD's saver the same way, with no
+tests/integration/test_stored_format.py drives HEAD's saver the same way, with no
 ``patch_config``, and asserts it writes exactly these rows.
 
 The rows must come from the saver before the knob, never from the branch under test.

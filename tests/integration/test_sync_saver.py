@@ -1,6 +1,6 @@
 """The sync saver (docs/architecture.md §9) passes the async saver's scenarios through its own methods.
 
-Upstream's conformance suite and the lifecycle property (``test_lifecycle_property.py``,
+Upstream's conformance suite (``test_conformance.py``) and the lifecycle property (``test_lifecycle_property.py``,
 parametrized ``sync``) run through :class:`~._sync.AsAsync`. The tests here cover what only
 the sync path has: a sync graph, calls from many threads at once, the sync listing, and the
 loop's thread ending with the saver.
@@ -40,7 +40,6 @@ from open_postgres_checkpointer import (
 
 from ._lifecycle import META, big_graph, config, counts, execute, fetch, read_back
 from ._sync import AsAsync
-from .conftest import assert_conformance
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -63,17 +62,6 @@ def _put(
     cp = empty_checkpoint()
     cp["id"] = checkpoint_id
     saver.put(conf, cp, META, {})
-
-
-async def test_the_sync_saver_passes_conformance(db: str, full_copies: bool) -> None:
-    async def sync_saver():
-        with OpenPostgresCheckpointer.from_conn_string(
-            db, full_copies_only=full_copies
-        ) as saver:
-            yield AsAsync(saver)
-
-    # every capability detected: one AsAsync does not override would otherwise pass
-    await assert_conformance("OpenPostgresCheckpointer", sync_saver)
 
 
 def _sync_turns(saver: OpenPostgresCheckpointer, *, delta: bool) -> None:

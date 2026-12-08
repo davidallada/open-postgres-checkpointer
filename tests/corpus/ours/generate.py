@@ -8,7 +8,7 @@ for upstream's rows, with the two side tables added. Then a fresh saver (holding
 bases) reads each thread back, and the reads are appended to the file serialized by
 ``JsonPlusSerializer``: ``read`` lines (``alist`` of the thread, in order) and
 ``delta_history`` lines (``aget_delta_channel_history`` of ``messages`` at each of those
-checkpoints). tests/integration/test_our_corpus.py asserts the saver at HEAD reads the
+checkpoints). tests/integration/test_stored_format.py asserts the saver at HEAD reads the
 rows back to exactly those values.
 
 Run from the repository root: ``uv run python -m tests.corpus.ours.generate`` (needs a

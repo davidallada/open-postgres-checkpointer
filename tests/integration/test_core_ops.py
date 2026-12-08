@@ -33,15 +33,20 @@ from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 
 from ._lifecycle import (
     META,
+    TABLES,
     TYPED_FILTERS,
     TYPED_METADATA,
+    big_graph,
     config,
     fetch,
     messages,
     new_checkpoint,
+    run_turns,
+    stored_forms,
 )
 from .conftest import (
     Statements,
+    _Chat,
     _chat_graph,
     _DeltaChat,
     checkpoint_key,
@@ -56,7 +61,10 @@ if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import BaseCheckpointSaver, ChannelVersions
 
+    from .conftest import UpstreamWrittenDb
+
 pytestmark = pytest.mark.integration
+
 
 # our saver's list page, read at call time; patched down so a few puts cross pages
 _LIST_PAGE_ATTR = "open_postgres_checkpointer.aio._LIST_PAGE_SIZE"
@@ -639,6 +647,7 @@ async def test_a_failed_parallel_step_resumes_without_rerunning_finished_sibling
 
 # ── odd strings and typed metadata ───────────────────────────────────────────
 
+
 # Thread ids a caller might pass: emoji, right-to-left text, LIKE's wildcards, a quote and
 # a backslash, LangGraph's namespace separators, surrounding spaces, the empty id, and one
 # accented letter composed and decomposed (two different ids). No NUL: Postgres text
@@ -654,9 +663,13 @@ _ODD_THREADS = (
     "café",
     "café",
 )
+
+
 # A subgraph call's namespace is `node:task`; a node name holds no `|` or `:`
 # (LangGraph's NS_SEP and NS_END), the rest may be anything
 _ODD_NS = "nödé😀%_'\\:task-ü"
+
+
 _ODD_META: dict[str, Any] = {
     "ключ": "значение",
     "emoji😀": "🎉",
@@ -854,3 +867,80 @@ async def test_a_put_with_hundreds_of_channels_is_one_statement(
     assert await fetch(
         db, "SELECT count(*) FROM opc_blob_patch WHERE thread_id = 't'"
     ) == [(0 if full_copies else 300,)]
+
+
+#: :data:`TABLES` and our head rows: every table a thread has rows in.
+_TABLES = (*TABLES, "opc_thread_head")
+
+
+async def _rows_per_thread(uri: str) -> dict[tuple[str, str], int]:
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        counts: dict[tuple[str, str], int] = {}
+        for table in _TABLES:
+            cur = await conn.execute(
+                f"SELECT thread_id, count(*) FROM {table} GROUP BY thread_id"  # noqa: S608
+            )
+            counts.update({(table, t): n for t, n in await cur.fetchall()})
+        return counts
+
+
+async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_else(
+    upstream_written_db: UpstreamWrittenDb,
+) -> None:
+    uri = upstream_written_db.uri
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        await saver.setup()
+        # threads we write have rows in our own tables too: a head, and patches
+        for thread in ("ours-gone", "ours-kept"):
+            await run_turns(
+                big_graph(delta=False).compile(checkpointer=saver), thread, 3
+            )
+    before = await _rows_per_thread(uri)
+    assert all(before.get((table, "ours-gone"), 0) > 0 for table in _TABLES)
+    assert all(before.get((table, "seed-plain"), 0) > 0 for table in _TABLES[:3])
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        await saver.adelete_thread("seed-plain")
+        await saver.adelete_thread("ours-gone")
+
+    gone = {"seed-plain", "ours-gone"}
+    expected = {k: n for k, n in before.items() if k[1] not in gone}
+    assert await _rows_per_thread(uri) == expected
+
+
+# ── full-copies mode (ADR-0009) ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
+async def test_upstream_reads_every_checkpoint_a_full_copies_saver_wrote(
+    db: str, schema: type[Any]
+) -> None:
+    config: RunnableConfig = {"configurable": {"thread_id": "g"}}
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=True
+        ) as saver,
+        AsyncPostgresSaver.from_conn_string(db) as upstream,
+    ):
+        app = _chat_graph(schema).compile(checkpointer=saver)
+        for turn in range(6):
+            await app.ainvoke(
+                {
+                    "messages": [
+                        {"role": "user", "content": f"turn-{turn} " + "x" * 400}
+                    ]
+                },
+                config,
+            )
+        ours_listed = [without_token(t) async for t in saver.alist(None)]
+        upstream_listed = [t async for t in upstream.alist(None)]
+        via_upstream = _chat_graph(schema).compile(checkpointer=upstream)
+        ours_states = [s.values async for s in app.aget_state_history(config)]
+        upstream_states = [
+            s.values async for s in via_upstream.aget_state_history(config)
+        ]
+
+    assert len(upstream_listed) >= 18
+    assert upstream_listed == ours_listed
+    assert upstream_states == ours_states
+    assert {t for _, t, _ in await stored_forms(db, "g")} == {"msgpack"}

@@ -12,7 +12,7 @@ sources:
   - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: "7322cce: delete_thread locks head rows FOR UPDATE before DELETE_THREADS_SQL"}
   - {id: s3, resource: src/open_postgres_checkpointer/_sql.py, title: "dd3f666: delete_thread counted as two statements (DELETE_LOCK_SQL, DELETE_THREADS_SQL)"}
   - {id: s4, resource: src/open_postgres_checkpointer/_sql.py, title: "_ensure_head: put_writes and subgraph put take FOR KEY SHARE on the head row"}
-  - {id: s5, resource: tests/integration/test_fence_expiry.py, title: _sweeper_held_before_its_lock shadows now() on the sweeper search_path}
+  - {id: s5, resource: tests/integration/test_sweep.py, title: _sweeper_held_before_its_lock shadows now() on the sweeper search_path}
   - {id: s6, resource: src/open_postgres_checkpointer/aio.py, title: "fix/sweep-lock-then-delete"}
   - {id: s7, resource: src/open_postgres_checkpointer/aio.py, title: "fix/lifecycle-head-races"}
 ---
@@ -47,7 +47,7 @@ out writers in flight. A snapshot taken after the lock sees what they committed.
 
 ## Regression test
 
-`_sweeper_held_before_its_lock` in `test_fence_expiry.py` shadows `now()` on the sweeper's
+`_sweeper_held_before_its_lock` in `test_sweep.py` shadows `now()` on the sweeper's
 `search_path` and blocks at the lock statement, holding the gap open. If that statement stops
 calling `now()` there, the barrier never trips and the test times out[^s5].
 
