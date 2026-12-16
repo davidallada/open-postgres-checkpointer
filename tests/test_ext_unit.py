@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -146,6 +147,28 @@ def test_thread_export_bytes_round_trip_and_validation() -> None:
     )
     with pytest.raises(ValueError, match="unsupported ThreadExport format_version"):
         ThreadExport.from_bytes(bad_version)
+
+
+_GZIPPED_JSON = gzip.compress(b'{"format_version": 1}')
+
+
+# gzip raises EOFError and zlib.error for these, neither an OSError (#117)
+@pytest.mark.parametrize(
+    "data",
+    [
+        _GZIPPED_JSON[:-4],
+        _GZIPPED_JSON[:10]
+        + b"\xff"
+        + _GZIPPED_JSON[11:],  # deflate's reserved block type
+        b"xx" + _GZIPPED_JSON[2:],
+    ],
+    ids=["truncated", "corrupt-deflate", "bad-magic"],
+)
+def test_thread_export_from_bytes_damaged_bundle_raises_value_error(
+    data: bytes,
+) -> None:
+    with pytest.raises(ValueError, match="invalid ThreadExport bundle"):
+        ThreadExport.from_bytes(data)
 
 
 async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
