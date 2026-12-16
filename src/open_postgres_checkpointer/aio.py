@@ -1443,9 +1443,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         patches as patches, so each copied checkpoint reads back as its source does,
         ``DeltaChannel`` history included (the whole parent chain comes along). It reads
         one snapshot of the source: a run writing to it meanwhile is copied entirely or
-        not at all. A source with no rows copies nothing. The target gets a head row of
-        its own, at the source's newest root checkpoint under a new generation, so no
-        token read from an earlier thread of the target's id admits a put to it.
+        not at all. A copy that copies rows gives the target a head row of its own, at the
+        source's newest root checkpoint under a new generation, so no token read from an
+        earlier thread of the target's id admits a put to it. A source with no rows copies
+        nothing and leaves the target as it was, its head row included.
 
         Raises:
             ValueError: the target thread already has rows, including when a concurrent

@@ -30,6 +30,7 @@ from ._lifecycle import (
     counts,
     execute,
     fetch,
+    head_row,
     install_barrier,
     pre_v4_head,
     read_back,
@@ -138,6 +139,20 @@ async def test_copy_of_a_missing_source_leaves_the_destination_empty(
     await saver.acopy_thread("no-such-thread", "dst")
 
     assert set((await counts(db, "dst")).values()) == {0}
+
+
+async def test_copy_of_a_missing_source_leaves_a_stale_destination_head_row_as_it_was(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await run_turns(big_graph().compile(checkpointer=saver), "dst", 1)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.adelete_thread("dst")  # leaves our head row
+    before = await head_row(db, "dst")
+
+    await saver.acopy_thread("no-such-thread", "dst")
+
+    assert before is not None
+    assert await head_row(db, "dst") == before
 
 
 async def _a_checkpoint(saver: AsyncOpenPostgresCheckpointer, db: str) -> str:
