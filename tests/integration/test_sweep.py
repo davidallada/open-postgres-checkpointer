@@ -109,6 +109,30 @@ async def test_e2_7_a_thread_deleted_and_re_created_after_the_sweep_picked_it_is
     assert len(await root_ids(db, "t")) > 0
 
 
+async def test_e2_7_a_thread_re_created_at_generation_0_after_the_sweep_picked_it_is_not_swept(
+    racing: Racing, db: str
+) -> None:
+    # Writes to a thread with no head row give it generation 0, the generation an adopted
+    # thread's backfilled row has too, so the generation alone cannot tell the re-created
+    # thread from the candidate (#118). "t" is re-created while the sweep works on "a",
+    # before the transaction that locks "t" starts.
+    for thread in ("a", "t"):
+        await racing.aput_writes(config(thread, "01"), [("m", "old")], "task")
+    await _backdate(db, "a")  # swept first
+    async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
+        sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()  # both candidates are picked; "a" is next
+        await racing.adelete_thread("t")
+        await racing.aput_writes(config("t", "01"), [("m", "new")], "task")
+        assert await head_row(db, "t") == (None, 0)
+        go.set()
+        report = await sweep
+
+    assert report == SweepReport(swept=1, skipped=1, failed=0, more=False)
+    assert (await counts(db, "t"))["checkpoint_writes"] == 1
+
+
 async def test_e2_8_a_thread_whose_head_row_a_put_holds_is_skipped_without_waiting(
     racing: Racing, db: str
 ) -> None:
