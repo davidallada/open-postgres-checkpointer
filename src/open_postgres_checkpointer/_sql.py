@@ -1265,6 +1265,15 @@ WHERE b.thread_id = %(thread_id)s AND b.type <> 'empty' AND b.blob IS NOT NULL
 ORDER BY b.version, b.checkpoint_ns, b.channel
 """
 
+# The (namespace, channel) pairs of one thread that hold a non-empty blob, by key only:
+# after a blob cut, they tell a namespace whose blobs all lie past the cut apart from one
+# whose channels are all inline.
+CALIBRATE_THREAD_BLOB_CHANNELS_SQL: LiteralString = """
+SELECT DISTINCT checkpoint_ns, channel
+FROM checkpoint_blobs
+WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
+"""
+
 # Pending writes of one thread; calibration decodes any opc:zstd:* writes back to raw
 # serde bytes before evaluating min_compress_bytes.
 CALIBRATE_THREAD_WRITES_SQL: LiteralString = """
