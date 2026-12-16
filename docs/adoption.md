@@ -345,6 +345,50 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(
     ...
 ```
 
+## Compacting existing upstream history in place
+
+Adopting an existing `langgraph-checkpoint-postgres` database requires no data migration, so
+historical rows remain in upstream's plain full-copy format until pruned or expired. Once no
+replica runs upstream's saver (step 3 of [Rolling out](#rolling-out)), you can compress existing
+`checkpoint_blobs` and `checkpoint_writes` rows in place with `opc compact` (also installed as
+`opc-compact`; [ADR-0050](adr/0050-in-place-compaction.md)):
+
+```bash
+# Preview exact savings in a read-only transaction (no locks, no writes)
+opc compact --dry-run
+
+# Compact in bounded passes of 100 threads (64 MiB batch budget by default)
+opc compact --max-threads 100
+
+# Compact specific threads with a custom threshold and emit JSON
+opc compact --thread-id t1 --thread-id t2 --min-compress-bytes 512 --json
+```
+
+`opc compact` rewrites each plain row as a compressed full copy when that is smaller; it never
+writes a patch and never changes a thread's fence, so savers can keep running while it works. An
+`aprune(strategy="keep_latest")` or `adelete_for_runs` on a thread compaction is rewriting can fail with
+`SerializationFailure`; retrying it is safe. It
+locks each thread's `opc_thread_head` row with `FOR UPDATE SKIP LOCKED` (skipping threads another
+transaction holds, without waiting), refuses if `opc_patching_off` is set, leaves internal `__*`
+channels and already-compacted `opc:` rows untouched, and writes rows that
+[`rehydrate`](rollback.md) turns back into upstream's format. In-place updates leave dead tuples;
+run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and `checkpoint_writes` afterwards to give the
+space back.
+
+From Python ([API reference](api-reference.md#open_postgres_checkpointer.compact)):
+
+```python
+from open_postgres_checkpointer.compact import compact
+
+after_thread = None
+while True:
+    report = await compact(DB_URI, max_threads=100, after_thread=after_thread)
+    print(report.format_text())
+    if not report.has_more:
+        break
+    after_thread = report.last_thread_id
+```
+
 ## Known limits
 
 Figures below come from the benchmark cases in
@@ -444,7 +488,8 @@ never regenerated to match the code; a new format adds files beside them.
 (`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`), the `opc-rehydrate`
 CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
 `ChannelBytes`, `StorageEstimate`, `DEFAULT_MAX_THREADS`, `DEFAULT_MAX_BYTES`, `DEFAULT_ACTIVE_THREADS`), the
-`opc-calibrate` CLI, and the unified `opc` CLI (`setup`, `sweep`, `calibrate`, `rehydrate`). Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
+`opc-calibrate` CLI, `open_postgres_checkpointer.compact` (`compact`, `compact_sync`,
+`CompactReport`, `DEFAULT_BATCH_BYTES`), and the unified `opc` CLI (`setup`, `sweep`, `calibrate`, `rehydrate`, `compact`). Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
 `_migrations`, `_errors`) and any `_`-prefixed attribute is internal and may change in any release.
 That public API includes `stats()` on both savers and the `SaverStats` it returns: in-process
 counters (base-cache hits, misses and evictions, wire-skip hits, patch and full-copy writes,

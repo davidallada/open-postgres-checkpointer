@@ -44,6 +44,7 @@ c = ["psycopg[c]>=3.3.6"]
 [project.scripts]
 opc = "open_postgres_checkpointer.cli:main"
 opc-calibrate = "open_postgres_checkpointer.calibrate:main"
+opc-compact = "open_postgres_checkpointer.compact:main"
 opc-rehydrate = "open_postgres_checkpointer.rehydrate:main"
 
 [project.urls]

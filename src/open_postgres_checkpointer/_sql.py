@@ -1288,3 +1288,251 @@ FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type IS NOT NULL AND blob IS NOT NULL
 ORDER BY checkpoint_id, checkpoint_ns, task_id, idx
 """
+
+# ── compact (compact.py) ────────────────────────────────────────────────────────────────
+
+# Whether rehydrate's patching-off switch is set; compact refuses whenever it holds a row.
+COMPACT_PATCHING_OFF_SQL: LiteralString = (
+    "SELECT EXISTS (SELECT 1 FROM opc_patching_off)"
+)
+
+# Candidate threads holding at least one plain, non-internal blob or pending write large
+# enough to attempt compression, walked via loose index scans on checkpoint_blobs_pkey and
+# checkpoint_writes_pkey and merged inside PostgreSQL so ordering and deduplication follow
+# the database's own collation (e.g. en_US.utf8) in one round trip. `{after}` is TRUE on
+# the first page, else `COMPACT_CANDIDATE_THREADS_AFTER`.
+COMPACT_CANDIDATE_THREADS_SQL: LiteralString = """
+WITH RECURSIVE blob_t(thread_id) AS (
+    (
+        SELECT thread_id
+        FROM checkpoint_blobs
+        WHERE {after}
+          AND type <> 'empty'
+          AND type NOT LIKE 'opc:%%'
+          AND blob IS NOT NULL
+          AND left(channel, 2) <> '__'
+          AND octet_length(blob) >= %(min_compress_bytes)s
+        ORDER BY thread_id ASC
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT n.thread_id
+    FROM blob_t
+    CROSS JOIN LATERAL (
+        SELECT b.thread_id
+        FROM checkpoint_blobs b
+        WHERE b.thread_id > blob_t.thread_id
+          AND b.type <> 'empty'
+          AND b.type NOT LIKE 'opc:%%'
+          AND b.blob IS NOT NULL
+          AND left(b.channel, 2) <> '__'
+          AND octet_length(b.blob) >= %(min_compress_bytes)s
+        ORDER BY b.thread_id ASC
+        LIMIT 1
+    ) n
+),
+write_t(thread_id) AS (
+    (
+        SELECT thread_id
+        FROM checkpoint_writes
+        WHERE {after}
+          AND type IS NOT NULL
+          AND type NOT LIKE 'opc:%%'
+          AND blob IS NOT NULL
+          AND left(channel, 2) <> '__'
+          AND octet_length(blob) >= %(min_compress_bytes)s
+        ORDER BY thread_id ASC
+        LIMIT 1
+    )
+    UNION ALL
+    SELECT n.thread_id
+    FROM write_t
+    CROSS JOIN LATERAL (
+        SELECT w.thread_id
+        FROM checkpoint_writes w
+        WHERE w.thread_id > write_t.thread_id
+          AND w.type IS NOT NULL
+          AND w.type NOT LIKE 'opc:%%'
+          AND w.blob IS NOT NULL
+          AND left(w.channel, 2) <> '__'
+          AND octet_length(w.blob) >= %(min_compress_bytes)s
+        ORDER BY w.thread_id ASC
+        LIMIT 1
+    ) n
+)
+SELECT thread_id
+FROM (
+    (SELECT thread_id FROM blob_t LIMIT %(limit)s)
+    UNION
+    (SELECT thread_id FROM write_t LIMIT %(limit)s)
+) t
+ORDER BY thread_id ASC
+LIMIT %(limit)s
+"""
+COMPACT_CANDIDATE_THREADS_AFTER: LiteralString = "thread_id > %(after_thread)s"
+
+# Lock an existing thread head row without waiting so busy threads are skipped cleanly.
+# Compaction only takes the lock: it never changes seq or the claim, so a running saver's
+# fence and claims are undisturbed.
+COMPACT_LOCK_HEAD_SQL: LiteralString = """
+SELECT 1
+FROM opc_thread_head
+WHERE thread_id = %(thread_id)s
+FOR UPDATE SKIP LOCKED
+"""
+
+# Distinguish a locked head row from an upstream-only thread that has no head row yet.
+COMPACT_HEAD_EXISTS_SQL: LiteralString = (
+    "SELECT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)"
+)
+
+# Seed a head row for an upstream-only thread created after setup() (matching migration 6
+# and ADR-0020: head_id = max root checkpoint_id, seq = 0), only if the thread still has
+# blob or write rows. RETURNING 1 indicates this transaction inserted and owns the row lock.
+COMPACT_SEED_HEAD_SQL: LiteralString = """
+INSERT INTO opc_thread_head (thread_id, head_id, seq)
+SELECT %(thread_id)s,
+       (SELECT max(c.checkpoint_id) FROM checkpoints c
+        WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = ''),
+       0
+WHERE EXISTS (SELECT 1 FROM checkpoint_blobs WHERE thread_id = %(thread_id)s)
+   OR EXISTS (SELECT 1 FROM checkpoint_writes WHERE thread_id = %(thread_id)s)
+ON CONFLICT (thread_id) DO NOTHING
+RETURNING 1
+"""
+
+# Scan plain, non-internal blob metadata for one thread in primary-key order without
+# transferring payload bytes.
+COMPACT_SCAN_BLOBS_SQL: LiteralString = """
+SELECT checkpoint_ns, channel, version, octet_length(blob) AS stored_len
+FROM checkpoint_blobs
+WHERE thread_id = %(thread_id)s
+  AND type <> 'empty'
+  AND type NOT LIKE 'opc:%%'
+  AND blob IS NOT NULL
+  AND left(channel, 2) <> '__'
+  AND {after}
+ORDER BY checkpoint_ns, channel, version ASC
+LIMIT %(limit)s
+"""
+COMPACT_BLOBS_AFTER: LiteralString = (
+    "(checkpoint_ns, channel, version)"
+    + " > (%(after_checkpoint_ns)s, %(after_channel)s, %(after_version)s)"
+)
+
+# Fetch one bounded batch of blob rows by primary-key probe (LIMIT 1 prevents flattening
+# into a table scan when planner statistics are missing).
+COMPACT_FETCH_BLOBS_SQL: LiteralString = """
+SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.blob
+FROM unnest(%(checkpoint_ns)s::text[], %(channel)s::text[], %(version)s::text[])
+    AS k(checkpoint_ns, channel, version)
+CROSS JOIN LATERAL (
+    SELECT checkpoint_ns, channel, version, type, blob
+    FROM checkpoint_blobs
+    WHERE thread_id = %(thread_id)s
+      AND checkpoint_ns = k.checkpoint_ns
+      AND channel = k.channel
+      AND version = k.version
+    LIMIT 1
+) b
+"""
+
+# Atomically rewrite one batch of plain blobs as compressed full copies, refusing if
+# opc_patching_off is set. A row whose type changed since it was read is left alone.
+COMPACT_UPDATE_BLOBS_SQL: LiteralString = """
+WITH refused AS (
+    SELECT EXISTS (SELECT 1 FROM opc_patching_off) AS refused
+),
+updates AS (
+    SELECT * FROM unnest(
+        %(checkpoint_ns)s::text[], %(channel)s::text[], %(version)s::text[],
+        %(old_types)s::text[], %(new_types)s::text[], %(new_blobs)b::bytea[],
+        %(old_lens)s::bigint[]
+    ) AS u(checkpoint_ns, channel, version, old_type, new_type, new_blob, old_len)
+),
+updated AS (
+    UPDATE checkpoint_blobs b
+    SET type = u.new_type, blob = u.new_blob
+    FROM updates u
+    WHERE NOT (SELECT refused FROM refused)
+      AND b.thread_id = %(thread_id)s
+      AND b.checkpoint_ns = u.checkpoint_ns
+      AND b.channel = u.channel
+      AND b.version = u.version
+      AND b.type = u.old_type
+    RETURNING u.old_len, octet_length(u.new_blob) AS new_len
+)
+SELECT (SELECT refused FROM refused) AS refused,
+       count(*) AS compressed,
+       coalesce(sum(old_len), 0)::bigint AS bytes_before,
+       coalesce(sum(new_len), 0)::bigint AS bytes_after
+FROM updated
+"""
+
+# Scan plain, non-internal pending write metadata for one thread in primary-key order.
+COMPACT_SCAN_WRITES_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored_len
+FROM checkpoint_writes
+WHERE thread_id = %(thread_id)s
+  AND type IS NOT NULL
+  AND type NOT LIKE 'opc:%%'
+  AND blob IS NOT NULL
+  AND left(channel, 2) <> '__'
+  AND {after}
+ORDER BY checkpoint_ns, checkpoint_id, task_id, idx ASC
+LIMIT %(limit)s
+"""
+COMPACT_WRITES_AFTER: LiteralString = (
+    "(checkpoint_ns, checkpoint_id, task_id, idx)"
+    + " > (%(after_checkpoint_ns)s, %(after_checkpoint_id)s, %(after_task_id)s, %(after_idx)s)"
+)
+
+# Fetch one bounded batch of pending write rows by primary-key probe.
+COMPACT_FETCH_WRITES_SQL: LiteralString = """
+SELECT w.checkpoint_ns, w.checkpoint_id, w.task_id, w.idx, w.type, w.blob
+FROM unnest(
+    %(checkpoint_ns)s::text[], %(checkpoint_id)s::text[], %(task_id)s::text[], %(idx)s::int[]
+) AS k(checkpoint_ns, checkpoint_id, task_id, idx)
+CROSS JOIN LATERAL (
+    SELECT checkpoint_ns, checkpoint_id, task_id, idx, type, blob
+    FROM checkpoint_writes
+    WHERE thread_id = %(thread_id)s
+      AND checkpoint_ns = k.checkpoint_ns
+      AND checkpoint_id = k.checkpoint_id
+      AND task_id = k.task_id
+      AND idx = k.idx
+    LIMIT 1
+) w
+"""
+
+# Atomically rewrite one batch of plain pending writes, refusing if opc_patching_off is set.
+COMPACT_UPDATE_WRITES_SQL: LiteralString = """
+WITH refused AS (
+    SELECT EXISTS (SELECT 1 FROM opc_patching_off) AS refused
+),
+updates AS (
+    SELECT * FROM unnest(
+        %(checkpoint_ns)s::text[], %(checkpoint_id)s::text[], %(task_id)s::text[],
+        %(idx)s::int[], %(old_types)s::text[], %(new_types)s::text[],
+        %(new_blobs)b::bytea[], %(old_lens)s::bigint[]
+    ) AS u(checkpoint_ns, checkpoint_id, task_id, idx, old_type, new_type, new_blob, old_len)
+),
+updated AS (
+    UPDATE checkpoint_writes w
+    SET type = u.new_type, blob = u.new_blob
+    FROM updates u
+    WHERE NOT (SELECT refused FROM refused)
+      AND w.thread_id = %(thread_id)s
+      AND w.checkpoint_ns = u.checkpoint_ns
+      AND w.checkpoint_id = u.checkpoint_id
+      AND w.task_id = u.task_id
+      AND w.idx = u.idx
+      AND w.type = u.old_type
+    RETURNING u.old_len, octet_length(u.new_blob) AS new_len
+)
+SELECT (SELECT refused FROM refused) AS refused,
+       count(*) AS compressed,
+       coalesce(sum(old_len), 0)::bigint AS bytes_before,
+       coalesce(sum(new_len), 0)::bigint AS bytes_after
+FROM updated
+"""

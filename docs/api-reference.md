@@ -23,3 +23,11 @@
         - DEFAULT_MAX_THREADS
         - DEFAULT_MAX_BYTES
         - DEFAULT_ACTIVE_THREADS
+
+::: open_postgres_checkpointer.compact
+    options:
+      members:
+        - compact
+        - compact_sync
+        - CompactReport
+        - DEFAULT_BATCH_BYTES

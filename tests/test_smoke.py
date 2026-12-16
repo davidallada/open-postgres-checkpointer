@@ -53,3 +53,18 @@ def test_calibrate_import_does_not_eagerly_load_langgraph_checkpoint_base() -> N
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_compact_import_does_not_eagerly_load_langgraph_checkpoint_base() -> None:
+    code = (
+        "import sys, open_postgres_checkpointer.compact; "
+        "assert 'langgraph.checkpoint.base' not in sys.modules"
+    )
+    proc = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
