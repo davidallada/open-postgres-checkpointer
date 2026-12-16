@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-16
+
 ### Added
 
 - `opc compact` (also `opc-compact`) and `open_postgres_checkpointer.compact` (`compact`,
@@ -28,6 +30,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `--prepare-threshold {N|none}`, and `--json`.
   - `opc calibrate [...]` and `opc rehydrate [...]` — forward directly to `opc-calibrate` and
     `opc-rehydrate` (keeping both existing entry points untouched) (#109).
+
+### Fixed
+
+- `aput` and `aput_writes` refuse, with `CheckpointerError`, a serializer whose type tag starts
+  with the reserved `opc:` prefix, instead of storing a row the saver would read back as its
+  own encoding; under `rehydrate` such a write looped on its retry (#115).
+- `ThreadExport.from_bytes` raises `ValueError` for a truncated or corrupt bundle, as
+  documented, instead of letting `EOFError`, `OSError` or a decompression error escape (#117).
+- `opc-calibrate` drops a namespace's pending writes from the sample when all of that
+  namespace's blobs lie past the thread's cut (#116).
+- `asweep_expired` re-checks a candidate's `touched_at` when it locks the thread, so a thread
+  deleted and re-created at generation 0 after the candidate scan is not swept (#118).
+- `setup()` logs a warning when its migration unlock finds the lock not held, as happens behind
+  a transaction-mode pooler that moved the session (#123).
 
 ## [1.3.0] - 2026-12-14
 
