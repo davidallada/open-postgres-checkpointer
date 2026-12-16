@@ -416,7 +416,8 @@ What the saver stores beside upstream's rows:
   ours is tagged `opc:zstd:<serde type>`, a full copy the saver compressed (one zstd frame with
   its content size and checksum), or, in `checkpoint_blobs` only, `opc:zstd-patch:<serde type>`,
   a patch: the value compressed with its base's bytes as a zstd prefix. Upstream's tags never
-  start with `opc:`. Values under 256 bytes, values zstd does not shrink, and every value written
+  start with `opc:`, and a custom serde's must not: the saver refuses such a value with
+  `CheckpointerError` before writing anything. Values under 256 bytes, values zstd does not shrink, and every value written
   in full-copies mode keep the serde's own type and bytes, as upstream writes them. A value of
   1 KiB and up is stored as a patch when the saver holds a base for it and the patch is at most a
   quarter of the base's stored size. Pending writes are compressed by the same rule, never patched.
