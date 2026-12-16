@@ -15,7 +15,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import InternalError_, UniqueViolation
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import _migrations
@@ -220,13 +220,17 @@ def _unlock_on(other: AsyncConnection[Any]) -> type[AsyncCursor[Any]]:
     return _Pooled
 
 
+@pytest.mark.parametrize("row_factory", [tuple_row, dict_row], ids=["tuple", "dict"])
 async def test_setup_warns_when_a_pooler_leaks_the_migration_lock(
-    fresh_db: str, caplog: pytest.LogCaptureFixture
+    fresh_db: str, caplog: pytest.LogCaptureFixture, row_factory: Any
 ) -> None:
     async with (
         await AsyncConnection.connect(fresh_db, autocommit=True) as other,
         await AsyncConnection.connect(
-            fresh_db, autocommit=True, cursor_factory=_unlock_on(other)
+            fresh_db,
+            autocommit=True,
+            cursor_factory=_unlock_on(other),
+            row_factory=row_factory,
         ) as pooled,
     ):
         await _migrations.migrate(pooled)

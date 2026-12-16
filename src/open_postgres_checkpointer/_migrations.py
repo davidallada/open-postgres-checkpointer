@@ -469,10 +469,10 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
             try:
                 # Unlock while statement_timeout is still 0 so a short caller timeout
                 # cannot cancel the unlock before restoring the session setting.
-                unlock = await conn.execute(
-                    "SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,)
-                )
-                if got_lock and await unlock.fetchone() == (False,):
+                async with conn.cursor(row_factory=tuple_row) as unlock:
+                    await unlock.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                    released = await unlock.fetchone() == (True,)
+                if got_lock and not released:
                     msg = (
                         f"setup() took the migration lock (advisory lock {_LOCK_KEY}) "
                         "but the unlock reached a server connection that does not hold "
