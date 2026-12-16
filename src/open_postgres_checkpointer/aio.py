@@ -755,6 +755,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 built_bases: dict[str, _patch.Base] = {}
                 for k in changed:
                     typ, raw = self.serde.dumps_typed(blob_values[k])
+                    _patch.refuse_reserved_type(typ)
                     v = _Value(k, str(new_versions[k]), typ, raw)
                     vals.append(v)
                     if full_copies:
@@ -1045,6 +1046,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
         dumped = [self.serde.dumps_typed(v) for _, v in by_idx.values()]
+        for typ, _ in dumped:
+            _patch.refuse_reserved_type(typ)
 
         def encode() -> list[_patch.Encoded]:
             """Each write in the form to write now."""
@@ -1440,9 +1443,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         patches as patches, so each copied checkpoint reads back as its source does,
         ``DeltaChannel`` history included (the whole parent chain comes along). It reads
         one snapshot of the source: a run writing to it meanwhile is copied entirely or
-        not at all. A source with no rows copies nothing. The target gets a head row of
-        its own, at the source's newest root checkpoint under a new generation, so no
-        token read from an earlier thread of the target's id admits a put to it.
+        not at all. A copy that copies rows gives the target a head row of its own, at the
+        source's newest root checkpoint under a new generation, so no token read from an
+        earlier thread of the target's id admits a put to it. A source with no rows copies
+        nothing and leaves the target as it was, its head row included.
 
         Raises:
             ValueError: the target thread already has rows, including when a concurrent
@@ -1514,11 +1518,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         skipped = failed = 0
         swept: set[str] = set()
         for candidate in candidates:
-            # the candidate's thread_id and seq, which the lock re-checks; never the
-            # pre-lock has_newer_root, as the delete decides in its own snapshot
+            # the candidate's thread_id, seq and touched_at, which the lock re-checks;
+            # never the pre-lock has_newer_root, as the delete decides in its own snapshot
             params = {
                 "thread_id": candidate["thread_id"],
                 "seq": candidate["seq"],
+                "touched_at": candidate["touched_at"],
                 "idle_for": idle_for,
             }
             deleted = False

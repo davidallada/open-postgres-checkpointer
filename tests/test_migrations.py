@@ -56,8 +56,8 @@ async def test_migrate_logs_warning_when_retrying_on_table_lock(
         def cursor(self, **_kwargs: Any) -> _FakeCursor:
             return _FakeCursor()
 
-        async def execute(self, *_a: Any) -> None:
-            return None
+        async def execute(self, *_a: Any) -> _FakeCursor:
+            return _FakeCursor()
 
     heads = iter(
         [

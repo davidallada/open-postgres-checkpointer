@@ -153,7 +153,7 @@ checkpoint_blobs
 - **Wire-skip warm reads:** An in-memory LRU `BaseCache` (64 MiB default) caches base bytes and `ZstdDict` prefixes so warm reads skip re-fetching the base blob over the wire.
 - **Database-enforced integrity:** A `DEFERRABLE INITIALLY DEFERRED` foreign key in `opc_blob_patch` prevents orphaned patches, and zstd content checksums verify every decoded frame.
 - **Off the event loop:** The base saver's checkpoint serialization, compression, and decoding run on a dedicated single codec thread per saver; pending writes serialize on the event loop at any size and compress there up to 64 KiB, never hopping in `full_copies_only` mode ([ADR-0049](docs/adr/0049-small-pending-writes-on-the-event-loop.md)).
-- **Corpus-driven calibration:** Run `opc-calibrate` (read-only on either upstream or OPC databases, with optional `--thread-query` SQL filtering) to simulate your actual corpus and tune `PatchConfig` (`min_compress_bytes`, `min_patch_bytes`, `patch_fraction`) and `base_cache_bytes` ([Adopting the saver](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#calibrating-configuration-from-existing-data)).
+- **Corpus-driven calibration:** Run `opc calibrate` (or `opc-calibrate`; read-only on either upstream or OPC databases, with optional `--thread-query` SQL filtering) to simulate your actual corpus and tune `PatchConfig` (`min_compress_bytes`, `min_patch_bytes`, `patch_fraction`) and `base_cache_bytes` ([Adopting the saver](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#calibrating-configuration-from-existing-data)).
 
 ---
 
@@ -186,15 +186,17 @@ just bench-case large     # 1 / 3 / 10 MB agent threads
 
 1. **Adopt in place:** Open Postgres Checkpointer reads every row upstream wrote. Once a patch is stored on a thread, upstream's saver cannot read that thread and raises loudly rather than returning partial state.
 2. **Zero-downtime rollout:** Deploy initially with `full_copies_only=True` while upstream replicas are still running, then enable patching once all replicas run this saver ([Adopting the saver](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md)).
-3. **Online rollback:** `opc-rehydrate` rewrites every patch and compressed row back to plain upstream format in resumable, memory-bounded batches while savers keep running:
+3. **Online rollback & operational CLI:** Use the unified `opc` CLI (`opc setup`, `opc sweep --older-than 30d`, `opc calibrate`, `opc rehydrate`, or `python -m open_postgres_checkpointer`) for schema migrations, scheduled idle-thread expiry, calibration, and rollback ([Command-line operations](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#command-line-operations)). `opc rehydrate` (or `opc-rehydrate`) rewrites every patch and compressed row back to plain upstream format in resumable, memory-bounded batches while savers keep running:
 
 ```bash
 # Authenticate via PG* environment variables or .pgpass (avoids credentials in process args)
-opc-rehydrate --dry-run   # estimate row counts and disk needed
-opc-rehydrate             # or: python -m open_postgres_checkpointer.rehydrate
+opc setup                        # idempotent schema migrations (e.g. init container)
+opc sweep --older-than 30d       # delete threads idle >= 30d (e.g. CronJob)
+opc rehydrate --dry-run          # estimate row counts and disk needed
+opc rehydrate                    # or: opc-rehydrate / python -m open_postgres_checkpointer.rehydrate
 ```
 
-An explicit libpq connection string argument is also accepted (`opc-rehydrate "$DB_URI"`). See [Rolling back](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/rollback.md) for the full procedure and dropping our side tables.
+An explicit libpq connection string argument is also accepted (`opc rehydrate "$DB_URI"`). See [Rolling back](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/rollback.md) for the full procedure and dropping our side tables.
 
 ---
 

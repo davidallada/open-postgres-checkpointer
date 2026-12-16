@@ -35,7 +35,7 @@ from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_calibrate_schema
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Sequence, Set
 
     from psycopg.rows import DictRow
 
@@ -1043,6 +1043,7 @@ def _align_thread_cut(
     *,
     next_blob: Mapping[str, Any] | None,
     next_write: Mapping[str, Any] | None,
+    blob_channels: Set[tuple[str, str]],
 ) -> tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], bool, bool]:
     """Drop dangling patches and trim a cut thread's blobs and writes to their shared
     checkpoint prefix.
@@ -1053,6 +1054,12 @@ def _align_thread_cut(
     ``checkpoint_ns, checkpoint_id ASC``) and the first unread row peeked by each cursor to
     keep every checkpoint before the first unread row on either side, preserving
     intermediate writes on sparse-blob / ``DeltaChannel`` threads and uncut namespaces.
+
+    ``blob_channels`` holds every ``(checkpoint_ns, channel)`` of the thread stored as a
+    non-empty blob; only those can advance the blob cursor. Inline primitive channels in
+    ``channel_versions`` (counters, branch markers) are not in it, so they never mark an
+    uncut namespace as having unread blobs, while a namespace whose blobs all lie past the
+    cut is still trimmed.
     """
     blobs_cut = next_blob is not None
     writes_cut = next_write is not None
@@ -1072,15 +1079,6 @@ def _align_thread_cut(
         (next_blob["version"], next_blob["checkpoint_ns"], next_blob["channel"])
         if next_blob is not None
         else None
-    )
-    # Only channels stored in checkpoint_blobs can advance the blob cursor; inline
-    # primitive channels in channel_versions (e.g. counters, branch markers) must not
-    # mark an uncut namespace as having unread blobs.
-    blob_channels: set[tuple[str, str]] = (
-        {(r["checkpoint_ns"], r["channel"]) for r in blob_rows}
-        | {(next_blob["checkpoint_ns"], next_blob["channel"])}
-        if next_blob is not None
-        else set()
     )
     for cp in checkpoint_rows:
         ns: str = cp["checkpoint_ns"]
@@ -1213,12 +1211,17 @@ async def _fetch_thread_sample(
         write_rows, _, next_write = await _fetch_budgeted_rows(
             conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params, budget - blob_bytes
         )
+    blob_channels: set[tuple[str, str]] = set()
+    if next_blob is not None:
+        rows = await _fetch_rows(conn, _sql.CALIBRATE_THREAD_BLOB_CHANNELS_SQL, params)
+        blob_channels = {(r["checkpoint_ns"], r["channel"]) for r in rows}
     return _align_thread_cut(
         checkpoint_rows,
         blob_rows,
         write_rows,
         next_blob=next_blob,
         next_write=next_write,
+        blob_channels=blob_channels,
     )
 
 

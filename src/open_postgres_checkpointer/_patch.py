@@ -27,7 +27,7 @@ if sys.version_info >= (3, 14):
 else:
     from backports import zstd
 
-from open_postgres_checkpointer._errors import PatchError
+from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -116,6 +116,21 @@ OUR_PREFIX: Final = "opc:"
 #: serde's own type.
 PATCH_PREFIX: Final = OUR_PREFIX + "zstd-patch:"
 FULL_PREFIX: Final = OUR_PREFIX + "zstd:"
+
+
+def refuse_reserved_type(typ: str) -> None:
+    """Refuse a serde type tag in our prefix before it is written: stored, it could not be
+    read back, and while `rehydrate` has patching off the database would refuse its put
+    every time."""
+    if typ.startswith(OUR_PREFIX):
+        msg = (
+            f"the serde returned type {typ!r}, which starts with the prefix {OUR_PREFIX!r} "
+            "reserved for this saver's own stored encodings; use a serde whose type tags "
+            "do not"
+        )
+        raise CheckpointerError(msg)
+
+
 #: The largest window a patch is made with and read back with; a base and value that
 #: together exceed it are stored as a full copy.
 _WINDOW_LOG: Final = 28

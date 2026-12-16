@@ -57,7 +57,8 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
 
 ## Rolling out
 
-1. **Run `setup()` once, from one process.** It applies upstream's migrations and ours (our
+1. **Run `setup()` once, from one process** (or from a release job / init container with
+   `opc setup`). It applies upstream's migrations and ours (our
    tables are `opc_migrations`, `opc_blob_patch`, `opc_patching_off` and `opc_thread_head`, the
    sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
    row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
@@ -186,6 +187,9 @@ refuses calls in child processes with `CheckpointerError`.
       pass
   ```
 
+  Or run it from a scheduled job with `opc sweep --older-than 30d` (see
+  [Command-line operations](#command-line-operations)).
+
   Pass `dry_run=True` to preview one call: it locks and deletes nothing and reports how many of
   its first `max_threads` idle threads a sweep would delete or skip. Do not loop a dry run on
   `report.more`, which it never clears; for a full count, pass a `max_threads` above your thread
@@ -207,6 +211,80 @@ refuses calls in child processes with `CheckpointerError`.
   (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
   every reader decodes stored values from their type tags regardless of the writer's thresholds
   ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)).
+
+## Command-line operations
+
+The package installs a unified `opc` CLI (also runnable as `python -m open_postgres_checkpointer`)
+for schema setup, scheduled thread expiry, calibration, and rollback:
+
+- `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently (`--json`,
+  `--prepare-threshold {N|none}`).
+- `opc sweep --older-than DURATION [CONNINFO]` — loops `asweep_expired` across batches until
+  drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
+  `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
+  or positive integer seconds.
+- `opc calibrate [...]` — forwards directly to `opc-calibrate`.
+- `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+
+All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
+or `.pgpass`, avoiding credentials in process arguments.
+
+### Kubernetes `initContainer` (`opc setup`)
+
+Run `opc setup` on a **direct** PostgreSQL connection (not through a transaction-mode pooler, since
+migrations take a session advisory lock):
+
+```yaml
+initContainers:
+  - name: opc-setup
+    image: your-app-image:latest
+    command: ["opc", "setup", "--json"]
+    envFrom:
+      - secretRef:
+          name: postgres-direct-pg-env  # PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE
+```
+
+### Kubernetes `CronJob` (`opc sweep`)
+
+Bound each invocation with `--max-threads` so a large backlog drains steadily across runs without
+overlapping schedules. Pass `--prepare-threshold none` if the job connects through an older
+PgBouncer in transaction mode:
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: opc-sweep-expired
+spec:
+  schedule: "15 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: opc-sweep
+              image: your-app-image:latest
+              command:
+                - opc
+                - sweep
+                - --older-than
+                - 30d
+                - --batch-size
+                - "100"
+                - --max-threads
+                - "1000"
+                - --json
+              envFrom:
+                - secretRef:
+                    name: postgres-pg-env  # PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE
+```
+
+Preview what a schedule would delete without mutating anything using
+`opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` runs a single
+preview pass capped at `--max-threads` (or `--batch-size`, default `100`, when `--max-threads`
+is omitted); `more=true` means additional eligible threads remain beyond that count.
 
 ## Calibrating configuration from existing data
 
@@ -360,9 +438,10 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`.
 - **Run `setup()` on a direct connection.** Its migration lock is a session lock
   ([Advisory locks](#advisory-locks)), and in transaction mode the unlock can reach another
-  server connection than the one holding it. `setup()` through the pooler is not tested. Session
-  mode keeps one server connection per client and has neither constraint; it is not tested
-  either, nor is any pooler other than PgBouncer.
+  server connection than the one holding it. When that happens `setup()` logs a warning; the lock
+  stays held until the pooler closes that server connection. `setup()` through the pooler is not
+  tested. Session mode keeps one server connection per client and has neither constraint; it is
+  not tested either, nor is any pooler other than PgBouncer.
 
 ## Supported versions
 
@@ -383,7 +462,8 @@ What the saver stores beside upstream's rows:
   ours is tagged `opc:zstd:<serde type>`, a full copy the saver compressed (one zstd frame with
   its content size and checksum), or, in `checkpoint_blobs` only, `opc:zstd-patch:<serde type>`,
   a patch: the value compressed with its base's bytes as a zstd prefix. Upstream's tags never
-  start with `opc:`. Values under 256 bytes, values zstd does not shrink, and every value written
+  start with `opc:`, and a custom serde's must not: the saver refuses such a value with
+  `CheckpointerError` before writing anything. Values under 256 bytes, values zstd does not shrink, and every value written
   in full-copies mode keep the serde's own type and bytes, as upstream writes them. A value of
   1 KiB and up is stored as a patch when the saver holds a base for it and the patch is at most a
   quarter of the base's stored size. Pending writes are compressed by the same rule, never patched.
@@ -410,7 +490,7 @@ never regenerated to match the code; a new format adds files beside them.
 CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
 `ChannelBytes`, `StorageEstimate`, `DEFAULT_MAX_THREADS`, `DEFAULT_MAX_BYTES`, `DEFAULT_ACTIVE_THREADS`), the
 `opc-calibrate` CLI, `open_postgres_checkpointer.compact` (`compact`, `compact_sync`,
-`CompactReport`, `DEFAULT_BATCH_BYTES`), and the `opc-compact` CLI. Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
+`CompactReport`, `DEFAULT_BATCH_BYTES`), and the unified `opc` CLI (`setup`, `sweep`, `calibrate`, `rehydrate`, `compact`). Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
 `_migrations`, `_errors`) and any `_`-prefixed attribute is internal and may change in any release.
 That public API includes `stats()` on both savers and the `SaverStats` it returns: in-process
 counters (base-cache hits, misses and evictions, wire-skip hits, patch and full-copy writes,

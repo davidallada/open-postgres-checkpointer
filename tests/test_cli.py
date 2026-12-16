@@ -1,0 +1,529 @@
+"""Unit tests for the unified ``opc`` CLI (``open_postgres_checkpointer.cli``)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import psycopg
+import pytest
+
+from open_postgres_checkpointer import (
+    MigrationError,
+    SweepReport,
+    __version__,
+    _migrations,
+)
+from open_postgres_checkpointer import calibrate as calibrate_module
+from open_postgres_checkpointer import cli as cli_module
+from open_postgres_checkpointer import rehydrate as rehydrate_module
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+
+# ── Duration parsing ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("30d", timedelta(days=30)),
+        ("12h", timedelta(hours=12)),
+        ("45m", timedelta(minutes=45)),
+        ("90s", timedelta(seconds=90)),
+        ("2w", timedelta(weeks=2)),
+        ("1d12h", timedelta(days=1, hours=12)),
+        ("1w2d3h4m5s", timedelta(weeks=1, days=2, hours=3, minutes=4, seconds=5)),
+        ("90", timedelta(seconds=90)),
+        ("3600", timedelta(seconds=3600)),
+        ("  1D12H  ", timedelta(days=1, hours=12)),
+    ],
+)
+def test_parse_duration_valid(raw: str, expected: timedelta) -> None:
+    assert cli_module.parse_duration(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        "0",
+        "0s",
+        "0d",
+        "0d0h0m0s",
+        "-5",
+        "-30d",
+        "+30d",
+        "1d-2h",
+        "abc",
+        "30x",
+        "30days",
+        "d",
+        "1.5h",
+        "1d 2h",
+        "1d2d",
+        "9999999999999999d",
+    ],
+)
+def test_parse_duration_rejects_zero_negative_and_invalid(bad: str) -> None:
+    with pytest.raises(ValueError, match="duration"):
+        cli_module.parse_duration(bad)
+
+
+# ── Lazy import hygiene ─────────────────────────────────────────────────────────────────
+
+
+def test_cli_import_does_not_eagerly_load_langgraph_checkpoint_base() -> None:
+    code = (
+        "import sys, open_postgres_checkpointer.cli; "
+        "assert 'langgraph.checkpoint.base' not in sys.modules"
+    )
+    proc = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+# ── Top-level CLI ───────────────────────────────────────────────────────────────────────
+
+
+def test_cli_help_and_version(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["--help"])
+    assert exited.value.code == 0
+    out = capsys.readouterr().out
+    for cmd in ("setup", "sweep", "calibrate", "rehydrate"):
+        assert cmd in out
+
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["--version"])
+    assert exited.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([])
+    assert exited.value.code == 2
+
+
+# ── opc setup ───────────────────────────────────────────────────────────────────────────
+
+
+def test_cli_setup_defaults_json_and_prepare_threshold(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class _FakeSaver:
+        async def setup(self) -> None:
+            calls[-1]["setup_called"] = True
+
+    @asynccontextmanager
+    async def fake_from_conn_string(
+        conn_string: str, **kwargs: Any
+    ) -> AsyncGenerator[_FakeSaver]:
+        calls.append({"conn_string": conn_string, "kwargs": kwargs})
+        yield _FakeSaver()
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        fake_from_conn_string,
+    )
+
+    # Default: no conninfo (PG* env), human-readable output
+    cli_module.main(["setup"])
+    out = capsys.readouterr().out
+    assert f"checkpoint_migrations={_migrations.HEAD}" in out
+    assert f"opc_migrations={_migrations.OPC_HEAD}" in out
+    assert calls[-1] == {
+        "conn_string": "",
+        "kwargs": {"min_size": 1, "max_size": 1, "conn_kwargs": None},
+        "setup_called": True,
+    }
+
+    # Explicit conninfo + --prepare-threshold none + --json
+    cli_module.main(["setup", "dbname=app", "--prepare-threshold", "none", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "status": "ok",
+        "checkpoint_migrations_head": _migrations.HEAD,
+        "opc_migrations_head": _migrations.OPC_HEAD,
+    }
+    assert calls[-1]["conn_string"] == "dbname=app"
+    assert calls[-1]["kwargs"]["conn_kwargs"] == {"prepare_threshold": None}
+
+    # Numeric --prepare-threshold and flags before positional conninfo
+    cli_module.main(["setup", "--prepare-threshold", "5", "dbname=other"])
+    capsys.readouterr()
+    assert calls[-1]["conn_string"] == "dbname=other"
+    assert calls[-1]["kwargs"]["conn_kwargs"] == {"prepare_threshold": 5}
+
+
+def test_cli_setup_rejects_bad_prepare_threshold() -> None:
+    for bad in ("-1", "abc", ""):
+        with pytest.raises(SystemExit) as exited:
+            cli_module.main(["setup", "--prepare-threshold", bad])
+        assert exited.value.code == 2
+
+
+def test_cli_setup_errors_warnings_and_interrupt(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class _WarnSaver:
+        async def setup(self) -> None:
+            _migrations._log.warning("lock busy, retrying")
+
+    @asynccontextmanager
+    async def warn_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_WarnSaver]:
+        yield _WarnSaver()
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        warn_from_conn_string,
+    )
+    cli_module.main(["setup"])
+    assert "opc setup: lock busy, retrying" in capsys.readouterr().err
+
+    for exc, expected_rc in (
+        (MigrationError("ahead of head"), 1),
+        (psycopg.OperationalError("connection refused"), 1),
+        (KeyboardInterrupt(), 130),
+    ):
+
+        @asynccontextmanager
+        async def fail_from_conn_string(
+            *_a: Any, _exc: BaseException = exc, **_kw: Any
+        ) -> AsyncGenerator[Any]:
+            raise _exc
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(
+            "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+            fail_from_conn_string,
+        )
+        with pytest.raises(SystemExit) as exited:
+            cli_module.main(["setup", "dbname=x"])
+        assert exited.value.code == expected_rc
+        err = capsys.readouterr().err
+        assert err.startswith("opc setup:")
+
+
+# ── opc sweep ───────────────────────────────────────────────────────────────────────────
+
+
+def test_cli_sweep_loops_batches_respects_max_threads_and_formats_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    batch_calls: list[tuple[timedelta, int, bool]] = []
+    conn_calls: list[dict[str, Any]] = []
+    responses: list[SweepReport] = [
+        SweepReport(swept=3, skipped=1, failed=0, more=True),
+        SweepReport(swept=2, skipped=0, failed=1, more=True),
+        SweepReport(swept=1, skipped=0, failed=0, more=False),
+    ]
+
+    class _FakeSaver:
+        async def asweep_expired(
+            self,
+            idle_for: timedelta,
+            *,
+            max_threads: int = 100,
+            dry_run: bool = False,
+        ) -> SweepReport:
+            batch_calls.append((idle_for, max_threads, dry_run))
+            return responses.pop(0)
+
+    @asynccontextmanager
+    async def fake_from_conn_string(
+        conn_string: str, **kwargs: Any
+    ) -> AsyncGenerator[_FakeSaver]:
+        conn_calls.append({"conn_string": conn_string, "kwargs": kwargs})
+        yield _FakeSaver()
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        fake_from_conn_string,
+    )
+
+    cli_module.main(
+        [
+            "sweep",
+            "--older-than",
+            "1d12h",
+            "--batch-size",
+            "4",
+            "--prepare-threshold",
+            "none",
+            "--json",
+            "dbname=app",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "swept": 6,
+        "skipped": 1,
+        "failed": 1,
+        "more": False,
+        "batches": 3,
+        "dry_run": False,
+    }
+    assert batch_calls == [
+        (timedelta(days=1, hours=12), 4, False),
+        (timedelta(days=1, hours=12), 4, False),
+        (timedelta(days=1, hours=12), 4, False),
+    ]
+    assert conn_calls[-1]["conn_string"] == "dbname=app"
+    assert conn_calls[-1]["kwargs"]["conn_kwargs"] == {"prepare_threshold": None}
+
+    # Bounded by --max-threads: last batch shrinks to remaining budget and stops with more=True
+    batch_calls.clear()
+    responses[:] = [
+        SweepReport(swept=4, skipped=0, failed=0, more=True),
+        SweepReport(swept=1, skipped=0, failed=0, more=True),
+    ]
+    cli_module.main(
+        ["sweep", "--older-than", "30d", "--batch-size", "4", "--max-threads", "5"]
+    )
+    text = capsys.readouterr().out
+    assert "Swept 5 thread(s) in 2 batch(es)" in text
+    assert "more=true" in text
+    assert batch_calls == [
+        (timedelta(days=30), 4, False),
+        (timedelta(days=30), 1, False),
+    ]
+
+
+def test_cli_sweep_dry_run_calls_once_without_looping(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[tuple[timedelta, int, bool]] = []
+
+    class _FakeSaver:
+        async def asweep_expired(
+            self,
+            idle_for: timedelta,
+            *,
+            max_threads: int = 100,
+            dry_run: bool = False,
+        ) -> SweepReport:
+            calls.append((idle_for, max_threads, dry_run))
+            return SweepReport(swept=50, skipped=2, failed=0, more=True)
+
+    @asynccontextmanager
+    async def fake_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_FakeSaver]:
+        yield _FakeSaver()
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        fake_from_conn_string,
+    )
+
+    cli_module.main(
+        ["sweep", "--older-than", "7d", "--max-threads", "50", "--dry-run", "--json"]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "swept": 50,
+        "skipped": 2,
+        "failed": 0,
+        "more": True,
+        "batches": 1,
+        "dry_run": True,
+    }
+    assert calls == [(timedelta(days=7), 50, True)]
+
+    # Default text formatting for dry-run
+    calls.clear()
+    cli_module.main(["sweep", "--older-than", "7d", "--dry-run"])
+    out = capsys.readouterr().out
+    assert "Dry run: would sweep 50 thread(s)" in out
+    assert calls == [(timedelta(days=7), cli_module.DEFAULT_SWEEP_BATCH_SIZE, True)]
+
+
+@pytest.mark.parametrize(
+    ("skipped", "failed"),
+    [
+        (0, 10),  # all candidates failed
+        (10, 0),  # all candidates skipped/locked
+        (3, 2),  # mixed skipped and failed
+    ],
+    ids=["all-failed", "all-skipped", "mixed-skipped-and-failed"],
+)
+def test_cli_sweep_stops_when_batch_deletes_nothing_to_avoid_infinite_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    skipped: int,
+    failed: int,
+) -> None:
+    calls = 0
+
+    class _NoProgressSaver:
+        async def asweep_expired(
+            self,
+            idle_for: timedelta,
+            *,
+            max_threads: int = 100,
+            dry_run: bool = False,
+        ) -> SweepReport:
+            nonlocal calls
+            calls += 1
+            return SweepReport(swept=0, skipped=skipped, failed=failed, more=True)
+
+    @asynccontextmanager
+    async def fake_from_conn_string(
+        *_a: Any, **_kw: Any
+    ) -> AsyncGenerator[_NoProgressSaver]:
+        yield _NoProgressSaver()
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        fake_from_conn_string,
+    )
+
+    cli_module.main(["sweep", "--older-than", "1h", "--batch-size", "10", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert calls == 1
+    assert payload == {
+        "swept": 0,
+        "skipped": skipped,
+        "failed": failed,
+        "more": True,
+        "batches": 1,
+        "dry_run": False,
+    }
+
+
+def test_cli_sweep_validates_arguments() -> None:
+    for bad_args in (
+        ["sweep"],  # missing --older-than
+        ["sweep", "--older-than", "0s"],
+        ["sweep", "--older-than=-5d"],
+        ["sweep", "--older-than", "invalid"],
+        ["sweep", "--older-than", "1d", "--batch-size", "0"],
+        ["sweep", "--older-than", "1d", "--batch-size", "-3"],
+        ["sweep", "--older-than", "1d", "--max-threads", "0"],
+        ["sweep", "--older-than", "1d", "--prepare-threshold", "bogus"],
+    ):
+        with pytest.raises(SystemExit) as exited:
+            cli_module.main(bad_args)
+        assert exited.value.code == 2
+
+
+def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    made: list[asyncio.AbstractEventLoop] = []
+    ran_on: list[asyncio.AbstractEventLoop] = []
+
+    def factory() -> asyncio.AbstractEventLoop:
+        made.append(asyncio.new_event_loop())
+        return made[-1]
+
+    class _LoopSaver:
+        async def asweep_expired(self, *_a: Any, **_kw: Any) -> SweepReport:
+            ran_on.append(asyncio.get_running_loop())
+            return SweepReport(0, 0, 0, False)
+
+    @asynccontextmanager
+    async def ok_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_LoopSaver]:
+        yield _LoopSaver()
+
+    monkeypatch.setattr(cli_module._connection, "new_event_loop", factory)
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        ok_from_conn_string,
+    )
+
+    cli_module.main(["sweep", "--older-than", "1h"])
+    assert ran_on == made
+
+    # Error handling and KeyboardInterrupt
+    for exc, expected_rc, prefix in (
+        (psycopg.OperationalError("down"), 1, "opc sweep: down"),
+        (KeyboardInterrupt(), 130, "opc sweep: interrupted"),
+    ):
+
+        @asynccontextmanager
+        async def fail_from_conn_string(
+            *_a: Any, _exc: BaseException = exc, **_kw: Any
+        ) -> AsyncGenerator[Any]:
+            raise _exc
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(
+            "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+            fail_from_conn_string,
+        )
+        with pytest.raises(SystemExit) as exited:
+            cli_module.main(["sweep", "--older-than", "1h"])
+        assert exited.value.code == expected_rc
+        assert capsys.readouterr().err.startswith(prefix)
+
+
+# ── calibrate / rehydrate forwarding ────────────────────────────────────────────────────
+
+
+def test_cli_forwards_calibrate_and_rehydrate_verbatim(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen_cal: list[list[str]] = []
+    seen_reh: list[list[str]] = []
+
+    def fake_cal(argv: Any = None) -> None:
+        seen_cal.append(list(argv))
+
+    def fake_reh(argv: Any = None) -> None:
+        seen_reh.append(list(argv))
+
+    monkeypatch.setattr(calibrate_module, "main", fake_cal)
+    monkeypatch.setattr(rehydrate_module, "main", fake_reh)
+
+    cli_module.main(["calibrate", "--json", "--max-threads", "10", "dbname=a"])
+    assert seen_cal == [["--json", "--max-threads", "10", "dbname=a"]]
+
+    cli_module.main(["rehydrate", "--dry-run", "--batch-bytes", "4096", "dbname=b"])
+    assert seen_reh == [["--dry-run", "--batch-bytes", "4096", "dbname=b"]]
+
+    # Leading `--` still forwards cleanly instead of silently exiting 0
+    cli_module.main(["--", "calibrate", "--json", "dbname=c"])
+    assert seen_cal[-1] == ["--json", "dbname=c"]
+
+    cli_module.main(["--", "rehydrate", "--dry-run", "dbname=d"])
+    assert seen_reh[-1] == ["--dry-run", "dbname=d"]
+
+    # Verify real --help forwarding works end-to-end without interception and sets subcommand prog
+    monkeypatch.undo()
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["calibrate", "--help"])
+    assert exited.value.code == 0
+    cal_help = capsys.readouterr().out
+    assert "calibrate" in cal_help.splitlines()[0]
+    assert "--max-threads" in cal_help
+
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["rehydrate", "--help"])
+    assert exited.value.code == 0
+    reh_help = capsys.readouterr().out
+    assert "rehydrate" in reh_help.splitlines()[0]
+    assert "--batch-bytes" in reh_help
+
+    # Verify `python -m open_postgres_checkpointer --version` entry point
+    proc = subprocess.run(
+        [sys.executable, "-m", "open_postgres_checkpointer", "--version"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert __version__ in proc.stdout

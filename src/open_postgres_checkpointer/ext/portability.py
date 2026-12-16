@@ -7,6 +7,7 @@ import base64
 import binascii
 import gzip
 import json
+import zlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -180,7 +181,8 @@ class ThreadExport:
         try:
             raw = gzip.decompress(data)
             parsed = json.loads(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as e:
+        # gzip raises EOFError for a cut stream and zlib.error for a damaged one
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError, ValueError) as e:
             msg = f"invalid ThreadExport bundle: {e}"
             raise ValueError(msg) from e
         obj = _require_dict(parsed, "root")
