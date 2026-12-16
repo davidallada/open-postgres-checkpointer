@@ -299,7 +299,9 @@ The generation and the touch time together make E2.7 hold. A put that re-creates
 a new generation from one global sequence, so it never gets the chosen `seq` back. Writes that
 re-create it do: a row they insert has generation 0, as every adopted thread's backfilled row has,
 so the lock also requires the `touched_at` the candidate query saw, which a new row never repeats
-([#118](https://github.com/davidallada/open-postgres-checkpointer/issues/118)). The checkpoint-table confirmation covers what our row cannot see: upstream's
+([#118](https://github.com/davidallada/open-postgres-checkpointer/issues/118)).
+
+The checkpoint-table confirmation covers what our row cannot see: upstream's
 `delete_thread` leaves our row, and upstream re-creating the thread writes newer checkpoints. The
 comparison is the same one upstream uses for "latest" (U8); a client clock running behind can make
 it miss an upstream write, which only matters while upstream savers still write.

@@ -897,9 +897,9 @@ ORDER BY h.touched_at
 # still idle. The generation alone is not enough: writes give a thread with no head row
 # generation 0, as the backfill gave every adopted thread, so a thread deleted and
 # re-created by writes can come back at the candidate's generation. Its new row's touch
-# time is never the old one's. Returns a
-# row if it locked one. Every writer of ours needs this row (a put's head move, a write's
-# or subgraph put's FOR KEY SHARE), so none commits until the transaction ends.
+# time is never the old one's. Returns a row if it locked one. Every writer of ours
+# needs this row (a put's head move, a write's or subgraph put's FOR KEY SHARE), so none
+# commits until the transaction ends.
 SWEEP_LOCK_SQL: LiteralString = """
 SELECT 1 FROM opc_thread_head
 WHERE thread_id = %(thread_id)s AND seq = %(seq)s AND touched_at = %(touched_at)s
