@@ -204,6 +204,40 @@ async def test_a_setup_cancelled_as_it_takes_the_lock_releases_it(
         ) == [(True,)]
 
 
+def _unlock_on(other: AsyncConnection[Any]) -> type[AsyncCursor[Any]]:
+    """A cursor that sends ``pg_advisory_unlock`` to ``other``, as a transaction-mode
+    pooler may route it to a server connection other than the one that took the lock."""
+
+    class _Pooled(AsyncCursor[Any]):
+        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+            if "pg_advisory_unlock" in str(query):
+                elsewhere = await other.execute(query, *args, **kwargs)
+                row = await elsewhere.fetchone()
+                assert row is not None
+                return await super().execute("SELECT %s::bool", (row[0],))
+            return await super().execute(query, *args, **kwargs)
+
+    return _Pooled
+
+
+async def test_setup_warns_when_a_pooler_leaks_the_migration_lock(
+    fresh_db: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with (
+        await AsyncConnection.connect(fresh_db, autocommit=True) as other,
+        await AsyncConnection.connect(
+            fresh_db, autocommit=True, cursor_factory=_unlock_on(other)
+        ) as pooled,
+    ):
+        await _migrations.migrate(pooled)
+
+        # the lock is still held on the connection that took it
+        assert await fetch(
+            fresh_db, "SELECT pg_try_advisory_lock(%s)", (_migrations._LOCK_KEY,)
+        ) == [(False,)]
+    assert "the unlock reached a server connection that does not hold it" in caplog.text
+
+
 async def test_setup_on_a_current_database_needs_no_create_privilege(db: str) -> None:
     """An app role with only USAGE and DML grants calls setup() at boot, as LangGraph's
     examples do: on a current database that must change nothing, so it needs no DDL."""
