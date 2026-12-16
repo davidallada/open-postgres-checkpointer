@@ -365,7 +365,9 @@ opc compact --thread-id t1 --thread-id t2 --min-compress-bytes 512 --json
 ```
 
 `opc compact` rewrites each plain row as a compressed full copy when that is smaller; it never
-writes a patch and never changes a thread's fence, so savers can keep running while it works. It
+writes a patch and never changes a thread's fence, so savers can keep running while it works. An
+`aprune(strategy="keep_latest")` or `adelete_for_runs` on a thread compaction is rewriting can fail with
+`SerializationFailure`; retrying it is safe. It
 locks each thread's `opc_thread_head` row with `FOR UPDATE SKIP LOCKED` (skipping threads another
 transaction holds, without waiting), refuses if `opc_patching_off` is set, leaves internal `__*`
 channels and already-compacted `opc:` rows untouched, and writes rows that

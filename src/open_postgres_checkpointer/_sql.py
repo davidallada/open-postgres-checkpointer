@@ -1404,7 +1404,7 @@ RETURNING 1
 # Scan plain, non-internal blob metadata for one thread in primary-key order without
 # transferring payload bytes.
 COMPACT_SCAN_BLOBS_SQL: LiteralString = """
-SELECT checkpoint_ns, channel, version, type, octet_length(blob) AS stored_len
+SELECT checkpoint_ns, channel, version, octet_length(blob) AS stored_len
 FROM checkpoint_blobs
 WHERE thread_id = %(thread_id)s
   AND type <> 'empty'
@@ -1460,23 +1460,18 @@ updated AS (
       AND b.channel = u.channel
       AND b.version = u.version
       AND b.type = u.old_type
-    RETURNING b.checkpoint_ns, b.channel, b.version
+    RETURNING u.old_len, octet_length(u.new_blob) AS new_len
 )
 SELECT (SELECT refused FROM refused) AS refused,
        count(*) AS compressed,
-       coalesce(sum(u.old_len), 0)::bigint AS bytes_before,
-       coalesce(sum(octet_length(u.new_blob)), 0)::bigint AS bytes_after
-FROM updated up
-JOIN updates u
-  ON u.checkpoint_ns = up.checkpoint_ns
- AND u.channel = up.channel
- AND u.version = up.version
+       coalesce(sum(old_len), 0)::bigint AS bytes_before,
+       coalesce(sum(new_len), 0)::bigint AS bytes_after
+FROM updated
 """
 
 # Scan plain, non-internal pending write metadata for one thread in primary-key order.
 COMPACT_SCAN_WRITES_SQL: LiteralString = """
-SELECT checkpoint_ns, checkpoint_id, task_id, idx, type,
-       octet_length(blob) AS stored_len
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored_len
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s
   AND type IS NOT NULL
@@ -1533,16 +1528,11 @@ updated AS (
       AND w.task_id = u.task_id
       AND w.idx = u.idx
       AND w.type = u.old_type
-    RETURNING w.checkpoint_ns, w.checkpoint_id, w.task_id, w.idx
+    RETURNING u.old_len, octet_length(u.new_blob) AS new_len
 )
 SELECT (SELECT refused FROM refused) AS refused,
        count(*) AS compressed,
-       coalesce(sum(u.old_len), 0)::bigint AS bytes_before,
-       coalesce(sum(octet_length(u.new_blob)), 0)::bigint AS bytes_after
-FROM updated up
-JOIN updates u
-  ON u.checkpoint_ns = up.checkpoint_ns
- AND u.checkpoint_id = up.checkpoint_id
- AND u.task_id = up.task_id
- AND u.idx = up.idx
+       coalesce(sum(old_len), 0)::bigint AS bytes_before,
+       coalesce(sum(new_len), 0)::bigint AS bytes_after
+FROM updated
 """

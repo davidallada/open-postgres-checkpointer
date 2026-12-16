@@ -20,7 +20,8 @@ Every invariant of the base saver holds throughout:
 On the command line:
 
 ```bash
-opc compact [--dry-run] [--batch-bytes N] [--max-threads N] [--thread-id ID ...] [--json] [CONNINFO]
+opc compact [--dry-run] [--batch-bytes N] [--max-threads N] [--after-thread ID]
+            [--thread-id ID ...] [--min-compress-bytes N] [--json] [CONNINFO]
 # or: python -m open_postgres_checkpointer.compact [OPTIONS] [CONNINFO]
 ```
 """
@@ -107,7 +108,9 @@ class CompactReport:
     has_more: bool = False
     """Whether additional candidate threads remain beyond ``max_threads``."""
     last_thread_id: str | None = None
-    """Last thread ID processed in this run; pass as ``after_thread`` to resume cleanly."""
+    """Last thread ID processed in this run; pass as ``after_thread`` to resume. A thread
+    found locked after some of its batches committed is counted as compacted and passed;
+    a run without ``after_thread`` finishes it."""
     dry_run: bool = False
     """Whether this run executed read-only without modifying the database."""
 
@@ -178,29 +181,14 @@ class _Counts:
     bytes_before: int = 0
     bytes_after: int = 0
 
-    @property
-    def modified(self) -> bool:
-        return bool(self.blobs_compressed or self.writes_compressed)
-
-    def add(self, *, blobs: _Tally | None = None, writes: _Tally | None = None) -> None:
-        if blobs is not None:
-            self.blobs_compressed += blobs.compressed
-            self.blobs_unchanged += blobs.unchanged
-            self.bytes_before += blobs.bytes_before
-            self.bytes_after += blobs.bytes_after
-        if writes is not None:
-            self.writes_compressed += writes.compressed
-            self.writes_unchanged += writes.unchanged
-            self.bytes_before += writes.bytes_before
-            self.bytes_after += writes.bytes_after
-
-    def add_batch(self, batch: _Counts) -> None:
-        self.blobs_compressed += batch.blobs_compressed
-        self.blobs_unchanged += batch.blobs_unchanged
-        self.writes_compressed += batch.writes_compressed
-        self.writes_unchanged += batch.writes_unchanged
-        self.bytes_before += batch.bytes_before
-        self.bytes_after += batch.bytes_after
+    def add(self, blobs: _Tally, writes: _Tally) -> None:
+        """Add one committed batch."""
+        self.blobs_compressed += blobs.compressed
+        self.blobs_unchanged += blobs.unchanged
+        self.writes_compressed += writes.compressed
+        self.writes_unchanged += writes.unchanged
+        self.bytes_before += blobs.bytes_before + writes.bytes_before
+        self.bytes_after += blobs.bytes_after + writes.bytes_after
 
     def to_report(
         self, *, has_more: bool, last_thread_id: str | None, dry_run: bool
@@ -268,16 +256,18 @@ class _Tally:
 
 @dataclass(slots=True)
 class _Scan:
-    """Keyset-scan state of one table within one thread, carried across batches."""
+    """Keyset-scan state of one table within one thread, carried across batches.
+
+    ``meta`` is the unconsumed rest of the last page; a row in it that changes or goes
+    before its batch is skipped by ``_encode_batch`` or the update's ``type`` guard."""
 
     after: tuple[Any, ...] | None = None
     meta: list[DictRow] = field(default_factory=list)
     exhausted: bool = False
-    done: bool = False
 
-
-class _NoOpRollback(Exception):
-    """Internal sentinel to roll back a seeded head row when a batch wrote nothing."""
+    @property
+    def done(self) -> bool:
+        return self.exhausted and not self.meta
 
 
 _LockStatus = Literal["locked", "seeded", "busy", "missing"]
@@ -489,7 +479,6 @@ async def _compact_step(
         scan.meta = await _scan_meta(conn, table, thread_id, scan.after)
         scan.exhausted = len(scan.meta) < _SCAN_ROWS
     if not scan.meta:
-        scan.done = True
         return tally, 0
 
     rows, next_key = _take_batch(
@@ -514,9 +503,6 @@ async def _compact_step(
             else:
                 await _apply_updates(conn, table, thread_id, updates, tally)
         used = sum(int(r["stored_len"]) for r in rows)
-
-    if not scan.meta and scan.exhausted:
-        scan.done = True
     return tally, used
 
 
@@ -538,63 +524,53 @@ async def _compact_thread(
 
     try:
         while not (blobs.done and writes.done):
-            batch = _Counts()
-            try:
-                async with conn.transaction():
-                    lock_status: _LockStatus = "locked"
-                    if dry_run:
-                        await conn.execute("SET TRANSACTION READ ONLY")
-                    else:
-                        lock_status = await _lock_thread(conn, thread_id)
-                        if lock_status == "busy":
-                            if not thread_modified:
-                                counts.threads_skipped_locked += 1
-                            return
-                        if lock_status == "missing":
-                            return
+            blob_tally, write_tally = _Tally(), _Tally()
+            async with conn.transaction():
+                lock_status: _LockStatus = "locked"
+                if dry_run:
+                    await conn.execute("SET TRANSACTION READ ONLY")
+                else:
+                    lock_status = await _lock_thread(conn, thread_id)
+                    if lock_status == "busy":
+                        if not thread_modified:
+                            counts.threads_skipped_locked += 1
+                        return
+                    if lock_status == "missing":
+                        return
 
-                    remaining = batch_bytes
-                    if not blobs.done:
-                        tally, used = await _compact_step(
-                            conn,
-                            _BLOBS,
-                            thread_id,
-                            blobs,
-                            budget=remaining,
-                            config=config,
-                            dry_run=dry_run,
-                        )
-                        batch.add(blobs=tally)
-                        remaining -= used
+                remaining = batch_bytes
+                if not blobs.done:
+                    blob_tally, used = await _compact_step(
+                        conn,
+                        _BLOBS,
+                        thread_id,
+                        blobs,
+                        budget=remaining,
+                        config=config,
+                        dry_run=dry_run,
+                    )
+                    remaining -= used
 
-                    # If blobs are finished and budget remains, compact writes in the
-                    # same transaction (keeps normal threads to 1 transaction total).
-                    if blobs.done and not writes.done and remaining > 0:
-                        tally, _ = await _compact_step(
-                            conn,
-                            _WRITES,
-                            thread_id,
-                            writes,
-                            budget=remaining,
-                            config=config,
-                            dry_run=dry_run,
-                        )
-                        batch.add(writes=tally)
+                # If blobs are finished and budget remains, compact writes in the
+                # same transaction (keeps normal threads to 1 transaction total).
+                if blobs.done and not writes.done and remaining > 0:
+                    write_tally, _ = await _compact_step(
+                        conn,
+                        _WRITES,
+                        thread_id,
+                        writes,
+                        budget=remaining,
+                        config=config,
+                        dry_run=dry_run,
+                    )
 
-                    # Avoid persisting a newly seeded head row if this batch changed nothing.
-                    if lock_status == "seeded" and not batch.modified:
-                        raise _NoOpRollback
-            except _NoOpRollback:
-                pass
+                modified = bool(blob_tally.compressed or write_tally.compressed)
+                # Avoid persisting a newly seeded head row if this batch changed nothing.
+                if lock_status == "seeded" and not modified:
+                    raise psycopg.Rollback
 
-            counts.add_batch(batch)
-            thread_modified = thread_modified or batch.modified
-            # Re-scan in the next transaction rather than reuse this one's metadata.
-            if not dry_run:
-                for scan in (blobs, writes):
-                    if scan.meta:
-                        scan.meta.clear()
-                        scan.exhausted = False
+            counts.add(blob_tally, write_tally)
+            thread_modified = thread_modified or modified
     finally:
         if thread_modified:
             counts.threads_compacted += 1
@@ -697,8 +673,7 @@ async def compact(
         if not dry_run:
             await _check_patching_off(conn)
 
-        async def run_threads(tids: Sequence[str]) -> None:
-            nonlocal last_thread_id
+        async def run_threads(tids: Sequence[str]) -> str | None:
             for tid in tids:
                 await _compact_thread(
                     conn,
@@ -708,16 +683,15 @@ async def compact(
                     dry_run=dry_run,
                     counts=counts,
                 )
-                last_thread_id = tid
+            return tids[-1] if tids else last_thread_id
 
         if thread_ids is not None:
+            # last_thread_id stays None: after_thread resumes a candidate scan only.
             unique_ids = list(dict.fromkeys(str(t) for t in thread_ids))
             if max_threads is not None:
                 has_more = len(unique_ids) > max_threads
                 unique_ids = unique_ids[:max_threads]
             await run_threads(unique_ids)
-            # after_thread is only valid for candidate-scan runs, not explicit thread_ids.
-            last_thread_id = None
         elif max_threads is not None:
             candidates = await _fetch_candidate_threads(
                 conn,
@@ -726,7 +700,7 @@ async def compact(
                 limit=max_threads + 1,
             )
             has_more = len(candidates) > max_threads
-            await run_threads(candidates[:max_threads])
+            last_thread_id = await run_threads(candidates[:max_threads])
         else:
             cursor: str | None = after_thread
             while True:
@@ -738,7 +712,7 @@ async def compact(
                 )
                 if not page:
                     break
-                await run_threads(page)
+                last_thread_id = await run_threads(page)
                 if len(page) < _THREAD_PAGE_SIZE:
                     break
                 cursor = page[-1]
@@ -822,7 +796,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--batch-bytes",
         type=int,
         default=DEFAULT_BATCH_BYTES,
-        help="maximum payload bytes fetched per batch (default: %(default)s, 64 MiB)",
+        help="maximum payload bytes fetched per batch (default: %(default)s, "
+        + f"{_format_bytes(DEFAULT_BATCH_BYTES)})",
     )
     parser.add_argument(
         "--max-threads",
@@ -846,7 +821,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--min-compress-bytes",
         type=int,
         default=None,
-        help="override PatchConfig.min_compress_bytes (default: 256)",
+        help="compress only rows at least this long (default: "
+        + f"{_patch.DEFAULT_PATCH_CONFIG.min_compress_bytes})",
     )
     parser.add_argument(
         "--json",

@@ -724,3 +724,27 @@ async def test_compact_leaves_a_parked_claim_as_it_was(fresh_db: str) -> None:
             park_read.config, [("__interrupt__", "pause")], task_id="task-int"
         )
         await put_step(ours, park_read.config, 7, step_value(7))
+
+
+async def test_compact_rolls_back_a_seeded_head_row_when_nothing_compresses(
+    fresh_db: str,
+) -> None:
+    """A thread written by upstream after setup() and holding nothing compressible gets
+    no head row from compaction: the seeded row is rolled back with its empty batch."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
+        await ours.setup()
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await _seed_upstream_steps(upstream, "t-small", 3, with_writes=False)
+
+    report = await compact(
+        fresh_db,
+        thread_ids=["t-small"],
+        patch_config=PatchConfig(
+            min_compress_bytes=1_000_000, min_patch_bytes=1_000_000
+        ),
+    )
+
+    assert report.threads_compacted == 0
+    assert await fetch(
+        fresh_db, "SELECT count(*) FROM opc_thread_head WHERE thread_id = 't-small'"
+    ) == [(0,)]
