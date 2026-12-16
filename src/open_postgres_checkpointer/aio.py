@@ -755,6 +755,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 built_bases: dict[str, _patch.Base] = {}
                 for k in changed:
                     typ, raw = self.serde.dumps_typed(blob_values[k])
+                    _patch.refuse_reserved_type(typ)
                     v = _Value(k, str(new_versions[k]), typ, raw)
                     vals.append(v)
                     if full_copies:
@@ -1045,6 +1046,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
         dumped = [self.serde.dumps_typed(v) for _, v in by_idx.values()]
+        for typ, _ in dumped:
+            _patch.refuse_reserved_type(typ)
 
         def encode() -> list[_patch.Encoded]:
             """Each write in the form to write now."""
