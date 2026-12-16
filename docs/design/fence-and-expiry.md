@@ -23,7 +23,7 @@ the spike's commit (`measured` below means "by that run"; the appendix is the re
   also carries a per-read `read_id`, which fences root `aput_writes` with a claim on the same row.
 - **Expiry:** inactivity on the database clock. `asweep_expired(idle_for=…)` deletes whole threads
   idle longer than `idle_for`, one thread per statement, and in that statement re-checks the
-  generation it chose, the idle time, and the checkpoint table, so a thread deleted and re-created
+  generation and touch time it chose, the idle time, and the checkpoint table, so a thread deleted and re-created
   is never swept.
 - **`rehydrate` leaves head rows alone**; they hold nothing upstream must read, and deleting them
   would make every running saver of ours refuse its next put.
@@ -295,8 +295,11 @@ The application calls it (on a schedule of its choosing); the saver starts no ta
 | E2.9 Upstream wrote a newer root checkpoint than our head | Not swept; its `touched_at` is refreshed and its head moved to that checkpoint, so it is not picked again until it has been idle for `idle_for` once more, and then it is swept unless something wrote it |
 | E2.10 Idle threshold 1 hour against a just-written thread; then 0 | Not swept; swept; the running run's next put is refused |
 
-The generation from one global sequence is what makes E2.7 hold: a re-created thread can never get
-the chosen `seq` back. The checkpoint-table confirmation covers what our row cannot see: upstream's
+The generation and the touch time together make E2.7 hold. A put that re-creates the thread takes
+a new generation from one global sequence, so it never gets the chosen `seq` back. Writes that
+re-create it do: a row they insert has generation 0, as every adopted thread's backfilled row has,
+so the lock also requires the `touched_at` the candidate query saw, which a new row never repeats
+([#118](https://github.com/davidallada/open-postgres-checkpointer/issues/118)). The checkpoint-table confirmation covers what our row cannot see: upstream's
 `delete_thread` leaves our row, and upstream re-creating the thread writes newer checkpoints. The
 comparison is the same one upstream uses for "latest" (U8); a client clock running behind can make
 it miss an upstream write, which only matters while upstream savers still write.

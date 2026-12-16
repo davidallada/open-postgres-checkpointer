@@ -877,7 +877,7 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # extra `checkpoints` probes and still decide in `SWEEP_DELETE_SQL`'s post-lock snapshot),
 # and outside the LIMIT so dry runs probe once per candidate, not once per idle thread.
 SWEEP_CANDIDATES_SQL: LiteralString = """
-SELECT h.thread_id, h.seq,
+SELECT h.thread_id, h.seq, h.touched_at,
        CASE WHEN %(dry_run)s THEN EXISTS (
            SELECT 1 FROM checkpoints k
            WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
@@ -893,13 +893,17 @@ ORDER BY h.touched_at
 """
 
 # One candidate's head row, locked only if unlocked (a put holding it is skipped, not
-# waited for), still at the generation the candidate query saw (a thread deleted and
-# re-created never is: the sequence never repeats a generation) and still idle. Returns a
+# waited for), still at the generation and the touch time the candidate query saw, and
+# still idle. The generation alone is not enough: writes give a thread with no head row
+# generation 0, as the backfill gave every adopted thread, so a thread deleted and
+# re-created by writes can come back at the candidate's generation. Its new row's touch
+# time is never the old one's. Returns a
 # row if it locked one. Every writer of ours needs this row (a put's head move, a write's
 # or subgraph put's FOR KEY SHARE), so none commits until the transaction ends.
 SWEEP_LOCK_SQL: LiteralString = """
 SELECT 1 FROM opc_thread_head
-WHERE thread_id = %(thread_id)s AND seq = %(seq)s AND touched_at < now() - %(idle_for)s
+WHERE thread_id = %(thread_id)s AND seq = %(seq)s AND touched_at = %(touched_at)s
+  AND touched_at < now() - %(idle_for)s
 FOR UPDATE SKIP LOCKED
 """
 

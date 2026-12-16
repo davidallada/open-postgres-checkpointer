@@ -1517,11 +1517,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         skipped = failed = 0
         swept: set[str] = set()
         for candidate in candidates:
-            # the candidate's thread_id and seq, which the lock re-checks; never the
-            # pre-lock has_newer_root, as the delete decides in its own snapshot
+            # the candidate's thread_id, seq and touched_at, which the lock re-checks;
+            # never the pre-lock has_newer_root, as the delete decides in its own snapshot
             params = {
                 "thread_id": candidate["thread_id"],
                 "seq": candidate["seq"],
+                "touched_at": candidate["touched_at"],
                 "idle_for": idle_for,
             }
             deleted = False
