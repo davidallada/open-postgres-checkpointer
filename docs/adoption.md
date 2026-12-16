@@ -349,32 +349,29 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(
 
 Adopting an existing `langgraph-checkpoint-postgres` database requires no data migration, so
 historical rows remain in upstream's plain full-copy format until pruned or expired. Once no
-replica runs upstream's saver (step 3 of [Rolling out](#rolling-out)), you can compress and patch
-existing `checkpoint_blobs` and `checkpoint_writes` rows in place with `opc-compact`
-([ADR-0050](adr/0050-in-place-compaction.md)):
+replica runs upstream's saver (step 3 of [Rolling out](#rolling-out)), you can compress existing
+`checkpoint_blobs` and `checkpoint_writes` rows in place with `opc compact` (also installed as
+`opc-compact`; [ADR-0050](adr/0050-in-place-compaction.md)):
 
 ```bash
 # Preview exact savings in a read-only transaction (no locks, no writes)
-opc-compact --dry-run
+opc compact --dry-run
 
 # Compact in bounded passes of 100 threads (64 MiB batch budget by default)
-opc-compact --max-threads 100
+opc compact --max-threads 100
 
-# Compact specific threads with custom thresholds and emit JSON
-opc-compact --thread-id t1 --thread-id t2 --min-compress-bytes 512 --json
+# Compact specific threads with a custom threshold and emit JSON
+opc compact --thread-id t1 --thread-id t2 --min-compress-bytes 512 --json
 ```
 
-`opc-compact` locks each thread's `opc_thread_head` row with `FOR UPDATE SKIP LOCKED` (skipping
-threads whose head row is locked by another transaction without waiting), refuses if
-`opc_patching_off` is set, leaves internal `__*` channels and already-compacted `opc:` rows
-untouched, keeps each channel's latest version, forked-head checkpoint versions, and any existing
-patch base as a full copy (and bumps `opc_thread_head.seq` when writing patches—preserving live
-post-`aput` claims while fencing pre-compaction time-travel reads and unclaimed pre-compaction
-`aput_writes` safely with `ThreadConflictError`), and writes rows that remain 100% reversible by
-[`rehydrate`](rollback.md). Avoid running unfenced warm-cache writes (tokenless `aput` or direct
-subgraph time-travel) against historical checkpoints concurrently with compaction. In-place
-updates create dead tuples; run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and
-`checkpoint_writes` afterward to reclaim OS disk space.
+`opc compact` rewrites each plain row as a compressed full copy when that is smaller; it never
+writes a patch and never changes a thread's fence, so savers can keep running while it works. It
+locks each thread's `opc_thread_head` row with `FOR UPDATE SKIP LOCKED` (skipping threads another
+transaction holds, without waiting), refuses if `opc_patching_off` is set, leaves internal `__*`
+channels and already-compacted `opc:` rows untouched, and writes rows that
+[`rehydrate`](rollback.md) turns back into upstream's format. In-place updates leave dead tuples;
+run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and `checkpoint_writes` afterwards to give the
+space back.
 
 From Python ([API reference](api-reference.md#open_postgres_checkpointer.compact)):
 

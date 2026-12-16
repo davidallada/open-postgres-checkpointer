@@ -21,6 +21,7 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer import calibrate as calibrate_module
 from open_postgres_checkpointer import cli as cli_module
+from open_postgres_checkpointer import compact as compact_module
 from open_postgres_checkpointer import rehydrate as rehydrate_module
 
 if TYPE_CHECKING:
@@ -103,7 +104,7 @@ def test_cli_help_and_version(capsys: pytest.CaptureFixture[str]) -> None:
         cli_module.main(["--help"])
     assert exited.value.code == 0
     out = capsys.readouterr().out
-    for cmd in ("setup", "sweep", "calibrate", "rehydrate"):
+    for cmd in ("setup", "sweep", "calibrate", "rehydrate", "compact"):
         assert cmd in out
 
     with pytest.raises(SystemExit) as exited:
@@ -471,6 +472,22 @@ def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
 
 
 # ── calibrate / rehydrate forwarding ────────────────────────────────────────────────────
+
+
+def test_cli_forwards_compact_verbatim_under_its_own_prog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, list[str]]] = []
+
+    def fake_main(argv: Any = None) -> None:
+        seen.append((sys.argv[0], list(argv)))
+
+    monkeypatch.setattr(compact_module, "main", fake_main)
+    monkeypatch.setattr(sys, "argv", ["opc"])
+
+    cli_module.main(["compact", "--dry-run", "--max-threads", "5", "dbname=a"])
+
+    assert seen == [("opc compact", ["--dry-run", "--max-threads", "5", "dbname=a"])]
 
 
 def test_cli_forwards_calibrate_and_rehydrate_verbatim(

@@ -6,6 +6,7 @@ Subcommands:
 - ``opc sweep [CONNINFO] --older-than DURATION`` — delete idle threads in batches.
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
 - ``opc rehydrate [...]`` — forward to ``opc-rehydrate``.
+- ``opc compact [...]`` — forward to ``opc-compact``.
 
 Also runnable via ``python -m open_postgres_checkpointer``.
 """
@@ -353,6 +354,11 @@ def _build_parser() -> tuple[
         add_help=False,
         help="roll back OPC rows to plain upstream format",
     )
+    subparsers.add_parser(
+        "compact",
+        add_help=False,
+        help="compress existing upstream rows in place",
+    )
     return parser, setup_parser, sweep_parser
 
 
@@ -449,6 +455,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             from open_postgres_checkpointer import rehydrate
 
             _forward("rehydrate", rehydrate.main, fwd[1:])
+            return
+        if head == "compact":
+            from open_postgres_checkpointer import compact
+
+            _forward("compact", compact.main, fwd[1:])
             return
 
     parser, setup_parser, sweep_parser = _build_parser()

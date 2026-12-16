@@ -8,14 +8,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `opc-compact` and `open_postgres_checkpointer.compact` (`compact`, `compact_sync`,
-  `CompactReport`, `DEFAULT_BATCH_BYTES`) to compress and patch existing upstream
+- `opc compact` (also `opc-compact`) and `open_postgres_checkpointer.compact` (`compact`,
+  `compact_sync`, `CompactReport`, `DEFAULT_BATCH_BYTES`) to compress existing upstream
   `checkpoint_blobs` and `checkpoint_writes` history in place after adoption
-  ([ADR-0050](docs/adr/0050-in-place-compaction.md), #110). Runs in memory-bounded, resumable
-  batches with per-thread `FOR UPDATE SKIP LOCKED` locking on `opc_thread_head`, respects
-  `opc_patching_off`, supports `--dry-run` (`SET TRANSACTION READ ONLY`) and `--max-threads`,
-  leaves internal `__*` channels and already-`opc:` rows untouched, keeps each channel's latest
-  version and existing patch bases as full copies, and stays 100% reversible by `rehydrate`.
+  ([ADR-0050](docs/adr/0050-in-place-compaction.md), #110). Writes compressed full copies only,
+  never patches, and never changes a thread's fence, so live savers keep running. Runs in
+  memory-bounded, resumable batches with per-thread `FOR UPDATE SKIP LOCKED` locking on
+  `opc_thread_head`, respects `opc_patching_off`, supports `--dry-run` and `--max-threads`,
+  leaves internal `__*` channels and already-`opc:` rows untouched, and is reversible by
+  `rehydrate`.
 - Unified `opc` CLI (`open_postgres_checkpointer.cli`, also runnable via
   `python -m open_postgres_checkpointer`) with four subcommands:
   - `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently with optional

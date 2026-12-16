@@ -105,4 +105,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0047](0047-fence-aput-writes.md) | Fence `aput_writes` with a per-read claim | Accepted |
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
-| [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc-compact`) | Proposed |
+| [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Proposed |
