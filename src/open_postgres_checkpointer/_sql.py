@@ -707,8 +707,10 @@ def walk_sql(
     The walk stops when every channel is seeded, the chain ends, or the next ancestor is
     newer than the start (upstream pages downwards from the target and never reaches it).
     A chain that loops back (only reused checkpoint ids make one; upstream's walk never
-    returns there) ends at a depth of the thread's checkpoint count. A chain that does not
-    loop visits each checkpoint at most once, so it never reaches that depth. From its
+    returns there) ends at a depth of 256 or the thread's checkpoint count, whichever is
+    larger: the count is only taken once a walk passes 256 hops, so a normal walk never
+    scans the thread's checkpoints. A chain that does not loop visits each checkpoint at
+    most once, so it never passes the count. From its
     first repeated checkpoint, a looping walk's rows only repeat earlier ones, so a reader
     keeps each checkpoint's first row.
 
