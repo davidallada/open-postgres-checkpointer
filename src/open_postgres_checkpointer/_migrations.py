@@ -360,6 +360,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     # statement_timeout must still clean up, or the pooled connection keeps it. Unlocking
     # a lock not held only returns false.
     exiting_normally = False
+    got_lock = False
     prev_statement_timeout: str | None = None
     try:
         async with conn.cursor(row_factory=tuple_row) as cur:
@@ -468,7 +469,21 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
             try:
                 # Unlock while statement_timeout is still 0 so a short caller timeout
                 # cannot cancel the unlock before restoring the session setting.
-                await conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                async with conn.cursor(row_factory=tuple_row) as unlock:
+                    await unlock.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                    released = await unlock.fetchone() == (True,)
+                if got_lock and not released:
+                    msg = (
+                        f"setup() took the migration lock (advisory lock {_LOCK_KEY}) "
+                        "but the unlock reached a server connection that does not hold "
+                        "it: a transaction-mode pooler such as PgBouncer sent the two "
+                        "statements to different server connections. The lock stays "
+                        "held until the pooler closes the one that took it, and a later "
+                        "setup() that has migrations to apply waits for it. Run setup() "
+                        "on a direct connection (docs/adoption.md, 'Behind a connection "
+                        "pooler')."
+                    )
+                    _log.warning(msg)
                 if prev_statement_timeout is not None:
                     await conn.execute(
                         "SELECT set_config('statement_timeout', %s, false)",

@@ -393,9 +393,10 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`.
 - **Run `setup()` on a direct connection.** Its migration lock is a session lock
   ([Advisory locks](#advisory-locks)), and in transaction mode the unlock can reach another
-  server connection than the one holding it. `setup()` through the pooler is not tested. Session
-  mode keeps one server connection per client and has neither constraint; it is not tested
-  either, nor is any pooler other than PgBouncer.
+  server connection than the one holding it. When that happens `setup()` logs a warning; the lock
+  stays held until the pooler closes that server connection. `setup()` through the pooler is not
+  tested. Session mode keeps one server connection per client and has neither constraint; it is
+  not tested either, nor is any pooler other than PgBouncer.
 
 ## Supported versions
 
