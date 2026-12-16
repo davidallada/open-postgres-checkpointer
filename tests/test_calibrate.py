@@ -526,7 +526,12 @@ def test_align_thread_cut_trims_to_shared_checkpoint_prefix() -> None:
 
     # 1. Blob-heavy cut (blobs 0001..0003 fetched, next_blob is 0004): trims writes to < 0004.
     b_out, w_out, b_cut, w_cut = align(
-        cps[:6], blobs[:3], writes[:6], next_blob=blobs[3], next_write=None
+        cps[:6],
+        blobs[:3],
+        writes[:6],
+        next_blob=blobs[3],
+        next_write=None,
+        blob_channels={("", "m")},
     )
     assert [r["version"] for r in b_out] == ["0001", "0002", "0003"]
     assert [r["checkpoint_id"] for r in w_out] == ["0001", "0002", "0003"]
@@ -537,7 +542,12 @@ def test_align_thread_cut_trims_to_shared_checkpoint_prefix() -> None:
     # cut with next_write at 0005): drops blob at 0006 without trimming writes 0002..0004.
     sparse_blobs = [blobs[0], blobs[5]]
     b_out, w_out, b_cut, w_cut = align(
-        cps[:6], sparse_blobs, writes[:4], next_blob=None, next_write=writes[4]
+        cps[:6],
+        sparse_blobs,
+        writes[:4],
+        next_blob=None,
+        next_write=writes[4],
+        blob_channels=set(),
     )
     assert [r["version"] for r in b_out] == ["0001"]
     assert [r["checkpoint_id"] for r in w_out] == ["0001", "0002", "0003", "0004"]
@@ -548,7 +558,12 @@ def test_align_thread_cut_trims_to_shared_checkpoint_prefix() -> None:
     # next_blob is 0006): intermediate writes 0002..0005 between last read and first unread
     # snapshot are preserved, and writes at/after 0006 are trimmed.
     b_out, w_out, b_cut, w_cut = align(
-        cps, [blobs[0]], writes, next_blob=blobs[5], next_write=None
+        cps,
+        [blobs[0]],
+        writes,
+        next_blob=blobs[5],
+        next_write=None,
+        blob_channels={("", "m")},
     )
     assert [r["version"] for r in b_out] == ["0001"]
     assert [r["checkpoint_id"] for r in w_out] == [
@@ -563,7 +578,12 @@ def test_align_thread_cut_trims_to_shared_checkpoint_prefix() -> None:
 
     # When no writes exist at/after the first unread snapshot, writes_cut stays False.
     _, w_out, b_cut, w_cut = align(
-        cps, [blobs[0]], writes[:5], next_blob=blobs[5], next_write=None
+        cps,
+        [blobs[0]],
+        writes[:5],
+        next_blob=blobs[5],
+        next_write=None,
+        blob_channels={("", "m")},
     )
     assert [r["checkpoint_id"] for r in w_out] == [
         "0001",
@@ -617,7 +637,12 @@ def test_align_thread_cut_trims_to_shared_checkpoint_prefix() -> None:
         {**writes[3], "checkpoint_ns": "sub:cut", "checkpoint_id": "0004"},
     ]
     _, w_out, b_cut, w_cut = align(
-        sub_cps, sub_blobs, sub_writes, next_blob=blobs[3], next_write=None
+        sub_cps,
+        sub_blobs,
+        sub_writes,
+        next_blob=blobs[3],
+        next_write=None,
+        blob_channels={("", "m"), ("sub:done", "m"), ("sub:cut", "m")},
     )
     assert [(r["checkpoint_ns"], r["checkpoint_id"]) for r in w_out] == [
         ("", "0001"),
@@ -632,19 +657,78 @@ def test_align_thread_cut_trims_to_shared_checkpoint_prefix() -> None:
 
     # 5. Uncut thread or missing checkpoints leaves rows untouched.
     b_out, w_out, b_cut, w_cut = align(
-        cps[:6], blobs[:6], writes[:6], next_blob=None, next_write=None
+        cps[:6],
+        blobs[:6],
+        writes[:6],
+        next_blob=None,
+        next_write=None,
+        blob_channels=set(),
     )
     assert len(b_out) == 6
     assert len(w_out) == 6
     assert b_cut is False
     assert w_cut is False
     b_out, w_out, b_cut, w_cut = align(
-        [], blobs[:2], writes[:6], next_blob=blobs[2], next_write=None
+        [],
+        blobs[:2],
+        writes[:6],
+        next_blob=blobs[2],
+        next_write=None,
+        blob_channels={("", "m")},
     )
     assert len(b_out) == 2
     assert len(w_out) == 6
     assert b_cut is True
     assert w_cut is False
+
+
+def test_align_thread_cut_trims_namespace_whose_blobs_all_lie_past_the_cut() -> None:
+    """#116: a subgraph none of whose blobs was read before the cut gets no writes past
+    its first unread blob, so the sample holds none of its writes either."""
+
+    def cp(ns: str, i: int) -> dict[str, Any]:
+        return {
+            "checkpoint_ns": ns,
+            "checkpoint_id": f"{i:04d}",
+            "channel_versions": {"m": f"{i:04d}"},
+        }
+
+    def write(ns: str, i: int) -> dict[str, Any]:
+        return {
+            "checkpoint_ns": ns,
+            "checkpoint_id": f"{i:04d}",
+            "task_id": "t",
+            "idx": 0,
+            "channel": "m",
+            "type": "msgpack",
+            "blob": b"w",
+        }
+
+    def blob(ns: str, i: int) -> dict[str, Any]:
+        return {
+            "checkpoint_ns": ns,
+            "channel": "m",
+            "version": f"{i:04d}",
+            "type": "msgpack",
+            "blob": b"x",
+            "base_version": None,
+        }
+
+    _, w_out, _, w_cut = calibrate_module._align_thread_cut(
+        [*(cp("", i) for i in range(1, 7)), *(cp("sub", i) for i in range(4, 9))],
+        [blob("", i) for i in range(1, 4)],
+        [*(write("", i) for i in range(1, 7)), *(write("sub", i) for i in range(4, 9))],
+        next_blob=blob("", 4),
+        next_write=None,
+        blob_channels={("", "m"), ("sub", "m")},
+    )
+
+    assert [(r["checkpoint_ns"], r["checkpoint_id"]) for r in w_out] == [
+        ("", "0001"),
+        ("", "0002"),
+        ("", "0003"),
+    ]
+    assert w_cut is True
 
 
 # ── API validation & CLI tests ──────────────────────────────────────────────────────────
