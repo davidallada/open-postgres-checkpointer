@@ -352,9 +352,27 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
     [
         pytest.param(
             ext_sql.CHANNEL_HISTORY_LATEST_SQL,
-            {"thread_id": "t", "checkpoint_ns": "", "channel": "m"},
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channel": "m",
+                "limit": None,
+                "held_version": None,
+            },
             "checkpoints",
             id="CHANNEL_HISTORY_LATEST_SQL",
+        ),
+        pytest.param(
+            ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channel": "m",
+                "limit": 10,
+                "held_version": "000001",
+            },
+            "checkpoints",
+            id="CHANNEL_HISTORY_LATEST_SQL-limited",
         ),
         pytest.param(
             ext_sql.CHANNEL_HISTORY_BY_ID_SQL,
@@ -363,6 +381,8 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
                 "checkpoint_ns": "",
                 "checkpoint_id": f"{_CHAIN:06d}",
                 "channel": "m",
+                "limit": None,
+                "held_version": None,
             },
             "checkpoints",
             id="CHANNEL_HISTORY_BY_ID_SQL",
@@ -406,7 +426,9 @@ async def test_per_row_lookups_probe_the_key_on_a_long_thread_among_many(
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await _long_thread_among_many(conn)
         prepared = text
-        for dollar, name in zip(("$1", "$2", "$3", "$4"), args, strict=False):
+        for dollar, name in zip(
+            ("$1", "$2", "$3", "$4", "$5", "$6"), args, strict=False
+        ):
             prepared = prepared.replace("%(" + name + ")s", dollar)
         await conn.execute("PREPARE probe AS " + prepared)
         await conn.execute(

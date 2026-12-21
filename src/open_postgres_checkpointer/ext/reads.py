@@ -14,7 +14,7 @@ from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointTuple
@@ -22,6 +22,43 @@ if TYPE_CHECKING:
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
+
+
+def held_bases(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread_id: str,
+    checkpoint_ns: str,
+    channels: Iterable[str],
+) -> dict[_patch.Key, _patch.Base]:
+    """The bases ``saver`` holds for ``channels``. Call it on the event loop, the one thread
+    that uses the base cache. It leaves the cache's order and counters, which serve the
+    saver's own puts and reads, as they are."""
+    held = saver._base_cache.scope_bases(  # pyright: ignore[reportPrivateUsage]
+        thread_id, checkpoint_ns
+    )
+    return {
+        (thread_id, checkpoint_ns, channel, held[channel].version): held[channel]
+        for channel in channels
+        if channel in held
+    }
+
+
+def stored_values(
+    rows: Iterable[tuple[_patch.Key, DictRow]], held: Mapping[_patch.Key, _patch.Base]
+) -> _patch.Stored:
+    """The value rows of one ext read, ready to decode. ``held`` is the bases the read's
+    statement was told the saver holds: it sends such a base's row without its bytes, so a
+    patch on it raises `StaleCachedBaseError` when the held bytes are not the row's."""
+    encoded: dict[_patch.Key, _patch.Encoded] = {}
+    skipped: set[_patch.Key] = set()
+    for key, row in rows:
+        typ: str = row["type"]
+        blob: bytes | None = row["blob"]
+        # "empty" is upstream's type for a channel with no value, which has no bytes either
+        if blob is None and typ != "empty":
+            skipped.add(key)
+        encoded[key] = _patch.Encoded(typ, blob or b"", row["base_version"])
+    return _patch.Stored(encoded, cached_bases=held, skipped_bases=skipped)
 
 
 async def aget_latest_tuples(
@@ -96,26 +133,21 @@ def _decode_channel_values(
     thread_id: str,
     checkpoint_ns: str,
     rows: Sequence[DictRow],
+    held: Mapping[_patch.Key, _patch.Base],
 ) -> dict[str, Any]:
     """Decode requested channels from `_ext_sql.CHANNEL_VALUES_*_SQL` rows."""
-    channel_rows: list[DictRow] = []
-    blob_rows: dict[_patch.Key, _patch.Encoded] = {}
-    for row in rows:
-        if row["kind"] == "c":
-            channel_rows.append(row)
-        else:
-            key: _patch.Key = (
-                thread_id,
-                checkpoint_ns,
-                row["channel"],
-                row["version"],
-            )
-            blob_rows[key] = _patch.Encoded(
-                row["type"], row["blob"] or b"", row["base_version"]
-            )
-    stored = _patch.Stored(blob_rows)
+    stored = stored_values(
+        (
+            ((thread_id, checkpoint_ns, row["channel"], row["version"]), row)
+            for row in rows
+            if row["kind"] == "b"
+        ),
+        held,
+    )
     values: dict[str, Any] = {}
-    for row in channel_rows:
+    for row in rows:
+        if row["kind"] != "c":
+            continue
         channel: str = row["channel"]
         if row["is_delta"]:
             raise _delta_channel_error(channel)
@@ -143,9 +175,10 @@ async def aget_channel_values(
 
     Reads the checkpoint named by `config` (`configurable.checkpoint_id`, or the latest
     checkpoint in `configurable.thread_id` / `configurable.checkpoint_ns`) and fetches
-    only the blobs and patch bases belonging to `channels`. Pending writes are not read
-    or overlaid. Returns `{}` when `channels` is empty or the checkpoint does not exist;
-    requested channels absent from the checkpoint are omitted.
+    only the blobs and patch bases belonging to `channels`; a patch base the saver already
+    holds is not transferred again. Pending writes are not read or overlaid. Returns `{}`
+    when `channels` is empty or the checkpoint does not exist; requested channels absent
+    from the checkpoint are omitted.
 
     Args:
         saver: Checkpointer whose database to query.
@@ -168,22 +201,32 @@ async def aget_channel_values(
     thread_id: str = configurable["thread_id"]
     checkpoint_ns: str = configurable.get("checkpoint_ns", "")
     checkpoint_id = get_checkpoint_id(config)
-    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-        _ext_sql.CHANNEL_VALUES_BY_ID_SQL
-        if checkpoint_id
-        else _ext_sql.CHANNEL_VALUES_LATEST_SQL,
-        {
-            "thread_id": thread_id,
-            "checkpoint_ns": checkpoint_ns,
-            "checkpoint_id": checkpoint_id,
-            "channels": unique,
-        },
-    )
-    if not rows:
-        return {}
-    return await saver._on_codec_thread(  # pyright: ignore[reportPrivateUsage]
-        lambda: _decode_channel_values(saver, thread_id, checkpoint_ns, rows)
-    )
+
+    async def read(held: Mapping[_patch.Key, _patch.Base]) -> dict[str, Any]:
+        rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+            _ext_sql.CHANNEL_VALUES_BY_ID_SQL
+            if checkpoint_id
+            else _ext_sql.CHANNEL_VALUES_LATEST_SQL,
+            {
+                "thread_id": thread_id,
+                "checkpoint_ns": checkpoint_ns,
+                "checkpoint_id": checkpoint_id,
+                "channels": unique,
+                "held_channels": [key[2] for key in held],
+                "held_versions": [key[3] for key in held],
+            },
+        )
+        if not rows:
+            return {}
+        return await saver._on_codec_thread(  # pyright: ignore[reportPrivateUsage]
+            lambda: _decode_channel_values(saver, thread_id, checkpoint_ns, rows, held)
+        )
+
+    held = held_bases(saver, thread_id, checkpoint_ns, unique)
+    try:
+        return await read(held)
+    except _patch.StaleCachedBaseError:
+        return await read({})
 
 
 def get_channel_values(
