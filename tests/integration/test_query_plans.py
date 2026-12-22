@@ -1,10 +1,12 @@
-"""The read statement's plan against a populated ``opc_blob_patch``: each value's patch row
-is found by a primary-key probe, never by reading the whole side table.
+"""What the saver's and ``ext``'s statements cost the server against populated tables: patch
+rows, stored values and pending writes are found by primary-key probes; a listing, a
+delta-history walk, a streamed export and the pick of idle threads read no more than they
+need; and a warm read leaves the bases the saver holds, also when one turns out stale.
 
-EXPLAIN only, no wall-clock timing, so plan assertions stay deterministic across hosts. The prepared
-statement is planned under both ``plan_cache_mode`` values, because the saver prepares every
-statement at once (``prepare_threshold=0``) and Postgres moves to the generic plan after
-five custom ones.
+Asserted on ``EXPLAIN`` plans, row and buffer counts and what reads return, never on
+wall-clock time, so the assertions stay deterministic across hosts. A plan that matters is
+checked under both ``plan_cache_mode`` values, because the saver prepares every statement at
+once (``prepare_threshold=0``) and Postgres moves to the generic plan after five custom ones.
 """
 
 from __future__ import annotations

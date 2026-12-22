@@ -5,13 +5,7 @@
   otherwise any major the matrix covers (15 or later);
 * **``ON CONFLICT DO NOTHING`` with duplicate rows in one statement** — the write
   path is one statement with ``ON CONFLICT`` (``docs/architecture.md`` §4), and a retried
-  ``put`` may carry the same row twice;
-* **the server facts themselves** — ``server_version_num`` and
-  ``default_toast_compression``, printed so a run records what it ran on (the benchmark
-  rule leaves Postgres's own compression at its default).
-
-Each test creates and drops its own scratch table, so a behaviour change shows up as
-*this* file failing on *that* version with a minimal repro.
+  ``put`` may carry the same row twice.
 """
 
 from __future__ import annotations
