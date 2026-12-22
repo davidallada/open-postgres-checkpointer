@@ -7,6 +7,8 @@ from datetime import timedelta
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
+from psycopg.conninfo import make_conninfo
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -26,6 +28,7 @@ from ._lifecycle import (
     put_checkpoint,
     root_ids,
     tagged,
+    wait_for_lock,
 )
 
 pytestmark = pytest.mark.integration
@@ -122,6 +125,35 @@ async def test_a_thread_whose_prune_fails_is_counted_and_the_pass_goes_on(
     )
     assert await all_read_back(ours, "bad") == 3
     assert await all_read_back(ours, "good") == 1
+
+
+async def test_a_thread_whose_prune_deadlocks_is_counted_and_the_pass_goes_on(
+    db: str,
+) -> None:
+    # the prune checks for a deadlock late enough for the other side to have joined it,
+    # and the other side never checks, so the prune's delete is the one refused
+    pruner_uri = make_conninfo(db, options="-c deadlock_timeout=5s")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(pruner_uri) as saver:
+        for thread in ("bad", "good"):
+            await grow(saver, thread, 3)
+        first, second, _ = await root_ids(db, "bad")
+        lock = """SELECT FROM checkpoints WHERE thread_id = 'bad' AND checkpoint_id = %s
+                  FOR UPDATE"""
+        async with await AsyncConnection.connect(db) as other:
+            await other.execute("SET deadlock_timeout = '10min'")
+            await other.execute(lock, (second,))
+            thin = asyncio.create_task(asweep_thin(saver, timedelta(0), keep_last=1))
+            # the prune has deleted the first checkpoint and waits for the second
+            await wait_for_lock(db, marker="checkpoints")
+            await other.execute(lock, (first,))
+            await other.rollback()
+            report = await thin
+
+        assert report == ThinReport(
+            thread_ids=("good",), failed=1, more=False, last_thread_id="good"
+        )
+        assert await all_read_back(saver, "bad") == 3
+        assert await all_read_back(saver, "good") == 1
 
 
 async def test_the_sync_twin_passes_every_argument_on(

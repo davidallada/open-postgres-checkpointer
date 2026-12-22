@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from psycopg.errors import ForeignKeyViolation, SerializationFailure
+from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -24,9 +24,9 @@ class ThinReport:
     """Threads pruned, in `thread_id` order. One whose every checkpoint is the latest of a
     run lost nothing and is named all the same."""
     failed: int
-    """Threads whose prune failed with `ForeignKeyViolation` or `SerializationFailure`, as
-    `aprune` does when a writer changed the thread meanwhile; the next pass tries them
-    again."""
+    """Threads whose prune failed with `ForeignKeyViolation`, `SerializationFailure` or
+    `DeadlockDetected`, as `aprune` does when a writer changed the thread or a delete of it
+    ran meanwhile; the next pass tries them again."""
     more: bool
     """Whether more threads were found than the call's `max_threads`."""
     last_thread_id: str | None
@@ -107,7 +107,7 @@ async def asweep_thin(
     for thread_id in picked:
         try:
             await saver.aprune([thread_id], keep_last=keep_last)
-        except (ForeignKeyViolation, SerializationFailure):
+        except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
             continue
         pruned.append(thread_id)
     return ThinReport(
