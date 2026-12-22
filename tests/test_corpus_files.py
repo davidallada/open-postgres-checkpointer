@@ -338,15 +338,43 @@ def test_semantic_anchors_pinned_to_generator_inputs() -> None:
         assert dispatch.node == "worker"
         assert dispatch.arg == {"subject": f"job-{expected_idx}"}
 
-    # delta snapshots: each messages blob decodes to a _DeltaSnapshot list
-    for snap in [
-        b
-        for b in _rows_in("blob", "deltachannel.jsonl")
-        if b["thread_id"] == "delta-02" and b["channel"] == "messages"
-    ]:
-        value = decoded(snap)
-        assert type(value).__name__ == "_DeltaSnapshot"
-        assert isinstance(value.value, list)
+    def stored(name: str, thread: str, channel: str) -> list[Any]:
+        """``channel``'s blob values in ``name``, oldest version first."""
+        rows = [
+            b
+            for b in _rows_in("blob", name)
+            if b["thread_id"] == thread and b["channel"] == channel
+        ]
+        return [decoded(b) for b in sorted(rows, key=lambda b: str(b["version"]))]
+
+    # delta snapshots: one per step, each the transcript so far
+    said = ["s-0", "snapshot-reply-1", "s-1", "snapshot-reply-3"]
+    said += ["s-2", "snapshot-reply-5", "s-3", "snapshot-reply-7"]
+    snapshots = stored("deltachannel.jsonl", "delta-02", "messages")
+    assert {type(s).__name__ for s in snapshots} == {"_DeltaSnapshot"}
+    assert [[m.content for m in s.value] for s in snapshots] == [
+        said[: i + 1] for i in range(len(said))
+    ]
+
+    # non-list state: each of three turns stores the input, then the node's output
+    alice = {"name": "alice", "tags": ["a", "b"]}
+    assert stored("non_list_state.jsonl", "non-list-01", "profile") == [
+        value for n in range(3) for value in ({"name": "alice", "n": n}, alice)
+    ]
+    nested = {"outer": {"inner": {"x": 1, "y": [2, 3]}}}
+    assert stored("non_list_state.jsonl", "non-list-01", "nested") == [{}, nested] * 3
+
+    # update_state: the messages before and after the resume, and the forked-in decision
+    messages = stored("update_state.jsonl", "update-01", "messages")
+    assert [[m.content for m in value] for value in messages] == [
+        ["hi"],
+        ["hi", "done"],
+    ]
+    decisions = [
+        cast("dict[str, Any]", r["checkpoint"])["channel_values"].get("decision")
+        for r in _rows_in("checkpoint", "update_state.jsonl")
+    ]
+    assert decisions == [None, None, "approved", "approved"]
 
 
 def test_pre_response_schema_interrupt_bodies_still_load() -> None:
