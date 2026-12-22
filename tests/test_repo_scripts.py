@@ -1,8 +1,9 @@
-"""Tests for shell scripts that set up a machine, with the tools they call replaced."""
+"""Tests for the shell scripts that set things up, with the tools they call replaced."""
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -33,3 +34,18 @@ def test_sourcing_the_ssh_agent_script_reports_a_key_it_could_not_add(
 
     assert "Failed to add key: no-such-key" in printed
     assert printed.endswith("status 1\n")
+
+
+def test_the_github_settings_dry_run_prints_every_setting(tmp_path: Path) -> None:
+    script = ROOT / "scripts/configure-github-repo.sh"
+    settings = set(re.findall(r'"(\w+)":', script.read_text()))
+
+    # The function stands in for the GitHub CLI also in the script's own shell.
+    printed = bash(
+        'gh() { echo 1; }; export -f gh; bash "$1" --dry-run',
+        script.as_posix(),
+        home=tmp_path,
+    )
+
+    assert "has_wiki" in settings
+    assert {name for name in settings if f'"{name}":' not in printed} == set()
