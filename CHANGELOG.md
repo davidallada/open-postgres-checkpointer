@@ -56,6 +56,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pipeline mode, one network round trip fewer per call (per thread for `aprune` with
   `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
   by one, as before.
+- `ThreadExport.to_bytes()` compresses at gzip level 6 instead of 9: 1.2 to 2.3 times as fast in two
+  measurements, for a bundle at most 1 % larger. Bundles written before are read as before.
 
 ### Fixed
 
