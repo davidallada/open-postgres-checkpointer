@@ -6,6 +6,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Leaving `OpenPostgresCheckpointer.from_conn_string`'s block while another thread is in a call no
+  longer leaves that thread, and with it the process, waiting forever. The call has five seconds
+  to finish the step it is on; after that it is cancelled and raises `CheckpointerError`.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added

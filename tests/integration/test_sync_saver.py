@@ -18,7 +18,7 @@ import sys
 import threading
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from psycopg import Connection
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -37,15 +38,26 @@ from open_postgres_checkpointer import (
     alist_threads,
     list_threads,
 )
+from open_postgres_checkpointer.ext import get_latest_tuples
 
-from ._lifecycle import META, big_graph, config, counts, execute, fetch, read_back
+from ._lifecycle import (
+    META,
+    big_graph,
+    config,
+    counts,
+    execute,
+    fetch,
+    read_back,
+    wait_for_lock,
+)
 from ._sync import AsAsync
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from types import AsyncGeneratorType
 
     from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.serde.base import SerializerProtocol
 
 pytestmark = pytest.mark.integration
 
@@ -384,6 +396,91 @@ def test_a_saver_used_after_its_block_says_it_is_closed(db: str) -> None:
         gc.collect()
 
     assert [str(w.message) for w in caught] == []
+
+
+class _SlowSerde(JsonPlusSerializer):
+    """Decoding sets ``decoding`` and waits for ``go``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.decoding = threading.Event()
+        self.go = threading.Event()
+
+    def loads_typed(self, data: tuple[str, bytes]) -> Any:
+        self.decoding.set()
+        assert self.go.wait(timeout=30)
+        return super().loads_typed(data)
+
+
+def _leave_block_during(
+    db: str,
+    call: Callable[[OpenPostgresCheckpointer], object],
+    running: Callable[[], object],
+    after_exit: Callable[[], object] = lambda: None,
+    serde: SerializerProtocol | None = None,
+) -> Future[object]:
+    """``call`` made in another thread, and the ``from_conn_string`` block left once
+    ``running`` returns; ``after_exit`` runs once it was. The call's future is done, or
+    the test has failed. Daemon threads: a stranded call must not hang the run."""
+    outcome: Future[object] = Future()
+
+    def work(saver: OpenPostgresCheckpointer) -> None:
+        try:
+            outcome.set_result(call(saver))
+        except BaseException as e:  # handed to the test
+            outcome.set_exception(e)
+
+    with OpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
+        threading.Thread(target=work, args=(saver,), daemon=True).start()
+        running()
+    after_exit()
+    wait([outcome], timeout=15)  # a hang guard, not a latency claim
+    assert outcome.done(), "the call was left waiting on a loop that has stopped"
+    return outcome
+
+
+def test_leaving_the_block_lets_a_call_in_another_thread_finish(db: str) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        _sync_turns(saver, delta=False)
+    serde = _SlowSerde()
+    threading.Timer(1.0, serde.go.set).start()  # the block is being left by then
+
+    outcome = _leave_block_during(
+        db,
+        lambda saver: get_latest_tuples(saver, ["t"]),
+        lambda: serde.decoding.wait(timeout=30),
+        serde=serde,
+    )
+
+    assert list(cast("dict[str, Any]", outcome.result())) == ["t"]
+
+
+def test_leaving_the_block_cancels_a_call_that_does_not_finish(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller gets CheckpointerError, never a bare CancelledError, and the delete it
+    was waiting on is cancelled in the server rather than left to run later."""
+    monkeypatch.setattr("open_postgres_checkpointer.sync._CLOSE_WAIT_S", 0.2)
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        _put(saver, config("t"), "01")
+    before = asyncio.run(counts(db, "t"))
+
+    # a hang guard: the server ends a blocker that is not rolled back by then
+    guard = "-c idle_in_transaction_session_timeout=15000"
+    with Connection.connect(db, options=guard) as blocker:
+        blocker.execute(
+            "SELECT 1 FROM opc_thread_head WHERE thread_id = 't' FOR UPDATE"
+        )
+        outcome = _leave_block_during(
+            db,
+            lambda saver: saver.delete_thread("t"),
+            lambda: asyncio.run(wait_for_lock(db, marker="opc_thread_head")),
+            after_exit=blocker.rollback,
+        )
+
+    with pytest.raises(CheckpointerError, match="cancelled"):
+        outcome.result()
+    assert asyncio.run(counts(db, "t")) == before
 
 
 def test_sync_from_conn_string_configures_pool_size(db: str) -> None:
