@@ -743,7 +743,8 @@ def _run_one(
     now = _facts.host_sample()
     # A copy: the per-harness host sample below must not leak into later records.
     harness_context: dict[str, Any] = {**context}
-    # Load as this harness starts, not as the suite started: load drifts over a long suite.
+    # The peak of the suite's start and now: load drifts over a long suite, and a busy
+    # suite start still marks every later record contended.
     harness_context["host"] = _facts.host_facts(suite_start, now)
     harness_context["host_samples"] = _facts.host_samples(suite_start, now)
     del harness_context["_samples"]
