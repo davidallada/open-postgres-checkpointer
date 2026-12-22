@@ -9,7 +9,7 @@ five custom ones.
 
 from __future__ import annotations
 
-from typing import Any, LiteralString
+from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
@@ -21,6 +21,9 @@ from open_postgres_checkpointer.aio import _LIST_PAGE_SIZE
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import rows_read
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 pytestmark = pytest.mark.integration
 
@@ -37,6 +40,14 @@ def _numbered(text: LiteralString) -> LiteralString:
         .replace("%(checkpoint_ns)s", "$2")
         .replace("%(limit)s", "$3")
     )
+
+
+def _positional(text: LiteralString, names: Iterable[LiteralString]) -> LiteralString:
+    """``text`` for ``PREPARE``: its parameters, in the order of ``names``, as ``$1``..."""
+    dollars: tuple[LiteralString, ...] = ("$1", "$2", "$3", "$4", "$5", "$6", "$7")
+    for dollar, name in zip(dollars, names, strict=False):
+        text = text.replace("%(" + name + ")s", dollar)
+    return text
 
 
 async def test_patch_lookup_probes_the_key(db: str) -> None:
@@ -352,9 +363,29 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
     [
         pytest.param(
             ext_sql.CHANNEL_HISTORY_LATEST_SQL,
-            {"thread_id": "t", "checkpoint_ns": "", "channel": "m"},
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channel": "m",
+                "before": None,
+                "limit": None,
+                "held_version": None,
+            },
             "checkpoints",
             id="CHANNEL_HISTORY_LATEST_SQL",
+        ),
+        pytest.param(
+            ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channel": "m",
+                "before": f"{_CHAIN - 5:06d}",
+                "limit": 10,
+                "held_version": "000001",
+            },
+            "checkpoints",
+            id="CHANNEL_HISTORY_LATEST_SQL-limited",
         ),
         pytest.param(
             ext_sql.CHANNEL_HISTORY_BY_ID_SQL,
@@ -363,6 +394,9 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
                 "checkpoint_ns": "",
                 "checkpoint_id": f"{_CHAIN:06d}",
                 "channel": "m",
+                "before": None,
+                "limit": None,
+                "held_version": None,
             },
             "checkpoints",
             id="CHANNEL_HISTORY_BY_ID_SQL",
@@ -386,6 +420,31 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
             id="FORK_THREAD_SQL",
         ),
         pytest.param(
+            ext_sql.FORK_THREAD_SHALLOW_SQL,
+            {
+                "source": "t",
+                "target": "fork",
+                "checkpoint_id": f"{_CHAIN:06d}",
+                "include_subgraphs": True,
+                "thread_id": "t",
+            },
+            "checkpoints",
+            id="FORK_THREAD_SHALLOW_SQL",
+        ),
+        pytest.param(
+            ext_sql.CHANNEL_VALUES_LATEST_OF_THREADS_SQL,
+            {
+                "thread_ids": ["t", *(f"o{k}" for k in range(1, 101))],
+                "checkpoint_ns": "",
+                "channels": ["m"],
+                "held_threads": ["t"],
+                "held_channels": ["m"],
+                "held_versions": ["000001"],
+            },
+            "checkpoint_blobs",
+            id="CHANNEL_VALUES_LATEST_OF_THREADS_SQL",
+        ),
+        pytest.param(
             _sql.REHYDRATE_PATCHES_SQL.format(after="TRUE").replace("%s", "%(limit)s"),
             {"limit": 500},
             "checkpoint_blobs",
@@ -405,10 +464,7 @@ async def test_per_row_lookups_probe_the_key_on_a_long_thread_among_many(
     by a scan or by a join filter over it once materialized: work grows with its square."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await _long_thread_among_many(conn)
-        prepared = text
-        for dollar, name in zip(("$1", "$2", "$3", "$4"), args, strict=False):
-            prepared = prepared.replace("%(" + name + ")s", dollar)
-        await conn.execute("PREPARE probe AS " + prepared)
+        await conn.execute("PREPARE probe AS " + _positional(text, args))
         await conn.execute(
             sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
         )
@@ -666,3 +722,99 @@ async def test_latest_read_keeps_a_generic_plan(
 
     assert set(sent) == {statement}
     assert plans == [(reads - 5, 5)]
+
+
+#: Idle threads, and the root checkpoints of each.
+_IDLE, _HISTORY = 200, 50
+
+
+@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+@pytest.mark.parametrize(
+    ("text", "types", "args", "found", "most_read"),
+    [
+        pytest.param(
+            _sql.SWEEP_CANDIDATES_MATCHING_SQL,
+            "interval, bigint, boolean, jsonb",
+            {"idle_for": "0", "limit": 11, "dry_run": False, "filter": '{"k": "rare"}'},
+            1,
+            _IDLE,  # each one's latest root checkpoint
+            id="sweep-rare",
+        ),
+        pytest.param(
+            _sql.SWEEP_CANDIDATES_MATCHING_SQL,
+            "interval, bigint, boolean, jsonb",
+            {
+                "idle_for": "0",
+                "limit": 11,
+                "dry_run": False,
+                "filter": '{"k": "usual"}',
+            },
+            11,
+            12,  # it stops at the limit; one thread in the way may be the rare one
+            id="sweep-usual",
+        ),
+        pytest.param(
+            ext_sql.THIN_CANDIDATES_SQL,
+            "interval, text, jsonb, bigint, bigint",
+            {
+                "idle_for": "0",
+                "after_thread": "",
+                "filter": '{"k": "rare"}',
+                "keep_last": 1,
+                "limit": 11,
+            },
+            1,
+            _IDLE + _HISTORY,  # the same, and the match's own checkpoints
+            id="thin-rare",
+        ),
+    ],
+)
+async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_checkpoint(
+    db: str,
+    mode: str,
+    text: LiteralString,
+    types: LiteralString,
+    args: dict[LiteralString, Any],
+    found: int,
+    most_read: int,
+) -> None:
+    """One key probe per idle thread it looks at, never its whole history or the table."""
+    sizes = {"threads": _IDLE, "history": _HISTORY}
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute(
+            """
+            INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, checkpoint,
+                                     metadata)
+            SELECT 't' || t, '', lpad(i::text, 6, '0'), '{"v": 4}',
+                   jsonb_build_object('k', CASE WHEN t = 7 THEN 'rare' ELSE 'usual' END)
+            FROM generate_series(1, %(threads)s) t, generate_series(1, %(history)s) i
+            """,
+            sizes,
+        )
+        await conn.execute(
+            """
+            INSERT INTO opc_thread_head (thread_id, head_id, seq, touched_at)
+            SELECT 't' || t, lpad(%(history)s::text, 6, '0'), 0, now() - interval '1 day'
+            FROM generate_series(1, %(threads)s) t
+            """,
+            sizes,
+        )
+        await conn.execute("VACUUM ANALYZE")
+        await conn.execute(
+            "PREPARE probe (" + types + ") AS " + _positional(text, args)
+        )
+        await conn.execute(
+            sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+        )
+        execute = sql.SQL("EXECUTE probe ({})").format(
+            sql.SQL(", ").join(map(sql.Literal, args.values()))
+        )
+        rows = await (await conn.execute(execute)).fetchall()
+        cur = await conn.execute(
+            sql.SQL("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) {}").format(execute)
+        )
+        row = await cur.fetchone()
+    assert row is not None
+
+    assert len(rows) == found
+    assert rows_read(row[0][0]["Plan"], "checkpoints") <= most_read

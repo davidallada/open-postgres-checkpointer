@@ -1,0 +1,152 @@
+"""``ext.asweep_thin``: idle threads keep their latest checkpoints and lose the rest."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+)
+from open_postgres_checkpointer.ext import ThinReport, asweep_thin, sweep_thin
+
+from ._lifecycle import (
+    META,
+    all_read_back,
+    backdate,
+    config,
+    fail_checkpoint_deletes,
+    fetch,
+    grow,
+    id_versioned_checkpoint,
+    put_checkpoint,
+    root_ids,
+    tagged,
+)
+
+pytestmark = pytest.mark.integration
+
+
+async def test_only_idle_threads_are_thinned_and_what_stays_reads_back(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread in ("idle", "busy"):
+        await grow(ours, thread, 5)
+    await backdate(db, "idle")
+    touched = "SELECT touched_at FROM opc_thread_head WHERE thread_id = 'idle'"
+    before = await fetch(db, touched)
+
+    report = await asweep_thin(ours, timedelta(hours=1), keep_last=2)
+
+    assert report == ThinReport(
+        thread_ids=("idle",), failed=0, more=False, last_thread_id="idle"
+    )
+    assert await all_read_back(ours, "idle") == 2
+    assert await all_read_back(ours, "busy") == 5
+    # still idle since its last put, so asweep_expired deletes it when it would have
+    assert await fetch(db, touched) == before
+
+
+async def test_a_loop_visits_every_thread_once_and_the_next_pass_finds_no_work(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """A thinned thread stays idle; it must neither come back within a pass nor be read
+    again by every later one."""
+    for thread in ("a", "b", "c"):
+        await grow(ours, thread, 3)
+    await grow(ours, "short", 1)
+
+    visited: list[str] = []
+    report = await asweep_thin(ours, timedelta(0), keep_last=1, max_threads=2)
+    visited += report.thread_ids
+    while report.more:
+        report = await asweep_thin(
+            ours,
+            timedelta(0),
+            keep_last=1,
+            max_threads=2,
+            after_thread=report.last_thread_id,
+        )
+        visited += report.thread_ids
+
+    assert visited == ["a", "b", "c"]
+    assert await asweep_thin(ours, timedelta(0), keep_last=1) == ThinReport(
+        thread_ids=(), failed=0, more=False, last_thread_id=None
+    )
+
+
+async def test_a_filter_thins_only_threads_whose_latest_root_checkpoint_matches(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for tenant in ("a", "b"):
+        for checkpoint_id in ("01", "02", "03"):
+            await put_checkpoint(ours, tagged(tenant, tenant=tenant), checkpoint_id)
+
+    report = await asweep_thin(ours, timedelta(0), keep_last=1, filter={"tenant": "a"})
+
+    assert report.thread_ids == ("a",)
+    assert await root_ids(db, "a") == ["03"]
+    assert await root_ids(db, "b") == ["01", "02", "03"]
+
+
+async def test_a_thread_upstream_wrote_since_our_last_put_is_left_whole(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Its touch time is ours alone, so the thread looks idle while upstream writes it."""
+    await grow(ours, "t", 3)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("d"), META, {})
+
+    report = await asweep_thin(ours, timedelta(0), keep_last=1)
+
+    assert report.thread_ids == ()
+    assert len(await root_ids(db, "t")) == 4
+
+
+@pytest.mark.parametrize("sqlstate", ["23503", "40001"])
+async def test_a_thread_whose_prune_fails_is_counted_and_the_pass_goes_on(
+    ours: AsyncOpenPostgresCheckpointer, db: str, sqlstate: str
+) -> None:
+    for thread in ("bad", "good"):
+        await grow(ours, thread, 3)
+    await fail_checkpoint_deletes(db, "bad", sqlstate)
+
+    report = await asweep_thin(ours, timedelta(0), keep_last=1)
+
+    assert report == ThinReport(
+        thread_ids=("good",), failed=1, more=False, last_thread_id="good"
+    )
+    assert await all_read_back(ours, "bad") == 3
+    assert await all_read_back(ours, "good") == 1
+
+
+async def test_the_sync_twin_passes_every_argument_on(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Dropping any one argument changes the report or what the threads keep."""
+    for thread in ("a", "b", "c", "d"):
+        conf = tagged(thread, tenant="x" if thread == "b" else "y")
+        for checkpoint_id in ("01", "02", "03"):
+            await put_checkpoint(ours, conf, checkpoint_id)
+
+    def thin() -> ThinReport:
+        with OpenPostgresCheckpointer.from_conn_string(db) as sync_saver:
+            return sweep_thin(
+                sync_saver,
+                timedelta(0),
+                keep_last=2,
+                filter={"tenant": "y"},
+                max_threads=1,
+                after_thread="a",
+            )
+
+    report = await asyncio.to_thread(thin)
+
+    assert report == ThinReport(
+        thread_ids=("c",), failed=0, more=True, last_thread_id="c"
+    )
+    assert await root_ids(db, "c") == ["02", "03"]

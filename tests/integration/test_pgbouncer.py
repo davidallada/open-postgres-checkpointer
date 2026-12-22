@@ -124,6 +124,20 @@ async def test_delete_thread_through_pgbouncer_removes_every_row(
     assert set((await counts(db, "t")).values()) == {0}
 
 
+async def test_copy_and_prune_through_pgbouncer_keep_what_they_promise(
+    pooled: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Both send their opening statements in one pipeline inside their transaction."""
+    await grow(pooled, "t", 5)
+
+    await pooled.acopy_thread("t", "copy")
+    await pooled.aprune(["t"], keep_last=2)
+
+    assert await all_read_back(pooled, "copy") == 5
+    assert await all_read_back(pooled, "t") == 2
+    assert (await counts(db, "t"))["checkpoints"] == 2
+
+
 async def test_the_fence_refuses_the_losing_run_through_pgbouncer(
     pooled: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
