@@ -1,6 +1,6 @@
 # ADR-0045 — Configurable patch thresholds (`PatchConfig`) and corpus calibration
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0053](0053-full-copy-compression-level.md)
 - **Date:** 2026-12-07
 - **Supersedes:** [ADR-0031](0031-patch-floor.md)
 - **Authors:** project maintainers
