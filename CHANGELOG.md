@@ -39,6 +39,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.
+- `calibrate` no longer advises far more `base_cache_bytes` than a graph with many subgraph
+  calls uses. It added up the bases of every namespace of a thread; it now counts the root
+  namespace's plus the largest total of subgraph namespaces active at the same time.
 
 ## [1.4.0] - 2026-12-16
 

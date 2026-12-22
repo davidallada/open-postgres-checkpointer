@@ -257,7 +257,9 @@ class CorpusStats:
     max_blob_bytes: int
     """Largest decoded blob size in bytes."""
     p95_thread_base_bytes: int
-    """95th-percentile active base working set per thread (under the recommended config)."""
+    """95th percentile over threads (under the recommended config) of the bases one thread
+    holds at once: the root namespace's, plus the largest total over subgraph namespaces
+    active at the same time, each from its first checkpoint to its last."""
     max_single_base_bytes: int
     """Largest single patchable base encountered (at most 128 MiB)."""
     oversized_blobs: int
@@ -441,6 +443,43 @@ class _WriteAcc:
 
 def _namespace_kind(checkpoint_ns: str) -> Literal["root", "subgraph"]:
     return "root" if checkpoint_ns == "" else "subgraph"
+
+
+def _namespace_spans(
+    checkpoint_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, tuple[str, str]]:
+    """The first and last checkpoint id of each namespace; ids are time-ordered."""
+    spans: dict[str, tuple[str, str]] = {}
+    for cp in checkpoint_rows:
+        ns, cp_id = str(cp["checkpoint_ns"]), str(cp["checkpoint_id"])
+        first, last = spans.get(ns, (cp_id, cp_id))
+        spans[ns] = (min(first, cp_id), max(last, cp_id))
+    return spans
+
+
+def _peak_base_bytes(
+    held: Mapping[str, int], spans: Mapping[str, tuple[str, str]]
+) -> int:
+    """The most base bytes one thread needs at once: the root namespace's, plus the
+    largest total over subgraph namespaces whose spans overlap.
+
+    A finished subgraph call gets no further put, so calls made one after another do not
+    add up. A namespace with no checkpoint to date it always counts.
+    """
+    always = 0
+    changes: list[tuple[str, bool, int]] = []
+    for ns, size in held.items():
+        span = spans.get(ns)
+        if not ns or span is None:
+            always += size
+        else:
+            # False sorts first: a span starting on another's last id overlaps it
+            changes += [(span[0], False, size), (span[1], True, -size)]
+    peak = running = 0
+    for _, _, change in sorted(changes):
+        running += change
+        peak = max(peak, running)
+    return always + peak
 
 
 def _band_index(raw_len: int) -> int:
@@ -783,7 +822,9 @@ class _Calibrator:
                 histories.setdefault((ns, channel), []).append((ver, raw, comp_len))
 
         # 4. Replay every channel history across the candidate grid, caching zstd patches.
-        thread_active_bases: dict[_patch.PatchConfig, int] = dict.fromkeys(_GRID, 0)
+        thread_active_bases: dict[_patch.PatchConfig, Counter[str]] = {
+            cfg: Counter() for cfg in _GRID
+        }
         for (ns, channel), steps in histories.items():
             cacheable = not channel.startswith("__")
             prefix_cache: dict[int, _patch.Base] = {}
@@ -873,10 +914,11 @@ class _Calibrator:
                     acc.blob_bytes + acc.side_row_bytes - stored_before
                 )
                 if base_idx is not None:
-                    thread_active_bases[cfg] += base_raw_len
+                    thread_active_bases[cfg][ns] += base_raw_len
 
-        for cfg, active_bytes in thread_active_bases.items():
-            self._cfg_acc[cfg].thread_base_bytes.append(active_bytes)
+        spans = _namespace_spans(checkpoint_rows)
+        for cfg, held in thread_active_bases.items():
+            self._cfg_acc[cfg].thread_base_bytes.append(_peak_base_bytes(held, spans))
 
         return thread_raw_bytes
 
