@@ -291,19 +291,18 @@ async def _new_database(
     """A new database on the session's server, a copy of ``template`` (by default
     Postgres's own, so empty); dropped on exit. Yields its URI."""
     name = f"{prefix}_{uuid.uuid4().hex[:12]}"
-    admin = await AsyncConnection.connect(postgres_uri, autocommit=True)
-    await admin.execute(
-        sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
-            sql.Identifier(name), sql.Identifier(template)
-        )
-    )
-    try:
-        yield make_conninfo(postgres_uri, dbname=name)
-    finally:
+    async with await AsyncConnection.connect(postgres_uri, autocommit=True) as admin:
         await admin.execute(
-            sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
+            sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                sql.Identifier(name), sql.Identifier(template)
+            )
         )
-        await admin.close()
+        try:
+            yield make_conninfo(postgres_uri, dbname=name)
+        finally:
+            await admin.execute(
+                sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
+            )
 
 
 @pytest.fixture
