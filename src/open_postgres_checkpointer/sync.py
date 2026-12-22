@@ -304,11 +304,12 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         *,
         max_threads: int = 100,
         dry_run: bool = False,
+        filter: dict[str, Any] | None = None,  # noqa: A002 -- list's name
     ) -> SweepReport:
         """[`AsyncOpenPostgresCheckpointer.asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]."""
         return self._run(
             self._saver.asweep_expired(
-                idle_for, max_threads=max_threads, dry_run=dry_run
+                idle_for, max_threads=max_threads, dry_run=dry_run, filter=filter
             )
         )
 
