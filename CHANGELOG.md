@@ -6,6 +6,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
+  what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
+  streaming standby.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added

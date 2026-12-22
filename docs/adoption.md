@@ -442,6 +442,45 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   tested. Session mode keeps one server connection per client and has neither constraint; it is
   not tested either, nor is any pooler other than PgBouncer.
 
+## Reading from a replica
+
+To move reads off the primary, build a second saver on a pool to a hot standby. It needs no
+option of its own:
+
+```python
+async with (
+    AsyncOpenPostgresCheckpointer.from_conn_string(PRIMARY_URI) as saver,
+    AsyncOpenPostgresCheckpointer.from_conn_string(REPLICA_URI) as replica,
+):
+    app = builder.compile(checkpointer=saver)  # runs
+    history = builder.compile(checkpointer=replica)  # get_state, get_state_history
+```
+
+`tests/integration/test_read_replica.py` runs this against a streaming hot standby:
+
+- **Reads work.** `aget_tuple`, `alist`, a graph's `aget_state` (with `DeltaChannel` history),
+  `alist_threads`, and `aget_latest_tuples` and `aget_channel_values` from `ext`.
+- **Writes fail** with `psycopg.errors.ReadOnlySqlTransaction`: `aput`, `aput_writes`,
+  `adelete_thread`, `aprune`, `acopy_thread`, and so any graph run on the replica's saver.
+- **Run `setup()` on the primary.** On the standby it only succeeds once the primary's migrations
+  have been replayed there, when it has nothing to do. Until then the replica's saver raises
+  `MigrationError` on first use.
+
+A standby can lag, so a read may miss the newest checkpoints, and a thread it has not received yet
+reads as `None`. What that means for the primary depends on what you pass it:
+
+- **To a graph, pass the `thread_id` alone.** A config taken from a state or tuple names a
+  `checkpoint_id`, and LangGraph treats a run from it as time travel: it reads that checkpoint again
+  on the primary and continues from there. The fence does not refuse this, because that read is
+  fresh. If the primary had moved on, the thread's latest state silently loses the newer turns
+  (their checkpoints stay in its history). Any old config does the same, replica or not.
+- **Straight to the primary's saver, a lagging config is refused.** `aput` and `aput_writes` raise
+  `ThreadConflictError` when the thread has moved on since the replica's read, and write nothing.
+
+PostgreSQL can also cancel a long read on a standby that conflicts with replay
+([hot standby conflicts](https://www.postgresql.org/docs/current/hot-standby.html#HOT-STANDBY-CONFLICT));
+the saver does not retry it. Not tested.
+
 ## Supported versions
 
 | | Supported |
