@@ -5,7 +5,15 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+
+# On Windows `bash` may start WSL, which does not have these paths.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="these are scripts for Linux and macOS"
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
