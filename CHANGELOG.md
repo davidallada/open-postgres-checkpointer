@@ -62,8 +62,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Leaving `OpenPostgresCheckpointer.from_conn_string`'s block while another thread is in a call no
   longer leaves that thread waiting forever. The call has five seconds to finish; after that, or
   on Ctrl-C, it is cancelled and raises `CheckpointerError`.
+- `opc sweep --older-than` refuses an uppercase `M`. It read `6M` as six minutes, so a sweep meant
+  for threads idle for six months deleted nearly every idle thread. Minutes are a lowercase `m`;
+  give months in days (`180d`).
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
+- `setup()` also clears an inherited `lock_timeout` and, on Postgres 17 and later,
+  `transaction_timeout` while it migrates, and restores them afterwards, as it did for
+  `statement_timeout`. While a concurrent index build waited for an older writer, a `lock_timeout`
+  cancelled it on every retry and a `transaction_timeout` ended the session, so `setup()` failed
+  and left an invalid index.
+- `setup()` raises `MigrationError` at its deadline when another open transaction blocks writes to
+  a migration ledger, or is still creating it. It used to wait for as long as that transaction
+  lasted.
 
 ## [1.4.0] - 2026-12-16
 

@@ -114,7 +114,8 @@ def parse_duration(raw: str) -> timedelta:
 
     Accepts single or combined units (``w``, ``d``, ``h``, ``m``, ``s`` — for example
     ``30d``, ``12h``, ``45m``, ``90s``, ``1d12h``) or bare positive integer seconds
-    (``3600``). Rejects zero, negative, duplicate-unit, or malformed strings.
+    (``3600``). Units may be uppercase except ``M``, which could be meant as months.
+    Rejects zero, negative, duplicate-unit, or malformed strings.
     """
     text = raw.strip().lower()
     if not text:
@@ -124,6 +125,12 @@ def parse_duration(raw: str) -> timedelta:
     if text.isascii() and text.isdigit():
         total_seconds = int(text)
     elif _DURATION_FULL.fullmatch(text):
+        if "M" in raw:
+            msg = (
+                f"invalid duration {raw!r}: write minutes as a lowercase 'm'; there is "
+                + "no unit for months, so give those in days ('180d')"
+            )
+            raise ValueError(msg)
         total_seconds = 0
         seen: set[str] = set()
         for amount_str, unit in _DURATION_TOKEN.findall(text):
@@ -513,7 +520,7 @@ def _build_parser() -> tuple[
         metavar="DURATION",
         help=(
             "minimum idle duration before a thread expires, e.g. '30d', '12h', "
-            + "'45m', '90s', '1d12h', or positive integer seconds"
+            + "'45m' (minutes), '90s', '1d12h', or positive integer seconds"
         ),
     )
     sweep_parser.add_argument(
