@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
+  `rehydrate_sync` and `compact_sync` (#56).
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
   thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the

@@ -373,6 +373,8 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(
     ...
 ```
 
+Synchronous code calls `calibrate_sync` with the same arguments instead.
+
 ## Compacting existing upstream history in place
 
 Adopting an existing `langgraph-checkpoint-postgres` database requires no data migration, so
@@ -514,7 +516,7 @@ never regenerated to match the code; a new format adds files beside them.
 **Python API stability.** From 1.0.0 on, the public Python API is everything listed in
 `open_postgres_checkpointer.__all__` together with `open_postgres_checkpointer.rehydrate`
 (`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`), the `opc-rehydrate`
-CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
+CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `calibrate_sync`, `CalibrationReport`, `CorpusStats`,
 `ChannelBytes`, `StorageEstimate`, `DEFAULT_MAX_THREADS`, `DEFAULT_MAX_BYTES`, `DEFAULT_ACTIVE_THREADS`), the
 `opc-calibrate` CLI, `open_postgres_checkpointer.compact` (`compact`, `compact_sync`,
 `CompactReport`, `DEFAULT_BATCH_BYTES`), and the unified `opc` CLI (`setup`, `sweep`, `calibrate`, `rehydrate`, `compact`). Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
