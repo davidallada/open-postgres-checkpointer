@@ -212,11 +212,12 @@ refuses calls in child processes with `CheckpointerError`.
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
-  `sweep_expired` on the sync saver) on a schedule: it deletes whole threads no put of ours
-  touched for `idle_for`, on the database's clock. Make `idle_for` longer than your longest run;
-  a run whose thread was swept gets `ThreadConflictError` at its next put. Each call deletes at
-  most `max_threads` (100 by default) threads and returns a `SweepReport`; call it again while
-  `report.more` is true. Threads counted in `report.failed` are tried again on the next call.
+  `sweep_expired` on the sync saver) on a schedule: it deletes whole threads that no root put or
+  fenced root write of ours touched for `idle_for`, on the database's clock. Make `idle_for` longer
+  than your longest run; a run whose thread was swept gets `ThreadConflictError` at its next put.
+  Each call deletes at most `max_threads` (100 by default) threads and returns a `SweepReport`;
+  call it again while `report.more` is true. Threads counted in `report.failed` are tried again
+  on the next call.
 
   ```python
   while (await saver.asweep_expired(idle_for)).more:

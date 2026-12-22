@@ -888,8 +888,8 @@ _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FRO
 
 
 def _sweep_candidates_sql(idle: LiteralString) -> LiteralString:
-    """The threads no root put of ours touched for `idle_for`, oldest first, one more than
-    a pass takes so the caller learns whether more are waiting.
+    """The threads no root put or fenced root write of ours touched for `idle_for`, oldest
+    first, one more than a pass takes so the caller learns whether more are waiting.
 
     `has_newer_root` is computed only when `%(dry_run)s` is true (CASE guarantees
     short-circuiting so real sweeps pay no extra `checkpoints` probes and still decide in

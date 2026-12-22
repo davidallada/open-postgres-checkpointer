@@ -1491,8 +1491,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         dry_run: bool = False,
         filter: dict[str, Any] | None = None,  # noqa: A002 -- alist's name
     ) -> SweepReport:
-        """Delete whole threads that no root-namespace put of this saver touched for
-        `idle_for`, on the database's clock; at most `max_threads` per call.
+        """Delete whole threads that no root-namespace put or fenced root-namespace write
+        ([`aput_writes`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput_writes])
+        of this saver touched for `idle_for`, on the database's clock; at most
+        `max_threads` per call.
 
         The application calls it on a schedule of its choosing; the saver starts no task.
         Each thread goes in its own transaction, deleting what `adelete_thread` deletes,

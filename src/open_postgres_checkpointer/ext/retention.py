@@ -43,8 +43,8 @@ async def asweep_thin(
     max_threads: int = 100,
     after_thread: str | None = None,
 ) -> ThinReport:
-    """Prune each thread that no root-namespace put of this saver touched for `idle_for`,
-    on the database's clock, down to its latest `keep_last` checkpoints.
+    """Prune each thread that `asweep_expired` counts as idle for `idle_for`, on the
+    database's clock, down to its latest `keep_last` checkpoints.
 
     Each thread goes as `saver.aprune([thread_id], keep_last=keep_last)` does, in its own
     transaction: per namespace it keeps the latest `keep_last` checkpoints, the latest of
