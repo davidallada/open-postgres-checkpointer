@@ -1,7 +1,9 @@
-"""All SQL statements for the saver, thread listing, and ``rehydrate``, built from fixed fragments.
+"""The SQL statements of the saver, thread listing, ``rehydrate``, ``calibrate`` and
+``compact``, built from fixed fragments.
 
-Migrations live in ``_migrations.py``. Centralizing SQL here keeps every query,
-lock-ordering invariant, and ``LiteralString`` fragment in one reviewable module.
+Migrations live in ``_migrations.py``, and the statements of ``ext`` in ``ext/_sql.py``,
+which builds on fragments of this module. A rule about ``opc_thread_head`` must hold there
+too: a fork and an import write that table as well.
 """
 
 from __future__ import annotations
@@ -151,7 +153,7 @@ created AS (
     RETURNING 1
 ),
 -- A subgraph put is not fenced, but gives its thread a head row as a write does
--- (_PUT_WRITES_SQL), or a run swept under leaves its subgraph's checkpoints with no row.
+-- (_put_writes_sql), or a run swept under leaves its subgraph's checkpoints with no row.
 {_ensure_head("%(checkpoint_ns)s <> ''")},
 gate AS (
     SELECT refused,
