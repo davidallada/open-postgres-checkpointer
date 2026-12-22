@@ -361,6 +361,15 @@ def test_with_allowlist_reaches_the_async_saver(fresh_db: str) -> None:
     assert got.checkpoint["channel_values"]["v"] == _Payload("hello")
 
 
+def test_closing_the_sync_saver_closes_its_allowlist_clone(db: str) -> None:
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    with OpenPostgresCheckpointer.from_conn_string(db, serde=strict) as base:
+        saver = base.with_allowlist({(_Payload.__module__, _Payload.__qualname__)})
+
+    with pytest.raises(CheckpointerError, match="closed"):
+        saver.get_tuple(config("t"))
+
+
 def test_sync_with_allowlist_returns_self_when_serde_unchanged(
     sync_saver: OpenPostgresCheckpointer,
 ) -> None:

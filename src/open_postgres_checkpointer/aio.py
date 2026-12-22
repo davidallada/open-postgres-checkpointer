@@ -450,6 +450,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
         )
         self._owns_codec = True
+        # set on a with_allowlist() clone: its owner, kept alive as long as the clone is
+        self._owner: AsyncOpenPostgresCheckpointer | None = None
 
     def __del__(self) -> None:
         if getattr(self, "_owns_codec", False) and not self._codec_state.closed:
@@ -464,10 +466,15 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self, extra_allowlist: Collection[tuple[str, ...]]
     ) -> BaseCheckpointSaver[str]:
         """Clone with a stricter msgpack allowlist; the clone shares this saver's codec
-        thread without owning its shutdown."""
+        thread without owning its shutdown, and keeps the owning saver alive."""
         clone = super().with_allowlist(extra_allowlist)
         if clone is not self:
-            cast("AsyncOpenPostgresCheckpointer", clone)._owns_codec = False
+            copied = cast("AsyncOpenPostgresCheckpointer", clone)
+            copied._owns_codec = False
+            # the owner's __del__ shuts the codec thread the clone runs on; a clone of a
+            # clone has the owner from the copy
+            if self._owns_codec:
+                copied._owner = self
         return clone
 
     def _check_open(self, *, check_pool: bool = False) -> None:

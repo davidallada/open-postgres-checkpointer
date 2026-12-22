@@ -49,6 +49,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc sweep` tries each thread once per run. A locked or failing thread stays the longest
   idle, so every batch picked it again: it was counted again in `skipped` or `failed` and used
   up `--max-threads`. A batch that deletes nothing no longer ends the run.
+- A saver's `with_allowlist` clone keeps the saver alive. With `LANGGRAPH_STRICT_MSGPACK` on,
+  `compile()` keeps only the clone, so a graph returned by a function that built the saver
+  failed with "cannot schedule new futures after shutdown".
 
 ## [1.4.0] - 2026-12-16
 

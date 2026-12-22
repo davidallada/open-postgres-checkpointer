@@ -6,11 +6,15 @@ checks, prepared statements, ``aclose``, statement timeouts and a non-public sch
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
+from langgraph._internal import _serde
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg import AsyncConnection, OperationalError
 from psycopg.errors import QueryCanceled
 from psycopg_pool import AsyncConnectionPool, AsyncNullConnectionPool, PoolClosed
@@ -48,6 +52,7 @@ from ._lifecycle import (
     run_turns,
     wait_for_lock,
 )
+from .conftest import _Chat, _chat_graph
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -68,6 +73,34 @@ async def test_a_pool_without_autocommit_is_refused(fresh_db: str) -> None:
             await saver.adelete_thread("t")
         with pytest.raises(PoolConfigError):
             await saver.setup()
+
+
+async def test_a_graph_returned_by_a_helper_that_built_its_saver_still_runs(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under LANGGRAPH_STRICT_MSGPACK, ``compile()`` keeps only an allowlist clone."""
+    monkeypatch.setattr(_serde, "STRICT_MSGPACK_ENABLED", True)
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db, kwargs={"autocommit": True}, open=False
+    )
+    async with pool:
+
+        def build() -> tuple[Any, weakref.ref[AsyncOpenPostgresCheckpointer]]:
+            saver = AsyncOpenPostgresCheckpointer(pool, serde=strict)
+            graph = _chat_graph(_Chat).compile(checkpointer=saver)
+            assert graph.checkpointer is not saver
+            return graph, weakref.ref(saver)
+
+        graph, owner = build()
+        gc.collect()
+        state = await graph.ainvoke(
+            {"messages": [{"role": "user", "content": "hi"}]}, config("t")
+        )
+        assert len(state["messages"]) == 2
+        saver = owner()
+        assert saver is not None
+        await saver.aclose()
 
 
 async def test_writes_after_from_conn_string_exits_raise_pool_closed(db: str) -> None:
