@@ -44,6 +44,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `calibrate` no longer advises far more `base_cache_bytes` than a graph with many subgraph
   calls uses. It added up the bases of every namespace of a thread; it now counts the root
   namespace's plus the largest total of subgraph namespaces active at the same time.
+- A put of a value larger than `base_cache_bytes` no longer asks the database for the parent's
+  copy. It read that copy on every put and then threw it away.
 
 ## [1.4.0] - 2026-12-16
 

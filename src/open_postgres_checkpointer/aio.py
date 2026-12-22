@@ -771,7 +771,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                         base is None
                         and _is_cacheable_channel(k)
                         and parent_id is not None
-                        and len(raw) >= patch_config.min_patch_bytes
+                        # over the bound it is stored whole, so its base is not asked for
+                        and patch_config.min_patch_bytes <= len(raw) <= bound
                         and (
                             limit := min(
                                 bound,
