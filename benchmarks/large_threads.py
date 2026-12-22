@@ -308,13 +308,8 @@ async def run(args: Any) -> None:
     t0 = time.perf_counter()
     sizes = [float(x) for x in args.sizes.split(",")]
     arms = [(name, d) for name, d in ARMS if gf.in_arms(args.arms, name, delta=d)]
-    empty: dict[str, gf.Measurement] = {}
-    for name in dict.fromkeys(name for name, _ in arms):
-        empty[name] = await gf.empty_schema(base_uri, gf.ARMS[name])
-        gf.emit(
-            f"EMPTY {name:<9} schema bytes after setup + VACUUM={empty[name].total_bytes:,}"
-        )
-        _cell(name, "empty-schema", 0, "total_bytes", empty[name].total_bytes, "bytes")
+    names = dict.fromkeys(name for name, _ in arms)
+    empty = await gf.empty_schemas(HARNESS, base_uri, [gf.ARMS[n] for n in names])
     for mb in sizes:
         per_run = "one saver for every run" if args.warm else "a fresh saver per run"
         gf.emit(f"\n## Growth to ~{mb:g} MB, {per_run}")

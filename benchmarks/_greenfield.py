@@ -94,6 +94,7 @@ if TYPE_CHECKING:
         AsyncIterator,
         Awaitable,
         Callable,
+        Iterable,
         Iterator,
         Mapping,
         Sequence,
@@ -424,7 +425,7 @@ def emit_disk_cells(
     n: int,
     m: Measurement,
     empty: Measurement,
-    peak_rss_kb: int,
+    peak_rss_kb: int | None = None,
 ) -> None:
     """The disk and memory cells of one measured cell: *empty* is the arm's empty schema."""
     cell(harness, arm, workload, n, "total_bytes", m.total_bytes, "bytes")
@@ -449,7 +450,8 @@ def emit_disk_cells(
     cell(harness, arm, workload, n, "index_bytes", m.index_bytes, "bytes")
     for table, size in m.per_table:
         cell(harness, arm, workload, n, f"table_bytes:{table}", size, "bytes")
-    cell(harness, arm, workload, n, "peak_rss_growth_kb", peak_rss_kb, "KB")
+    if peak_rss_kb is not None:
+        cell(harness, arm, workload, n, "peak_rss_growth_kb", peak_rss_kb, "KB")
 
 
 def p50_p95(xs: Sequence[float]) -> str:
@@ -562,6 +564,22 @@ async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
     m = await measure(uri, arm.name, 0, PAYLOAD_SQL_UPSTREAM, COMPRESSION_SQL_UPSTREAM)
     await drop_db(base_uri, bench_db_name(f"empty_{arm.name}"))
     return m
+
+
+async def empty_schemas(
+    harness: str, base_uri: str, arms: Iterable[Arm]
+) -> dict[str, Measurement]:
+    """Each arm's :func:`empty_schema` by name, printed and as a cell."""
+    empty: dict[str, Measurement] = {}
+    for arm in arms:
+        m = empty[arm.name] = await empty_schema(base_uri, arm)
+        emit(
+            f"EMPTY {arm.name:<24} schema bytes after setup + VACUUM={m.total_bytes:,}"
+        )
+        cell(
+            harness, arm.name, "empty-schema", 0, "total_bytes", m.total_bytes, "bytes"
+        )
+    return empty
 
 
 async def server_line(base_uri: str) -> str:

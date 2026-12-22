@@ -310,7 +310,7 @@ def change_updates(mode: str, steps: int, k: int) -> list[list[Any]]:
     return out
 
 
-async def _disk(uri: str, name: str, wl: str, n: int, empty: int) -> str:
+async def _disk(uri: str, name: str, wl: str, n: int, empty: gf.Measurement) -> str:
     """Bytes per table and index after ``VACUUM``, as cells; returns the report's disk part."""
     m = await gf.measure(
         uri,
@@ -319,28 +319,9 @@ async def _disk(uri: str, name: str, wl: str, n: int, empty: int) -> str:
         gf.PAYLOAD_SQL_UPSTREAM,
         gf.COMPRESSION_SQL_UPSTREAM,
     )
-    _cell(name, wl, n, "total_bytes", m.total_bytes, "bytes")
-    _cell(
-        name,
-        wl,
-        n,
-        "bytes_above_empty_schema",
-        m.total_bytes - empty.total_bytes,
-        "bytes",
-    )
-    _cell(
-        name,
-        wl,
-        n,
-        "used_bytes_above_empty_schema",
-        m.used_bytes - empty.used_bytes,
-        "bytes",
-    )
+    gf.emit_disk_cells(HARNESS, name, wl, n, m, empty)
     for table, free in m.free_per_table:
         _cell(name, wl, n, f"table_free_bytes:{table}", free, "bytes")
-    _cell(name, wl, n, "index_bytes", m.index_bytes, "bytes")
-    for table, size in m.per_table:
-        _cell(name, wl, n, f"table_bytes:{table}", size, "bytes")
     return (
         f"total={m.total_bytes:>14,} above-empty={m.total_bytes - empty.total_bytes:>14,} "
         f"used-above-empty={m.used_bytes - empty.used_bytes:>14,} "
@@ -1277,13 +1258,8 @@ async def run(args: Any) -> None:
     cache_bytes = gf.ARMS["ours"].cache_bytes or gf.DEFAULT_BASE_CACHE_BYTES
     gf.emit(f"ours base cache: {cache_bytes:,} bytes")
     t0 = time.perf_counter()
-    empty: dict[str, gf.Measurement] = {}
-    for name in [n for n in ARMS if n in _arms("plain") or n in _arms("delta")]:
-        empty[name] = await gf.empty_schema(base_uri, gf.ARMS[name])
-        gf.emit(
-            f"EMPTY {name:<8} schema bytes after setup + VACUUM={empty[name].total_bytes:,}"
-        )
-        _cell(name, "empty-schema", 0, "total_bytes", empty[name].total_bytes, "bytes")
+    names = [n for n in ARMS if n in _arms("plain") or n in _arms("delta")]
+    empty = await gf.empty_schemas(HARNESS, base_uri, [gf.ARMS[n] for n in names])
     benches = {int(b) for b in args.benches.split(",")}
     if 1 in benches:
         mbs = [float(x) for x in args.big_mb.split(",")]

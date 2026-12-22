@@ -420,13 +420,7 @@ async def run(args: Any) -> None:
     gf.emit(f"pool size: {gf.POOL_SIZE} connections on every pooled arm")
     gf.emit(f"index: {ROOT_LATEST_INDEX_SQL}")
     t0 = time.perf_counter()
-    empty: dict[str, gf.Measurement] = {}
-    for name, arm in ARMS.items():
-        empty[name] = await gf.empty_schema(base_uri, arm)
-        gf.emit(
-            f"EMPTY {name:<24} schema bytes after setup + VACUUM={empty[name].total_bytes:,}"
-        )
-        _cell(name, "empty-schema", 0, "total_bytes", empty[name].total_bytes, "bytes")
+    empty = await gf.empty_schemas(HARNESS, base_uri, ARMS.values())
     for n in (int(x) for x in args.ns.split(",")):
         await sequential(base_uri, n, args.reps, empty)
     gf.emit(f"\n## Concurrent — K threads on one saver, {args.conc_steps} turns each")

@@ -252,9 +252,8 @@ def test_disk_cells_report_no_dead_tuple_count(
     assert "n_dead_tup" not in gf.SIZE_SQL
 
 
-@pytest.mark.parametrize("harness", ["_greenfield", "core_set"])
 def test_used_bytes_above_an_empty_schema_leave_its_free_space_out_once(
-    monkeypatch: pytest.MonkeyPatch, harness: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The baseline is what the empty schema stores, not the size of its files."""
     cells: dict[str, object] = {}
@@ -264,26 +263,18 @@ def test_used_bytes_above_an_empty_schema_leave_its_free_space_out_once(
     full = gf.Measurement(
         "f", 1, 1000, 0, 0, 0, 0, 0, "pglz", (), (("checkpoints", 50),)
     )
-    if harness == "_greenfield":
+    core_set = importlib.import_module("core_set")
 
-        def cell(*args: object) -> None:
-            cells[str(args[4])] = args[5]
+    def cell(*args: object) -> None:
+        cells[str(args[4])] = args[5]
 
-        monkeypatch.setattr(gf, "cell", cell)
-        gf.emit_disk_cells("h.py", "upstream", "W1", 1, full, empty, 0)
-    else:
-        core_set = importlib.import_module("core_set")
+    async def measure(*_: object) -> Any:
+        return full
 
-        def core_cell(*args: object) -> None:
-            cells[str(args[3])] = args[4]
-
-        async def measure(*_: object) -> Any:
-            return full
-
-        monkeypatch.setattr(core_set, "_cell", core_cell)
-        monkeypatch.setattr(gf, "measure", measure)
-        line = asyncio.run(core_set._disk("uri", "upstream", "W1", 1, empty))
-        assert f"used-above-empty={858:>14,} " in line
+    monkeypatch.setattr(gf, "cell", cell)
+    monkeypatch.setattr(gf, "measure", measure)
+    line = asyncio.run(core_set._disk("uri", "upstream", "W1", 1, empty))
+    assert f"used-above-empty={858:>14,} " in line
 
     assert cells["used_bytes_above_empty_schema"] == 950 - 92
     assert cells["bytes_above_empty_schema"] == 900

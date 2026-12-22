@@ -526,7 +526,6 @@ async def run(args: Any) -> None:
     gf.emit(f"pool size: {gf.POOL_SIZE} connections on every pooled arm")
     gf.emit(gf.STATISTICS_LINE)
     t0 = time.perf_counter()
-    empty: dict[str, gf.Measurement] = {}
     graph_arms, shape_arms = (
         {
             workload: kept
@@ -541,12 +540,8 @@ async def run(args: Any) -> None:
         }
         for table in (GRAPH_ARMS, SHAPE_ARMS)
     )
-    for name in dict.fromkeys(a for arms in graph_arms.values() for a in arms):
-        empty[name] = await gf.empty_schema(base_uri, gf.ARMS[name])
-        gf.emit(
-            f"EMPTY {name:<18} schema bytes after setup + VACUUM={empty[name].total_bytes:,}"
-        )
-        _cell(name, "empty-schema", 0, "total_bytes", empty[name].total_bytes, "bytes")
+    names = dict.fromkeys(a for arms in graph_arms.values() for a in arms)
+    empty = await gf.empty_schemas(HARNESS, base_uri, [gf.ARMS[n] for n in names])
     ns = [int(x) for x in args.ns.split(",")]
     for n in ns:
         await sequential(base_uri, graph_arms | shape_arms, n, args.reps, empty)
