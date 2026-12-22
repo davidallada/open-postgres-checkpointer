@@ -13,18 +13,22 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from langchain_core.runnables import RunnableConfig
-    from langgraph.checkpoint.serde.types import ChannelProtocol
 
-from langgraph.channels.base import EmptyChannelError
+from langgraph.channels.delta import DeltaChannel
+from langgraph.channels.last_value import LastValue
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     CheckpointMetadata,
-    create_checkpoint,  # pyright: ignore[reportUnknownVariableType] — upstream stubs leave ChannelProtocol unparameterised, so the name is "partially unknown" to pyright; the contract is enforced behaviourally below
     empty_checkpoint,
     get_serializable_checkpoint_metadata,
+)
+
+# the one LangGraph's loop builds checkpoints with; `checkpoint.base`'s is deprecated
+from langgraph.pregel._checkpoint import (
+    create_checkpoint,  # pyright: ignore[reportUnknownVariableType] — upstream's channel types are unparameterised
 )
 
 from open_postgres_checkpointer import (
@@ -33,31 +37,8 @@ from open_postgres_checkpointer import (
 )
 
 
-class _AlwaysEmpty:
-    """A channel whose value reads absent — DeltaChannel's non-snapshot steps.
-
-    Implements :class:`ChannelProtocol` structurally (every protocol member
-    exists; only ``checkpoint()`` is exercised). It raises ``EmptyChannelError``,
-    modelling a channel that has a version but no value at this step.
-    """
-
-    ValueType: Any = object
-    UpdateType: Any = object
-
-    def checkpoint(self) -> None:
-        raise EmptyChannelError()
-
-    def from_checkpoint(self, checkpoint: Any) -> Any:
-        return self
-
-    def update(self, values: Sequence[Any]) -> bool:
-        return False
-
-    def get(self) -> Any:
-        raise EmptyChannelError()
-
-    def consume(self) -> bool:
-        return False
+def _concat(state: list[str], writes: Sequence[list[str]]) -> list[str]:
+    return [*state, *(v for w in writes for v in w)]
 
 
 _MD = cast(
@@ -107,34 +88,25 @@ def test_normalizer_strips_nuls_and_copies_scalar_config_keys() -> None:
 
 
 def test_create_checkpoint_can_drop_value_keep_version() -> None:
-    """`create_checkpoint` can yield a version entry with NO value entry.
+    """The `create_checkpoint` a graph run calls can yield a version entry with NO value.
 
     `aput` stores a blob only for a channel that has both a new version and a value,
     as upstream's does, so a version with no value gets no row. If upstream starts
     dropping the version alongside the value, which rows `aput` writes changes.
     """
-    # (a) a channel simply not present in the `channels` mapping: dropped from
-    #     values, version entry retained verbatim.
+    # a channel not in the `channels` mapping, a `DeltaChannel` on a step that takes no
+    # snapshot, and a channel never written: each gets no value and keeps its version
+    delta = DeltaChannel(_concat)  # pyright: ignore[reportUnknownVariableType]
+    delta.update([["a"]])
     cp = empty_checkpoint()
-    cp["channel_versions"] = {"messages": "v1", "dropped": "v2"}
-    channels = cast(
-        "Mapping[str, ChannelProtocol[object, object, None]]",
-        {"messages": _AlwaysEmpty()},
-    )
-    out = create_checkpoint(cp, channels, step=1)
-    assert "dropped" not in out["channel_values"]
-    assert out["channel_versions"]["dropped"] == "v2"
-
-    # (b) a channel whose checkpoint() raises EmptyChannelError: same outcome, via
-    #     the empty-channel path — version carried, no value.
-    channels = cast(
-        "Mapping[str, ChannelProtocol[object, object, None]]",
-        {"messages": _AlwaysEmpty(), "dropped": _AlwaysEmpty()},
-    )
-    out = create_checkpoint(cp, channels, step=1)
-    assert "dropped" not in out["channel_values"]
-    assert "messages" not in out["channel_values"]
-    assert out["channel_versions"] == {"messages": "v1", "dropped": "v2"}
+    cp["channel_versions"] = {"dropped": "v1", "delta": "v2", "unwritten": "v3"}
+    out = create_checkpoint(cp, {"delta": delta, "unwritten": LastValue(str)}, step=1)
+    assert out["channel_values"] == {}
+    assert out["channel_versions"] == {
+        "dropped": "v1",
+        "delta": "v2",
+        "unwritten": "v3",
+    }
 
 
 _OVERRIDES = [
