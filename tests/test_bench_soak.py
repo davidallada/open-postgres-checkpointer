@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import contextlib
 import importlib
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,3 +63,36 @@ async def test_a_failed_worker_ends_the_soak_at_once(
         await asyncio.wait_for(soak.main_async(args), 5)
 
     assert cancelled == [1]
+
+
+@pytest.mark.parametrize(
+    ("then", "error"),
+    [
+        ("raise SystemExit(1)", subprocess.CalledProcessError),
+        ("time.sleep(10)", subprocess.TimeoutExpired),
+    ],
+    ids=["fails", "hangs"],
+)
+def test_a_calibrate_that_does_not_finish_shows_its_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    then: str,
+    error: type[subprocess.SubprocessError],
+) -> None:
+    command = tmp_path / "opc-calibrate"  # run in place of the interpreter
+    lines = [
+        f"#!{sys.executable}",
+        "import sys, time",
+        "print('stand-in: no server', file=sys.stderr, flush=True)",
+        then,
+    ]
+    command.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    command.chmod(0o755)
+    monkeypatch.setattr(soak.sys, "executable", str(command))
+    monkeypatch.setattr(soak, "CALIBRATE_TIMEOUT_S", 2, raising=False)
+
+    with pytest.raises(error):
+        soak.calibrate("host=h dbname=d", 1)
+
+    assert "stand-in: no server" in capsys.readouterr().err

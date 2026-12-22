@@ -58,6 +58,10 @@ RECENT = 20
 #: Samples between exports: a whole-thread export is an occasional admin call, not a
 #: per-minute one, and its decode competes with the workload for the GIL.
 EXPORT_EVERY = 10
+#: Seconds ``opc-calibrate`` may take. It reads a 128 MiB sample at most and took 1.7 s after
+#: the committed 3-hour soak; this is far past a healthy run and well inside the hour the
+#: ``soak`` case's time limit leaves after its 3 hours.
+CALIBRATE_TIMEOUT_S = 600
 
 
 #: What each channel stores, root namespace against subgraph ones: which one grows.
@@ -342,7 +346,22 @@ def calibrate(uri: str, threads: int) -> None:
     ]
     t0 = time.perf_counter()
     # sys.executable and fixed arguments: nothing here comes from outside the harness.
-    out = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)  # noqa: S603
+    try:
+        out = subprocess.run(  # noqa: S603
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=CALIBRATE_TIMEOUT_S,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+        # Neither exception's message shows it; a timeout holds bytes even with text=True.
+        said = err.stderr or ""
+        sys.stderr.write(
+            said.decode(errors="replace") if isinstance(said, bytes) else said
+        )
+        raise
     took = time.perf_counter() - t0
     gf.emit(
         f"\n## opc-calibrate --active-threads {threads}: {took:.1f}s\n{out.stdout}{out.stderr}"
