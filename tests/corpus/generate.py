@@ -431,7 +431,7 @@ async def main() -> None:
             "langgraph": importlib.metadata.version("langgraph"),
             "langchain_core": importlib.metadata.version("langchain-core"),
             "psycopg": importlib.metadata.version("psycopg"),
-            "checkpoint_schema_envelope_v": 4,  # observed in every row's `checkpoint.v`
+            "checkpoint_schema_envelope_v": await _envelope_version(uri),
             "postgres_server": server,
             "generated_utc": datetime.now(UTC).isoformat(),
             "generator": "tests/corpus/generate.py",
@@ -452,6 +452,16 @@ async def main() -> None:
             with target.open("w", encoding="utf-8") as fh:
                 fh.write(content)
             print(f"wrote {target} ({len(content)} bytes)", flush=True)  # noqa: T201 — CLI progress
+
+
+async def _envelope_version(uri: str) -> int:
+    """The one ``checkpoint.v`` that every row holds."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(
+            "SELECT DISTINCT (checkpoint ->> 'v')::int FROM checkpoints"
+        )
+        ((version,),) = await cur.fetchall()
+        return int(version)
 
 
 async def _server_version(uri: str) -> str:
