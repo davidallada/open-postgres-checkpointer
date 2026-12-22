@@ -544,6 +544,9 @@ to application-level hope.
   `(1869636468, hashtext(target))`, refuses occupied targets or mid-rehydrate copies of `opc:` rows,
   and copies checkpoints, blobs, writes, and `opc_blob_patch` rows in **one SQL statement** (patches
   stay patches; zero decompression), minting a fresh `opc_head_seq` generation on the destination.
+  `ext.afork_thread` copies one checkpoint's lineage the same way, or with `include_history=False`
+  only what a run needs to go on from it
+  ([ADR-0054](adr/0054-fork-without-history.md)).
 
 ---
 

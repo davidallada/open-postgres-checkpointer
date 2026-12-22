@@ -691,8 +691,9 @@ def _checkpoint(checkpoint_id: str) -> Any:
     return cp
 
 
+@pytest.mark.parametrize("include_history", [True, False])
 async def test_afork_thread_refuses_mid_rehydrate_then_succeeds_after(
-    fresh_db: str,
+    fresh_db: str, include_history: bool
 ) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
         await saver.setup()
@@ -704,11 +705,19 @@ async def test_afork_thread_refuses_mid_rehydrate_then_succeeds_after(
         await execute(fresh_db, "INSERT INTO opc_patching_off DEFAULT VALUES")
 
         with pytest.raises(CheckpointerError, match="rehydrate"):
-            await afork_thread(saver, "src", "dst", checkpoint_id="02")
+            await afork_thread(
+                saver,
+                "src",
+                "dst",
+                checkpoint_id="02",
+                include_history=include_history,
+            )
         assert set((await counts(fresh_db, "dst")).values()) == {0}
 
         await rehydrate(fresh_db)
-        await afork_thread(saver, "src", "dst", checkpoint_id="02")
+        await afork_thread(
+            saver, "src", "dst", checkpoint_id="02", include_history=include_history
+        )
         assert await saver.aget_tuple(config("dst")) is not None
 
 
@@ -801,8 +810,11 @@ async def test_get_latest_channel_values_sync_parity(db: str) -> None:
     ]
 
 
+@pytest.mark.parametrize("include_history", [True, False])
 @pytest.mark.parametrize("include_subgraphs", [True, False])
-async def test_fork_thread_sync_parity(db: str, include_subgraphs: bool) -> None:
+async def test_fork_thread_sync_parity(
+    db: str, include_subgraphs: bool, include_history: bool
+) -> None:
     _, mid = await _parity_source(db)
     with OpenPostgresCheckpointer.from_conn_string(db) as saver:
         fork_thread(
@@ -811,6 +823,7 @@ async def test_fork_thread_sync_parity(db: str, include_subgraphs: bool) -> None
             "sync-fork",
             checkpoint_id=mid,
             include_subgraphs=include_subgraphs,
+            include_history=include_history,
         )
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
         await afork_thread(
@@ -819,6 +832,7 @@ async def test_fork_thread_sync_parity(db: str, include_subgraphs: bool) -> None
             "async-fork",
             checkpoint_id=mid,
             include_subgraphs=include_subgraphs,
+            include_history=include_history,
         )
         got = await read_back(async_saver, "sync-fork")
         want = await read_back(async_saver, "async-fork")

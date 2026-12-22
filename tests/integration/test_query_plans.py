@@ -409,6 +409,18 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
             id="FORK_THREAD_SQL",
         ),
         pytest.param(
+            ext_sql.FORK_THREAD_SHALLOW_SQL,
+            {
+                "source": "t",
+                "target": "fork",
+                "checkpoint_id": f"{_CHAIN:06d}",
+                "include_subgraphs": True,
+                "thread_id": "t",
+            },
+            "checkpoints",
+            id="FORK_THREAD_SHALLOW_SQL",
+        ),
+        pytest.param(
             ext_sql.CHANNEL_VALUES_LATEST_OF_THREADS_SQL,
             {
                 "thread_ids": ["t", *(f"o{k}" for k in range(1, 101))],

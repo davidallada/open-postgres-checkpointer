@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import LiteralString
 
+from langgraph.checkpoint.serde.types import TASKS
+
 from open_postgres_checkpointer import _sql as _core_sql
 
 # ── aget_latest_tuples ──────────────────────────────────────────────────────────────────
@@ -113,13 +115,9 @@ _FORK_WRITES = _core_sql.copy_rows_sql(
     head_id="%(checkpoint_id)s",
 )
 
-# Copy a source thread's root parent chain up to `checkpoint_id` (plus, when
-# `include_subgraphs` is true, the subgraph checkpoints whose run's root checkpoint is in
-# that chain, with their ancestors in their namespace) into an unoccupied `target` thread
-# in one snapshot statement. Carries patches as patches and sets a fresh head row at
-# `checkpoint_id`.
-FORK_THREAD_SQL: LiteralString = f"""
-WITH RECURSIVE state AS (
+# What both forks start from: the refusals, and the ids of the fork point's lineage, in the
+# root namespace (`root_ids`) and in the subgraphs' (`sub_ids`).
+_FORK_LINEAGE: LiteralString = f"""state AS (
     SELECT {_core_sql.TARGET_OCCUPIED},
            NOT EXISTS (
                SELECT 1 FROM checkpoints
@@ -190,18 +188,19 @@ sub_walk(checkpoint_ns, checkpoint_id, parent_checkpoint_id) AS (
 ),
 sub_ids AS MATERIALIZED (
     SELECT checkpoint_ns, checkpoint_id FROM sub_walk
-),
-selected_checkpoints AS MATERIALIZED (
-    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.type,
-           c.checkpoint, c.metadata
-    FROM checkpoints c
-    WHERE c.thread_id = %(source)s
-      AND (
-          (c.checkpoint_ns = '' AND c.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR (c.checkpoint_ns, c.checkpoint_id)
-             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
-      )
-),
+),"""  # noqa: S608 -- interpolates only this module's fixed fragments
+
+
+def _fork_sql(
+    lineage: LiteralString, checkpoints: LiteralString, writes: LiteralString
+) -> LiteralString:
+    """Copy the checkpoints and writes that the CTEs ``checkpoints`` and ``writes`` select,
+    with every value those checkpoints name, into an unoccupied ``target`` thread in one
+    snapshot statement. Carries patches as patches and sets a fresh head row at
+    `checkpoint_id`."""
+    return f"""
+WITH RECURSIVE {lineage}
+{checkpoints}
 named_blobs AS (
     SELECT DISTINCT c.checkpoint_ns, v.key AS channel, v.value AS version
     FROM selected_checkpoints c
@@ -226,17 +225,7 @@ selected_blobs AS MATERIALIZED (
       ON b.thread_id = %(source)s AND b.checkpoint_ns = n.checkpoint_ns
      AND b.channel = n.channel AND b.version = n.version
 ),
-selected_writes AS MATERIALIZED (
-    SELECT w.checkpoint_ns, w.checkpoint_id, w.task_id, w.task_path, w.idx,
-           w.channel, w.type, w.blob
-    FROM checkpoint_writes w
-    WHERE w.thread_id = %(source)s
-      AND (
-          (w.checkpoint_ns = '' AND w.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR (w.checkpoint_ns, w.checkpoint_id)
-             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
-      )
-),
+{writes}
 refusal AS (
     SELECT s.occupied,
            s.missing,
@@ -253,7 +242,124 @@ SELECT r.occupied, r.refused,
        + (SELECT count(*) FROM copied_writes) AS copied,
        r.missing
 FROM refusal r
-"""  # noqa: S608 -- interpolates only core's fixed fragments
+"""  # noqa: S608 -- interpolates only core's and this module's fixed fragments
+
+
+# A source thread's root parent chain up to `checkpoint_id` (plus, when
+# `include_subgraphs` is true, the subgraph checkpoints whose run's root checkpoint is in
+# that chain, with their ancestors in their namespace).
+FORK_THREAD_SQL: LiteralString = _fork_sql(
+    _FORK_LINEAGE,
+    """selected_checkpoints AS MATERIALIZED (
+    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.type,
+           c.checkpoint, c.metadata
+    FROM checkpoints c
+    WHERE c.thread_id = %(source)s
+      AND (
+          (c.checkpoint_ns = '' AND c.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
+          OR (c.checkpoint_ns, c.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
+      )
+),""",
+    """selected_writes AS MATERIALIZED (
+    SELECT w.checkpoint_ns, w.checkpoint_id, w.task_id, w.task_path, w.idx,
+           w.channel, w.type, w.blob
+    FROM checkpoint_writes w
+    WHERE w.thread_id = %(source)s
+      AND (
+          (w.checkpoint_ns = '' AND w.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
+          OR (w.checkpoint_ns, w.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
+      )
+),""",
+)
+
+
+# The fork point, and in each subgraph namespace of its lineage the newest checkpoint: one a
+# run goes on from. A call's namespace has its task's id after a ":", and only the calls the
+# fork point itself started can go on (as `aprune` keeps them).
+_SHALLOW_STARTS: LiteralString = """starts AS MATERIALIZED (
+    SELECT ''::text AS checkpoint_ns, checkpoint_id FROM root_walk WHERE depth = 0
+  UNION ALL
+    SELECT c.checkpoint_ns, c.checkpoint_id
+    FROM (
+        SELECT checkpoint_ns, max(checkpoint_id) AS checkpoint_id FROM sub_ids
+        GROUP BY checkpoint_ns
+    ) newest
+    CROSS JOIN LATERAL (
+        SELECT checkpoint_ns, checkpoint_id, metadata FROM checkpoints
+        WHERE thread_id = %(source)s AND checkpoint_ns = newest.checkpoint_ns
+          AND checkpoint_id = newest.checkpoint_id
+        LIMIT 1
+    ) c
+    WHERE strpos(c.checkpoint_ns, ':') = 0
+       OR c.metadata -> 'parents' ->> '' = %(checkpoint_id)s
+)"""
+
+# The ancestors each start's DeltaChannel history walks through, for the channels core's
+# RETAIN_CHAINS_SQL walks for, by the same rule. Core's walk names the source thread
+# `%(thread_id)s`.
+_SHALLOW_WALK: LiteralString = (
+    _core_sql.walk_sql("""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{}'::text[],
+           ARRAY(SELECT ch
+                 FROM jsonb_object_keys(c.metadata -> 'counters_since_delta_snapshot') ch
+                 WHERE c.checkpoint -> 'channel_versions' ? ch),
+           c.checkpoint_id
+    FROM starts s
+    JOIN checkpoints c
+      ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = s.checkpoint_ns
+     AND c.checkpoint_id = s.checkpoint_id
+    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'""")
+    .strip()
+    .removeprefix("WITH RECURSIVE ")
+)
+
+# The checkpoints a shallow fork copies (`kept`): `starts`, the ancestors their DeltaChannel
+# history walks through, and before format v4 the parent holding a start's pending sends.
+_SHALLOW_LINEAGE: LiteralString = f"""{_SHALLOW_WALK},
+{_FORK_LINEAGE}
+{_SHALLOW_STARTS},
+kept AS MATERIALIZED (
+    SELECT checkpoint_ns, checkpoint_id FROM starts
+  UNION
+    SELECT checkpoint_ns, checkpoint_id FROM walk
+  UNION
+    SELECT c.checkpoint_ns, c.parent_checkpoint_id
+    FROM starts s
+    JOIN checkpoints c
+      ON c.thread_id = %(source)s AND c.checkpoint_ns = s.checkpoint_ns
+     AND c.checkpoint_id = s.checkpoint_id
+    WHERE (c.checkpoint ->> 'v')::int < 4 AND EXISTS (
+        SELECT 1 FROM checkpoint_writes w
+        WHERE w.thread_id = %(source)s AND w.checkpoint_ns = c.checkpoint_ns
+          AND w.checkpoint_id = c.parent_checkpoint_id AND w.channel = '{TASKS}'
+    )
+),"""  # noqa: S608 -- interpolates only core's and this module's fixed fragments
+
+# Only the fork point and what continuing from it reads. A copied checkpoint whose parent is
+# not copied has none, as after `aprune`.
+FORK_THREAD_SHALLOW_SQL: LiteralString = _fork_sql(
+    _SHALLOW_LINEAGE,
+    """selected_checkpoints AS MATERIALIZED (
+    SELECT c.checkpoint_ns, c.checkpoint_id, p.checkpoint_id AS parent_checkpoint_id,
+           c.type, c.checkpoint, c.metadata
+    FROM kept k
+    JOIN checkpoints c
+      ON c.thread_id = %(source)s AND c.checkpoint_ns = k.checkpoint_ns
+     AND c.checkpoint_id = k.checkpoint_id
+    LEFT JOIN kept p
+      ON p.checkpoint_ns = c.checkpoint_ns AND p.checkpoint_id = c.parent_checkpoint_id
+),""",
+    """selected_writes AS MATERIALIZED (
+    SELECT w.checkpoint_ns, w.checkpoint_id, w.task_id, w.task_path, w.idx,
+           w.channel, w.type, w.blob
+    FROM kept k
+    JOIN checkpoint_writes w
+      ON w.thread_id = %(source)s AND w.checkpoint_ns = k.checkpoint_ns
+     AND w.checkpoint_id = k.checkpoint_id
+),""",
+)
 
 
 # ── aget_channel_history ────────────────────────────────────────────────────────────────
