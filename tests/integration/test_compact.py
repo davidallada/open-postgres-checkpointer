@@ -596,7 +596,7 @@ async def test_compact_never_fences_a_warm_reader_and_its_put_stays_readable(
 async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
     fresh_db: str,
 ) -> None:
-    """CC-3: passing after_thread=report.last_thread_id lets bounded max_threads loops
+    """Passing after_thread=report.last_thread_id lets bounded max_threads loops
     advance past incompressible threads and terminate cleanly."""
     import random
 
@@ -643,7 +643,7 @@ async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
 
 
 async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -> None:
-    """CC-5 / AG-1: the combined loose-index-scan candidate query walks primary-key
+    """The combined loose-index-scan candidate query walks primary-key
     indexes to the next thread instead of reading every row, and orders in PostgreSQL's
     collation."""
     async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
@@ -674,7 +674,7 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
             # one probe per thread, plus the short values it steps over
             assert 0 < read <= total // 4, (table, read, total)
 
-    # AG-1: mixed-case thread IDs under en_US.utf8 collation must paginate cleanly via
+    # mixed-case thread IDs under en_US.utf8 collation must paginate cleanly via
     # after_thread without skipping or double-counting any thread.
     cursor: str | None = None
     visited: list[str | None] = []
@@ -689,7 +689,7 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
     assert len(visited) == 4
     assert set(visited) == {"a", "B", "c", "D"}
 
-    # CC-3: explicit thread_ids truncated by max_threads leaves last_thread_id=None.
+    # explicit thread_ids truncated by max_threads leaves last_thread_id=None.
     trunc = await compact(fresh_db, thread_ids=["a", "B"], max_threads=1, dry_run=True)
     assert trunc.has_more is True
     assert trunc.last_thread_id is None

@@ -79,7 +79,7 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     dry_text = compact_module.CompactReport(dry_run=True).format_text()
     assert "dry run" in dry_text.lower()
 
-    # CC-3: has_more without a candidate-scan cursor (e.g. truncated --thread-id) must not
+    # has_more without a candidate-scan cursor (e.g. truncated --thread-id) must not
     # suggest --after-thread.
     no_cursor_text = compact_module.CompactReport(
         has_more=True, last_thread_id=None
