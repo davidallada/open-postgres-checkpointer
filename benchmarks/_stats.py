@@ -97,10 +97,9 @@ class Cell(TypedDict):
 def quantile(samples: Sequence[float], q: float) -> float:
     """Linear-interpolated quantile, NumPy's default method, on sorted samples.
 
-    Hand-rolled rather than :func:`statistics.quantiles` because that function
-    needs ``n >= 2`` for every cut point and interpolates between *cut points*,
-    not between order statistics — the two disagree in the tail, which is exactly
-    where p99 lives.
+    Not :func:`statistics.quantiles`, which takes a number of equal groups and returns
+    all their cut points: one arbitrary *q* (0.495, say) would mean picking a group
+    count that lands on it.
     """
     if not samples:
         msg = "quantile of an empty sample"
