@@ -55,6 +55,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
   time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. A
   value stored in more than 64 KiB is now fetched on its own, and only while the cap has room.
+- `aprune`, `asweep_thin` and `adelete_for_runs` walk history that kept `DeltaChannel` checkpoints
+  share once, not once per kept checkpoint, so the rows visited grow with the thread instead of
+  with its square. What they keep is unchanged.
 
 ## [1.4.0] - 2026-12-16
 

@@ -683,7 +683,10 @@ LIMIT %(limit)s
 
 
 def walk_sql(
-    anchor: LiteralString, *, count_scope: LiteralString = ""
+    anchor: LiteralString,
+    *,
+    count_scope: LiteralString = "",
+    stop: LiteralString = "",
 ) -> LiteralString:
     """The ``walk`` CTE: from each ``anchor`` row up its real parent chain, until every
     channel it looks for is seeded. One primary-key probe per hop.
@@ -715,7 +718,8 @@ def walk_sql(
     keeps each checkpoint's first row.
 
     Delta history (`delta_history_sql`) reads the walk; lifecycle (``RETAIN_CHAINS_SQL``)
-    keeps every checkpoint it visits.
+    keeps every checkpoint it visits, and adds ``stop``, a further condition on the row
+    ``w`` a hop starts from.
     """
     # True when checkpoint `c` holds a value for channel `ch`: the seed rule above. OFFSET 0
     # keeps it a key probe per hop: without it the planner may hash the thread's every blob
@@ -759,7 +763,7 @@ WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id, parent_checkpoint_id, a
               SELECT count(*) FROM checkpoints
               WHERE thread_id = %(thread_id)s{count_scope}
           )
-      )
+      ){stop}
 )
 """  # noqa: S608 -- interpolates only this module's fixed fragments
 
@@ -1015,19 +1019,47 @@ ORDER BY c.checkpoint_ns, c.checkpoint_id DESC
 # metadata counts updates for since their last snapshot (a snapshotted channel drops out of
 # the counters, pregel/_loop.py). Walking every versioned channel would follow `__start__`
 # and `branch:to:*`, which are never seeded, to the root.
-_RETAIN_ANCHOR: LiteralString = """
-    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{}'::text[],
-           ARRAY(SELECT ch
-                 FROM jsonb_object_keys(c.metadata -> 'counters_since_delta_snapshot') ch
-                 WHERE c.checkpoint -> 'channel_versions' ? ch),
+# None when the counters are not an object, whose keys jsonb_object_keys refuses to list.
+_RETAIN_CHANNELS: LiteralString = """ARRAY(
+               SELECT ch
+               FROM jsonb_object_keys(
+                   CASE WHEN jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
+                        THEN c.metadata -> 'counters_since_delta_snapshot' END) ch
+               WHERE c.checkpoint -> 'channel_versions' ? ch)"""
+_RETAIN_ANCHOR: LiteralString = f"""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{{}}'::text[],
+           {_RETAIN_CHANNELS},
            c.checkpoint_id
     FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[]) AS k(checkpoint_ns, checkpoint_id)
     JOIN checkpoints c
       ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = k.checkpoint_ns
      AND c.checkpoint_id = k.checkpoint_id
-    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'"""
+    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'"""  # noqa: S608 -- this module's fixed fragments
+
+# Kept checkpoints share history, so a walk ends at another one that looks for every
+# channel it still needs: that one's walk covers the rest. Not in a namespace where some
+# parent is not older than its child: the older walk stops at an ancestor newer than its
+# start, so it can fall short of the newer one's. The kept keys are one jsonb object and
+# those namespaces one array, each built once; a hashed subquery would be scanned at every
+# hop when it outgrew work_mem.
+_RETAIN_MERGE: LiteralString = f"""
+      AND NOT (
+          w.depth > 0
+          AND (SELECT jsonb_object_agg(jsonb_build_array(ns, id)::text, true)
+               FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[]) AS k(ns, id))
+              ? jsonb_build_array(w.checkpoint_ns, w.checkpoint_id)::text
+          AND w.checkpoint_ns <> ALL (ARRAY(
+              SELECT DISTINCT checkpoint_ns FROM checkpoints
+              WHERE thread_id = %(thread_id)s AND parent_checkpoint_id >= checkpoint_id))
+          AND EXISTS (
+              SELECT 1 FROM checkpoints c
+              WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = w.checkpoint_ns
+                AND c.checkpoint_id = w.checkpoint_id
+                AND w.remaining <@ {_RETAIN_CHANNELS}
+              OFFSET 0)
+      )"""  # noqa: S608 -- this module's fixed fragments
 RETAIN_CHAINS_SQL = (
-    walk_sql(_RETAIN_ANCHOR)  # noqa: S608 -- this module's fixed fragments
+    walk_sql(_RETAIN_ANCHOR, stop=_RETAIN_MERGE)  # noqa: S608 -- this module's fixed fragments
     + "SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk"
 )
 
