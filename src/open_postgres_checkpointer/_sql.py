@@ -873,12 +873,22 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # ── asweep_expired ──────────────────────────────────────────────────────────────────────
 # One READ COMMITTED transaction per thread: lock its head row, then decide and delete.
 
-# The threads no root put of ours touched for `idle_for`, oldest first, one more than a
-# pass takes so the caller learns whether more are waiting. `has_newer_root` is computed
-# only when `%(dry_run)s` is true (CASE guarantees short-circuiting so real sweeps pay no
-# extra `checkpoints` probes and still decide in `SWEEP_DELETE_SQL`'s post-lock snapshot),
-# and outside the LIMIT so dry runs probe once per candidate, not once per idle thread.
-SWEEP_CANDIDATES_SQL: LiteralString = """
+
+_IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
+    WHERE touched_at < now() - %(idle_for)s
+    ORDER BY touched_at"""
+
+
+def _sweep_candidates_sql(idle: LiteralString) -> LiteralString:
+    """The threads no root put of ours touched for `idle_for`, oldest first, one more than
+    a pass takes so the caller learns whether more are waiting.
+
+    `has_newer_root` is computed only when `%(dry_run)s` is true (CASE guarantees
+    short-circuiting so real sweeps pay no extra `checkpoints` probes and still decide in
+    `SWEEP_DELETE_SQL`'s post-lock snapshot), and outside the LIMIT so dry runs probe once
+    per candidate, not once per idle thread.
+    """
+    return f"""
 SELECT h.thread_id, h.seq, h.touched_at,
        CASE WHEN %(dry_run)s THEN EXISTS (
            SELECT 1 FROM checkpoints k
@@ -886,13 +896,25 @@ SELECT h.thread_id, h.seq, h.touched_at,
              AND k.checkpoint_id > coalesce(h.head_id, '')
        ) ELSE FALSE END AS has_newer_root
 FROM (
-    SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
-    WHERE touched_at < now() - %(idle_for)s
-    ORDER BY touched_at
+    {idle}
     LIMIT %(limit)s
 ) h
 ORDER BY h.touched_at
-"""
+"""  # noqa: S608 -- interpolates only the fixed selects here
+
+
+SWEEP_CANDIDATES_SQL = _sweep_candidates_sql(_IDLE_THREADS)
+
+# Only threads whose latest root checkpoint's metadata contains the filter, as thread
+# listing matches it. Matched outside the sorted select, so the primary-key probes stop once
+# the call has its threads. The lock need not match again: it skips a thread any put of
+# ours wrote since, and the delete skips one upstream wrote.
+SWEEP_CANDIDATES_MATCHING_SQL = _sweep_candidates_sql(f"""SELECT i.* FROM (
+    {_IDLE_THREADS}) i
+    WHERE (SELECT k.metadata FROM checkpoints k
+           WHERE k.thread_id = i.thread_id AND k.checkpoint_ns = ''
+           ORDER BY k.checkpoint_id DESC LIMIT 1) @> %(filter)s
+    ORDER BY i.touched_at""")  # noqa: S608 -- interpolates only the fixed select above
 
 # One candidate's head row, locked only if unlocked (a put holding it is skipped, not
 # waited for), still at the generation and the touch time the candidate query saw, and
