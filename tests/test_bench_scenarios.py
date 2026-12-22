@@ -186,3 +186,18 @@ def test_core_set_long_kinds_runs_only_those_threads(
 def test_a_value_beside_a_refused_size_is_built_to_it(size: int) -> None:
     text = core_set._sized(0, size)
     assert len(core_set._SERDE.dumps_typed({"text": text})[1]) == size
+
+
+def test_large_threads_refuses_a_memory_bound_of_no_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    large = importlib.import_module("large_threads")
+
+    async def run(_args: Any) -> None:
+        pytest.fail("reached run()")
+
+    monkeypatch.setattr(large, "run", run)
+    monkeypatch.setattr(sys, "argv", ["large_threads.py", "--k", "0"])
+    with pytest.raises(SystemExit) as exited:
+        large.main()
+    assert exited.value.code == 2

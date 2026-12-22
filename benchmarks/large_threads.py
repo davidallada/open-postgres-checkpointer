@@ -334,7 +334,10 @@ def main() -> None:
         help="grow each thread through one saver, as a long-lived worker does",
     )
     gf.add_arms_argument(parser)
-    asyncio.run(run(parser.parse_args()))
+    args = parser.parse_args()
+    if args.k < 1:
+        parser.error("--k must be at least 1")
+    asyncio.run(run(args))
 
 
 if __name__ == "__main__":
