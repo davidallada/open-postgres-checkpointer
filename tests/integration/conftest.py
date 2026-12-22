@@ -120,16 +120,20 @@ class Statements:
 
 @asynccontextmanager
 async def saver_with_cursor(
-    uri: str, cursor: type[AsyncCursor[Any]]
+    uri: str, cursor: type[AsyncCursor[Any]], *, pool_size: int = 4
 ) -> AsyncGenerator[AsyncOpenPostgresCheckpointer]:
-    """Our saver, patches on, on its own autocommit pool whose connections send every
-    statement through ``cursor``."""
+    """Our saver, patches on, on its own autocommit pool of ``pool_size`` connections that
+    send every statement through ``cursor``."""
 
     async def configure(conn: AsyncConnection[Any]) -> None:
         conn.cursor_factory = cursor
 
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
-        uri, kwargs={"autocommit": True}, configure=configure, open=False
+        uri,
+        min_size=pool_size,
+        kwargs={"autocommit": True},
+        configure=configure,
+        open=False,
     )
     async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
         yield saver
