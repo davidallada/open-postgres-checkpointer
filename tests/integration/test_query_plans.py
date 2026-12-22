@@ -229,16 +229,20 @@ async def test_list_threads_uses_two_column_listing_index_without_sort(db: str) 
             .replace("%(limit)s", "$3")
         )
         await conn.execute("PREPARE list_page (text, text, bigint) AS " + prepared)
+        first_query = _sql.list_threads_sql("TRUE").replace("%(limit)s", "$1")
+        await conn.execute("PREPARE list_first (bigint) AS " + first_query)
         for mode in ("force_generic_plan", "force_custom_plan"):
             await conn.execute(
                 sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
             )
-            cur = await conn.execute(
-                "EXPLAIN (COSTS OFF) EXECUTE list_page ('0000000400', 't00400', 20)"
-            )
-            plan = "\n".join(str(r[0]) for r in await cur.fetchall())
-            assert "opc_checkpoints_root_latest" in plan, f"{mode}:\n{plan}"
-            assert "Sort" not in plan, f"{mode}:\n{plan}"
+            for page in (
+                "list_first (20)",
+                "list_page ('0000000400', 't00400', 20)",
+            ):
+                cur = await conn.execute("EXPLAIN (COSTS OFF) EXECUTE " + page)
+                plan = "\n".join(str(r[0]) for r in await cur.fetchall())
+                assert "opc_checkpoints_root_latest" in plan, f"{mode}, {page}:\n{plan}"
+                assert "Sort" not in plan, f"{mode}, {page}:\n{plan}"
 
 
 async def test_skip_read_probes_the_key(db: str) -> None:
