@@ -24,6 +24,7 @@ import sys
 from collections import Counter, deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, cast
 
 import psycopg
@@ -78,9 +79,6 @@ _MAX_PATCHABLE_BASE_BYTES: Final = _patch.WINDOW // 2
 #: Clean MiB tiers for ``recommended_base_cache_bytes`` (16 MiB .. 1 GiB).
 _CACHE_TIERS_MIB: Final[tuple[int, ...]] = (16, 32, 64, 128, 256, 512, 1024)
 _MIB: Final = 1024 * 1024
-#: A sampled value stored in more bytes than this is fetched on its own, once the byte cap
-#: has room for it, not along with its batch.
-_INLINE_VALUE_BYTES: Final = 64 * 1024
 #: Channels the text report lists; ``--json`` lists every one.
 _BREAKDOWN_TOP: Final = 10
 
@@ -478,11 +476,8 @@ def _peak_base_bytes(
         else:
             # False sorts first: a span starting on another's last id overlaps it
             changes += [(span[0], False, size), (span[1], True, -size)]
-    peak = running = 0
-    for _, _, change in sorted(changes):
-        running += change
-        peak = max(peak, running)
-    return always + peak
+    running = accumulate(change for _, _, change in sorted(changes))
+    return always + max(running, default=0)
 
 
 def _band_index(raw_len: int) -> int:
@@ -1188,7 +1183,6 @@ async def _fetch_rows(
 async def _fetch_budgeted_rows(
     conn: AsyncConnection[Any],
     query: LiteralString,
-    value_query: LiteralString,
     params: Mapping[str, Any],
     budget: int,
 ) -> tuple[list[DictRow], int, DictRow | None]:
@@ -1199,31 +1193,24 @@ async def _fetch_budgeted_rows(
     total = 0
     # A named (server-side) cursor needs a transaction on this autocommit connection;
     # calls run one after another, so they never hold two cursors of this name at once.
-    async with conn.transaction():
-        # one snapshot, so a value the cursor left out is still there when asked for
-        await conn.execute(_sql.SNAPSHOT_SQL)
-        async with (
-            conn.cursor(
-                name="opc_calibrate_blobs", binary=True, row_factory=dict_row
-            ) as cur,
-            conn.cursor(binary=True, row_factory=dict_row) as values,
-        ):
-            await cur.execute(query, {**params, "inline": _INLINE_VALUE_BYTES})
-            while batch := await cur.fetchmany(16):
-                for i, row in enumerate(batch):
-                    if row["blob"] is None:
-                        await values.execute(value_query, {**params, **row})
-                        value = cast("DictRow", await values.fetchone())
-                        row["blob"] = value["blob"]
-                    rows.append(row)
-                    total += _row_raw_bytes(row)
-                    if total >= budget:
-                        # the first unread row is used for its key only
-                        if i + 1 < len(batch):
-                            return rows, total, batch[i + 1]
-                        tail = await cur.fetchmany(1)
-                        return rows, total, (tail[0] if tail else None)
-            return rows, total, None
+    async with (
+        conn.transaction(),
+        conn.cursor(
+            name="opc_calibrate_blobs", binary=True, row_factory=dict_row
+        ) as cur,
+    ):
+        await cur.execute(query, {**params, "budget": max(budget, 1)})
+        while batch := await cur.fetchmany(16):
+            for i, row in enumerate(batch):
+                rows.append(row)
+                total += _row_raw_bytes(row)
+                if total >= budget:
+                    # the first unread row is used for its key only
+                    if i + 1 < len(batch):
+                        return rows, total, batch[i + 1]
+                    tail = await cur.fetchmany(1)
+                    return rows, total, (tail[0] if tail else None)
+        return rows, total, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1254,14 +1241,12 @@ async def _fetch_thread_sample(
     write_rows, write_bytes, next_write = await _fetch_budgeted_rows(
         conn,
         _sql.CALIBRATE_THREAD_WRITES_SQL,
-        _sql.CALIBRATE_WRITE_VALUE_SQL,
         params,
         budget // 2,
     )
     blob_rows, blob_bytes, next_blob = await _fetch_budgeted_rows(
         conn,
         blobs_sql,
-        _sql.CALIBRATE_BLOB_VALUE_SQL,
         params,
         budget - write_bytes,
     )
@@ -1273,7 +1258,6 @@ async def _fetch_thread_sample(
         write_rows, _, next_write = await _fetch_budgeted_rows(
             conn,
             _sql.CALIBRATE_THREAD_WRITES_SQL,
-            _sql.CALIBRATE_WRITE_VALUE_SQL,
             params,
             budget - blob_bytes,
         )

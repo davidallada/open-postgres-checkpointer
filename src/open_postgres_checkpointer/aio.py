@@ -454,12 +454,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self._codec_state = _CodecState(
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
         )
-        self._owns_codec = True
-        # set on a with_allowlist() clone: its owner, kept alive as long as the clone is
+        # Set on a with_allowlist() clone: the saver that owns the codec thread, kept alive
+        # as long as the clone is, because its __del__ shuts that thread.
         self._owner: AsyncOpenPostgresCheckpointer | None = None
 
     def __del__(self) -> None:
-        if getattr(self, "_owns_codec", False) and not self._codec_state.closed:
+        # no _owner: __init__ failed before it made the codec thread
+        if getattr(self, "_owner", self) is None and not self._codec_state.closed:
             msg = (
                 f"unclosed {type(self).__name__}; use 'async with' or call "
                 "'await saver.aclose()' to shut down its codec worker thread"
@@ -474,12 +475,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         thread without owning its shutdown, and keeps the owning saver alive."""
         clone = super().with_allowlist(extra_allowlist)
         if clone is not self:
-            copied = cast("AsyncOpenPostgresCheckpointer", clone)
-            copied._owns_codec = False
-            # the owner's __del__ shuts the codec thread the clone runs on; a clone of a
-            # clone has the owner from the copy
-            if self._owns_codec:
-                copied._owner = self
+            cast("AsyncOpenPostgresCheckpointer", clone)._owner = self._owner or self
         return clone
 
     def _check_open(self, *, check_pool: bool = False) -> None:
@@ -519,7 +515,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         since callers who passed a pool own its lifecycle. Calling it on a clone returned
         by ``with_allowlist`` is a no-op so the owning saver stays usable.
         """
-        if not self._owns_codec or self._codec_state.closed:
+        if self._owner is not None or self._codec_state.closed:
             return
         self._codec_state.closed = True
         self._base_cache.clear()
