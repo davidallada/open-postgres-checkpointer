@@ -588,7 +588,7 @@ async def _interrupted_at(uri: str, version: int) -> None:
     await execute(uri, _migrations.OPC_MIGRATIONS[version])
 
 
-@pytest.mark.parametrize("version", range(1, _migrations.OPC_HEAD + 1))
+@pytest.mark.parametrize("version", range(_migrations.OPC_HEAD + 1))
 async def test_setup_completes_after_one_stopped_before_a_version_was_recorded(
     fresh_db: str, version: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
