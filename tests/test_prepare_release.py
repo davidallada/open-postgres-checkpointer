@@ -13,14 +13,14 @@ VERSION_FILE = Path("src/open_postgres_checkpointer/__version__.py")
 
 
 def prepare(
-    tmp_path: Path, unreleased: str
+    tmp_path: Path, unreleased: str, *, heading: str = "## [Unreleased]"
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     """Prepare version 9.9.9 with these [Unreleased] lines; the result and the changelog."""
     for file in (Path("scripts/prepare-release.sh"), VERSION_FILE):
         (tmp_path / file).parent.mkdir(parents=True)
         shutil.copy(ROOT / file, tmp_path / file)
     changelog = tmp_path / "CHANGELOG.md"
-    changelog.write_text(f"## [Unreleased]\n{unreleased}\n## [1.0.0]\n\n- Old.\n")
+    changelog.write_text(f"{heading}\n{unreleased}\n## [1.0.0]\n\n- Old.\n")
     done = subprocess.run(  # noqa: S603
         ["bash", str(tmp_path / "scripts/prepare-release.sh"), "9.9.9"],  # noqa: S607
         capture_output=True,
@@ -38,6 +38,15 @@ def test_a_long_unreleased_section_is_accepted(tmp_path: Path) -> None:
     assert (done.returncode, done.stdout) == (0, "9.9.9\n"), done.stderr
     assert '"9.9.9"' in (tmp_path / VERSION_FILE).read_text()
     assert changelog.startswith("## [Unreleased]\n\n## [9.9.9] - ")
+
+
+def test_an_unreleased_heading_with_a_trailing_space_is_accepted(
+    tmp_path: Path,
+) -> None:
+    done, changelog = prepare(tmp_path, "\n- An entry.\n", heading="## [Unreleased] ")
+
+    assert (done.returncode, done.stdout) == (0, "9.9.9\n"), done.stderr
+    assert changelog.startswith("## [Unreleased] \n\n## [9.9.9] - ")
 
 
 @pytest.mark.parametrize("unreleased", ["", "\n  \n\t\n"])
