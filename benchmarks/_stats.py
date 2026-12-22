@@ -27,7 +27,7 @@ import math
 import os
 import statistics
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -90,6 +90,8 @@ class Cell(TypedDict):
     versions: dict[str, str]
     commit: dict[str, Any]
     ts: str
+    #: Which sample of a time series this is, where a harness takes one (``soak.py``).
+    sample: NotRequired[int]
 
 
 def quantile(samples: Sequence[float], q: float) -> float:

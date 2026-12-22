@@ -349,27 +349,43 @@ _CONTEXT = _stats.load_context()
 
 
 def cell(
-    harness: str, arm: str, workload: str, n: int, metric: str, value: float, unit: str
+    harness: str,
+    arm: str,
+    workload: str,
+    n: int,
+    metric: str,
+    value: float,
+    unit: str,
+    *,
+    sample: int | None = None,
 ) -> None:
     """A one-value ledger cell (an exact count, or one observation of a time or a rate,
     told apart by *unit*); nothing outside run_all."""
     if _CONTEXT is not None:
-        _stats.emit(
-            _stats.value_cell(
-                harness=harness,
-                arm=arm,
-                workload=workload,
-                n=n,
-                metric=metric,
-                value=value,
-                unit=unit,
-                context=_CONTEXT,
-            )
+        cell = _stats.value_cell(
+            harness=harness,
+            arm=arm,
+            workload=workload,
+            n=n,
+            metric=metric,
+            value=value,
+            unit=unit,
+            context=_CONTEXT,
         )
+        if sample is not None:
+            cell["sample"] = sample
+        _stats.emit(cell)
 
 
 def latency(
-    harness: str, arm: str, workload: str, n: int, metric: str, samples: Sequence[float]
+    harness: str,
+    arm: str,
+    workload: str,
+    n: int,
+    metric: str,
+    samples: Sequence[float],
+    *,
+    sample: int | None = None,
 ) -> None:
     """A latency cell in ms: its value and spread from every sample, of which it stores
     :data:`CELL_SAMPLES`; or a line saying why not."""
@@ -396,6 +412,8 @@ def latency(
                 ordered[round(i * last / (CELL_SAMPLES - 1))]
                 for i in range(CELL_SAMPLES)
             ]
+        if sample is not None:
+            cell["sample"] = sample
         _stats.emit(cell)
 
 

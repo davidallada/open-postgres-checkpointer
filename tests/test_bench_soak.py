@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 import importlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 soak = importlib.import_module("soak")
+run_all = importlib.import_module("run_all")
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -96,3 +99,73 @@ def test_a_calibrate_that_does_not_finish_shows_its_stderr(
         soak.calibrate("host=h dbname=d", 1)
 
     assert "stand-in: no server" in capsys.readouterr().err
+
+
+async def test_every_sample_of_a_soak_lands_in_one_table(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The runner prints a table per (workload, n), so the sample number is not ``n``."""
+
+    class Cursor:
+        async def fetchone(self) -> tuple[int]:
+            return (1,)
+
+    class Connection:
+        async def execute(self, _sql: str) -> Cursor:
+            return Cursor()
+
+    @contextlib.asynccontextmanager
+    async def connection() -> AsyncGenerator[Connection]:
+        yield Connection()
+
+    async def connect(_uri: str) -> Any:
+        return connection()
+
+    @dataclasses.dataclass
+    class Stats:
+        pass
+
+    async def aget_tuple(_config: object) -> None:
+        return None
+
+    saver = SimpleNamespace(
+        aget_tuple=aget_tuple,
+        put_ms=[],
+        puts=[],
+        write_calls=[],
+        history_calls=[],
+        stats=Stats,
+    )
+    cells = tmp_path / "cells.jsonl"
+    facts = run_all._facts
+    start = facts.host_sample()
+    context: dict[str, Any] = {
+        "server": {
+            "provenance": "",
+            "image_digest": "",
+            "settings": {},
+            "settings_missing": [],
+            "error": "",
+        },
+        "host": facts.host_facts(start, start),
+        "versions": {"python": "3"},
+        "commit": facts.commit_facts(Path(__file__).resolve().parents[1]),
+        "ts": facts.now_iso(),
+    }
+    monkeypatch.setattr(soak.gf, "_CONTEXT", context)
+    monkeypatch.setenv("OPC_BENCH_CELLS", str(cells))
+    monkeypatch.setattr(soak.AsyncConnection, "connect", connect)
+    run = soak.Run(deadline=0.0, live=["t"] * 10)
+
+    for i in range(2):
+        saver.put_ms[:] = [1.0] * 12
+        await soak.sample(i, 0.0, saver, "stand-in", run)
+
+    written = [json.loads(line) for line in cells.read_text("utf-8").splitlines()]
+    assert {c["n"] for c in written} == {0}
+    assert [c["sample"] for c in written if c["metric"] == "put_ms"] == [0, 1]
+    assert {c["sample"] for c in written if c["metric"] == "rss_kb"} == {0, 1}
+    assert sum(line == "soak  n=0" for line in run_all.summary(cells)) == 1
+    schema = run_all.load_schema()
+    for record in written:
+        run_all.validate_record(record, schema)
