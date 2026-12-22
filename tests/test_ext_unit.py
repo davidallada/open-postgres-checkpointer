@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -18,10 +19,12 @@ from open_postgres_checkpointer.ext import (
     ThreadExport,
     aget_channel_history,
     aget_channel_values,
+    aget_latest_channel_values,
     aget_latest_tuples,
     aimport_thread,
     asweep_thin,
 )
+from open_postgres_checkpointer.ext import _sql as ext_sql
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -50,6 +53,7 @@ def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
         "afork_thread",
         "aget_channel_history",
         "aget_channel_values",
+        "aget_latest_channel_values",
         "aget_latest_tuples",
         "aimport_thread",
         "asweep_thin",
@@ -57,6 +61,7 @@ def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
         "fork_thread",
         "get_channel_history",
         "get_channel_values",
+        "get_latest_channel_values",
         "get_latest_tuples",
         "import_thread",
         "sweep_thin",
@@ -88,6 +93,24 @@ async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
             await aget_channel_values(saver, {"configurable": {"thread_id": "t"}}, [])
             == {}
         )
+
+
+async def test_aget_latest_channel_values_validates_and_short_circuits_empty() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(TypeError, match=r"thread_ids must be .* not a str"):
+            await aget_latest_channel_values(saver, "t", ["messages"])
+        with pytest.raises(TypeError, match=r"channels must be .* not a str"):
+            await aget_latest_channel_values(saver, ["t"], "messages")
+        assert await aget_latest_channel_values(saver, [], ["messages"]) == {}
+        assert await aget_latest_channel_values(saver, ["t"], []) == {}
+
+
+def test_the_default_fork_statement_is_the_one_released_in_1_4_0() -> None:
+    """`include_history=False` sends a statement of its own; the default sends the same
+    text as before it existed."""
+    digest = hashlib.sha256(ext_sql.FORK_THREAD_SQL.encode()).hexdigest()
+    assert digest == "a86dac88a2c5c3405d21a954995653a78610c7da3a6b1e129a18b790f601e2f5"
 
 
 @pytest.mark.parametrize(

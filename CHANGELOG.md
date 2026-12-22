@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
+  latest checkpoints, in one round trip.
+- `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
+  entry's `config` to get the next one.
+- `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
+  from it (ADR-0054). The default still copies the whole lineage.
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
@@ -36,6 +42,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pipeline mode, one network round trip fewer per call (per thread for `aprune` with
   `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
   by one, as before.
+
+### Fixed
+
+- `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
+  it yields no entry, so it could yield fewer entries than there were.
 
 ## [1.4.0] - 2026-12-16
 

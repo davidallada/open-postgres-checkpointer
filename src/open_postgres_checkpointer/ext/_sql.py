@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import LiteralString
 
+from langgraph.checkpoint.serde.types import TASKS
+
 from open_postgres_checkpointer import _sql as _core_sql
 
 # ── aget_latest_tuples ──────────────────────────────────────────────────────────────────
 
-# Latest checkpoint per requested thread in one namespace, decoded through core `_load_page`.
-LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[reportPrivateUsage]
-    """
+# Latest checkpoint per requested thread in one namespace.
+_LATEST_OF_THREADS: LiteralString = """
     SELECT c.thread_id, c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id,
            c.checkpoint, c.metadata
     FROM unnest(%(thread_ids)s::text[]) AS t(thread_id)
@@ -22,24 +23,27 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
         ORDER BY x.checkpoint_id DESC
         LIMIT 1
     ) c"""
+
+# Decoded through core `_load_page`.
+LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[reportPrivateUsage]
+    _LATEST_OF_THREADS
 )
 
 
-# ── aget_channel_values ─────────────────────────────────────────────────────────────────
+# ── aget_channel_values / aget_latest_channel_values ────────────────────────────────────
 
 
-def _channel_values_sql(target: LiteralString) -> LiteralString:
+def _channel_values_sql(page: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
-    (plus any patch bases) for one checkpoint.
+    (plus any patch bases) for the checkpoints ``page`` selects, at most one per thread.
 
-    A base that ``%(held_channels)s``/``%(held_versions)s`` name comes back with a NULL
-    ``blob``, as in core's ``_read_sql``: the caller holds it in the base cache."""
+    Each thread has a ``c`` row per requested channel, and none when it has no checkpoint.
+    A base that ``%(held_threads)s``/``%(held_channels)s``/``%(held_versions)s`` name comes
+    back with a NULL ``blob``, as in core's ``_read_sql``: the caller holds it in the base
+    cache."""
     bases = _core_sql._with_bases(skip=True)  # pyright: ignore[reportPrivateUsage]
     return f"""
-WITH cp AS MATERIALIZED (
-    SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata
-    FROM checkpoints
-    WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s{target}
+WITH cp AS MATERIALIZED ({page}
 ),
 wanted_ch AS (
     SELECT ch FROM unnest(%(channels)s::text[]) AS u(ch)
@@ -61,16 +65,18 @@ keys AS (
     SELECT thread_id, checkpoint_ns, channel, version FROM vers WHERE version IS NOT NULL
 ),
 {bases}
-SELECT 'c'::text AS kind, v.channel, v.version, v.inline, v.has_inline, v.is_delta,
+SELECT 'c'::text AS kind, v.thread_id, v.channel, v.version, v.inline, v.has_inline, v.is_delta,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version
 FROM vers v
 UNION ALL
-SELECT 'b'::text AS kind, k.channel, bl.version, NULL::jsonb, FALSE, FALSE,
+SELECT 'b'::text AS kind, k.thread_id, k.channel, bl.version, NULL::jsonb, FALSE, FALSE,
        bl.type,
        CASE WHEN k.is_base_only AND EXISTS (
-           SELECT 1 FROM unnest(%(held_channels)s::text[], %(held_versions)s::text[])
-               AS h(channel, version)
-           WHERE h.channel = k.channel AND h.version = k.version
+           SELECT 1 FROM unnest(%(held_threads)s::text[], %(held_channels)s::text[],
+                                %(held_versions)s::text[])
+               AS h(thread_id, channel, version)
+           WHERE h.thread_id = k.thread_id AND h.channel = k.channel
+             AND h.version = k.version
        ) THEN NULL::bytea ELSE bl.blob END,
        k.base_version
 FROM wanted k
@@ -83,11 +89,18 @@ CROSS JOIN LATERAL (
 """  # noqa: S608 -- interpolates only fixed predicates
 
 
+_ONE_THREAD: LiteralString = """
+    SELECT thread_id, checkpoint_ns, checkpoint, metadata
+    FROM checkpoints
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"""
 CHANNEL_VALUES_BY_ID_SQL: LiteralString = _channel_values_sql(
-    " AND checkpoint_id = %(checkpoint_id)s"
+    _ONE_THREAD + " AND checkpoint_id = %(checkpoint_id)s"
 )
 CHANNEL_VALUES_LATEST_SQL: LiteralString = _channel_values_sql(
-    " ORDER BY checkpoint_id DESC LIMIT 1"
+    _ONE_THREAD + " ORDER BY checkpoint_id DESC LIMIT 1"
+)
+CHANNEL_VALUES_LATEST_OF_THREADS_SQL: LiteralString = _channel_values_sql(
+    _LATEST_OF_THREADS
 )
 
 
@@ -102,13 +115,9 @@ _FORK_WRITES = _core_sql.copy_rows_sql(
     head_id="%(checkpoint_id)s",
 )
 
-# Copy a source thread's root parent chain up to `checkpoint_id` (plus, when
-# `include_subgraphs` is true, the subgraph checkpoints whose run's root checkpoint is in
-# that chain, with their ancestors in their namespace) into an unoccupied `target` thread
-# in one snapshot statement. Carries patches as patches and sets a fresh head row at
-# `checkpoint_id`.
-FORK_THREAD_SQL: LiteralString = f"""
-WITH RECURSIVE state AS (
+# What both forks start from: the refusals, and the ids of the fork point's lineage, in the
+# root namespace (`root_ids`) and in the subgraphs' (`sub_ids`).
+_FORK_LINEAGE: LiteralString = f"""state AS (
     SELECT {_core_sql.TARGET_OCCUPIED},
            NOT EXISTS (
                SELECT 1 FROM checkpoints
@@ -179,18 +188,19 @@ sub_walk(checkpoint_ns, checkpoint_id, parent_checkpoint_id) AS (
 ),
 sub_ids AS MATERIALIZED (
     SELECT checkpoint_ns, checkpoint_id FROM sub_walk
-),
-selected_checkpoints AS MATERIALIZED (
-    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.type,
-           c.checkpoint, c.metadata
-    FROM checkpoints c
-    WHERE c.thread_id = %(source)s
-      AND (
-          (c.checkpoint_ns = '' AND c.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR (c.checkpoint_ns, c.checkpoint_id)
-             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
-      )
-),
+),"""  # noqa: S608 -- interpolates only this module's fixed fragments
+
+
+def _fork_sql(
+    lineage: LiteralString, checkpoints: LiteralString, writes: LiteralString
+) -> LiteralString:
+    """Copy the checkpoints and writes that the CTEs ``checkpoints`` and ``writes`` select,
+    with every value those checkpoints name, into an unoccupied ``target`` thread in one
+    snapshot statement. Carries patches as patches and sets a fresh head row at
+    `checkpoint_id`."""
+    return f"""
+WITH RECURSIVE {lineage}
+{checkpoints}
 named_blobs AS (
     SELECT DISTINCT c.checkpoint_ns, v.key AS channel, v.value AS version
     FROM selected_checkpoints c
@@ -215,17 +225,7 @@ selected_blobs AS MATERIALIZED (
       ON b.thread_id = %(source)s AND b.checkpoint_ns = n.checkpoint_ns
      AND b.channel = n.channel AND b.version = n.version
 ),
-selected_writes AS MATERIALIZED (
-    SELECT w.checkpoint_ns, w.checkpoint_id, w.task_id, w.task_path, w.idx,
-           w.channel, w.type, w.blob
-    FROM checkpoint_writes w
-    WHERE w.thread_id = %(source)s
-      AND (
-          (w.checkpoint_ns = '' AND w.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
-          OR (w.checkpoint_ns, w.checkpoint_id)
-             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
-      )
-),
+{writes}
 refusal AS (
     SELECT s.occupied,
            s.missing,
@@ -242,7 +242,124 @@ SELECT r.occupied, r.refused,
        + (SELECT count(*) FROM copied_writes) AS copied,
        r.missing
 FROM refusal r
-"""  # noqa: S608 -- interpolates only core's fixed fragments
+"""  # noqa: S608 -- interpolates only core's and this module's fixed fragments
+
+
+# A source thread's root parent chain up to `checkpoint_id` (plus, when
+# `include_subgraphs` is true, the subgraph checkpoints whose run's root checkpoint is in
+# that chain, with their ancestors in their namespace).
+FORK_THREAD_SQL: LiteralString = _fork_sql(
+    _FORK_LINEAGE,
+    """selected_checkpoints AS MATERIALIZED (
+    SELECT c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.type,
+           c.checkpoint, c.metadata
+    FROM checkpoints c
+    WHERE c.thread_id = %(source)s
+      AND (
+          (c.checkpoint_ns = '' AND c.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
+          OR (c.checkpoint_ns, c.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
+      )
+),""",
+    """selected_writes AS MATERIALIZED (
+    SELECT w.checkpoint_ns, w.checkpoint_id, w.task_id, w.task_path, w.idx,
+           w.channel, w.type, w.blob
+    FROM checkpoint_writes w
+    WHERE w.thread_id = %(source)s
+      AND (
+          (w.checkpoint_ns = '' AND w.checkpoint_id IN (SELECT checkpoint_id FROM root_ids))
+          OR (w.checkpoint_ns, w.checkpoint_id)
+             IN (SELECT checkpoint_ns, checkpoint_id FROM sub_ids)
+      )
+),""",
+)
+
+
+# The fork point, and in each subgraph namespace of its lineage the newest checkpoint: one a
+# run goes on from. A call's namespace has its task's id after a ":", and only the calls the
+# fork point itself started can go on (as `aprune` keeps them).
+_SHALLOW_STARTS: LiteralString = """starts AS MATERIALIZED (
+    SELECT ''::text AS checkpoint_ns, checkpoint_id FROM root_walk WHERE depth = 0
+  UNION ALL
+    SELECT c.checkpoint_ns, c.checkpoint_id
+    FROM (
+        SELECT checkpoint_ns, max(checkpoint_id) AS checkpoint_id FROM sub_ids
+        GROUP BY checkpoint_ns
+    ) newest
+    CROSS JOIN LATERAL (
+        SELECT checkpoint_ns, checkpoint_id, metadata FROM checkpoints
+        WHERE thread_id = %(source)s AND checkpoint_ns = newest.checkpoint_ns
+          AND checkpoint_id = newest.checkpoint_id
+        LIMIT 1
+    ) c
+    WHERE strpos(c.checkpoint_ns, ':') = 0
+       OR c.metadata -> 'parents' ->> '' = %(checkpoint_id)s
+)"""
+
+# The ancestors each start's DeltaChannel history walks through, for the channels core's
+# RETAIN_CHAINS_SQL walks for, by the same rule. Core's walk names the source thread
+# `%(thread_id)s`.
+_SHALLOW_WALK: LiteralString = (
+    _core_sql.walk_sql("""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{}'::text[],
+           ARRAY(SELECT ch
+                 FROM jsonb_object_keys(c.metadata -> 'counters_since_delta_snapshot') ch
+                 WHERE c.checkpoint -> 'channel_versions' ? ch),
+           c.checkpoint_id
+    FROM starts s
+    JOIN checkpoints c
+      ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = s.checkpoint_ns
+     AND c.checkpoint_id = s.checkpoint_id
+    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'""")
+    .strip()
+    .removeprefix("WITH RECURSIVE ")
+)
+
+# The checkpoints a shallow fork copies (`kept`): `starts`, the ancestors their DeltaChannel
+# history walks through, and before format v4 the parent holding a start's pending sends.
+_SHALLOW_LINEAGE: LiteralString = f"""{_SHALLOW_WALK},
+{_FORK_LINEAGE}
+{_SHALLOW_STARTS},
+kept AS MATERIALIZED (
+    SELECT checkpoint_ns, checkpoint_id FROM starts
+  UNION
+    SELECT checkpoint_ns, checkpoint_id FROM walk
+  UNION
+    SELECT c.checkpoint_ns, c.parent_checkpoint_id
+    FROM starts s
+    JOIN checkpoints c
+      ON c.thread_id = %(source)s AND c.checkpoint_ns = s.checkpoint_ns
+     AND c.checkpoint_id = s.checkpoint_id
+    WHERE (c.checkpoint ->> 'v')::int < 4 AND EXISTS (
+        SELECT 1 FROM checkpoint_writes w
+        WHERE w.thread_id = %(source)s AND w.checkpoint_ns = c.checkpoint_ns
+          AND w.checkpoint_id = c.parent_checkpoint_id AND w.channel = '{TASKS}'
+    )
+),"""  # noqa: S608 -- interpolates only core's and this module's fixed fragments
+
+# Only the fork point and what continuing from it reads. A copied checkpoint whose parent is
+# not copied has none, as after `aprune`.
+FORK_THREAD_SHALLOW_SQL: LiteralString = _fork_sql(
+    _SHALLOW_LINEAGE,
+    """selected_checkpoints AS MATERIALIZED (
+    SELECT c.checkpoint_ns, c.checkpoint_id, p.checkpoint_id AS parent_checkpoint_id,
+           c.type, c.checkpoint, c.metadata
+    FROM kept k
+    JOIN checkpoints c
+      ON c.thread_id = %(source)s AND c.checkpoint_ns = k.checkpoint_ns
+     AND c.checkpoint_id = k.checkpoint_id
+    LEFT JOIN kept p
+      ON p.checkpoint_ns = c.checkpoint_ns AND p.checkpoint_id = c.parent_checkpoint_id
+),""",
+    """selected_writes AS MATERIALIZED (
+    SELECT w.checkpoint_ns, w.checkpoint_id, w.task_id, w.task_path, w.idx,
+           w.channel, w.type, w.blob
+    FROM kept k
+    JOIN checkpoint_writes w
+      ON w.thread_id = %(source)s AND w.checkpoint_ns = k.checkpoint_ns
+     AND w.checkpoint_id = k.checkpoint_id
+),""",
+)
 
 
 # ── aget_channel_history ────────────────────────────────────────────────────────────────
@@ -259,13 +376,24 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
       ``opc_blob_patch`` base, with a NULL ``blob`` when it is only a base and
       ``%(held_version)s`` names it: the caller holds it in the base cache);
     - ``w``: pending writes for ``%(channel)s`` (only on an ``is_delta`` chain), but not
-      the target's own, which come after its value.
+      the newest hop's, which come after its value.
 
-    ``needed`` holds what the newest ``%(limit)s`` changes of the channel's version are
-    read from: the hops back to the oldest of those changes, then on to the nearest hop
-    that holds a value to replay from. It is the whole chain when ``%(limit)s`` is NULL,
-    the chain has fewer changes, or no such value exists.
+    ``needed`` holds what the wanted entries are read from: the hops from the newest of
+    them back to the oldest, then on to the nearest hop that holds a value to replay from.
+    The wanted entries are the newest ``%(limit)s`` (all when NULL) whose checkpoint id is
+    below ``%(before)s`` (any when NULL), as ``alist``'s ``before`` reads.
     """
+    # Whether hop `s` holds a value a DeltaChannel can replay from. OFFSET 0: a primary-key
+    # probe per hop, never a hash of the channel's blobs.
+    has_value: LiteralString = """(
+          coalesce(s.inline, 'null') <> 'null'
+          OR EXISTS (
+              SELECT 1 FROM checkpoint_blobs
+              WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+                AND channel = %(channel)s AND version = s.version AND type <> 'empty'
+              OFFSET 0
+          )
+      )"""
     return f"""
 WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
     SELECT 0, t.checkpoint_id, t.parent_checkpoint_id, t.checkpoint_id
@@ -324,39 +452,41 @@ chain AS MATERIALIZED (
         LIMIT 1
     ) c
 ),
--- where the version differs from the parent's, newest first; numeric takes any int limit
-changes AS (
-    SELECT depth, row_number() OVER (ORDER BY depth) AS nth
+has_delta AS (
+    SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
+),
+-- The wanted entries: where the version differs from the parent's. A plain channel that
+-- was cleared there has no entry, so it must not count toward a limit. Here and in
+-- `needed`, OFFSET 0 keeps the sort inside, so LIMIT stops probing for values at the last
+-- hop it takes.
+wanted AS MATERIALIZED (
+    SELECT s.depth
     FROM (
-        SELECT depth, version, lag(version) OVER (ORDER BY depth DESC) AS parent_version
-        FROM chain
-    ) v
-    WHERE version IS NOT NULL AND version IS DISTINCT FROM parent_version
+        SELECT c.*, lag(version) OVER (ORDER BY depth DESC) AS parent_version
+        FROM chain c
+        ORDER BY depth
+        OFFSET 0
+    ) s
+    WHERE s.version IS NOT NULL AND s.version IS DISTINCT FROM s.parent_version
+      AND (%(before)s::text IS NULL OR s.checkpoint_id < %(before)s::text)
+      AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
+           OR s.has_inline OR {has_value})
+    LIMIT least(%(limit)s::numeric, 9223372036854775807)::bigint  -- takes any int, or NULL
 ),
 needed AS MATERIALIZED (
     SELECT * FROM chain
-    WHERE depth <= coalesce((
-        SELECT s.depth
-        -- OFFSET 0 keeps the sort inside, so LIMIT 1 stops probing at the first match
-        FROM (
-            SELECT depth, version, inline FROM chain
-            WHERE depth >= (SELECT depth FROM changes WHERE nth = %(limit)s::numeric)
-            ORDER BY depth
-            OFFSET 0
-        ) s
-        WHERE s.version IS NOT NULL
-          AND (
-              coalesce(s.inline, 'null') <> 'null'
-              -- OFFSET 0: a primary-key probe per hop, never a hash of the channel's blobs
-              OR EXISTS (
-                  SELECT 1 FROM checkpoint_blobs
-                  WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
-                    AND channel = %(channel)s AND version = s.version AND type <> 'empty'
-                  OFFSET 0
-              )
-          )
-        LIMIT 1
-    ), (SELECT max(depth) FROM chain))
+    WHERE depth >= (SELECT min(depth) FROM wanted)
+      AND depth <= coalesce((
+          SELECT s.depth
+          FROM (
+              SELECT * FROM chain
+              WHERE depth >= (SELECT max(depth) FROM wanted)
+              ORDER BY depth
+              OFFSET 0
+          ) s
+          WHERE s.version IS NOT NULL AND {has_value}
+          LIMIT 1
+      ), (SELECT max(depth) FROM chain))
 ),
 vers AS MATERIALIZED (
     SELECT DISTINCT version FROM needed WHERE version IS NOT NULL
@@ -375,9 +505,6 @@ fetch_keys AS (
     SELECT version, base_version FROM blob_keys
     UNION
     SELECT base_version, NULL FROM blob_keys WHERE base_version IS NOT NULL
-),
-has_delta AS (
-    SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
 )
 SELECT 'c'::text AS kind, c.depth, c.checkpoint_id, c.parent_checkpoint_id,
        c.version, c.inline, c.has_inline, (SELECT need_writes FROM has_delta) AS is_delta,
@@ -412,7 +539,7 @@ CROSS JOIN LATERAL (
       AND checkpoint_id = c.checkpoint_id AND channel = %(channel)s
     OFFSET 0
 ) cw
-WHERE c.depth > 0
+WHERE c.depth > (SELECT min(depth) FROM needed)
 """  # noqa: S608 -- interpolates only fixed predicates
 
 
