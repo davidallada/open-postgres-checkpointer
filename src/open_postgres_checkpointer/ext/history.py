@@ -245,6 +245,10 @@ async def aget_channel_history(
     chain is replayed forward once from the nearest snapshot instead of re-replaying per
     checkpoint as `graph.aget_state_history` does ([ADR-0034](adr/0034-channel-history-to-build.md)).
 
+    Read a long history in pages: without `limit`, every version is built, each a copy of the
+    value at that point, before the first one is yielded, so for a `DeltaChannel` memory
+    grows with the square of the number of versions.
+
     Args:
         saver: Checkpointer whose database to query.
         config: Checkpoint config naming `configurable.thread_id` (and optionally
