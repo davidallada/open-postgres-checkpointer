@@ -88,6 +88,7 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
     [
         ["--cache-mb", "0"],
         ["--change-k", "0"],
+        ["--long-every", "0"],
         ["--small-bytes", "200,12"],
         ["--small-bytes", "200,39"],
         ["--small-bytes", "264"],
@@ -100,6 +101,7 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
     ids=[
         "no-cache-reads-as-default",
         "summary-every-0-steps",
+        "measure-every-0-steps",
         "value-below-overhead",
         "size-past-fixstr",
         "size-past-str8",

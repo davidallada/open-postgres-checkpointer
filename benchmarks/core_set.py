@@ -1380,6 +1380,8 @@ def main() -> None:
         parser.error("--cache-mb must be above 0")
     if args.change_k < 1:
         parser.error("--change-k must be at least 1")
+    if args.long_every < 1:
+        parser.error("--long-every must be at least 1")
     # {"text": ""} alone serializes to 7 bytes and _edit rewrites 7 characters: below
     # this _sized never ends or _edit has no room
     small = [int(x) for x in args.small_bytes.split(",")]
