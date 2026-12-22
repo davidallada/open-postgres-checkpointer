@@ -6,6 +6,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
+  thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
+  own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
+  threads a sweep would delete; reports still compare equal by their counts
+  ([ADR-0051](docs/adr/0051-retention-by-metadata-and-thinning.md)).
+- `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
+  `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
+  `last_thread_id` resumes the pass.
+
 ### Changed
 
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection

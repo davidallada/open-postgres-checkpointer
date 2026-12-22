@@ -194,10 +194,38 @@ refuses calls in child processes with `CheckpointerError`.
   its first `max_threads` idle threads a sweep would delete or skip. Do not loop a dry run on
   `report.more`, which it never clears; for a full count, pass a `max_threads` above your thread
   count.
+
+  `report.thread_ids` names the threads the call deleted, so you can delete what you keep beside
+  them.
+
+  **A period per tenant.** Pass `filter` to sweep only threads whose latest root checkpoint's
+  metadata contains it, as `alist_threads` matches. The key must be in config `metadata` on every
+  run. A sweep without `filter` takes every idle thread, so once one tenant needs a longer period,
+  filter every sweep:
+
+  ```python
+  for plan, idle_for in {"free": timedelta(days=30), "paid": timedelta(days=365)}.items():
+      while (await saver.asweep_expired(idle_for, filter={"plan": plan})).more:
+          pass
+  ```
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
+- **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
+  thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
+  holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
+  back, since a thinned thread is still idle:
+
+  ```python
+  from open_postgres_checkpointer.ext import asweep_thin
+
+  report = await asweep_thin(saver, timedelta(days=7), keep_last=1)
+  while report.more:
+      report = await asweep_thin(
+          saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
+      )
+  ```
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
