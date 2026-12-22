@@ -78,6 +78,9 @@ _MAX_PATCHABLE_BASE_BYTES: Final = _patch.WINDOW // 2
 #: Clean MiB tiers for ``recommended_base_cache_bytes`` (16 MiB .. 1 GiB).
 _CACHE_TIERS_MIB: Final[tuple[int, ...]] = (16, 32, 64, 128, 256, 512, 1024)
 _MIB: Final = 1024 * 1024
+#: A sampled value stored in more bytes than this is fetched on its own, once the byte cap
+#: has room for it, not along with its batch.
+_INLINE_VALUE_BYTES: Final = 64 * 1024
 #: Channels the text report lists; ``--json`` lists every one.
 _BREAKDOWN_TOP: Final = 10
 
@@ -1185,6 +1188,7 @@ async def _fetch_rows(
 async def _fetch_budgeted_rows(
     conn: AsyncConnection[Any],
     query: LiteralString,
+    value_query: LiteralString,
     params: Mapping[str, Any],
     budget: int,
 ) -> tuple[list[DictRow], int, DictRow | None]:
@@ -1195,23 +1199,31 @@ async def _fetch_budgeted_rows(
     total = 0
     # A named (server-side) cursor needs a transaction on this autocommit connection;
     # calls run one after another, so they never hold two cursors of this name at once.
-    async with (
-        conn.transaction(),
-        conn.cursor(
-            name="opc_calibrate_blobs", binary=True, row_factory=dict_row
-        ) as cur,
-    ):
-        await cur.execute(query, params)
-        while batch := await cur.fetchmany(16):
-            for i, row in enumerate(batch):
-                rows.append(row)
-                total += _row_raw_bytes(row)
-                if total >= budget:
-                    if i + 1 < len(batch):
-                        return rows, total, batch[i + 1]
-                    tail = await cur.fetchmany(1)
-                    return rows, total, (tail[0] if tail else None)
-        return rows, total, None
+    async with conn.transaction():
+        # one snapshot, so a value the cursor left out is still there when asked for
+        await conn.execute(_sql.SNAPSHOT_SQL)
+        async with (
+            conn.cursor(
+                name="opc_calibrate_blobs", binary=True, row_factory=dict_row
+            ) as cur,
+            conn.cursor(binary=True, row_factory=dict_row) as values,
+        ):
+            await cur.execute(query, {**params, "inline": _INLINE_VALUE_BYTES})
+            while batch := await cur.fetchmany(16):
+                for i, row in enumerate(batch):
+                    if row["blob"] is None:
+                        await values.execute(value_query, {**params, **row})
+                        value = cast("DictRow", await values.fetchone())
+                        row["blob"] = value["blob"]
+                    rows.append(row)
+                    total += _row_raw_bytes(row)
+                    if total >= budget:
+                        # the first unread row is used for its key only
+                        if i + 1 < len(batch):
+                            return rows, total, batch[i + 1]
+                        tail = await cur.fetchmany(1)
+                        return rows, total, (tail[0] if tail else None)
+            return rows, total, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1240,10 +1252,18 @@ async def _fetch_thread_sample(
     # share before any write is read; blobs take the rest, and writes cut at half are read
     # again with whatever the blobs left.
     write_rows, write_bytes, next_write = await _fetch_budgeted_rows(
-        conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params, budget // 2
+        conn,
+        _sql.CALIBRATE_THREAD_WRITES_SQL,
+        _sql.CALIBRATE_WRITE_VALUE_SQL,
+        params,
+        budget // 2,
     )
     blob_rows, blob_bytes, next_blob = await _fetch_budgeted_rows(
-        conn, blobs_sql, params, budget - write_bytes
+        conn,
+        blobs_sql,
+        _sql.CALIBRATE_BLOB_VALUE_SQL,
+        params,
+        budget - write_bytes,
     )
     if (
         next_write is not None
@@ -1251,7 +1271,11 @@ async def _fetch_thread_sample(
         and budget - blob_bytes > write_bytes
     ):
         write_rows, _, next_write = await _fetch_budgeted_rows(
-            conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params, budget - blob_bytes
+            conn,
+            _sql.CALIBRATE_THREAD_WRITES_SQL,
+            _sql.CALIBRATE_WRITE_VALUE_SQL,
+            params,
+            budget - blob_bytes,
         )
     blob_channels: set[tuple[str, str]] = set()
     if next_blob is not None:
@@ -1340,9 +1364,10 @@ async def calibrate(
             Spread across the selected threads, with any unused budget from smaller threads
             redistributed to earlier and later cut threads so a corpus fitting under
             ``max_bytes`` is read whole regardless of thread order while keeping memory a
-            small multiple of ``max_bytes``. Within each thread's share, pending writes get
-            at least half and whatever blobs leave unused; when a thread is cut, blobs and
-            pending writes are trimmed to their common checkpoint prefix.
+            small multiple of ``max_bytes`` plus the two largest values. Within each
+            thread's share, pending writes get at least half and whatever blobs leave
+            unused; when a thread is cut, blobs and pending writes are trimmed to their
+            common checkpoint prefix.
         active_threads: Expected concurrent/hot threads held in one saver process, used to
             size ``recommended_base_cache_bytes`` (default 64).
         thread_ids: Optional explicit sequence of thread IDs to analyze instead of sampling.

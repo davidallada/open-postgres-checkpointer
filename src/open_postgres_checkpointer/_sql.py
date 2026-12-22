@@ -1274,9 +1274,15 @@ WHERE thread_id = %(thread_id)s
 ORDER BY checkpoint_ns, checkpoint_id ASC
 """
 
+# The blob and pending-write reads leave out the payload of a value stored in more than
+# `inline` bytes: calibration asks for each such value by key, and only while its byte cap
+# has room, so a batch of rows cannot overshoot the cap by the values in it.
+
 # Non-empty blobs of one thread on an upstream database (no opc_blob_patch table).
 CALIBRATE_THREAD_BLOBS_UPSTREAM_SQL: LiteralString = """
-SELECT checkpoint_ns, channel, version, type, blob, NULL::text AS base_version
+SELECT checkpoint_ns, channel, version, type,
+       CASE WHEN octet_length(blob) <= %(inline)s THEN blob END AS blob,
+       NULL::text AS base_version
 FROM checkpoint_blobs
 WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
 ORDER BY version, checkpoint_ns, channel
@@ -1285,7 +1291,9 @@ ORDER BY version, checkpoint_ns, channel
 # Non-empty blobs of one thread on an OPC database, joined with opc_blob_patch so existing
 # patches can be decoded back to raw serde bytes before re-simulating thresholds.
 CALIBRATE_THREAD_BLOBS_OPC_SQL: LiteralString = """
-SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.blob, p.base_version
+SELECT b.checkpoint_ns, b.channel, b.version, b.type,
+       CASE WHEN octet_length(b.blob) <= %(inline)s THEN b.blob END AS blob,
+       p.base_version
 FROM checkpoint_blobs b
 LEFT JOIN opc_blob_patch p
   ON p.thread_id = b.thread_id
@@ -1308,10 +1316,23 @@ WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
 # Pending writes of one thread; calibration decodes any opc:zstd:* writes back to raw
 # serde bytes before evaluating min_compress_bytes.
 CALIBRATE_THREAD_WRITES_SQL: LiteralString = """
-SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, type, blob
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, type,
+       CASE WHEN octet_length(blob) <= %(inline)s THEN blob END AS blob
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type IS NOT NULL AND blob IS NOT NULL
 ORDER BY checkpoint_id, checkpoint_ns, task_id, idx
+"""
+
+# One value the reads above left out, by primary key.
+CALIBRATE_BLOB_VALUE_SQL: LiteralString = """
+SELECT blob FROM checkpoint_blobs
+WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+  AND channel = %(channel)s AND version = %(version)s
+"""
+CALIBRATE_WRITE_VALUE_SQL: LiteralString = """
+SELECT blob FROM checkpoint_writes
+WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+  AND checkpoint_id = %(checkpoint_id)s AND task_id = %(task_id)s AND idx = %(idx)s
 """
 
 # ── compact (compact.py) ────────────────────────────────────────────────────────────────

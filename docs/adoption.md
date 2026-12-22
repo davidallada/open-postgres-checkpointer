@@ -337,7 +337,9 @@ heap and B-tree index overhead, and never writes to the database (`--thread-quer
 `SET TRANSACTION READ ONLY` via a server-side cursor). Sampling spreads `--max-bytes` of decoded
 bytes across the selected threads and redistributes unused budget from smaller threads to both
 earlier and later cut threads, so a corpus that fits under `--max-bytes` is read whole regardless
-of thread order while memory stays a small multiple of `--max-bytes`. Within each thread's share,
+of thread order while memory stays a small multiple of `--max-bytes` plus the two largest
+values: a read stops at the value that fills its share, and a value stored in more than 64 KiB
+is fetched only while the share has room. Within each thread's share,
 pending writes get at least half and whatever its blobs leave unused, so a thread that fits under
 its share is read whole. When the cap cuts a thread's blobs or pending writes, both are trimmed to
 their shared checkpoint prefix so neither table is over-represented in the cut sample; the report

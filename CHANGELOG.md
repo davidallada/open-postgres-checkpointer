@@ -52,6 +52,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A saver's `with_allowlist` clone keeps the saver alive. With `LANGGRAPH_STRICT_MSGPACK` on,
   `compile()` keeps only the clone, so a graph returned by a function that built the saver
   failed with "cannot schedule new futures after shutdown".
+- `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
+  time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. A
+  value stored in more than 64 KiB is now fetched on its own, and only while the cap has room.
 
 ## [1.4.0] - 2026-12-16
 
