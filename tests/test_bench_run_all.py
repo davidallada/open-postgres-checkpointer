@@ -198,13 +198,14 @@ def test_contention_during_a_harness_marks_its_record(
 
 def test_timed_out_harness_output_is_text(tmp_path: Path) -> None:
     """On a timeout the captured output is bytes; it must be decoded, not repr()'d."""
+    # the timeout counts the interpreter's start: leave a slow host room to print first
     harness = tmp_path / "slow.py"
     harness.write_text(
-        "import time\nprint('line one\\nline two', flush=True)\ntime.sleep(30)\n",
+        "import time\nprint('line one\\nline two', flush=True)\ntime.sleep(60)\n",
         encoding="utf-8",
     )
     record = run_all._run_one(
-        harness, [], 1, tmp_path, _run_context(), run_all.load_schema()
+        harness, [], 5, tmp_path, _run_context(), run_all.load_schema()
     )
     assert record["verdict"] == "TIMEOUT"
     assert (tmp_path / "slow.py.out").read_text(encoding="utf-8") == (
