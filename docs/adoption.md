@@ -222,7 +222,8 @@ for schema setup, scheduled thread expiry, calibration, and rollback:
 - `opc sweep --older-than DURATION [CONNINFO]` — loops `asweep_expired` across batches until
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
-  or positive integer seconds.
+  or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
+  `M` is refused: write six months as `180d`.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
 
