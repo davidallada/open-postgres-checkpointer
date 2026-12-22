@@ -362,7 +362,7 @@ async def test_corrupted_patch_or_missing_side_row_raises_patch_error_across_all
 ) -> None:
     """End-to-end PatchError coverage on aget_tuple, alist, and aget_delta_channel_history."""
     last = await grow(ours, "t", 3)
-    # Also attach a child checkpoint whose delta-history walk reads checkpoint '02' as seed.
+    # Also attach a child checkpoint whose delta-history walk reads checkpoint '03' as seed.
     child_cp = empty_checkpoint()
     child_cp["id"] = "c04"
     child_cp["channel_versions"] = {"m": "03"}

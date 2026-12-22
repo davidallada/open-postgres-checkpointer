@@ -736,7 +736,7 @@ async def test_a_multi_megabyte_value_grown_by_small_appends_is_stored_as_a_smal
     assert all(size < 64 * 1024 for *_, size in rows[1:]), rows
 
 
-# ── thresholds through Postgres (docs/architecture.md §4 rule 2) ──────────────
+# ── thresholds through Postgres (docs/architecture.md §4 step 2) ──────────────
 
 
 def _sized(saver: AsyncOpenPostgresCheckpointer, size: int, text: str) -> list[str]:
