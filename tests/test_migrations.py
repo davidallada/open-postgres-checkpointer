@@ -50,6 +50,9 @@ async def test_migrate_logs_warning_when_retrying_on_table_lock(
         async def fetchone(self) -> tuple[bool]:
             return (True,)
 
+        async def fetchall(self) -> list[tuple[str, str]]:
+            return []  # no timeout to clear
+
     class _FakeConn:
         closed = False
 

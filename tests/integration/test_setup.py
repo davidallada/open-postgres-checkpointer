@@ -460,10 +460,10 @@ async def test_setup_kills_the_session_when_unlock_fails_after_migrating(
 
 
 class _FailRestoreTimeout(AsyncCursor[Any]):
-    """Fails only the restore ``set_config('statement_timeout', ...)`` call in finally."""
+    """Fails only the restore ``set_config(%s, %s, ...)`` call in finally."""
 
     async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-        if "set_config('statement_timeout', %s" in str(query):
+        if "set_config(%s, %s" in str(query):
             raise RuntimeError("boom-in-restore-timeout")
         return await super().execute(query, *args, **kwargs)
 
