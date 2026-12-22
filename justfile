@@ -8,7 +8,6 @@ default:
 # Install deps (all groups) and git hooks.
 install: sync
     uv run pre-commit install
-    uv run pre-commit install --hook-type post-checkout --hook-type post-merge
 
 # Sync deps to the lockfile.
 sync:

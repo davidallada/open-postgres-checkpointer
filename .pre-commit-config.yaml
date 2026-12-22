@@ -2,6 +2,8 @@
 # on post-checkout/post-merge); otherwise always-run hooks like no-commit-to-branch
 # trip on `git pull` / `git checkout` on main.
 default_stages: [pre-commit]
+# What a plain `pre-commit install` installs: every stage a hook below uses.
+default_install_hook_types: [pre-commit, post-checkout, post-merge]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

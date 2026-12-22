@@ -90,8 +90,6 @@ common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
 case "$common_dir" in
     "$workspace"/*)
         uv run pre-commit install
-        uv run pre-commit install --hook-type post-checkout
-        uv run pre-commit install --hook-type post-merge
         ;;
     *)
         echo "    Skipped: this is a linked worktree, and its hooks live in"
