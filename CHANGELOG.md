@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
+  what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
+  streaming standby.
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
