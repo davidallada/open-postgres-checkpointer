@@ -248,7 +248,8 @@ every arm runs, upstream with and without pipeline mode; arguments that narrow t
 what the result can claim.
 
 It then prints one table over every repetition of every run and writes it to the last run's
-`_ab.md`: for each line, arm and metric, the number of repetitions, the median, min..max and
+`_ab.md` (last by each run record's `ts`, in whatever order `--summarize` names them; a table
+already there is never replaced): for each line, arm and metric, the number of repetitions, the median, min..max and
 spread (max - min) of base and of fix, the change in the median, and a `note` column flagging
 noise-dominated rows (`noise`, when `|change| <= max(base_spread, fix_spread)` with non-zero
 spread) and per-side outlier repetitions (`base outlier` / `fix outlier`, when a side has
