@@ -42,13 +42,17 @@ MIN_PATCH_BYTES: Final = 1024
 #: base's stored size. A base may be at most 1 / this (4 times) the value's size
 #: (:func:`max_base_len`), since every read of the value decodes the whole base.
 PATCH_FRACTION: Final = 0.25
+#: The zstd level of every patch and pending write, and the default for full copies.
+COMPRESSION_LEVEL: Final = 3
+#: The highest level zstd has; its windows still fit the default decompression limit.
+_MAX_COMPRESSION_LEVEL: Final = 22
 #: zstd refuses raw prefix dictionaries shorter than 8 bytes.
 _MIN_PREFIX_BYTES: Final = 8
 
 
 @dataclass(frozen=True, slots=True)
 class PatchConfig:
-    """Write-side compression and patching thresholds for the saver.
+    """Write-side compression and patching thresholds, and the zstd level, for the saver.
 
     Every read decodes stored values from their type tags regardless of the writer's
     configuration, so changing these settings never breaks reads of existing rows.
@@ -64,6 +68,12 @@ class PatchConfig:
     """Maximum patch size as a fraction of its base's stored size, in ``(0, 1]`` (default
     0.25). Also bounds how much larger a base may be than the value (at most
     ``1 / patch_fraction`` times the value's raw size)."""
+    compression_level: int = COMPRESSION_LEVEL
+    """zstd level, 1 to 22, of the full copies a put stores (default 3). A higher level
+    stores less and compresses slower: `aput` waits for it on the saver's one codec
+    thread, which its other puts and reads share. Patches do not depend on it, and the
+    saver's pending writes stay at level 3
+    ([ADR-0053](adr/0053-full-copy-compression-level.md))."""
 
     def __post_init__(self) -> None:
         if (
@@ -93,6 +103,15 @@ class PatchConfig:
             msg = (
                 "patch_fraction must be a finite number in (0, 1]; "
                 f"got {self.patch_fraction!r}"
+            )
+            raise ValueError(msg)
+        if (
+            type(self.compression_level) is not int
+            or not 1 <= self.compression_level <= _MAX_COMPRESSION_LEVEL
+        ):
+            msg = (
+                f"compression_level must be an integer from 1 to {_MAX_COMPRESSION_LEVEL}; "
+                f"got {self.compression_level!r}"
             )
             raise ValueError(msg)
         if type(self.patch_fraction) is not float:
@@ -135,17 +154,18 @@ def refuse_reserved_type(typ: str) -> None:
 #: together exceed it are stored as a full copy.
 _WINDOW_LOG: Final = 28
 WINDOW: Final = 1 << _WINDOW_LOG
-#: The zstd level of every full copy and patch.
-_LEVEL: Final = 3
-#: Options for every saver-compressed full copy and pending write.
-_FULL_OPTIONS: Final[dict[int, int]] = {
-    zstd.CompressionParameter.compression_level: _LEVEL,
-    zstd.CompressionParameter.checksum_flag: 1,
+#: Precomputed options for every saver-compressed full copy and pending write, by level.
+_FULL_OPTIONS: Final[dict[int, dict[int, int]]] = {
+    level: {
+        zstd.CompressionParameter.compression_level: level,
+        zstd.CompressionParameter.checksum_flag: 1,
+    }
+    for level in range(1, _MAX_COMPRESSION_LEVEL + 1)
 }
 #: Precomputed patch compression options keyed by window_log (10.._WINDOW_LOG).
 _PATCH_OPTIONS: Final[dict[int, dict[int, int]]] = {
     w: {
-        zstd.CompressionParameter.compression_level: _LEVEL,
+        zstd.CompressionParameter.compression_level: COMPRESSION_LEVEL,
         zstd.CompressionParameter.strategy: zstd.Strategy.dfast,
         zstd.CompressionParameter.window_log: w,
         zstd.CompressionParameter.enable_long_distance_matching: 1,
@@ -161,9 +181,9 @@ _DECODE_PATCH_OPTIONS: Final[dict[int, int]] = {
 }
 
 
-def compress(raw: bytes) -> bytes:
+def compress(raw: bytes, level: int = COMPRESSION_LEVEL) -> bytes:
     """A full copy: one zstd frame with its content size and checksum."""
-    return zstd.compress(raw, options=_FULL_OPTIONS)
+    return zstd.compress(raw, options=_FULL_OPTIONS[level])
 
 
 def max_base_len(raw_len: int, patch_fraction: float) -> int:
@@ -433,7 +453,8 @@ def encode(
     1. under ``config.min_compress_bytes``: ``(typ, raw)`` as is, as upstream stores it;
     2. a patch against ``base``, when a base is given, passes the checks below, and the
        patch is at most ``config.patch_fraction`` of the base's stored size;
-    3. a compressed full copy, when that is smaller than ``raw``;
+    3. a full copy compressed at ``config.compression_level``, when that is smaller than
+       ``raw``;
     4. ``(typ, raw)`` as is.
     """
     if len(raw) < config.min_compress_bytes:
@@ -451,7 +472,7 @@ def encode(
         patch = make_patch(base, raw)
         if patch is not None and len(patch) <= config.patch_fraction * base.stored_len:
             return Encoded(PATCH_PREFIX + typ, patch, base.version)
-    full = compress(raw)
+    full = compress(raw, config.compression_level)
     # an encrypting serde's output does not compress; upstream's form is then smaller
     if len(full) < len(raw):
         return Encoded(FULL_PREFIX + typ, full, None)

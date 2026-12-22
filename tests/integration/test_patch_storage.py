@@ -26,7 +26,12 @@ from langgraph.checkpoint.serde.types import TASKS, _DeltaSnapshot
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _sql
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    PatchConfig,
+    _patch,
+    _sql,
+)
 from open_postgres_checkpointer.aio import _INLINE_WRITES_BYTES
 from open_postgres_checkpointer.ext import aexport_thread, aimport_thread
 from open_postgres_checkpointer.rehydrate import rehydrate
@@ -430,6 +435,55 @@ async def test_small_pending_writes_compress_on_the_loop_and_large_ones_hop(
     )
     assert full_hops == []
     assert await _write_types(db, "t-full") == ["msgpack"]
+
+
+async def test_compression_level_shrinks_stored_values_but_never_pending_writes(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """ADR-0053: pending writes stay at level 3, small ones being compressed on the event
+    loop (ADR-0049), and any saver reads what a saver at another level wrote."""
+    writes = [("m", messages(10)), ("n", messages(400))]
+    assert len(ours.serde.dumps_typed(writes[1][1])[1]) > _INLINE_WRITES_BYTES
+    stored: dict[str, Any] = {}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, patch_config=PatchConfig(compression_level=19)
+    ) as slow:
+        for thread, saver in (("default", ours), ("slow", slow)):
+            last = await grow(saver, thread, 3)
+            for channel, value in writes:
+                await saver.aput_writes(last, [(channel, value)], f"task-{channel}")
+            stored[thread] = (
+                await fetch(
+                    db,
+                    """SELECT version, type, octet_length(blob) FROM checkpoint_blobs
+                       WHERE thread_id = %s AND type = %s ORDER BY version""",
+                    (thread, FULL_TYPE),
+                ),
+                await fetch(
+                    db,
+                    """SELECT channel, type, blob FROM checkpoint_writes
+                       WHERE thread_id = %s ORDER BY channel""",
+                    (thread,),
+                ),
+            )
+
+    (default_values, default_writes), (slow_values, slow_writes) = (
+        stored["default"],
+        stored["slow"],
+    )
+    assert slow_values[0][2] < default_values[0][2]
+    assert [typ for _, typ, _ in default_writes] == [FULL_TYPE, FULL_TYPE]
+    assert slow_writes == default_writes
+
+    default_read = await ours.aget_tuple(config("default"))
+    slow_read = await ours.aget_tuple(config("slow"))
+    assert default_read is not None
+    assert slow_read is not None
+    assert (
+        slow_read.checkpoint["channel_values"]
+        == (default_read.checkpoint["channel_values"])
+    )
+    assert slow_read.pending_writes == default_read.pending_writes
 
 
 async def test_internal_dunder_channel_is_never_fetched_cached_or_patched(
