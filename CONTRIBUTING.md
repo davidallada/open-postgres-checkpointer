@@ -132,16 +132,17 @@ Or from the Actions tab, with no tag pushed by hand:
 
 The workflow then:
 
-1. **build** — refuses the tag unless the tagged commit is on the default branch, the
+1. **check** — refuses the tag unless the tagged commit is on the default branch, the
    tag is `v` + `__version__` (a manual run: unless it runs on `main` and `v` +
    `__version__` is not yet tagged), the version has one of the forms in step 1,
    `CHANGELOG.md` has that version's section and nothing under `## [Unreleased]`, and
-   `gh` is on the runner. Then it runs a reproducible `uv build --no-sources` (pinned via
-   `SOURCE_DATE_EPOCH`) and validates the wheel and sdist with `check-wheel-contents` and
-   `twine check --strict`. Every later job uses these files.
+   `gh` is on the runner.
 2. **ci** — runs `ci.yml` (lint, types, the unit suite on every Python, coverage with
-   the integration tier, and isolated wheel/sdist install smoke tests across Python
-   3.11–3.14) on the tagged commit. Nothing is attested or published unless it passes.
+   the integration tier) on the tagged commit. It also builds the wheel and sdist, once,
+   with a reproducible `uv build --no-sources` (pinned via `SOURCE_DATE_EPOCH`), validates
+   them with `check-wheel-contents` and `twine check --strict`, and installs them in
+   isolated smoke tests across Python 3.11–3.14. Every later job uses these files. Nothing
+   is attested or published unless it all passes.
    **pg-matrix** runs `pg-version-matrix.yml` beside it: the integration suite on
    PostgreSQL 15–18, where only 15 and 16 can stop the release
    ([ADR-0006](docs/adr/0006-postgres-matrix.md)).

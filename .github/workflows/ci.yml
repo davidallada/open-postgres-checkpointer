@@ -186,13 +186,13 @@ jobs:
           uvx check-wheel-contents@0.6.3 "${wheels[@]}"
           uvx twine@7.0.0 check --strict "${wheels[@]}" "${sdists[@]}"
       - name: Upload built distributions
-        # Distinct name from release.yml's `dist` artifact so workflow_call never collides.
+        # verify-dist installs these files, and release.yml publishes them. No
+        # retention-days: a release can wait for its approval for weeks.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: ci-dist
+          name: dist
           path: dist/
           if-no-files-found: error
-          retention-days: 14
 
   verify-dist:
     needs: build
@@ -207,7 +207,7 @@ jobs:
       # No checkout here so imports can only resolve from the installed artifact.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: ci-dist
+          name: dist
           path: dist/
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
