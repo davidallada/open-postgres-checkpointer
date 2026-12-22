@@ -1520,6 +1520,46 @@ async def calibrate(
     )
 
 
+def calibrate_sync(
+    conn_string: str = "",
+    *,
+    max_threads: int = DEFAULT_MAX_THREADS,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    active_threads: int = DEFAULT_ACTIVE_THREADS,
+    thread_ids: Sequence[str] | None = None,
+    thread_query: str | None = None,
+    conn_kwargs: Mapping[str, Any] | None = None,
+) -> CalibrationReport:
+    """Synchronous wrapper for [`calibrate`][open_postgres_checkpointer.calibrate.calibrate].
+
+    Runs [`calibrate`][open_postgres_checkpointer.calibrate.calibrate] on a fresh event loop
+    built with the selector loop factory psycopg requires on Windows. Call from synchronous
+    code with no running event loop; inside an async context, await ``calibrate`` directly.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        msg = (
+            "calibrate_sync() cannot be called from a running event loop; "
+            + "await calibrate() instead"
+        )
+        raise RuntimeError(msg)
+    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
+        return runner.run(
+            calibrate(
+                conn_string,
+                max_threads=max_threads,
+                max_bytes=max_bytes,
+                active_threads=active_threads,
+                thread_ids=thread_ids,
+                thread_query=thread_query,
+                conn_kwargs=conn_kwargs,
+            )
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-calibrate`` or ``python -m open_postgres_checkpointer.calibrate``."""
     prog = (
@@ -1600,17 +1640,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--active-threads must be at least 1")
 
     try:
-        with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-            report = runner.run(
-                calibrate(
-                    args.conninfo,
-                    max_threads=args.max_threads,
-                    max_bytes=args.max_bytes,
-                    active_threads=args.active_threads,
-                    thread_ids=args.thread_ids,
-                    thread_query=args.thread_query,
-                )
-            )
+        report = calibrate_sync(
+            args.conninfo,
+            max_threads=args.max_threads,
+            max_bytes=args.max_bytes,
+            active_threads=args.active_threads,
+            thread_ids=args.thread_ids,
+            thread_query=args.thread_query,
+        )
     except (CheckpointerError, psycopg.Error, ValueError) as e:
         sys.stderr.write(f"calibrate: {e}\n")
         sys.exit(1)

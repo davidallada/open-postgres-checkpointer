@@ -16,6 +16,7 @@
     options:
       members:
         - calibrate
+        - calibrate_sync
         - CalibrationReport
         - CorpusStats
         - ChannelBytes

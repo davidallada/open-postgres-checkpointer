@@ -6,10 +6,10 @@ import asyncio
 import os
 import select
 import sys
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING, Any, Final
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, AsyncPipeline
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import ProgrammingError
 from psycopg_pool import AsyncConnectionPool
@@ -18,6 +18,7 @@ from open_postgres_checkpointer._errors import PoolConfigError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
+    from contextlib import AbstractAsyncContextManager
 
 #: Pool parameters that ``open_pool`` manages itself and refuses in ``pool_kwargs``.
 RESERVED_POOL_KWARGS: Final = frozenset({"open", "kwargs", "min_size", "max_size"})
@@ -122,6 +123,21 @@ def require_autocommit(conn: AsyncConnection[Any]) -> None:
             "transaction, which must be a real one, not a savepoint in an implicit one."
         )
         raise PoolConfigError(msg)
+
+
+def one_round_trip(
+    conn: AsyncConnection[Any],
+) -> AbstractAsyncContextManager[object]:
+    """A block whose statements reach the server together; their results are there once it
+    ends, and the first one to fail raises then.
+
+    Only inside ``conn.transaction()``. On its own the block would be one implicit
+    transaction that commits even when Python raises in it, and where a deferred foreign
+    key that fails at the commit raises a bare ``OperationalError`` on a connection left
+    unusable. libpq before 14 has no pipeline mode: each statement is then its own round
+    trip, as without the block.
+    """
+    return conn.pipeline() if AsyncPipeline.is_supported() else nullcontext()
 
 
 @asynccontextmanager

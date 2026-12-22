@@ -539,7 +539,13 @@ to application-level hope.
   and root writes without a `read_id`, take `FOR KEY SHARE` on the head row so they cannot race a
   sweep, while a fenced root write updates the row's claim), and in a second statement
   (a fresh snapshot!) checks whether any newer root checkpoint exists (e.g., written by upstream
-  during a rolling deploy) before deleting all four tables atomically.
+  during a rolling deploy) before deleting all four tables atomically. `filter` narrows the
+  candidates by the metadata of each thread's latest root checkpoint, one PK probe per idle thread
+  until enough match ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)).
+- **Idle-thread thinning (`ext.asweep_thin`):** Picks idle threads with more than `keep_last`
+  checkpoints in some namespace, in `thread_id` order from a cursor, and runs
+  `aprune(keep_last=N)` on each. The cursor is needed because a thinned thread stays idle; its
+  head row is left alone so that `asweep_expired` still deletes it on time.
 - **Thread cloning (`acopy_thread`):** Acquires a per-target transaction advisory lock
   `(1869636468, hashtext(target))`, refuses occupied targets or mid-rehydrate copies of `opc:` rows,
   and copies checkpoints, blobs, writes, and `opc_blob_patch` rows in **one SQL statement** (patches

@@ -6,6 +6,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
+  `rehydrate_sync` and `compact_sync` (#56).
+- `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
+  thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
+  own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
+  threads a sweep would delete; reports still compare equal by their counts
+  ([ADR-0051](docs/adr/0051-retention-by-metadata-and-thinning.md)).
+- `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
+  `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
+  `last_thread_id` resumes the pass.
+
 ### Changed
 
 - `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`
@@ -14,6 +27,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
   the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
   cache.
+- `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
+  instead of checking one out per thread, and give it back between two threads whenever another
+  client waits for a connection, so a live put or read still waits for one thread's delete at
+  most (#53).
+- `adelete_thread`, `aprune`, `adelete_for_runs`, `acopy_thread` and `ext.afork_thread` (and their
+  sync twins) send the two statements that open their transaction together with psycopg's
+  pipeline mode, one network round trip fewer per call (per thread for `aprune` with
+  `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
+  by one, as before.
 
 ## [1.4.0] - 2026-12-16
 

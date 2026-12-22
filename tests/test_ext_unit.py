@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -19,6 +20,7 @@ from open_postgres_checkpointer.ext import (
     aget_channel_values,
     aget_latest_tuples,
     aimport_thread,
+    asweep_thin,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +44,7 @@ def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
         "ExportedBlob",
         "ExportedCheckpoint",
         "ExportedWrite",
+        "ThinReport",
         "ThreadExport",
         "aexport_thread",
         "afork_thread",
@@ -49,12 +52,14 @@ def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
         "aget_channel_values",
         "aget_latest_tuples",
         "aimport_thread",
+        "asweep_thin",
         "export_thread",
         "fork_thread",
         "get_channel_history",
         "get_channel_values",
         "get_latest_tuples",
         "import_thread",
+        "sweep_thin",
     }
     assert set(ext.__all__) == expected
     assert expected <= set(dir(ext))
@@ -83,6 +88,25 @@ async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
             await aget_channel_values(saver, {"configurable": {"thread_id": "t"}}, [])
             == {}
         )
+
+
+@pytest.mark.parametrize(
+    ("idle_for", "keep_last", "max_threads", "message"),
+    [
+        (timedelta(seconds=-1), 1, 1, "idle_for must be non-negative"),
+        (timedelta(0), 0, 1, "keep_last must be at least 1"),
+        (timedelta(0), 1, 0, "max_threads must be at least 1"),
+    ],
+)
+async def test_asweep_thin_refuses_arguments_before_reading_anything(
+    idle_for: timedelta, keep_last: int, max_threads: int, message: str
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match=message):
+            await asweep_thin(
+                saver, idle_for, keep_last=keep_last, max_threads=max_threads
+            )
 
 
 async def test_aget_channel_history_validates_limit() -> None:
