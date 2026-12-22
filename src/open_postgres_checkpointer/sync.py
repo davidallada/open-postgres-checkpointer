@@ -377,6 +377,12 @@ async def _tracked(coro: Coroutine[Any, Any, _T], calls: set[asyncio.Task[Any]])
 def _end_calls(loop: asyncio.AbstractEventLoop, gate: _LoopGate) -> None:
     """Refuse new calls and end those still running: the thread that made one waits for its
     result, and a stopped loop never delivers it. Ctrl-C cancels them without waiting."""
+
+    def cancel() -> None:
+        for call in gate.calls:
+            if not call.cancelling():  # else _end times the next one
+                call.cancel()
+
     with gate.lock:
         gate.closing = True
     ended = asyncio.run_coroutine_threadsafe(_end(gate.calls), loop)
@@ -386,22 +392,21 @@ def _end_calls(loop: asyncio.AbstractEventLoop, gate: _LoopGate) -> None:
             ended.result()
         except BaseException as e:  # raised below, once no thread is left waiting
             interrupt = e
-            loop.call_soon_threadsafe(_cancel, gate.calls)
+            loop.call_soon_threadsafe(cancel)
     if interrupt is not None:
         raise interrupt
 
 
 async def _end(tasks: set[asyncio.Task[Any]]) -> None:
-    """Wait for ``tasks``, and cancel those that do not finish in time."""
+    """Wait for ``tasks``, and cancel those that do not finish in time. One that Ctrl-C
+    cancelled during the wait gets a whole one before it is cancelled again."""
     pending = set(tasks)
     while pending:
+        cancels = {task: task.cancelling() for task in pending}
         _, pending = await asyncio.wait(pending, timeout=_CLOSE_WAIT_S)
-        _cancel(pending)
-
-
-def _cancel(tasks: set[asyncio.Task[Any]]) -> None:
-    for task in tasks:
-        task.cancel()
+        for task in pending:
+            if task.cancelling() == cancels[task]:
+                task.cancel()
 
 
 async def _shutdown_asyncgens() -> None:
