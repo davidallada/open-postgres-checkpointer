@@ -16,8 +16,8 @@ Sequential: one thread of N turns per arm (``--ns``, default 400), repeated ``--
 the arms interleaved inside each repeat, the order rotated by one arm per repeat. Each cell's
 database is dropped once measured, so its pages are not flushed during the next arm's run. Bytes per table after a plain ``VACUUM
 (ANALYZE)``: plain rather than FULL because it is what autovacuum leaves a running
-database with, and FULL would hide bloat that is a real cost of an arm; dead tuples are
-recorded beside it. ``pg_total_relation_size`` counts heap, TOAST and indexes, of
+database with, and FULL would hide bloat that is a real cost of an arm.
+``pg_total_relation_size`` counts heap, TOAST and indexes, of
 upstream's four tables and every ``opc_*`` table (the benchmark rule: our side tables count), raw and above the
 arm's empty schema (every table and index after setup and VACUUM, before a write; the disk
 bars are judged on the latter). Latency: ``aput`` over the last ``PUT_WINDOW`` puts,

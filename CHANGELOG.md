@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `PatchConfig(compression_level=N)`: the zstd level, 1 to 22, of the full copies a put stores
+  ([ADR-0053](docs/adr/0053-full-copy-compression-level.md), #56). The default, 3, writes the same
+  bytes as before. Patches and pending writes stay at level 3. `CalibrationReport.to_dict()` and
+  `opc-calibrate --json` now include the field in each configuration.
 - `ext.aexport_thread_stream` and `ext.aimport_thread_stream` (sync: `export_thread_stream`,
   `import_thread_stream`): a thread as a stream of bytes, bundle format version 2, exported and
   imported in memory that does not grow with the thread's length. Values stay plain upstream bytes;
@@ -56,6 +60,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pipeline mode, one network round trip fewer per call (per thread for `aprune` with
   `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
   by one, as before.
+- `ThreadExport.to_bytes()` compresses at gzip level 6 instead of 9: 1.2 to 2.3 times as fast in two
+  measurements, for a bundle at most 1 % larger. Bundles written before are read as before.
 
 ### Fixed
 

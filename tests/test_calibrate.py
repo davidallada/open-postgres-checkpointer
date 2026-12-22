@@ -174,6 +174,7 @@ def test_empty_corpus_keeps_defaults_and_renders() -> None:
     assert "n/a" in text
     parsed = json.loads(json.dumps(report.to_dict()))
     assert parsed["recommended_config"]["min_compress_bytes"] == 256
+    assert parsed["recommended_config"]["compression_level"] == 3
 
 
 def test_growing_chat_corpus_achieves_large_savings_and_keeps_defaults() -> None:

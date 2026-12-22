@@ -50,10 +50,12 @@ jobs:
         run: uv sync --frozen --all-groups
       # -P, not --upgrade: --upgrade lifts every installed package, and once moved psycopg
       # past the locked psycopg-binary, which breaks import. psycopg[binary] moves the pair.
+      # --exclude-newer lifts pyproject's seven-day cooldown for this step. Not per package:
+      # a new langgraph often needs a langgraph-prebuilt that is just as new.
       - id: upgrade
         name: Upgrade upstream to its newest releases
         run: >
-          uv pip install
+          uv pip install --exclude-newer '0 days'
           -P langgraph -P langgraph-checkpoint -P langgraph-checkpoint-postgres
           -P psycopg -P psycopg-binary
           langgraph langgraph-checkpoint langgraph-checkpoint-postgres 'psycopg[binary]'
@@ -85,8 +87,10 @@ jobs:
           tests/integration/test_conformance_baseline.py
       # Our saver on the newest upstream: what a fresh install of this package resolves.
       # The deselected tests share these files but were never part of this step.
+      # Also after a failed test step: whether our saver still works is the urgent answer.
       - id: ours
         name: Our saver against the newest upstream
+        if: ${{ !cancelled() && steps.imports.outcome == 'success' }}
         run: >
           uv run --no-sync pytest -m integration -q
           tests/integration/test_conformance.py

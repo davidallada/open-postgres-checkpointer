@@ -213,7 +213,6 @@ SELECT c.relname                                        AS table_name,
        COALESCE(pg_relation_size(c.reltoastrelid, 'main'), 0) AS toast_main,
        pg_indexes_size(c.oid)                           AS index_bytes,
        COALESCE(s.n_live_tup, 0)                        AS live_tuples,
-       COALESCE(s.n_dead_tup, 0)                        AS dead_tuples,
        COALESCE((SELECT sum(avail) FROM pg_freespace(c.oid)), 0)
      + CASE WHEN c.reltoastrelid <> 0
             THEN COALESCE((SELECT sum(avail) FROM pg_freespace(c.reltoastrelid)), 0)
@@ -257,7 +256,6 @@ class Measurement:
     payload_bytes: int
     blob_raw: int
     blob_stored: int
-    dead_tuples: int
     compression: str
     per_table: tuple[tuple[str, int], ...]
     #: Heap and TOAST free space per table (pg_freespacemap, after VACUUM). A table's bytes
@@ -312,7 +310,6 @@ async def measure(
         for r in rows
     )
     indexes = sum(int(cast("int", r["index_bytes"])) for r in rows)
-    dead = sum(int(cast("int", r["dead_tuples"])) for r in rows)
     methods = sorted(
         {str(r["method"]) for r in compression if r["method"] is not None}
     ) or ["(none: stored inline, uncompressed)"]
@@ -326,7 +323,6 @@ async def measure(
         payload_bytes=int(cast("int", row["payload_bytes"])),
         blob_raw=int(cast("int", row["blob_raw"])),
         blob_stored=int(cast("int", row["blob_stored"])),
-        dead_tuples=dead,
         compression=", ".join(methods),
         per_table=tuple(
             (str(r["table_name"]), int(cast("int", r["total_bytes"]))) for r in rows
@@ -433,7 +429,6 @@ def emit_disk_cells(
         "bytes",
     )
     cell(harness, arm, workload, n, "index_bytes", m.index_bytes, "bytes")
-    cell(harness, arm, workload, n, "dead_tuples", m.dead_tuples, "count")
     for table, size in m.per_table:
         cell(harness, arm, workload, n, f"table_bytes:{table}", size, "bytes")
     cell(harness, arm, workload, n, "peak_rss_growth_kb", peak_rss_kb, "KB")

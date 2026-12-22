@@ -170,7 +170,7 @@ not a result):
   load per core of 0.7 or more, or a PSI IO "full avg10" of 10 % or more (`_facts.py`). Its
   timings are not a measurement.
 
-Each harness's own output (`.out`) has more: client CPU, peak RSS growth, dead tuples, stored
+Each harness's own output (`.out`) has more: client CPU, peak RSS growth, stored
 value kinds, the concurrent split of each `put`. Every harness that measures disk also
 records the used figure, which subtracts heap and TOAST free space (`pg_freespacemap`, read
 after `VACUUM`): `used_bytes_above_empty_schema` beside `bytes_above_empty_schema`, else
@@ -231,11 +231,13 @@ An A/B between two commits runs both on one host, interleaved, and quotes the ta
 
     just bench-ab <base> <fix>                                 # every arm, as the rule asks
     just bench-ab <base> <fix> -- --ks 1 --reps 3              # your harness arguments
+    just bench-ab <base> <fix> --tag second                    # keep a second A/B beside the first
     just bench-ab --summarize <dir> <dir> ...                  # table runs already in the ledger
 
 It runs the `four-arm` case on a clean clone of each commit in the order base, fix, base, fix,
 so a drifting host does not land on one side only. Each run is an ordinary ledger directory,
-`<date>-<sha>-ab1` and `-ab2`, copied into `benchmarks/results/`. A failed run stops the A/B; its
+`<date>-<sha>-ab1` and `-ab2`, copied into `benchmarks/results/`. An A/B whose directories are
+already there stops before it runs; `--tag NAME` names them `-NAME-ab1` and `-NAME-ab2`. A failed run stops the A/B; its
 directory is copied to the temporary directory as `opc-ab-failed-<run>`, never into the ledger. With no harness arguments
 every arm runs, upstream with and without pipeline mode; arguments that narrow the arms narrow
 what the result can claim.

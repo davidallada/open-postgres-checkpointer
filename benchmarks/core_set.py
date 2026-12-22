@@ -332,7 +332,6 @@ async def _disk(uri: str, name: str, wl: str, n: int, empty: int) -> str:
     for table, free in m.free_per_table:
         _cell(name, wl, n, f"table_free_bytes:{table}", free, "bytes")
     _cell(name, wl, n, "index_bytes", m.index_bytes, "bytes")
-    _cell(name, wl, n, "dead_tuples", m.dead_tuples, "count")
     for table, size in m.per_table:
         _cell(name, wl, n, f"table_bytes:{table}", size, "bytes")
     return (
