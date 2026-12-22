@@ -6,6 +6,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
+  `rehydrate_sync` and `compact_sync` (#56).
+
 ## [1.4.0] - 2026-12-16
 
 ### Added
