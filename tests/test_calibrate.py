@@ -148,12 +148,12 @@ def test_base_cache_sizing_tiers_and_notes() -> None:
 
     # Very large target (> 1 GiB) rounds up to 128 MiB multiple
     size, _ = _select_base_cache_bytes(
-        p95_thread_base_bytes=20 * mib,
-        max_single_base_bytes=20 * mib,
+        p95_thread_base_bytes=21 * mib,
+        max_single_base_bytes=21 * mib,
         active_threads=64,
         oversized_blobs=0,
     )
-    assert size == 1280 * mib
+    assert size == 1408 * mib  # 64 x 21 = 1344, between two multiples
 
 
 # ── Corpus simulation and recommendation rules ──────────────────────────────────────────
