@@ -60,8 +60,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Leaving `OpenPostgresCheckpointer.from_conn_string`'s block while another thread is in a call no
-  longer leaves that thread, and with it the process, waiting forever. The call has five seconds
-  to finish the step it is on; after that it is cancelled and raises `CheckpointerError`.
+  longer leaves that thread waiting forever. The call has five seconds to finish; after that, or
+  on Ctrl-C, it is cancelled and raises `CheckpointerError`.
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
 
