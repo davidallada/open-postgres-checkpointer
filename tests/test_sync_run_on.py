@@ -87,22 +87,36 @@ def _saver_on_a_loop(
         loop.close()
 
 
+async def _rows_slow_to_close(closed: threading.Event) -> AsyncGenerator[int]:
+    """Rows without end that take a moment to close, and then set ``closed``."""
+    try:
+        while True:
+            yield 1
+    finally:
+        await asyncio.sleep(0.1)
+        closed.set()
+
+
 def test_an_iterator_stopped_early_is_closed_before_the_caller_goes_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     closed = threading.Event()
-
-    async def rows() -> AsyncGenerator[int]:
-        try:
-            while True:
-                yield 1
-        finally:
-            await asyncio.sleep(0.1)
-            closed.set()
-
     with _saver_on_a_loop(monkeypatch) as saver:
-        for _ in saver._iterate(rows()):
+        for _ in saver._iterate(_rows_slow_to_close(closed)):
             break
+        assert closed.is_set()
+
+
+def test_the_exit_waits_for_an_iterator_closed_during_a_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed = threading.Event()
+    with _saver_on_a_loop(monkeypatch) as saver:
+        iterator = saver._iterate(_rows_slow_to_close(closed))
+        next(iterator)
+        saver._gate.in_call.add(threading.get_ident())  # as in the middle of a call
+        cast("Generator[int]", iterator).close()
+        _end_calls(saver._loop, saver._gate)
         assert closed.is_set()
 
 
