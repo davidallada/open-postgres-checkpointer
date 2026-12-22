@@ -84,12 +84,14 @@ async def _run_exit_turns(app: Any, thread: str, turns: int) -> None:
 
 
 async def test_aget_latest_tuples_matches_aget_tuple_and_skips_missing(
-    saver: AsyncOpenPostgresCheckpointer,
+    saver: AsyncOpenPostgresCheckpointer, db: str, full_copies: bool
 ) -> None:
-    await put_values(saver, "t1", "01", {"big": ["a" * 2048], "n": 1})
+    big = [_content(i) for i in range(20)]  # does not compress away, so it patches
+    await put_values(saver, "t1", "01", {"big": big, "n": 1})
     await put_values(
-        saver, "t1", "02", {"big": ["a" * 2048, "b" * 128], "n": 2}, parent="01"
+        saver, "t1", "02", {"big": [*big, _content(20)], "n": 2}, parent="01"
     )
+    assert (await counts(db, "t1"))["opc_blob_patch"] == (0 if full_copies else 1)
     await put_values(saver, "t2", "01", {"big": ["c" * 2048], "n": 10})
     await saver.aput_writes(config("t2", "01"), [("pw", {"k": "v"})], "task-1")
     saver._base_cache.clear()
