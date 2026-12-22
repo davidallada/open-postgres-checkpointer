@@ -6,6 +6,7 @@ import asyncio
 import os
 import select
 import sys
+import time
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, Final
 
@@ -30,6 +31,11 @@ DEFAULT_KEEPALIVES: Final[dict[str, int]] = {
 }
 DEFAULT_CONNECT_TIMEOUT: Final = 10
 DEFAULT_APPLICATION_NAME: Final = "open-postgres-checkpointer"
+#: How long leaving ``open_pool`` waits for its background sweep to stop (as long as
+#: ``AsyncConnectionPool.close()`` waits for the pool's workers), and how often it repeats
+#: the cancellation meanwhile.
+_SWEEP_STOP_S: Final = 5.0
+_SWEEP_CANCEL_EVERY_S: Final = 0.05
 
 
 def merge_conn_kwargs(
@@ -124,6 +130,20 @@ def require_autocommit(conn: AsyncConnection[Any]) -> None:
         raise PoolConfigError(msg)
 
 
+async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
+    """Cancel ``sweep`` until it ends or ``_SWEEP_STOP_S`` has passed.
+
+    One cancellation is not enough: ``pool.check()`` catches it for the connection it is
+    checking and goes on to the next, whose check waits as long as the server does not
+    answer. ``asyncio.wait`` keeps the sweep's cancellation apart from the caller's own,
+    which must get through.
+    """
+    deadline = time.monotonic() + _SWEEP_STOP_S
+    while not sweep.done() and time.monotonic() < deadline:
+        sweep.cancel()
+        await asyncio.wait([sweep], timeout=_SWEEP_CANCEL_EVERY_S)
+
+
 @asynccontextmanager
 async def open_pool(
     conn_string: str,
@@ -202,7 +222,5 @@ async def open_pool(
         try:
             yield pool
         finally:
-            if sweep_task is not None and not sweep_task.done():
-                sweep_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await sweep_task
+            if sweep_task is not None:
+                await _stop_sweep(sweep_task)

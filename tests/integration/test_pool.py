@@ -244,6 +244,105 @@ def test_sync_from_conn_string_recovers_after_all_pooled_backends_terminated(
         assert 1 <= failed[0] < 4
 
 
+class _FrozenServer:
+    """Connection checks that never return, as when Postgres stops answering, once
+    :meth:`start_sweep` has made a pool sweep its idle connections."""
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, *, swallow_cancel: bool
+    ) -> None:
+        self.sweeping = asyncio.Event()
+        self.thawed = asyncio.Event()
+        self._fail_next = False
+        real = _connection.check_connection_fast
+
+        async def checkout_check(conn: AsyncConnection[Any]) -> None:
+            if self._fail_next:
+                self._fail_next = False
+                raise OperationalError("a dropped idle connection")
+            await real(conn)
+
+        async def frozen(_conn: AsyncConnection[Any]) -> None:
+            self.sweeping.set()
+            while not self.thawed.is_set():
+                try:
+                    await self.thawed.wait()
+                except asyncio.CancelledError:
+                    if not swallow_cancel:
+                        raise
+
+        monkeypatch.setattr(_connection, "check_connection_fast", checkout_check)
+        monkeypatch.setattr(
+            AsyncConnectionPool, "check_connection", staticmethod(frozen)
+        )
+
+    async def start_sweep(self, pool: AsyncConnectionPool[Any]) -> None:
+        await pool.wait()
+        self._fail_next = True
+        checkout = asyncio.create_task(pool.getconn())
+        await self.sweeping.wait()
+        checkout.cancel()  # it waits for a connection the sweep holds
+        await asyncio.wait([checkout])
+
+
+async def test_leaving_open_pool_stops_a_sweep_stuck_on_a_frozen_server(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """psycopg_pool's check() catches a cancellation for the connection it is checking and
+    goes on to the next one, so cancelling the sweep once left the exit waiting for as
+    long as the server stayed frozen."""
+    server = _FrozenServer(monkeypatch, swallow_cancel=False)
+    before = asyncio.all_tasks()
+
+    async def use_pool() -> None:
+        async with open_pool(db, min_size=4, max_size=4) as pool:
+            await server.start_sweep(pool)
+
+    use = asyncio.create_task(use_pool())
+    try:
+        await asyncio.wait([use], timeout=15)  # a hang guard, not a latency claim
+        assert use.done()
+        await use
+        assert asyncio.all_tasks() == before  # one left would hold up asyncio.run()
+    finally:
+        server.thawed.set()
+
+
+async def test_a_sweep_that_does_not_stop_holds_neither_the_exit_nor_a_cancellation(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exit gives up on such a sweep after ``_SWEEP_STOP_S``, and a caller's timeout
+    around the block ends the wait sooner instead of being swallowed with the sweep's own
+    cancellation."""
+    server = _FrozenServer(monkeypatch, swallow_cancel=True)
+    leaving = asyncio.Event()
+
+    async def use_pool() -> None:
+        async with open_pool(db, min_size=2, max_size=2) as pool:
+            await server.start_sweep(pool)
+            leaving.set()
+
+    try:
+        monkeypatch.setattr(_connection, "_SWEEP_STOP_S", 0.2)
+        use = asyncio.create_task(use_pool())
+        await asyncio.wait([use], timeout=15)  # a hang guard, not a latency claim
+        assert use.done()
+        await use
+
+        monkeypatch.setattr(_connection, "_SWEEP_STOP_S", 60.0)
+        server.sweeping.clear()
+        leaving.clear()
+        use = asyncio.create_task(use_pool())
+        await leaving.wait()
+        await asyncio.sleep(0.2)
+        assert not use.done()  # waiting for the sweep
+        use.cancel()
+        await asyncio.wait([use], timeout=15)
+        assert use.cancelled()
+    finally:
+        server.thawed.set()
+
+
 async def test_from_conn_string_healthy_checkouts_skip_ping_and_check_none_disables(
     db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

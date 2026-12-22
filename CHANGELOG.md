@@ -6,6 +6,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Leaving `open_pool()`, and so `from_conn_string`, no longer waits for as long as Postgres is
+  frozen when the pool was checking its idle connections at that moment, and a timeout or
+  cancellation around the block is no longer lost there.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added
