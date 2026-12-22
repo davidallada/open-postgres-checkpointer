@@ -62,6 +62,7 @@ def test_corpus_files_parse_and_carry_required_columns() -> None:
             if row["kind"] == "checkpoint":
                 for key in (
                     "thread_id",
+                    "checkpoint_ns",
                     "checkpoint_id",
                     "parent_checkpoint_id",
                     "checkpoint",
@@ -76,6 +77,7 @@ def test_corpus_files_parse_and_carry_required_columns() -> None:
                     "thread_id",
                     "checkpoint_id",
                     "task_id",
+                    "task_path",
                     "idx",
                     "channel",
                     "type",
