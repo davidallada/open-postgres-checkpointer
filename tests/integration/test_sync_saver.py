@@ -190,6 +190,8 @@ def test_sweep_expired_deletes_an_idle_thread(
 ) -> None:
     _put(sync_saver, config("t"), "01")
 
+    other_tenant = sync_saver.sweep_expired(timedelta(0), filter={"tenant": "x"})
+    assert other_tenant == SweepReport(swept=0, skipped=0, failed=0, more=False)
     preview = sync_saver.sweep_expired(timedelta(0), dry_run=True)
     assert preview == SweepReport(swept=1, skipped=0, failed=0, more=False)
     assert sync_saver.get_tuple(config("t")) is not None

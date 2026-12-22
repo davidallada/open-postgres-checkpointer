@@ -435,3 +435,28 @@ SELECT %(target)s,
 ON CONFLICT (thread_id) DO UPDATE
 SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
 """
+
+
+# ── asweep_thin ─────────────────────────────────────────────────────────────────────────
+
+# The idle threads with more than `keep_last` checkpoints in some namespace. A latest root
+# checkpoint newer than the head is upstream's, as in the core's `SWEEP_DELETE_SQL`. The
+# CASE orders the work: outside one, Postgres counts first, reading the whole history of
+# every idle thread and not only of the ones that match.
+THIN_CANDIDATES_SQL: LiteralString = """
+SELECT h.thread_id
+FROM opc_thread_head h
+CROSS JOIN LATERAL (
+    SELECT k.checkpoint_id, k.metadata FROM checkpoints k
+    WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
+    ORDER BY k.checkpoint_id DESC LIMIT 1
+) latest
+WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
+  AND CASE WHEN latest.checkpoint_id <= coalesce(h.head_id, '')
+                AND latest.metadata @> %(filter)s
+           THEN EXISTS (SELECT 1 FROM checkpoints k WHERE k.thread_id = h.thread_id
+                        GROUP BY k.checkpoint_ns HAVING count(*) > %(keep_last)s)
+           ELSE FALSE END
+ORDER BY h.thread_id
+LIMIT %(limit)s
+"""

@@ -36,6 +36,11 @@ if TYPE_CHECKING:
         get_channel_values,
         get_latest_tuples,
     )
+    from open_postgres_checkpointer.ext.retention import (
+        ThinReport,
+        asweep_thin,
+        sweep_thin,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "EXPORT_FORMAT_VERSION": (
@@ -49,6 +54,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ExportedCheckpoint",
     ),
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
+    "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "afork_thread": ("open_postgres_checkpointer.ext.fork", "afork_thread"),
@@ -65,6 +71,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "aget_latest_tuples",
     ),
     "aimport_thread": ("open_postgres_checkpointer.ext.portability", "aimport_thread"),
+    "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "fork_thread": ("open_postgres_checkpointer.ext.fork", "fork_thread"),
     "get_channel_history": (
@@ -80,6 +87,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "get_latest_tuples",
     ),
     "import_thread": ("open_postgres_checkpointer.ext.portability", "import_thread"),
+    "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
 __all__ = [
@@ -88,6 +96,7 @@ __all__ = [
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
+    "ThinReport",
     "ThreadExport",
     "aexport_thread",
     "afork_thread",
@@ -95,12 +104,14 @@ __all__ = [
     "aget_channel_values",
     "aget_latest_tuples",
     "aimport_thread",
+    "asweep_thin",
     "export_thread",
     "fork_thread",
     "get_channel_history",
     "get_channel_values",
     "get_latest_tuples",
     "import_thread",
+    "sweep_thin",
 ]
 
 

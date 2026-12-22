@@ -143,6 +143,11 @@ def config(
     return conf  # pyright: ignore[reportReturnType]
 
 
+def tagged(thread: str, **metadata: str) -> RunnableConfig:
+    """A thread's config whose ``metadata`` a put copies into the checkpoint's."""
+    return {**config(thread), "metadata": metadata}
+
+
 async def run_turns(
     app: Any, thread: str, turns: int, *, run_id: str | None = None
 ) -> None:
@@ -365,6 +370,34 @@ async def execute(
     """Run ``query`` on a connection of its own, autocommitted."""
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         await conn.execute(query, params)
+
+
+async def backdate(uri: str, thread: str) -> None:
+    """The database clock, faked: the thread was last written two hours ago."""
+    await execute(
+        uri,
+        """UPDATE opc_thread_head SET touched_at = now() - interval '2 hours'
+           WHERE thread_id = %s""",
+        (thread,),
+    )
+
+
+async def fail_checkpoint_deletes(uri: str, thread: str, sqlstate: str) -> None:
+    """Make every delete of ``thread``'s checkpoints fail with ``sqlstate``, where a
+    patching writer or a concurrent transaction would raise it."""
+    await execute(
+        uri,
+        """CREATE FUNCTION test_fail() RETURNS trigger AS $$
+           BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = TG_ARGV[0]; END
+           $$ LANGUAGE plpgsql""",
+    )
+    await execute(
+        uri,
+        sql.SQL(
+            """CREATE TRIGGER test_fail BEFORE DELETE ON checkpoints FOR EACH ROW
+               WHEN (OLD.thread_id = {}) EXECUTE FUNCTION test_fail({})"""
+        ).format(sql.Literal(thread), sql.Literal(sqlstate)),
+    )
 
 
 async def fetch(
