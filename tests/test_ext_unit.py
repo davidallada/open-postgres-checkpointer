@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -17,9 +19,12 @@ from open_postgres_checkpointer.ext import (
     ThreadExport,
     aget_channel_history,
     aget_channel_values,
+    aget_latest_channel_values,
     aget_latest_tuples,
     aimport_thread,
+    asweep_thin,
 )
+from open_postgres_checkpointer.ext import _sql as ext_sql
 
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
@@ -42,19 +47,28 @@ def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
         "ExportedBlob",
         "ExportedCheckpoint",
         "ExportedWrite",
+        "ThinReport",
         "ThreadExport",
         "aexport_thread",
+        "aexport_thread_stream",
         "afork_thread",
         "aget_channel_history",
         "aget_channel_values",
+        "aget_latest_channel_values",
         "aget_latest_tuples",
         "aimport_thread",
+        "aimport_thread_stream",
+        "asweep_thin",
         "export_thread",
+        "export_thread_stream",
         "fork_thread",
         "get_channel_history",
         "get_channel_values",
+        "get_latest_channel_values",
         "get_latest_tuples",
         "import_thread",
+        "import_thread_stream",
+        "sweep_thin",
     }
     assert set(ext.__all__) == expected
     assert expected <= set(dir(ext))
@@ -83,6 +97,43 @@ async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
             await aget_channel_values(saver, {"configurable": {"thread_id": "t"}}, [])
             == {}
         )
+
+
+async def test_aget_latest_channel_values_validates_and_short_circuits_empty() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(TypeError, match=r"thread_ids must be .* not a str"):
+            await aget_latest_channel_values(saver, "t", ["messages"])
+        with pytest.raises(TypeError, match=r"channels must be .* not a str"):
+            await aget_latest_channel_values(saver, ["t"], "messages")
+        assert await aget_latest_channel_values(saver, [], ["messages"]) == {}
+        assert await aget_latest_channel_values(saver, ["t"], []) == {}
+
+
+def test_the_default_fork_statement_is_the_one_released_in_1_4_0() -> None:
+    """`include_history=False` sends a statement of its own; the default sends the same
+    text as before it existed."""
+    digest = hashlib.sha256(ext_sql.FORK_THREAD_SQL.encode()).hexdigest()
+    assert digest == "a86dac88a2c5c3405d21a954995653a78610c7da3a6b1e129a18b790f601e2f5"
+
+
+@pytest.mark.parametrize(
+    ("idle_for", "keep_last", "max_threads", "message"),
+    [
+        (timedelta(seconds=-1), 1, 1, "idle_for must be non-negative"),
+        (timedelta(0), 0, 1, "keep_last must be at least 1"),
+        (timedelta(0), 1, 0, "max_threads must be at least 1"),
+    ],
+)
+async def test_asweep_thin_refuses_arguments_before_reading_anything(
+    idle_for: timedelta, keep_last: int, max_threads: int, message: str
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match=message):
+            await asweep_thin(
+                saver, idle_for, keep_last=keep_last, max_threads=max_threads
+            )
 
 
 async def test_aget_channel_history_validates_limit() -> None:
