@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
-from open_postgres_checkpointer.ext import aimport_thread_stream
+from open_postgres_checkpointer.ext import aimport_thread_stream, portability
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -206,6 +206,14 @@ async def test_a_damaged_stream_is_refused_before_the_database(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         await _import([data[i : i + chunk] for i in range(0, len(data), chunk)])
+
+
+async def test_a_value_too_large_for_a_statement_is_named_before_the_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(portability, "_VALUE_LIMIT", 2)
+    with pytest.raises(ValueError, match=r"'ch', '1'\) .* 3 bytes; .* 1 GiB"):
+        await _import([frame(GOOD)])
 
 
 async def test_a_version_1_bundle_is_named_as_one() -> None:

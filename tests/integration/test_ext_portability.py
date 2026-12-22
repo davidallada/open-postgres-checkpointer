@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from typing import Any, NamedTuple
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from psycopg import AsyncCursor
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -16,12 +18,18 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer.ext import (
     EXPORT_FORMAT_VERSION,
+    ExportedBlob,
+    ExportedCheckpoint,
+    ExportedWrite,
     ThreadExport,
     aexport_thread,
     aimport_thread,
+    aimport_thread_stream,
     export_thread,
     import_thread,
+    portability,
 )
+from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
     META,
@@ -37,7 +45,13 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _Chat, _chat_graph, _new_database, _subgraph_graph
+from .conftest import (
+    _Chat,
+    _chat_graph,
+    _new_database,
+    _subgraph_graph,
+    saver_with_cursor,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -363,3 +377,178 @@ async def test_import_refuses_a_put_committed_during_it_and_writes_nothing(
         "checkpoint_writes": 0,
         "opc_blob_patch": 0,
     }
+
+
+class _Sent(NamedTuple):
+    """One statement of an import, once the server took it."""
+
+    table: str
+    rows: int
+    bytes: int
+
+
+def _recording(sent: list[_Sent]) -> type[AsyncCursor[Any]]:
+    """A cursor that notes each import statement in ``sent``."""
+    tables = {
+        ext_sql.IMPORT_CHECKPOINTS_SQL: "checkpoints",
+        ext_sql.IMPORT_BLOBS_SQL: "blobs",
+        ext_sql.IMPORT_WRITES_SQL: "writes",
+    }
+
+    class Recording(AsyncCursor[Any]):
+        _dumped = 0
+
+        def _convert_query(self, query: Any, params: Any = None) -> Any:
+            # the parameters as they go into the message, prepared statement or not
+            converted = super()._convert_query(query, params)
+            self._dumped = sum(len(p) for p in converted.params or () if p is not None)
+            return converted
+
+        async def execute(self, query: Any, params: Any = None, **kwargs: Any) -> Any:
+            result = await super().execute(query, params, **kwargs)
+            if (table := tables.get(query)) is not None:
+                sent.append(_Sent(table, len(params["nss"]), self._dumped))
+            return result
+
+    return Recording
+
+
+def _wide_bundle() -> ThreadExport:
+    """In each table 60 rows of about 1 KB, one of 40 KB and 60 tiny ones."""
+    sizes = [*[1_000] * 60, 40_000, *[1] * 60]
+    rows = [(f"c{i:04}", size) for i, size in enumerate(sizes)]
+    return ThreadExport(
+        format_version=EXPORT_FORMAT_VERSION,
+        thread_id="src",
+        checkpoints=tuple(
+            ExportedCheckpoint(
+                "",
+                cid,
+                None,
+                None,
+                {"id": cid, "channel_values": {"inline": "x" * size}},
+                {"step": 1},
+            )
+            for cid, size in rows
+        ),
+        blobs=tuple(
+            ExportedBlob("", "m", cid, "bytes", b"x" * size) for cid, size in rows
+        ),
+        writes=tuple(
+            ExportedWrite("", cid, "task", "", 0, "m", "bytes", b"x" * size)
+            for cid, size in rows
+        ),
+    )
+
+
+def _as_stream(bundle: ThreadExport) -> list[bytes]:
+    """``bundle``'s rows as a version 2 bundle."""
+    writer = portability._StreamWriter(bundle.thread_id)
+    rows = iter([*bundle.checkpoints, *bundle.blobs, *bundle.writes])
+    chunks: list[bytes] = []
+    more = True
+    while more:
+        chunk, more = writer.feed(rows)
+        chunks.append(chunk)
+    return [*chunks, writer.finish()]
+
+
+async def _stored(uri: str, thread: str) -> list[list[tuple[Any, ...]]]:
+    """``thread``'s rows as the three tables hold them, in :func:`_bundled`'s form."""
+    return [
+        sorted(await fetch(uri, query, {"t": thread}), key=repr)
+        for query in (
+            """SELECT checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint,
+                      metadata
+               FROM checkpoints WHERE thread_id = %(t)s""",
+            """SELECT checkpoint_ns, channel, version, type, blob
+               FROM checkpoint_blobs WHERE thread_id = %(t)s""",
+            """SELECT checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type,
+                      blob
+               FROM checkpoint_writes WHERE thread_id = %(t)s""",
+        )
+    ]
+
+
+def _bundled(bundle: ThreadExport) -> list[list[tuple[Any, ...]]]:
+    """``bundle``'s rows by table, each table's sorted; a row starts with its key."""
+    return [
+        sorted(map(dataclasses.astuple, rows), key=repr)
+        for rows in (bundle.checkpoints, bundle.blobs, bundle.writes)
+    ]
+
+
+def _small_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 10_000)
+    monkeypatch.setattr(portability, "_STREAM_KEYS", 25)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_no_import_statement_carries_more_than_a_batch(
+    db: str, monkeypatch: pytest.MonkeyPatch, version: int
+) -> None:
+    """Postgres closes the connection on a message of 1 GiB, so what one statement
+    carries must not follow the thread's size, in any of the three tables."""
+    bundle = _wide_bundle()
+    chunks = _as_stream(bundle)
+    _small_batches(monkeypatch)
+    sent: list[_Sent] = []
+
+    async with saver_with_cursor(db, _recording(sent)) as saver:
+        if version == 1:
+            await aimport_thread(saver, bundle, target_thread_id="dst")
+        else:
+            await aimport_thread_stream(saver, chunks, target_thread_id="dst")
+
+    assert await _stored(db, "dst") == _bundled(bundle)
+    for table in ("checkpoints", "blobs", "writes"):
+        of_table = [s for s in sent if s.table == table]
+        assert sum(s.rows for s in of_table) == 121
+        assert max(s.rows for s in of_table) == 25
+        # the keys and the JSON's quoting fit in 5 KB beside the 10 KB of values
+        assert [s.rows for s in of_table if s.bytes > 15_000] == [1], table
+
+
+async def test_a_failure_in_a_later_statement_leaves_nothing_behind(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = _wide_bundle()
+    repeated = dataclasses.replace(bundle, writes=(*bundle.writes, bundle.writes[0]))
+    _small_batches(monkeypatch)
+    sent: list[_Sent] = []
+
+    async with saver_with_cursor(db, _recording(sent)) as saver:
+        with pytest.raises(ValueError, match="repeats a row key"):
+            await aimport_thread(saver, repeated, target_thread_id="dst")
+
+        # rows of every table were in when the last statement was refused
+        assert {s.table for s in sent} == {"checkpoints", "blobs", "writes"}
+        assert not any((await counts(db, "dst")).values())
+        assert await fetch(db, _HEADS) == []
+
+        await aimport_thread(saver, bundle, target_thread_id="dst")
+    assert await _stored(db, "dst") == _bundled(bundle)
+
+
+async def test_a_small_bundle_goes_in_as_one_statement_per_table(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """And row by row it stores the same, a NULL value alone in its statement included."""
+    sent: list[_Sent] = []
+    async with saver_with_cursor(db, _recording(sent)) as saver:
+        await run_turns(big_graph().compile(checkpointer=saver), "src", 3)
+        await execute(
+            db,
+            """INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type)
+               VALUES ('src', '', 'never_set', '1', 'empty')""",
+        )
+        bundle = await aexport_thread(saver, "src")
+        assert bundle is not None
+
+        await aimport_thread(saver, bundle, target_thread_id="dst")
+        assert [s.table for s in sent] == ["checkpoints", "blobs", "writes"]
+        monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 1)
+        await aimport_thread(saver, bundle, target_thread_id="by-row")
+
+    assert await _stored(db, "dst") == _bundled(bundle)
+    assert await _stored(db, "by-row") == _bundled(bundle)

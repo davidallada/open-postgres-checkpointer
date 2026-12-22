@@ -25,6 +25,7 @@ from open_postgres_checkpointer.ext import (
     aget_latest_tuples,
     aimport_thread,
     asweep_thin,
+    portability,
 )
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
@@ -262,6 +263,35 @@ async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
             await aimport_thread(saver, bad_blob)
         with pytest.raises(ValueError, match="non-portable encoding"):
             await aimport_thread(saver, bad_write)
+
+
+async def test_aimport_thread_names_a_value_too_large_for_a_statement_before_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(portability, "_VALUE_LIMIT", 2)
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    big_blob = ThreadExport(
+        format_version=EXPORT_FORMAT_VERSION,
+        thread_id="t",
+        checkpoints=(),
+        blobs=(
+            ExportedBlob("", "ch", "1", "bytes", b"xx"),
+            ExportedBlob("", "ch", "2", "bytes", b"xxx"),
+        ),
+        writes=(),
+    )
+    big_write = ThreadExport(
+        format_version=EXPORT_FORMAT_VERSION,
+        thread_id="t",
+        checkpoints=(),
+        blobs=(),
+        writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "bytes", b"xxx"),),
+    )
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match=r"'ch', '2'\) .* 3 bytes; .* 1 GiB"):
+            await aimport_thread(saver, big_blob)
+        with pytest.raises(ValueError, match=r"'t1', 0\) .* 3 bytes; .* 1 GiB"):
+            await aimport_thread(saver, big_write)
 
 
 async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None:
