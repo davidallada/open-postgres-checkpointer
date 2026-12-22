@@ -128,7 +128,9 @@ Or from the Actions tab, with no tag pushed by hand:
    It releases `main` as it is, taking the version from `__version__`, and refuses a
    version that is already tagged. The run creates the `v` tag itself, after the checks
    below and before PyPI, so a run that fails earlier leaves no tag and can simply be run
-   again.
+   again. A run that is refused or fails at PyPI or later leaves its tag, and a new run
+   would refuse the version: open the stopped run and choose **Re-run failed jobs**
+   instead, which GitHub allows for 30 days after the run started.
 
 The workflow then:
 

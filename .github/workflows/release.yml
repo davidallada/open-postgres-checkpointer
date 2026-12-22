@@ -61,7 +61,7 @@ jobs:
               exit 1
             fi
             if git rev-parse -q --verify "refs/tags/v${version}" > /dev/null; then
-              echo "::error::v${version} is already tagged. Merge the release/v... PR that prepare release opened, wait for CI on main, then run release again"
+              echo "::error::v${version} is already tagged. If an earlier release run made the tag and stopped at PyPI or later, open that run and choose 'Re-run failed jobs'. For a new version, merge the release/v... PR that prepare release opened, wait for CI on main, then run release again"
               exit 1
             fi
           elif [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
@@ -148,7 +148,8 @@ jobs:
 
   tag:
     # A manual run creates the tag here: after every check, before PyPI takes the version,
-    # so a refused or failed run leaves neither. A token-made tag starts no second run.
+    # so a run that a check stops leaves neither. One refused or failed at PyPI leaves the
+    # tag, and goes on with "Re-run failed jobs". A token-made tag starts no second run.
     if: github.event_name == 'workflow_dispatch'
     needs: [check, ci, pg-matrix, attest]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
