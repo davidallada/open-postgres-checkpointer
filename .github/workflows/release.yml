@@ -86,23 +86,22 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           version="${TAG#v}"
+          # The changelog section headed "## [$1]", up to the next "## [".
+          section() {
+            awk -v head="## [$1]" '
+              index($0, head) == 1 { found = 1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md
+          }
           mkdir notes
-          # The section headed "## [<version>]", up to the next "## [".
-          awk -v head="## [${version}]" '
-            index($0, head) == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md > notes/notes.md
+          section "${version}" > notes/notes.md
           if ! grep -q '[^[:space:]]' notes/notes.md; then
             echo "::error::CHANGELOG.md has no section headed ## [${version}]"
             exit 1
           fi
           # A change still under [Unreleased] would ship in this build but not in its notes.
-          if awk -v head="## [Unreleased]" '
-            index($0, head) == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md | grep -q '[^[:space:]]'; then
+          if [[ "$(section Unreleased)" =~ [^[:space:]] ]]; then
             echo "::error::CHANGELOG.md has entries under ## [Unreleased]; move them into ## [${version}]"
             exit 1
           fi
