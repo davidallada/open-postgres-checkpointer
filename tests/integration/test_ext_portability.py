@@ -37,7 +37,7 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _subgraph_graph
+from .conftest import _new_database, _subgraph_graph
 
 pytestmark = pytest.mark.integration
 
@@ -49,7 +49,7 @@ class _CustomRecord:
 
 
 async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
-    saver: AsyncOpenPostgresCheckpointer, fresh_db: str
+    saver: AsyncOpenPostgresCheckpointer, postgres_uri: str
 ) -> None:
     # Build a rich thread with patches, DeltaChannel history, pending writes, and subgraphs.
     app = big_graph().compile(checkpointer=saver)
@@ -70,14 +70,17 @@ async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
     restored = ThreadExport.from_bytes(bundle.to_bytes())
     assert restored == bundle
 
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as dst_saver:
+    async with (
+        _new_database(postgres_uri, "import_target") as target,
+        AsyncOpenPostgresCheckpointer.from_conn_string(target) as dst_saver,
+    ):
         await dst_saver.setup()
         imported_id = await aimport_thread(dst_saver, restored, target_thread_id="dst")
         assert imported_id == "dst"
         assert await read_back(dst_saver, "dst") == expected
 
         # Imported rows are plain upstream format, so upstream's saver reads them directly.
-        async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        async with AsyncPostgresSaver.from_conn_string(target) as upstream:
             up_head = await upstream.aget_tuple(config("dst"))
             assert up_head is not None
             assert up_head.checkpoint["id"] == head.checkpoint["id"]
@@ -85,7 +88,8 @@ async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
         # Continuing execution on the imported thread works cleanly.
         dst_app = big_graph().compile(checkpointer=dst_saver)
         await dst_app.ainvoke(
-            {"messages": [{"role": "user", "content": "after-import"}]}, config("dst")
+            {"messages": [{"role": "user", "content": "after-import"}]},
+            config("dst"),
         )
         final_state = await dst_app.aget_state(config("dst"))
         assert any(
