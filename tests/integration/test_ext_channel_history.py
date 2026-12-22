@@ -188,18 +188,23 @@ async def test_get_channel_history_sync_parity(db: str) -> None:
         mid = list(saver.list(config("t")))[2].config.get("configurable", {})[
             "checkpoint_id"
         ]
-        cases: list[tuple[Any, str, Any, int | None]] = [
-            (config("t"), "notes", None, None),
-            (config("t"), "notes", None, 2),
-            (config("t", mid), "notes", None, None),
-            (config("t"), "messages", app.channels["messages"], None),
-            (config("t"), "messages", app.channels["messages"], 2),
-            (config("t"), "absent", None, None),
-            (config("gone"), "notes", None, None),
+        cases: list[tuple[Any, str, Any, int | None, Any]] = [
+            (config("t"), "notes", None, None, None),
+            (config("t"), "notes", None, 2, None),
+            (config("t"), "notes", None, 2, config("t", mid)),
+            (config("t", mid), "notes", None, None, None),
+            (config("t"), "messages", app.channels["messages"], None, None),
+            (config("t"), "messages", app.channels["messages"], 2, None),
+            (config("t"), "absent", None, None, None),
+            (config("gone"), "notes", None, None, None),
         ]
         got = [
-            list(get_channel_history(saver, c, ch, channel_spec=spec, limit=lim))
-            for c, ch, spec, lim in cases
+            list(
+                get_channel_history(
+                    saver, c, ch, channel_spec=spec, before=before, limit=lim
+                )
+            )
+            for c, ch, spec, lim, before in cases
         ]
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
@@ -207,16 +212,16 @@ async def test_get_channel_history_sync_parity(db: str) -> None:
             [
                 e
                 async for e in aget_channel_history(
-                    async_saver, c, ch, channel_spec=spec, limit=lim
+                    async_saver, c, ch, channel_spec=spec, before=before, limit=lim
                 )
             ]
-            for c, ch, spec, lim in cases
+            for c, ch, spec, lim, before in cases
         ]
 
     assert got == want
     # not a comparison of empty lists: notes changes once a turn, messages twice (input,
     # reply); checkpoint `mid` is turn 4's input, before its notes change
-    assert [len(g) for g in got] == [4, 2, 3, 8, 2, 0, 0]
+    assert [len(g) for g in got] == [4, 2, 2, 3, 8, 2, 0, 0]
 
 
 def _mutate_nested(
