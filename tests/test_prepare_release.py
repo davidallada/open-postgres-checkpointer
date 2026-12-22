@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="the release script runs on Linux"
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_FILE = Path("src/open_postgres_checkpointer/__version__.py")
