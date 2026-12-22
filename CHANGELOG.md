@@ -31,8 +31,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `opc compact` quotes the thread id in its "pass `--after-thread` to continue" hint, so the
-  printed option still works when the id holds spaces or quotes.
+- `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
+  quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
+  empty or starts with `-`.
 - `asweep_expired`, `sweep_expired` and `opc sweep` count a thread whose delete deadlocks, for
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report.

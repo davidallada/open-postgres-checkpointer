@@ -154,7 +154,7 @@ class CompactReport:
         if self.has_more:
             if self.last_thread_id is not None:
                 lines.append(
-                    f"More threads remain (has_more=true); pass --after-thread {shlex.quote(self.last_thread_id)} to continue."
+                    f"More threads remain (has_more=true); pass --after-thread={shlex.quote(self.last_thread_id)} to continue."
                 )
             else:
                 lines.append(
