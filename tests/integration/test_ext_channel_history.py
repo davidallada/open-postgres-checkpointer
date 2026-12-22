@@ -20,7 +20,14 @@ from open_postgres_checkpointer.ext import (
     get_channel_history,
 )
 
-from ._lifecycle import big_graph, config, put_values, run_turns
+from ._lifecycle import (
+    _content,
+    big_graph,
+    blob_rows,
+    config,
+    put_values,
+    run_turns,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -326,18 +333,22 @@ async def test_base_put_and_get_complete_while_a_history_replay_is_in_progress(
 
 
 async def test_history_of_a_subgraph_namespace_reads_its_own_values_where_versions_coincide(
-    saver: AsyncOpenPostgresCheckpointer,
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """The root and a subgraph namespace of one thread hold the same channel at the same
-    version strings with different contents."""
-    base = ["base-" + "x" * 2048]
-    want: dict[str, list[list[str]]] = {"": [], "sub": []}
-    for ns in want:
+    version strings with different contents, patched against different versions."""
+    root = [_content(i) for i in range(20)]
+    sub = [_content(i) for i in range(100, 120)]
+    steps = {
+        "": [root, [*root, "root-2"], [*root, "root-2", "root-3"]],
+        # too small to patch against, so the second step is the full copy
+        "sub": [["sub-1"], sub, [*sub, "sub-3"]],
+    }
+    for ns, values in steps.items():
         parent: str | None = None
-        for step in range(1, 4):
-            value = [*base, *(f"{ns or 'root'}-{i}" for i in range(step))]
+        for step, value in enumerate(values, 1):
             await put_values(
-                saver,
+                ours,
                 "t",
                 f"0{step}",
                 {"notes": value},
@@ -346,19 +357,27 @@ async def test_history_of_a_subgraph_namespace_reads_its_own_values_where_versio
                 ns=ns,
             )
             parent = f"0{step}"
-            want[ns].insert(0, value)
 
+    patched = {(r[0], r[2]): r[4] for r in await blob_rows(db, "t")}
+    assert patched == {
+        ("", "1"): None,
+        ("", "2"): "1",
+        ("", "3"): "1",
+        ("sub", "1"): None,
+        ("sub", "2"): None,
+        ("sub", "3"): "2",
+    }
     got = {
         ns: [
             e.value
             async for e in aget_channel_history(
-                saver, config("t", checkpoint_ns=ns), "notes"
+                ours, config("t", checkpoint_ns=ns), "notes"
             )
         ]
-        for ns in want
+        for ns in steps
     }
 
-    assert got == want
+    assert got == {ns: values[::-1] for ns, values in steps.items()}
 
 
 async def test_history_from_a_checkpoint_id_that_does_not_exist_is_empty(
