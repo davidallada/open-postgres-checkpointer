@@ -443,11 +443,24 @@ async def test_the_sync_saver_streams_out_and_in(db: str) -> None:
     assert len(copy) == 9  # 3 turns of 3 checkpoints: not an empty comparison
 
 
+def _collect_after_inserts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Measure what an import holds, not psycopg's garbage: 3.3.6 dumps an array through a
+    closure that names itself, so each batch's values wait for the cycle collector."""
+    insert = portability._Import.insert
+
+    async def collecting(self: Any, *rows: Any) -> None:
+        await insert(self, *rows)
+        gc.collect()
+
+    monkeypatch.setattr(portability._Import, "insert", collecting)
+
+
 async def test_memory_stays_near_one_batch_however_long_the_thread_is(
     ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Python-allocated bytes only: zstd's window and libpq's buffers are not traced."""
     monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 1 << 20)
+    _collect_after_inserts(monkeypatch)
     size, versions = 1 << 20, 48
     await _big_thread(ours, "src", versions, size)
     gc.collect()
@@ -474,6 +487,7 @@ async def test_a_block_that_decompresses_to_a_whole_thread_is_imported_in_batche
     ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 1 << 20)
+    _collect_after_inserts(monkeypatch)
     size, versions = 1 << 20, 48
     await _big_thread(ours, "src", versions, size, repeated=True)
     data = b"".join(await _collect(aexport_thread_stream(ours, "src")))

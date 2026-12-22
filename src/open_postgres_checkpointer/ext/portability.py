@@ -1078,7 +1078,8 @@ async def aimport_thread_stream(
     `chunks` is the bundle's bytes in order, split anywhere: the chunks of
     [`aexport_thread_stream`][open_postgres_checkpointer.ext.aexport_thread_stream], or a
     file read in blocks. A plain iterable is read on a worker thread, since it may block.
-    Returns the imported thread ID.
+    A chunk is held until it is decompressed, so pass blocks and not the whole bundle at
+    once. Returns the imported thread ID.
 
     Does what [`aimport_thread`][open_postgres_checkpointer.ext.aimport_thread] does, in one
     transaction: plain `langgraph-checkpoint-postgres` rows, `acopy_thread`'s lock on the
