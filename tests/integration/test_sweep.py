@@ -52,6 +52,7 @@ from ._lifecycle import (
     put_checkpoint,
     read_config,
     root_ids,
+    run_turns,
     tagged,
     user_message,
     wait_for_lock,
@@ -291,8 +292,8 @@ async def test_a_thread_written_only_in_full_copies_mode_has_a_head_row_and_expi
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, full_copies_only=True
     ) as plain:
-        app = _chat_graph(_Chat).compile(checkpointer=plain)
-        await app.ainvoke(user_message("hi"), config("t"))
+        app = big_graph(delta=False).compile(checkpointer=plain)
+        await run_turns(app, "t", 3)  # enough for patches, were they on
         assert (await head_row(db, "t") or (None,))[0] == await newest_root_id(db, "t")
         assert (await counts(db, "t"))["opc_blob_patch"] == 0
         await backdate(db, "t")
