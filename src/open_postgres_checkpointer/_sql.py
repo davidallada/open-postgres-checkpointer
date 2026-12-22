@@ -26,6 +26,14 @@ def _ensure_head(cond: LiteralString) -> LiteralString:
     statement's rows are still uncommitted: the delete would not see them, and they would
     be left with no head row. When the sweep deleted the row first, ``held`` finds no row,
     so ``head`` inserts a new one.
+
+    One race is left open. When two of these statements start at once on a thread with no
+    head row, one inserts it; the other's ``head`` waits for that commit, then does nothing,
+    so it holds no lock on the row. A delete that runs after the first commit and before the
+    second does not wait for the second statement, whose rows are then left with no head
+    row: no sweep finds them until the next put or write to the thread gives it a new one.
+    Locking the row there (``DO UPDATE``) would close it, by a change to the SQL every
+    subgraph put runs.
     """
     return f"""held AS (
     SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s AND {cond} FOR KEY SHARE

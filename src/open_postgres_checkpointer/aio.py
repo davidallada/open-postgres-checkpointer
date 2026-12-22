@@ -1144,7 +1144,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         row, so a run that read the thread before is refused at its next put.
 
         One transaction: it first waits for any put or write holding the thread's head row,
-        so the delete includes what they commit.
+        so the delete includes what they commit. Rarely, it can miss one: when this saver's
+        first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
+        between their two commits does not wait for the second. What that one stored stays,
+        and `asweep_expired` does not find it until something writes to the thread again.
+        Deleting the thread once more removes it.
 
         Raises:
             psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
