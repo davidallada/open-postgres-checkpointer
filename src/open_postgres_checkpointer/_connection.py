@@ -10,7 +10,7 @@ import time
 from contextlib import asynccontextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING, Any, Final
 
-from psycopg import AsyncConnection, AsyncPipeline
+from psycopg import AsyncConnection, AsyncPipeline, capabilities
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import ProgrammingError
 from psycopg_pool import AsyncConnectionPool
@@ -139,13 +139,17 @@ async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
     answer. ``asyncio.wait`` keeps the sweep's cancellation apart from the caller's own,
     which is raised once the sweep has ended: ``asyncio.run()`` cancels a task left behind
     only once, and would wait for the server.
+
+    Before libpq 17 psycopg cancels in a thread that waits for the server as well, so the
+    sweep is cancelled once and left behind: one blocked thread, not one per connection.
     """
     deadline = time.monotonic() + _SWEEP_STOP_S
+    every = _SWEEP_CANCEL_EVERY_S if capabilities.has_cancel_safe() else _SWEEP_STOP_S
     cancelled: asyncio.CancelledError | None = None
-    while not sweep.done() and time.monotonic() < deadline:
+    while not sweep.done() and (left := deadline - time.monotonic()) > 0:
         sweep.cancel()
         try:
-            await asyncio.wait([sweep], timeout=_SWEEP_CANCEL_EVERY_S)
+            await asyncio.wait([sweep], timeout=min(every, left))
         except asyncio.CancelledError as e:
             cancelled = e
     if cancelled is not None:

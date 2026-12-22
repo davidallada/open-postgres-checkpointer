@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
-from psycopg import AsyncConnection, OperationalError
+from psycopg import AsyncConnection, OperationalError, capabilities
 from psycopg.errors import QueryCanceled
 from psycopg_pool import AsyncConnectionPool, AsyncNullConnectionPool, PoolClosed
 
@@ -252,6 +252,7 @@ class _FrozenServer:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *, cancels: float) -> None:
         self.sweeping = asyncio.Event()
         self.thawed = asyncio.Event()
+        self.cancelled = 0
         self._fail_next = False
         real = _connection.check_connection_fast
 
@@ -268,6 +269,7 @@ class _FrozenServer:
                 try:
                     await self.thawed.wait()
                 except asyncio.CancelledError:
+                    self.cancelled += 1
                     left -= 1
                     if left <= 0:
                         raise
@@ -335,6 +337,21 @@ async def test_a_sweep_that_does_not_stop_holds_neither_the_exit_nor_a_cancellat
     try:
         use = await _leave_open_pool(db, server, caller_cancels=caller_cancels)
         assert use.cancelled() is caller_cancels
+    finally:
+        server.thawed.set()
+
+
+async def test_an_old_libpq_is_asked_to_cancel_the_sweep_only_once(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before libpq 17 psycopg cancels in a thread that waits for the server, so repeating
+    it would block one of asyncio.to_thread()'s threads for every idle connection."""
+    monkeypatch.setattr(_connection, "_SWEEP_STOP_S", 0.2)
+    monkeypatch.setattr(capabilities, "has_cancel_safe", lambda: False)
+    server = _FrozenServer(monkeypatch, cancels=float("inf"))
+    try:
+        await _leave_open_pool(db, server, caller_cancels=False)
+        assert server.cancelled == 1
     finally:
         server.thawed.set()
 
