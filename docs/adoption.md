@@ -140,8 +140,8 @@ Closing a `graph.stream()` waits for its running nodes and checkpoint writes. Wh
 disconnects, FastAPI leaves the stream of a sync generator endpoint to Python's garbage collector,
 which can close it in the middle of another call. The wait may then never end, and the process hangs.
 The cause is in LangGraph and does not depend on the checkpointer
-([langgraph#9738](https://github.com/langchain-ai/langgraph/issues/9738)): under load, a test app on
-Python 3.13 hung after 40 to 66 disconnects with this saver, LangGraph's own and the in-memory one
+([langgraph#9738](https://github.com/langchain-ai/langgraph/issues/9738)): under load, a test app hung
+within 10 seconds in 17 of 18 runs, spread over this saver, LangGraph's own and the in-memory one
 ([issue #156](https://github.com/davidallada/open-postgres-checkpointer/issues/156)).
 
 In an ASGI app, use the async saver with `graph.astream()`. The same test ran through 1,301
