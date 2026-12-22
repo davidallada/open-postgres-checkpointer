@@ -78,6 +78,13 @@ def test_parse_duration_rejects_zero_negative_and_invalid(bad: str) -> None:
         cli_module.parse_duration(bad)
 
 
+@pytest.mark.parametrize("ambiguous", ["6M", " 6M ", "1D6M", "1d6M"])
+def test_parse_duration_refuses_an_uppercase_m(ambiguous: str) -> None:
+    """Read as minutes, a sweep meant for six months would delete nearly every thread."""
+    with pytest.raises(ValueError, match=r"minutes.*no unit for months"):
+        cli_module.parse_duration(ambiguous)
+
+
 # ── Lazy import hygiene ─────────────────────────────────────────────────────────────────
 
 

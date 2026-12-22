@@ -149,6 +149,41 @@ async def test_setup_gives_up_on_a_writer_that_never_ends(
             await saver.setup()
 
 
+@pytest.mark.parametrize(
+    ("migrated", "blocker"),
+    [
+        (False, _migrations.MIGRATIONS[0]),
+        (True, "LOCK TABLE opc_migrations IN SHARE ROW EXCLUSIVE MODE"),
+    ],
+    ids=["creating-a-ledger", "recording-a-version"],
+)
+async def test_setup_gives_up_on_a_ledger_another_transaction_holds(
+    fresh_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    migrated: bool,
+    blocker: LiteralString,
+) -> None:
+    """The ledgers' own statements wait for table locks too, so setup() ends within its
+    deadline only if they are bounded like the migrations they record."""
+    monkeypatch.setattr(_migrations, "_LOCK_WAIT_S", 0.3)
+    async with (
+        await AsyncConnection.connect(fresh_db) as other,
+        AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver,
+    ):
+        if migrated:
+            await saver.setup()
+            last = (_migrations.OPC_HEAD,)
+            await execute(fresh_db, "DELETE FROM opc_migrations WHERE v = %s", last)
+        await other.execute(blocker)
+
+        setup = asyncio.create_task(saver.setup())
+        await asyncio.wait([setup], timeout=10)
+        setup.cancel()  # one that never gives up fails the test instead of hanging it
+        with pytest.raises(MigrationError, match="open transaction"):
+            await setup
+
+
 async def test_upstreams_setup_after_ours_changes_nothing_and_upstream_still_works(
     db: str,
 ) -> None:
@@ -460,10 +495,10 @@ async def test_setup_kills_the_session_when_unlock_fails_after_migrating(
 
 
 class _FailRestoreTimeout(AsyncCursor[Any]):
-    """Fails only the restore ``set_config('statement_timeout', ...)`` call in finally."""
+    """Fails only the restore ``set_config(%s, %s, ...)`` call in finally."""
 
     async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-        if "set_config('statement_timeout', %s" in str(query):
+        if "set_config(%s, %s" in str(query):
             raise RuntimeError("boom-in-restore-timeout")
         return await super().execute(query, *args, **kwargs)
 

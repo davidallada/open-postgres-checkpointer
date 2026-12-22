@@ -31,8 +31,10 @@ async def test_migrate_logs_warning_when_retrying_on_table_lock(
 ) -> None:
     attempts = 0
 
-    async def fake_apply(*_args: Any, **_kwargs: Any) -> None:
+    async def fake_apply(_conn: Any, statement: str, *_a: Any, **_kw: Any) -> None:
         nonlocal attempts
+        if statement != _migrations.OPC_MIGRATIONS[-1]:
+            return  # a ledger's own statement
         attempts += 1
         if attempts == 1:
             raise LockNotAvailable("canceling statement due to lock timeout")
@@ -49,6 +51,9 @@ async def test_migrate_logs_warning_when_retrying_on_table_lock(
 
         async def fetchone(self) -> tuple[bool]:
             return (True,)
+
+        async def fetchall(self) -> list[tuple[str, str]]:
+            return []  # no timeout to clear
 
     class _FakeConn:
         closed = False

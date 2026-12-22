@@ -243,16 +243,22 @@ refuses calls in child processes with `CheckpointerError`.
 ## Command-line operations
 
 The package installs a unified `opc` CLI (also runnable as `python -m open_postgres_checkpointer`)
-for schema setup, scheduled thread expiry, calibration, and rollback:
+for schema setup, scheduled thread expiry, calibration, rollback, and moving one thread:
 
 - `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently (`--json`,
   `--prepare-threshold {N|none}`).
 - `opc sweep --older-than DURATION [CONNINFO]` — loops `asweep_expired` across batches until
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
-  or positive integer seconds.
+  or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
+  `M` is refused: write six months as `180d`.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+- `opc export --thread-id ID --output FILE [CONNINFO]` — writes one thread to a bundle file
+  (`--force`, `--json`, `--prepare-threshold {N|none}`).
+- `opc import --input FILE [CONNINFO]` — reads a bundle into a thread that has no rows
+  (`--target-thread-id`, `--json`, `--prepare-threshold {N|none}`).
+- `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.
@@ -314,6 +320,32 @@ Preview what a schedule would delete without mutating anything using
 preview pass capped at `--max-threads` (or `--batch-size`, default `100`, when `--max-threads`
 is omitted); `more=true` means additional eligible threads remain beyond that count.
 
+### Moving one thread (`opc export`, `opc import`, `opc inspect`)
+
+```bash
+# Write one thread to a file, look at it, and read it into another database
+opc export "$SOURCE_URI" --thread-id t1 --output t1.bundle
+opc inspect t1.bundle
+opc import "$TARGET_URI" --input t1.bundle
+
+# Or copy it under another ID without a file
+opc export "$DB_URI" --thread-id t1 --output - | opc import "$DB_URI" --input - --target-thread-id t1-copy
+```
+
+- **The bundle** is format version 2 ([ADR-0052](adr/0052-streamed-export-bundle.md)): plain upstream
+  rows as one zstd stream, written and read in memory that does not grow with the thread. `opc import`
+  and `opc inspect` also read version 1 files, written by `ThreadExport.to_bytes()`, which they hold
+  in memory whole.
+- **Export** writes to a temporary file beside `FILE` and renames it once the bundle is complete, so a
+  failed export leaves nothing under that name. An existing file is replaced only with `--force`. The
+  file is readable by its owner only (mode `0600`), since it holds the thread's messages in the clear.
+  The export keeps one connection and one snapshot open while it runs.
+- **Import** needs a database `opc setup` has run on and a thread ID with no rows, and prints that ID.
+  It runs in one transaction: a truncated or damaged bundle writes nothing. Import only from a trusted
+  source: the values are stored as given and reach the application's serializer on the next read.
+- **Inspect** reads the bundle to its end, so it also finds a truncated or damaged one (exit code 1). It
+  never deserializes a value.
+
 ## Calibrating configuration from existing data
 
 Before adopting — or after running in production — you can run `opc-calibrate` against an existing
@@ -374,6 +406,8 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(
 ) as saver:
     ...
 ```
+
+Synchronous code calls `calibrate_sync` with the same arguments instead.
 
 ## Compacting existing upstream history in place
 
@@ -472,6 +506,45 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   tested. Session mode keeps one server connection per client and has neither constraint; it is
   not tested either, nor is any pooler other than PgBouncer.
 
+## Reading from a replica
+
+To move reads off the primary, build a second saver on a pool to a hot standby. It needs no
+option of its own:
+
+```python
+async with (
+    AsyncOpenPostgresCheckpointer.from_conn_string(PRIMARY_URI) as saver,
+    AsyncOpenPostgresCheckpointer.from_conn_string(REPLICA_URI) as replica,
+):
+    app = builder.compile(checkpointer=saver)  # runs
+    history = builder.compile(checkpointer=replica)  # get_state, get_state_history
+```
+
+`tests/integration/test_read_replica.py` runs this against a streaming hot standby:
+
+- **Reads work.** `aget_tuple`, `alist`, a graph's `aget_state` (with `DeltaChannel` history),
+  `alist_threads`, and `aget_latest_tuples` and `aget_channel_values` from `ext`.
+- **Writes fail** with `psycopg.errors.ReadOnlySqlTransaction`: `aput`, `aput_writes`,
+  `adelete_thread`, `aprune`, `acopy_thread`, and so any graph run on the replica's saver.
+- **Run `setup()` on the primary.** On the standby it only succeeds once the primary's migrations
+  have been replayed there, when it has nothing to do. Until then the replica's saver raises
+  `MigrationError` on first use.
+
+A standby can lag, so a read may miss the newest checkpoints, and a thread it has not received yet
+reads as `None`. What that means for the primary depends on what you pass it:
+
+- **To a graph, pass the `thread_id` alone.** A config taken from a state or tuple names a
+  `checkpoint_id`, and LangGraph treats a run from it as time travel: it reads that checkpoint again
+  on the primary and continues from there. The fence does not refuse this, because that read is
+  fresh. If the primary had moved on, the thread's latest state silently loses the newer turns
+  (their checkpoints stay in its history). Any old config does the same, replica or not.
+- **Straight to the primary's saver, a lagging config is refused.** `aput` and `aput_writes` raise
+  `ThreadConflictError` when the thread has moved on since the replica's read, and write nothing.
+
+PostgreSQL can also cancel a long read on a standby that conflicts with replay
+([hot standby conflicts](https://www.postgresql.org/docs/current/hot-standby.html#HOT-STANDBY-CONFLICT));
+the saver does not retry it. Not tested.
+
 ## Supported versions
 
 | | Supported |
@@ -516,7 +589,7 @@ never regenerated to match the code; a new format adds files beside them.
 **Python API stability.** From 1.0.0 on, the public Python API is everything listed in
 `open_postgres_checkpointer.__all__` together with `open_postgres_checkpointer.rehydrate`
 (`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`), the `opc-rehydrate`
-CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
+CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `calibrate_sync`, `CalibrationReport`, `CorpusStats`,
 `ChannelBytes`, `StorageEstimate`, `DEFAULT_MAX_THREADS`, `DEFAULT_MAX_BYTES`, `DEFAULT_ACTIVE_THREADS`), the
 `opc-calibrate` CLI, `open_postgres_checkpointer.compact` (`compact`, `compact_sync`,
 `CompactReport`, `DEFAULT_BATCH_BYTES`), and the unified `opc` CLI (`setup`, `sweep`, `calibrate`, `rehydrate`, `compact`). Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,

@@ -26,14 +26,20 @@ if TYPE_CHECKING:
         ExportedWrite,
         ThreadExport,
         aexport_thread,
+        aexport_thread_stream,
         aimport_thread,
+        aimport_thread_stream,
         export_thread,
+        export_thread_stream,
         import_thread,
+        import_thread_stream,
     )
     from open_postgres_checkpointer.ext.reads import (
         aget_channel_values,
+        aget_latest_channel_values,
         aget_latest_tuples,
         get_channel_values,
+        get_latest_channel_values,
         get_latest_tuples,
     )
     from open_postgres_checkpointer.ext.retention import (
@@ -57,6 +63,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
+    "aexport_thread_stream": (
+        "open_postgres_checkpointer.ext.portability",
+        "aexport_thread_stream",
+    ),
     "afork_thread": ("open_postgres_checkpointer.ext.fork", "afork_thread"),
     "aget_channel_history": (
         "open_postgres_checkpointer.ext.history",
@@ -66,13 +76,25 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_channel_values",
     ),
+    "aget_latest_channel_values": (
+        "open_postgres_checkpointer.ext.reads",
+        "aget_latest_channel_values",
+    ),
     "aget_latest_tuples": (
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_tuples",
     ),
     "aimport_thread": ("open_postgres_checkpointer.ext.portability", "aimport_thread"),
+    "aimport_thread_stream": (
+        "open_postgres_checkpointer.ext.portability",
+        "aimport_thread_stream",
+    ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
+    "export_thread_stream": (
+        "open_postgres_checkpointer.ext.portability",
+        "export_thread_stream",
+    ),
     "fork_thread": ("open_postgres_checkpointer.ext.fork", "fork_thread"),
     "get_channel_history": (
         "open_postgres_checkpointer.ext.history",
@@ -82,11 +104,19 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "get_channel_values",
     ),
+    "get_latest_channel_values": (
+        "open_postgres_checkpointer.ext.reads",
+        "get_latest_channel_values",
+    ),
     "get_latest_tuples": (
         "open_postgres_checkpointer.ext.reads",
         "get_latest_tuples",
     ),
     "import_thread": ("open_postgres_checkpointer.ext.portability", "import_thread"),
+    "import_thread_stream": (
+        "open_postgres_checkpointer.ext.portability",
+        "import_thread_stream",
+    ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
@@ -99,18 +129,24 @@ __all__ = [
     "ThinReport",
     "ThreadExport",
     "aexport_thread",
+    "aexport_thread_stream",
     "afork_thread",
     "aget_channel_history",
     "aget_channel_values",
+    "aget_latest_channel_values",
     "aget_latest_tuples",
     "aimport_thread",
+    "aimport_thread_stream",
     "asweep_thin",
     "export_thread",
+    "export_thread_stream",
     "fork_thread",
     "get_channel_history",
     "get_channel_values",
+    "get_latest_channel_values",
     "get_latest_tuples",
     "import_thread",
+    "import_thread_stream",
     "sweep_thin",
 ]
 

@@ -7,6 +7,9 @@ Subcommands:
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
 - ``opc rehydrate [...]`` — forward to ``opc-rehydrate``.
 - ``opc compact [...]`` — forward to ``opc-compact``.
+- ``opc export [CONNINFO] --thread-id ID --output FILE`` — write one thread to a bundle.
+- ``opc import [CONNINFO] --input FILE`` — read a bundle into an unoccupied thread.
+- ``opc inspect FILE`` — say what a bundle holds, without a database.
 
 Also runnable via ``python -m open_postgres_checkpointer``.
 """
@@ -17,12 +20,17 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import re
 import sys
+import tempfile
+from collections import defaultdict
+from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import timedelta
+from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Final, TypeVar
 
 import psycopg
 
@@ -31,7 +39,14 @@ from open_postgres_checkpointer.__version__ import __version__
 from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Coroutine,
+        Generator,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
 _T = TypeVar("_T")
 
@@ -100,7 +115,8 @@ def parse_duration(raw: str) -> timedelta:
 
     Accepts single or combined units (``w``, ``d``, ``h``, ``m``, ``s`` — for example
     ``30d``, ``12h``, ``45m``, ``90s``, ``1d12h``) or bare positive integer seconds
-    (``3600``). Rejects zero, negative, duplicate-unit, or malformed strings.
+    (``3600``). Units may be uppercase except ``M``, which could be meant as months.
+    Rejects zero, negative, duplicate-unit, or malformed strings.
     """
     text = raw.strip().lower()
     if not text:
@@ -110,6 +126,12 @@ def parse_duration(raw: str) -> timedelta:
     if text.isascii() and text.isdigit():
         total_seconds = int(text)
     elif _DURATION_FULL.fullmatch(text):
+        if "M" in raw:
+            msg = (
+                f"invalid duration {raw!r}: write minutes as a lowercase 'm'; there is "
+                + "no unit for months, so give those in days ('180d')"
+            )
+            raise ValueError(msg)
         total_seconds = 0
         seen: set[str] = set()
         for amount_str, unit in _DURATION_TOKEN.findall(text):
@@ -252,6 +274,191 @@ async def _sweep(
         )
 
 
+_BUNDLE_BLOCK: Final = 64 * 1024
+"""Bytes read from a bundle file at a time."""
+
+
+@contextmanager
+def _bundle_output(name: str, *, force: bool) -> Generator[IO[bytes]]:
+    """Where an export writes: stdout for ``-``, else a file that takes its name only once
+    the block finishes, so a failed export leaves nothing and replaces nothing."""
+    if name == "-":
+        # its own buffer: a closed pipe is then reported here, not again at exit
+        with open(sys.stdout.fileno(), "wb", closefd=False) as out:
+            yield out
+        return
+    path = Path(name).resolve()  # through a symlink, not in place of it
+
+    def refuse_existing() -> None:
+        if path.exists() and not path.is_file():
+            msg = f"{name} is not a regular file"
+            raise ValueError(msg)
+        if path.exists() and not force:
+            msg = f"{name} already exists; pass --force to replace it"
+            raise ValueError(msg)
+
+    refuse_existing()
+    part = tempfile.NamedTemporaryFile(  # noqa: SIM115 -- closed below, before the rename
+        dir=path.parent, prefix=".opc-export-", delete=False
+    )
+    try:
+        with part:
+            yield part.file
+            part.flush()
+            os.fsync(part.fileno())
+        refuse_existing()  # again: the export may have taken minutes
+        Path(part.name).replace(path)
+    except BaseException:
+        Path(part.name).unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def _bundle_input(name: str) -> Generator[tuple[int, Iterator[bytes]]]:
+    """A bundle's format version, by its first byte, and its bytes in blocks, from stdin
+    for ``-``."""
+    from open_postgres_checkpointer.ext import portability
+
+    with nullcontext(sys.stdin.buffer) if name == "-" else Path(name).open("rb") as f:
+        first = f.read(_BUNDLE_BLOCK)
+        blocks = chain([first], iter(lambda: f.read(_BUNDLE_BLOCK), b""))
+        gzipped = first[:1] == bytes([portability._GZIP_MAGIC])  # pyright: ignore[reportPrivateUsage]
+        yield (1 if gzipped else 2), blocks
+
+
+async def _export(
+    conn_string: str,
+    *,
+    thread_id: str,
+    output: str,
+    force: bool,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import portability
+
+    written = 0
+    with _bundle_output(output, force=force) as out:
+        async with (
+            AsyncOpenPostgresCheckpointer.from_conn_string(
+                conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+            ) as saver,
+            aclosing(portability.aexport_thread_stream(saver, thread_id)) as chunks,
+        ):
+            async for chunk in chunks:
+                written += out.write(chunk)
+        if not written:
+            msg = f"thread {thread_id!r} has no rows"
+            raise ValueError(msg)
+    return {
+        "thread_id": thread_id,
+        "format_version": 2,
+        "output": output,
+        "bytes": written,
+    }
+
+
+async def _import(
+    conn_string: str,
+    *,
+    source: str,
+    target_thread_id: str | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import portability
+
+    with _bundle_input(source) as (version, blocks):
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(
+            conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+        ) as saver:
+            if version == 1:
+                thread_id = await portability.aimport_thread(
+                    saver,
+                    portability.ThreadExport.from_bytes(b"".join(blocks)),
+                    target_thread_id=target_thread_id,
+                )
+            else:
+                thread_id = await portability.aimport_thread_stream(
+                    saver, blocks, target_thread_id=target_thread_id
+                )
+    return {"thread_id": thread_id, "format_version": version}
+
+
+async def _inspect(source: str) -> dict[str, Any]:
+    from open_postgres_checkpointer.ext import portability as p
+
+    tables = ("checkpoints", "blobs", "writes")
+    namespaces: dict[str, dict[str, int]] = defaultdict(
+        lambda: dict.fromkeys(tables, 0)
+    )
+    channels: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"blob_bytes": 0, "write_bytes": 0}
+    )
+
+    def count(rows: Sequence[Any]) -> None:
+        for row in rows:
+            if isinstance(row, p.ExportedCheckpoint):
+                table = "checkpoints"
+            elif isinstance(row, p.ExportedBlob):
+                table = "blobs"
+                channels[row.channel]["blob_bytes"] += len(row.blob or b"")
+            else:
+                table = "writes"
+                channels[row.channel]["write_bytes"] += len(row.blob)
+            namespaces[row.checkpoint_ns][table] += 1
+
+    with _bundle_input(source) as (version, blocks):
+        if version == 1:
+            bundle = p.ThreadExport.from_bytes(b"".join(blocks))
+            thread_id = bundle.thread_id
+            count([*bundle.checkpoints, *bundle.blobs, *bundle.writes])
+        else:
+            reader = p._StreamReader()  # pyright: ignore[reportPrivateUsage]
+            async for rows in p._read_rows(reader, blocks):  # pyright: ignore[reportPrivateUsage]
+                count(rows)
+            thread_id = reader.thread_id
+    return {
+        "format_version": version,
+        "thread_id": thread_id,
+        **{t: sum(rows[t] for rows in namespaces.values()) for t in tables},
+        "namespaces": [
+            {"checkpoint_ns": ns, **rows} for ns, rows in sorted(namespaces.items())
+        ],
+        "channels": [
+            {"channel": channel, **size}
+            for channel, size in sorted(
+                channels.items(), key=lambda c: (-sum(c[1].values()), c[0])
+            )
+        ],
+    }
+
+
+def _format_inspection(report: Mapping[str, Any]) -> str:
+    """``opc inspect``'s text; names from the bundle are quoted, so none reaches the
+    terminal as a control sequence."""
+
+    def counts(rows: Mapping[str, Any]) -> str:
+        return (
+            f"{rows['checkpoints']} checkpoint(s), {rows['blobs']} blob(s), "
+            + f"{rows['writes']} write(s)"
+        )
+
+    lines = [
+        f"Bundle format version {report['format_version']}, "
+        + f"thread {report['thread_id']!r}: {counts(report)}",
+        "Namespaces:",
+        *(f"  {n['checkpoint_ns']!r}: {counts(n)}" for n in report["namespaces"]),
+        "Channels, largest first:",
+        *(
+            f"  {c['channel']!r}: {c['blob_bytes']:,} bytes in blobs, "
+            + f"{c['write_bytes']:,} bytes in writes"
+            for c in report["channels"]
+        ),
+    ]
+    return "\n".join(lines)
+
+
 def _prog_name() -> str | None:
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0.endswith("__main__.py"):
@@ -279,7 +486,8 @@ def _build_parser() -> tuple[
         prog=_prog_name(),
         description=(
             "Operational CLI for Open Postgres Checkpointer: schema setup, "
-            + "idle-thread sweeping, corpus calibration, and rollback."
+            + "idle-thread sweeping, corpus calibration, rollback, and thread export "
+            + "and import."
         ),
     )
     parser.add_argument(
@@ -315,7 +523,7 @@ def _build_parser() -> tuple[
         metavar="DURATION",
         help=(
             "minimum idle duration before a thread expires, e.g. '30d', '12h', "
-            + "'45m', '90s', '1d12h', or positive integer seconds"
+            + "'45m' (minutes), '90s', '1d12h', or positive integer seconds"
         ),
     )
     sweep_parser.add_argument(
@@ -362,14 +570,89 @@ def _build_parser() -> tuple[
         add_help=False,
         help="compress existing upstream rows in place",
     )
+    _add_bundle_parsers(subparsers)
     return parser, setup_parser, sweep_parser
+
+
+def _add_bundle_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    """``export``, ``import`` and ``inspect``; each one's ``run`` is its handler."""
+    export_parser = subparsers.add_parser(
+        "export",
+        help="write one thread to a portable bundle file",
+        description=(
+            "Write one thread to a bundle (format version 2): plain upstream rows, "
+            + "compressed as one stream, in memory that does not grow with the thread."
+        ),
+    )
+    _add_common_args(export_parser, json_help="emit the export summary as JSON")
+    export_parser.add_argument(
+        "--thread-id", required=True, metavar="ID", help="the thread to export"
+    )
+    export_parser.add_argument(
+        "--output",
+        required=True,
+        metavar="FILE",
+        help=(
+            "file to write, readable by its owner only, or '-' for stdout (the summary "
+            + "then goes to stderr); the file appears only once the export is complete"
+        ),
+    )
+    export_parser.add_argument(
+        "--force", action="store_true", help="replace --output when it already exists"
+    )
+    export_parser.set_defaults(run=_run_export, parser=export_parser)
+
+    import_parser = subparsers.add_parser(
+        "import",
+        help="read a bundle into an unoccupied thread",
+        description=(
+            "Read a bundle of either format version into a thread that has no rows, in "
+            + "one transaction, and print the thread's ID. Import only from a trusted "
+            + "source: the values are stored as given and reach the application's "
+            + "serializer on the next read."
+        ),
+    )
+    _add_common_args(import_parser, json_help="emit the import summary as JSON")
+    import_parser.add_argument(
+        "--input",
+        required=True,
+        metavar="FILE",
+        help="bundle to read, or '-' for stdin",
+    )
+    import_parser.add_argument(
+        "--target-thread-id",
+        default=None,
+        metavar="ID",
+        help="thread to import into (default: the exported thread's ID)",
+    )
+    import_parser.set_defaults(run=_run_import, parser=import_parser)
+
+    inspect_parser = subparsers.add_parser(
+        "inspect",
+        help="say what a bundle file holds, without a database",
+        description=(
+            "Read a bundle of either format version to its end and report its thread, "
+            + "row counts, namespaces and bytes per channel. Needs no database and "
+            + "deserializes no value. Values LangGraph stores inside the checkpoint row "
+            + "itself, numbers and strings, count under no channel."
+        ),
+    )
+    inspect_parser.add_argument(
+        "file", metavar="FILE", help="bundle to read, or '-' for stdin"
+    )
+    inspect_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="emit the report as JSON"
+    )
+    inspect_parser.set_defaults(run=_run_inspect)
 
 
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
     try:
         with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
             return runner.run(coro)
-    except (CheckpointerError, psycopg.Error, ValueError) as e:
+    except (CheckpointerError, psycopg.Error, ValueError, OSError) as e:
         sys.stderr.write(f"opc {label}: {e}\n")
         sys.exit(1)
     except KeyboardInterrupt:
@@ -443,6 +726,46 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
         sys.stdout.write(f"{summary.format_text()}\n")
 
 
+def _run_export(args: argparse.Namespace) -> None:
+    summary = _run_async(
+        "export",
+        _export(
+            args.conninfo,
+            thread_id=args.thread_id,
+            output=args.output,
+            force=args.force,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    text = (
+        json.dumps(summary, indent=2)
+        if args.as_json
+        else f"Exported thread {args.thread_id!r} to {args.output} "
+        + f"({summary['bytes']} bytes)."
+    )
+    (sys.stderr if args.output == "-" else sys.stdout).write(f"{text}\n")
+
+
+def _run_import(args: argparse.Namespace) -> None:
+    summary = _run_async(
+        "import",
+        _import(
+            args.conninfo,
+            source=args.input,
+            target_thread_id=args.target_thread_id,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    text = json.dumps(summary, indent=2) if args.as_json else summary["thread_id"]
+    sys.stdout.write(f"{text}\n")
+
+
+def _run_inspect(args: argparse.Namespace) -> None:
+    report = _run_async("inspect", _inspect(args.file))
+    text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
+    sys.stdout.write(f"{text}\n")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``opc`` and ``python -m open_postgres_checkpointer``."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
@@ -471,6 +794,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         _run_setup(args, setup_parser)
     elif args.command == "sweep":
         _run_sweep(args, sweep_parser)
+    else:
+        args.run(args)
 
 
 if __name__ == "__main__":

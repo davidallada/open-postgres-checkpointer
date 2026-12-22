@@ -8,6 +8,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ext.aexport_thread_stream` and `ext.aimport_thread_stream` (sync: `export_thread_stream`,
+  `import_thread_stream`): a thread as a stream of bytes, bundle format version 2, exported and
+  imported in memory that does not grow with the thread's length. Values stay plain upstream bytes;
+  one zstd stream with a 64 MiB window stores what each version of a channel added instead of the
+  whole value again. An import commits only after the bundle's end record, counts and checksum were
+  read, so a truncated or damaged bundle writes nothing. `ThreadExport` and version 1 bundles are
+  unchanged ([ADR-0052](docs/adr/0052-streamed-export-bundle.md), #56).
+- `opc export`, `opc import` and `opc inspect`: one thread to a version 2 bundle file or stdout, a
+  bundle of either version into an unoccupied thread, and what a bundle holds, read without a
+  database. A failed export leaves no file under its final name, and an existing one is replaced only
+  with `--force` (#56).
+- Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
+  what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
+  streaming standby.
+- `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
+  latest checkpoints, in one round trip.
+- `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
+  entry's `config` to get the next one.
+- `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
+  from it (ADR-0054). The default still copies the whole lineage.
+- `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
+  `rehydrate_sync` and `compact_sync` (#56).
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
   thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
@@ -19,6 +41,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`
+  entries are built from: a plain channel's `N` versions, or a `DeltaChannel`'s writes back to the
+  nearest snapshot. It fetched the channel's whole history before. The entries are the same.
+- `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
+  the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
+  cache.
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at
@@ -31,6 +59,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Leaving `OpenPostgresCheckpointer.from_conn_string`'s block while another thread is in a call no
+  longer leaves that thread waiting forever. The call has five seconds to finish; after that, or
+  on Ctrl-C, it is cancelled and raises `CheckpointerError`.
+- `opc sweep --older-than` refuses an uppercase `M`. It read `6M` as six minutes, so a sweep meant
+  for threads idle for six months deleted nearly every idle thread. Minutes are a lowercase `m`;
+  give months in days (`180d`).
+- `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
+  it yields no entry, so it could yield fewer entries than there were.
+- Leaving `open_pool()`, and so `from_conn_string`, no longer waits for as long as Postgres is
+  frozen when the pool was checking its idle connections at that moment, and a timeout or
+  cancellation around the block is no longer lost there.
+- `setup()` also clears an inherited `lock_timeout` and, on Postgres 17 and later,
+  `transaction_timeout` while it migrates, and restores them afterwards, as it did for
+  `statement_timeout`. While a concurrent index build waited for an older writer, a `lock_timeout`
+  cancelled it on every retry and a `transaction_timeout` ended the session, so `setup()` failed
+  and left an invalid index.
+- `setup()` raises `MigrationError` at its deadline when another open transaction blocks writes to
+  a migration ledger, or is still creating it. It used to wait for as long as that transaction
+  lasted.
+- The sync saver could hang for good when Python's garbage collector closed one of its iterators,
+  such as `list()`'s, before it was read to its end, at the moment the same thread was making
+  another call.
 - `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
   quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
   empty or starts with `-`.

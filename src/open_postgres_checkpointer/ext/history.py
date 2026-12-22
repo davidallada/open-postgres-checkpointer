@@ -14,9 +14,10 @@ from langgraph.checkpoint.serde.types import (
 
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext.reads import read_with_held_bases, stored_values
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Sequence
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointMetadata, PendingWrite
@@ -70,21 +71,25 @@ def _decode_channel_history(
     checkpoint_ns: str,
     channel: str,
     rows: Sequence[DictRow],
+    held: Mapping[_patch.Key, _patch.Base],
     channel_spec: ChannelProtocol[Any, Any, Any] | None,
     limit: int | None,
 ) -> list[ChannelVersion]:
-    """Build newest-first `ChannelVersion` entries from `_ext_sql.CHANNEL_HISTORY_*_SQL` rows."""
+    """Build newest-first `ChannelVersion` entries from `_ext_sql.CHANNEL_HISTORY_*_SQL` rows.
+
+    The rows start at the newest wanted entry. With a ``limit`` they stop at the hop the
+    oldest one is read from, which then counts as a change of its own; the newest ``limit``
+    entries are the same."""
     chain_rows: list[DictRow] = []
-    blob_rows: dict[_patch.Key, _patch.Encoded] = {}
+    value_rows: list[tuple[_patch.Key, DictRow]] = []
     writes_by_cp: dict[str, list[DictRow]] = {}
     for row in rows:
         kind = row["kind"]
         if kind == "c":
             chain_rows.append(row)
         elif kind == "b":
-            key: _patch.Key = (thread_id, checkpoint_ns, channel, row["version"])
-            blob_rows[key] = _patch.Encoded(
-                row["type"], row["blob"] or b"", row["base_version"]
+            value_rows.append(
+                ((thread_id, checkpoint_ns, channel, row["version"]), row)
             )
         else:
             writes_by_cp.setdefault(row["checkpoint_id"], []).append(row)
@@ -94,7 +99,7 @@ def _decode_channel_history(
 
     # Oldest checkpoint first (depth decreases down to 0 at target).
     chain_rows.sort(key=lambda r: -r["depth"])
-    stored = _patch.Stored(blob_rows)
+    stored = stored_values(value_rows, held)
 
     # Identify checkpoints where this channel's version appeared or changed from its parent.
     changed_indices: list[int] = []
@@ -134,9 +139,10 @@ def _decode_channel_history(
     )
 
     if not is_delta_channel:
-        selected = changed_indices[-limit:] if limit is not None else changed_indices
         out: list[ChannelVersion] = []
-        for idx in reversed(selected):
+        for idx in reversed(changed_indices):
+            if len(out) == limit:
+                break
             row = chain_rows[idx]
             changed_ver: str = row["version"]
             found_blob, val = _load_blob(changed_ver)
@@ -232,13 +238,21 @@ async def aget_channel_history(
     channel: str,
     *,
     channel_spec: ChannelProtocol[Any, Any, Any] | None = None,
+    before: RunnableConfig | None = None,
     limit: int | None = None,
 ) -> AsyncIterator[ChannelVersion]:
     """Yield committed changes to one channel along a thread's parent chain, newest first.
 
     Walks `parent_checkpoint_id` starting at `config`'s `configurable.checkpoint_id` (or
     the latest checkpoint in `configurable.thread_id` / `configurable.checkpoint_ns`),
-    fetching each distinct blob version (and patch base) once in a single query.
+    fetching each distinct blob version (and patch base) once in a single query. With
+    `limit`, it fetches only the values and writes those entries are built from. A patch
+    base the saver already holds is not transferred again.
+
+    To read a history in pages, pass `limit` and, from the second page on, the last entry's
+    `config` as `before`, with the same `config` each time. A page shorter than `limit` is
+    the last one. The pages join into the history read at once, also when a run adds
+    checkpoints to the thread in between.
 
     For a plain channel, only checkpoints where `channel`'s version changed are yielded.
     For a `DeltaChannel`, pass `channel_spec` (such as `graph.channels[channel]`); the
@@ -256,6 +270,8 @@ async def aget_channel_history(
         channel: Name of the channel whose history to read.
         channel_spec: Optional channel prototype (`ChannelProtocol`, e.g.
             `graph.channels[channel]`), required when `channel` is a `DeltaChannel`.
+        before: Yield only entries whose checkpoint is older than this config's
+            `checkpoint_id`, as `alist`'s `before` does.
         limit: Maximum number of versions to yield (newest first).
 
     Raises:
@@ -271,32 +287,42 @@ async def aget_channel_history(
     thread_id: str = configurable["thread_id"]
     checkpoint_ns: str = configurable.get("checkpoint_ns", "")
     checkpoint_id = get_checkpoint_id(config)
-    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-        _ext_sql.CHANNEL_HISTORY_BY_ID_SQL
-        if checkpoint_id
-        else _ext_sql.CHANNEL_HISTORY_LATEST_SQL,
-        {
-            "thread_id": thread_id,
-            "checkpoint_ns": checkpoint_ns,
-            "checkpoint_id": checkpoint_id,
-            "channel": channel,
-        },
-    )
-    if not rows:
-        return
-    # Not the saver's single codec thread: a long replay (and the caller's reducer) would
-    # hold up every concurrent put and read on this saver.
-    entries = await asyncio.to_thread(
-        _decode_channel_history,
-        saver,
-        thread_id,
-        checkpoint_ns,
-        channel,
-        rows,
-        channel_spec,
-        limit,
-    )
-    for entry in entries:
+    before_id = None if before is None else get_checkpoint_id(before)
+    if before is not None and before_id is None:
+        return  # as `alist`'s: no checkpoint is older than one with no id
+
+    async def read(held: Mapping[_patch.Key, _patch.Base]) -> list[ChannelVersion]:
+        rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+            _ext_sql.CHANNEL_HISTORY_BY_ID_SQL
+            if checkpoint_id
+            else _ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {
+                "thread_id": thread_id,
+                "checkpoint_ns": checkpoint_ns,
+                "checkpoint_id": checkpoint_id,
+                "channel": channel,
+                "before": before_id,
+                "limit": limit,
+                "held_version": next((key[3] for key in held), None),
+            },
+        )
+        # Not the saver's single codec thread: a long replay (and the caller's reducer)
+        # would hold up every concurrent put and read on this saver.
+        return await asyncio.to_thread(
+            _decode_channel_history,
+            saver,
+            thread_id,
+            checkpoint_ns,
+            channel,
+            rows,
+            held,
+            channel_spec,
+            limit,
+        )
+
+    for entry in await read_with_held_bases(
+        saver, [thread_id], checkpoint_ns, [channel], read
+    ):
         yield entry
 
 
@@ -306,6 +332,7 @@ def get_channel_history(
     channel: str,
     *,
     channel_spec: ChannelProtocol[Any, Any, Any] | None = None,
+    before: RunnableConfig | None = None,
     limit: int | None = None,
 ) -> Iterator[ChannelVersion]:
     """[`aget_channel_history`][open_postgres_checkpointer.ext.aget_channel_history] for the sync saver."""
@@ -315,6 +342,7 @@ def get_channel_history(
             config,
             channel,
             channel_spec=channel_spec,
+            before=before,
             limit=limit,
         )
     )

@@ -550,6 +550,9 @@ to application-level hope.
   `(1869636468, hashtext(target))`, refuses occupied targets or mid-rehydrate copies of `opc:` rows,
   and copies checkpoints, blobs, writes, and `opc_blob_patch` rows in **one SQL statement** (patches
   stay patches; zero decompression), minting a fresh `opc_head_seq` generation on the destination.
+  `ext.afork_thread` copies one checkpoint's lineage the same way, or with `include_history=False`
+  only what a run needs to go on from it
+  ([ADR-0054](adr/0054-fork-without-history.md)).
 
 ---
 
@@ -629,6 +632,10 @@ Each saver maintains a byte-bounded LRU `BaseCache` (default **64 MiB**, configu
   the full blobs from Postgres. Measured on Postgres 16 (485 KiB compressed / 1.1 MiB raw base):
   `2.784 ms` → **`0.916 ms` (−67.1%, 3.04× faster)**, with zero overhead on cold reads (which stay
   on plain `GET_LATEST_SQL`).
+- **`ext/` reads use held bases, never fill the cache:** `aget_channel_values`,
+  `aget_latest_channel_values` and `aget_channel_history` skip a base `BaseCache` holds the same way, and re-fetch on a stale one,
+  but they add no entry and leave the LRU order alone, so a one-off read cannot push out a base a
+  live run patches against. `aget_latest_tuples` reads every base from Postgres.
 - **Fast cold-cache base lookup (`BASES_SQL`):** On a cold direct `aput`, `BASES_SQL` extracts
   `c.checkpoint -> 'channel_versions' ->> w.channel` directly per requested channel instead of
   expanding the entire JSONB object with `jsonb_each_text` (**−27.7%** narrow / **−11.9%** wide)
@@ -666,10 +673,11 @@ query plans:
   saver's CPU-bound serialization, deserialization, and zstd compression off the asyncio event loop
   so network I/O and concurrent coroutines stay responsive, while confining zstd's short-lived large
   buffers to a **single glibc malloc arena** rather than fragmenting RSS across a multi-thread pool.
-- **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aget_latest_tuples` and
-  `aget_channel_history` decode with `asyncio.to_thread` instead, so a long decode does not hold up
-  live puts and reads. `aget_channel_values` and `aget_delta_channel_history` stay on the codec
-  thread.
+- **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aexport_thread_stream`,
+  `aget_latest_tuples`, `aget_latest_channel_values` and `aget_channel_history` decode with
+  `asyncio.to_thread` instead, so a long decode does not hold up live puts and reads.
+  `aimport_thread_stream` decompresses there too. `aget_channel_values` and
+  `aget_delta_channel_history` stay on the codec thread.
 - **Pending writes serialize on the event loop:** `aput_writes` serializes on the event loop and
   hops to the codec thread only to compress a large call's writes
   ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)).
