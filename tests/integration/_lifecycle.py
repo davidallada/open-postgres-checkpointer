@@ -270,12 +270,13 @@ class HandBuiltThread:
     ) -> str:
         """A checkpoint holding ``n_messages`` messages, by default under a random uuid4
         id; ``run_id`` goes into its metadata. Returns its id."""
-        cp = empty_checkpoint()
-        cp["id"] = checkpoint_id or str(uuid.uuid4())
         self._n += 1
         version = f"{self._n:04}"
-        cp["channel_values"] = {"m": messages(n_messages)}
-        cp["channel_versions"] = {"m": version}
+        cp = new_checkpoint(
+            checkpoint_id or str(uuid.uuid4()),
+            {"m": messages(n_messages)},
+            {"m": version},
+        )
         metadata: Any = {"source": "loop", "step": self._n, "parents": {}}
         if run_id is not None:
             metadata["run_id"] = run_id
