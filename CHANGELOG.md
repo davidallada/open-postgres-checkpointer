@@ -72,6 +72,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `setup()` raises `MigrationError` at its deadline when another open transaction blocks writes to
   a migration ledger, or is still creating it. It used to wait for as long as that transaction
   lasted.
+- The sync saver could hang for good when Python's garbage collector closed an iterator that was not
+  read to its end, such as `list()`'s, at the moment the same thread was making another call.
 
 ## [1.4.0] - 2026-12-16
 

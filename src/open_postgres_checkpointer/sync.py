@@ -309,7 +309,9 @@ class _LoopGate:
     __slots__ = ("closing", "lock")
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
+        # Reentrant: garbage collection under it can close an abandoned iterator, which
+        # makes a call from the same thread.
+        self.lock = threading.RLock()
         self.closing = False
 
 
