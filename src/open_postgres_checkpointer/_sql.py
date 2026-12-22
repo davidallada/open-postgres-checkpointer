@@ -908,7 +908,8 @@ SWEEP_CANDIDATES_SQL = _sweep_candidates_sql(_IDLE_THREADS)
 # Only threads whose latest root checkpoint's metadata contains the filter, as thread
 # listing matches it. Matched outside the sorted select, so the primary-key probes stop once
 # the call has its threads. The lock need not match again: it skips a thread any put of
-# ours wrote since, and the delete skips one upstream wrote.
+# ours wrote since, and the delete skips one upstream wrote. If adelete_for_runs meanwhile
+# deletes the checkpoint that matched, the thread goes as if swept just before that call.
 SWEEP_CANDIDATES_MATCHING_SQL = _sweep_candidates_sql(f"""SELECT i.* FROM (
     {_IDLE_THREADS}) i
     WHERE (SELECT k.metadata FROM checkpoints k
