@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import TYPE_CHECKING
+
+import pytest
 
 from open_postgres_checkpointer._connection import new_event_loop
 
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import Callable, Mapping
-
-    import pytest
 
 if sys.platform == "win32":
 
@@ -21,6 +22,14 @@ if sys.platform == "win32":
     ) -> Mapping[str, Callable[[], asyncio.AbstractEventLoop]]:
         """Run async tests on a selector event loop on Windows, as psycopg requires."""
         return {"selector": new_event_loop}
+
+
+@pytest.fixture
+def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's own git config (commit signing, hooks, templates) out of the
+    throwaway repositories a test creates."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 class OpenPool:

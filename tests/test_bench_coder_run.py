@@ -16,9 +16,10 @@ import pytest
 
 # The script runs only on Linux Coder workspaces: it detaches with a new POSIX session and reads
 # its run's state from /proc; on Windows Path.home() also ignores HOME.
-pytestmark = pytest.mark.skipif(
-    sys.platform != "linux", reason="Linux-only benchmark helper"
-)
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "linux", reason="Linux-only benchmark helper"),
+    pytest.mark.usefixtures("isolated_git_config"),
+]
 
 SCRIPT = Path(__file__).resolve().parents[1] / "benchmarks" / "_coder_run.py"
 

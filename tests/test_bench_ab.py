@@ -16,6 +16,8 @@ sys.path.insert(0, str(BENCH))
 _ab = importlib.import_module("_ab")
 _facts = importlib.import_module("_facts")
 
+pytestmark = pytest.mark.usefixtures("isolated_git_config")
+
 
 def _conc(rep: int, arm: str, turns_per_s: float) -> str:
     return (
