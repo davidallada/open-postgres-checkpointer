@@ -372,11 +372,9 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     prev_timeouts: dict[str, str] = {}
     try:
         async with conn.cursor(row_factory=tuple_row) as cur:
-            # Clear the session's or role's timeouts for the migration pass so a short
-            # app timeout neither preempts _SET_DDL_LOCK_TIMEOUT's retry loop nor cancels
-            # a backfill or CREATE INDEX CONCURRENTLY on a large adopted database
-            # (ADR-0046, ADR-0055). Saved via current_setting and restored via set_config
-            # (not RESET, which would lose one installed by a pool's configure callback).
+            # Clear them for the pass, so that none preempts _SET_DDL_LOCK_TIMEOUT's retry
+            # loop either (ADR-0046, ADR-0055). Restored via set_config, not RESET, which
+            # would lose one installed by a pool's configure callback.
             await cur.execute(
                 "SELECT name, current_setting(name, true) FROM unnest(%s::text[]) AS name",
                 (_CLEARED_TIMEOUTS,),

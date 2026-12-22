@@ -30,13 +30,18 @@ run like every other non-concurrent migration statement: in their own transactio
 
 - **Clear `lock_timeout` only around the concurrent statements** — rejected: the ledger statements
   would still wait without limit on a session that inherits no `lock_timeout`, which is the default.
+- **Give the session a 1-second `lock_timeout` and lift it around the concurrent statements** —
+  rejected: it would also bound the ledger reads, but only `ACCESS EXCLUSIVE` blocks those, and
+  it replaces the `SET LOCAL` that ADR-0043 chose with a setting to reset after each build.
 - **Clear `idle_session_timeout` as well** — rejected for now: it ends a migration only when it is
   shorter than the 2-second pause between retries.
 
 ## Consequences
 
 - `setup()` completes under any inherited `lock_timeout` or `transaction_timeout`.
-- A ledger another transaction holds makes `setup()` raise `MigrationError` at its deadline.
+- An open transaction that blocks writes to a ledger, or is still creating it, makes `setup()`
+  raise `MigrationError` at its deadline. One that also blocks reads (`ACCESS EXCLUSIVE`) still
+  makes `setup()` wait until it ends.
 - Each ledger statement costs a transaction of its own, only when there are migrations to apply.
 
 ## References
