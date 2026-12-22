@@ -67,6 +67,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   give months in days (`180d`).
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
+- Leaving `open_pool()`, and so `from_conn_string`, no longer waits for as long as Postgres is
+  frozen when the pool was checking its idle connections at that moment, and a timeout or
+  cancellation around the block is no longer lost there.
 - `setup()` also clears an inherited `lock_timeout` and, on Postgres 17 and later,
   `transaction_timeout` while it migrates, and restores them afterwards, as it did for
   `statement_timeout`. While a concurrent index build waited for an older writer, a `lock_timeout`
