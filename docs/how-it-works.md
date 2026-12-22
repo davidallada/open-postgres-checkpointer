@@ -673,10 +673,11 @@ query plans:
   saver's CPU-bound serialization, deserialization, and zstd compression off the asyncio event loop
   so network I/O and concurrent coroutines stay responsive, while confining zstd's short-lived large
   buffers to a **single glibc malloc arena** rather than fragmenting RSS across a multi-thread pool.
-- **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aget_latest_tuples`,
-  `aget_latest_channel_values` and `aget_channel_history` decode with `asyncio.to_thread` instead, so a long decode does not hold up
-  live puts and reads. `aget_channel_values` and `aget_delta_channel_history` stay on the codec
-  thread.
+- **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aexport_thread_stream`,
+  `aget_latest_tuples`, `aget_latest_channel_values` and `aget_channel_history` decode with
+  `asyncio.to_thread` instead, so a long decode does not hold up live puts and reads.
+  `aimport_thread_stream` decompresses there too. `aget_channel_values` and
+  `aget_delta_channel_history` stay on the codec thread.
 - **Pending writes serialize on the event loop:** `aput_writes` serializes on the event loop and
   hops to the codec thread only to compress a large call's writes
   ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)).

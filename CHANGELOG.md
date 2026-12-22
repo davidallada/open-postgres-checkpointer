@@ -8,6 +8,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ext.aexport_thread_stream` and `ext.aimport_thread_stream` (sync: `export_thread_stream`,
+  `import_thread_stream`): a thread as a stream of bytes, bundle format version 2, exported and
+  imported in memory that does not grow with the thread's length. Values stay plain upstream bytes;
+  one zstd stream with a 64 MiB window stores what each version of a channel added instead of the
+  whole value again. An import commits only after the bundle's end record, counts and checksum were
+  read, so a truncated or damaged bundle writes nothing. `ThreadExport` and version 1 bundles are
+  unchanged ([ADR-0052](docs/adr/0052-streamed-export-bundle.md), #56).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.

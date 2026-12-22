@@ -297,7 +297,9 @@ _SUBGRAPH = 100
 _SMALL_THREADS = 2_000
 
 
-async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
+async def _long_thread_among_many(
+    conn: AsyncConnection[Any], *, analyse: bool = True
+) -> None:
     """Thread ``t``: a parent chain of ``_CHAIN`` root checkpoints, each naming its own
     version of ``m``; every version after the first is a patch against the first. In
     namespace ``sub``, a chain of ``_SUBGRAPH`` checkpoints: only the newest names a root
@@ -354,7 +356,8 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
         """,
         counts,
     )
-    await conn.execute("VACUUM ANALYZE")
+    if analyse:
+        await conn.execute("VACUUM ANALYZE")
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
@@ -482,6 +485,60 @@ async def test_per_row_lookups_probe_the_key_on_a_long_thread_among_many(
     # linear in the thread: a fork also reads the whole thread to select and count it
     thread = _CHAIN + _SUBGRAPH
     assert read <= 5 * thread, f"{relation}: {read} rows read, thread of {thread}"
+
+
+@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+async def test_a_streamed_export_reads_a_never_analysed_thread_once(
+    db: str, mode: str
+) -> None:
+    """The key scan reads each patch row once: with no statistics a probe per value goes
+    through ``opc_blob_patch_base`` and reads the channel's every patch. A batch's rows
+    are primary-key probes: a join reads the whole thread again for each batch."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        for table in ("checkpoint_blobs", "opc_blob_patch"):
+            await conn.execute(
+                sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
+                    sql.Identifier(table)
+                )
+            )
+        await _long_thread_among_many(conn, analyse=False)
+        await conn.execute(
+            sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+        )
+        await conn.execute(
+            "PREPARE keys (text) AS "
+            + ext_sql.STREAM_BLOB_KEYS_SQL.replace("%(thread_id)s", "$1")
+        )
+        await conn.execute(
+            "PREPARE batch (text, text[], text[], text[]) AS "
+            + ext_sql.STREAM_BLOBS_SQL.replace("%(thread_id)s", "$1")
+            .replace("%(checkpoint_ns)s", "$2")
+            .replace("%(channel)s", "$3")
+            .replace("%(version)s", "$4")
+        )
+        batch = [f"{i:06d}" for i in range(1, _CHAIN // 2)]
+        plans: list[dict[str, Any]] = []
+        for call in (
+            sql.SQL("keys ('t')"),
+            sql.SQL("batch ('t', {}, {}, {})").format(
+                [""] * len(batch), ["m"] * len(batch), batch
+            ),
+        ):
+            cur = await conn.execute(
+                sql.SQL("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE {}").format(
+                    call
+                )
+            )
+            row = await cur.fetchone()
+            assert row is not None
+            plans.append(row[0][0]["Plan"])
+
+    keys, rows = plans
+    assert rows_read(keys, "opc_blob_patch") == _CHAIN - 1
+    # each value and, for a patch, its base's size
+    assert rows_read(keys, "checkpoint_blobs") <= 2 * _CHAIN
+    assert _join_filter_removed(keys) == 0
+    assert rows_read(rows, "checkpoint_blobs") == len(batch)
 
 
 def _join_filter_removed(plan: dict[str, Any]) -> int:

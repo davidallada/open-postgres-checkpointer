@@ -577,6 +577,94 @@ WHERE thread_id = %(thread_id)s
 ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 """
 
+# aexport_thread_stream reads each table twice in one snapshot: a server-side cursor over
+# the rows' keys and sizes, in the bundle's order (the primary key's), then the rows
+# themselves by key, as many as a batch's bytes allow.
+
+# `stored` is what the row's JSON takes as text: jsonb is parsed whole when it is read.
+STREAM_CHECKPOINT_KEYS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id,
+       octet_length(checkpoint::text) + octet_length(metadata::text) AS stored
+FROM checkpoints
+WHERE thread_id = %(thread_id)s
+ORDER BY checkpoint_ns, checkpoint_id
+"""
+
+# Successive versions of one channel follow each other, so the bundle's compressor finds
+# each value in the one before it. The thread's patch rows are grouped in rather than
+# probed for: with no statistics the planner prices `opc_blob_patch_base` like the primary
+# key, and each probe then reads every patch of the channel. The base's size is a
+# primary-key probe, whatever the estimates.
+STREAM_BLOB_KEYS_SQL: LiteralString = """
+SELECT b.checkpoint_ns, b.channel, b.version, b.stored, b.base_version,
+       coalesce(octet_length(f.blob), 0) AS base_stored
+FROM (
+    SELECT checkpoint_ns, channel, version, max(stored) AS stored,
+           max(base_version) AS base_version
+    FROM (
+        SELECT checkpoint_ns, channel, version,
+               coalesce(octet_length(blob), 0) AS stored, NULL::text AS base_version
+        FROM checkpoint_blobs WHERE thread_id = %(thread_id)s
+        UNION ALL
+        SELECT checkpoint_ns, channel, version, 0, base_version
+        FROM opc_blob_patch WHERE thread_id = %(thread_id)s
+    ) r
+    GROUP BY checkpoint_ns, channel, version
+) b
+LEFT JOIN LATERAL (
+    SELECT blob FROM checkpoint_blobs
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = b.checkpoint_ns
+      AND channel = b.channel AND version = b.base_version
+    LIMIT 1
+) f ON TRUE
+ORDER BY b.checkpoint_ns, b.channel, b.version
+"""
+
+STREAM_WRITE_KEYS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored
+FROM checkpoint_writes
+WHERE thread_id = %(thread_id)s
+ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
+"""
+
+STREAM_CHECKPOINTS_SQL: LiteralString = """
+SELECT k.checkpoint_ns, k.checkpoint_id, c.parent_checkpoint_id, c.type, c.checkpoint,
+       c.metadata
+FROM unnest(%(checkpoint_ns)s::text[], %(checkpoint_id)s::text[])
+    AS k(checkpoint_ns, checkpoint_id)
+CROSS JOIN LATERAL (
+    SELECT parent_checkpoint_id, type, checkpoint, metadata FROM checkpoints
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = k.checkpoint_ns
+      AND checkpoint_id = k.checkpoint_id
+    LIMIT 1
+) c
+"""
+
+STREAM_BLOBS_SQL: LiteralString = """
+SELECT k.checkpoint_ns, k.channel, k.version, b.type, b.blob
+FROM unnest(%(checkpoint_ns)s::text[], %(channel)s::text[], %(version)s::text[])
+    AS k(checkpoint_ns, channel, version)
+CROSS JOIN LATERAL (
+    SELECT type, blob FROM checkpoint_blobs
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = k.checkpoint_ns
+      AND channel = k.channel AND version = k.version
+    LIMIT 1
+) b
+"""
+
+STREAM_WRITES_SQL: LiteralString = """
+SELECT k.checkpoint_ns, k.checkpoint_id, k.task_id, k.idx, w.task_path, w.channel, w.type,
+       w.blob
+FROM unnest(%(checkpoint_ns)s::text[], %(checkpoint_id)s::text[], %(task_id)s::text[],
+            %(idx)s::int[]) AS k(checkpoint_ns, checkpoint_id, task_id, idx)
+CROSS JOIN LATERAL (
+    SELECT task_path, channel, type, blob FROM checkpoint_writes
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = k.checkpoint_ns
+      AND checkpoint_id = k.checkpoint_id AND task_id = k.task_id AND idx = k.idx
+    LIMIT 1
+) w
+"""
+
 IMPORT_CHECKPOINTS_SQL: LiteralString = """
 INSERT INTO checkpoints
     (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata)
