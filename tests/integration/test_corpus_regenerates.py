@@ -36,6 +36,8 @@ def _shape(path: Path) -> Counter[tuple[Any, ...]]:
             out[
                 kind,
                 row["checkpoint_ns"].split(":")[0],
+                # the format version: the saver's SQL depends on it
+                row["checkpoint"]["v"],
                 tuple(sorted(row["checkpoint"])),
                 tuple(sorted(row["metadata"])),
                 row["metadata"].get("source"),
