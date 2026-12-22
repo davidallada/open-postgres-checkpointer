@@ -266,12 +266,10 @@ ENV_JSON=$(cat <<JSON
 JSON
 )
 
-for ENV_NAME in pypi; do
-  if [[ "${DRY_RUN}" == "true" ]]; then
-    echo "[dry-run] PUT repos/${REPO}/environments/${ENV_NAME} (v* tags + main only): ${ENV_JSON}"
-    continue
-  fi
-
+ENV_NAME=pypi
+if [[ "${DRY_RUN}" == "true" ]]; then
+  echo "[dry-run] PUT repos/${REPO}/environments/${ENV_NAME} (v* tags + main only): ${ENV_JSON}"
+else
   echo "Configuring environment '${ENV_NAME}'..."
   gh api -X PUT "repos/${REPO}/environments/${ENV_NAME}" --input - <<<"${ENV_JSON}" >/dev/null
 
@@ -285,7 +283,7 @@ for ENV_NAME in pypi; do
         -f name="${name}" -f type="${type}" >/dev/null
     fi
   done
-done
+fi
 
 echo ""
 echo "Done. Remaining external steps (outside GitHub):"
