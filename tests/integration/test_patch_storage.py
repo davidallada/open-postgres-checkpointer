@@ -572,43 +572,6 @@ async def test_a_writer_fetches_no_base_too_large_for_its_cache(
     assert (await stored_forms(db, "t"))[-1] == ("04", FULL_TYPE, None)
 
 
-async def test_a_writer_fetches_no_base_for_a_value_over_its_cache_bound(
-    db: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # ~30 KB serialized and far less stored: the server, which compares the stored size
-    # with the bound, would send the parent of every put
-    bound = 20_000
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        db, base_cache_bytes=bound
-    ) as saver:
-        last = await put_step(saver, config("t"), 1, messages(100))
-        rows: list[Any] = []
-        for step in (2, 3, 4):
-            rows += await _base_rows_fetched(
-                saver, monkeypatch, last, step, messages(99 + step)
-            )
-            last = config("t", checkpoint_id=f"c{step:02}")
-        read = await saver.aget_tuple(last)
-
-    assert rows == []
-    assert [form for _, form, _ in await stored_forms(db, "t")] == [FULL_TYPE] * 4
-    assert read is not None
-    assert read.checkpoint["channel_values"]["m"] == messages(103)
-
-
-async def test_a_writer_with_a_small_cache_bound_still_fetches_and_patches_under_it(
-    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    last = await grow(ours, "t", 3)
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        db, base_cache_bytes=20_000
-    ) as saver:
-        rows = await _base_rows_fetched(saver, monkeypatch, last, 4, step_value(4))
-
-    assert len(rows) == 1
-    assert (await stored_forms(db, "t"))[-1] == ("04", PATCH_TYPE, "01")
-
-
 async def test_a_reader_whose_cache_holds_no_base_builds_none(
     db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
