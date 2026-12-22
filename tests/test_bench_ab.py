@@ -59,6 +59,27 @@ def _run_dir(
     return d
 
 
+def test_summarize_writes_the_table_beside_the_last_run_and_keeps_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The directories can be named in any order; a committed table is never replaced."""
+    base, fix = "6" * 40, "3" * 40
+    first = _run_dir(tmp_path, "b", base, [1.0], ts="2026-01-01T00:00:00+00:00")
+    last = _run_dir(tmp_path, "f", fix, [2.0], ts="2026-01-01T02:00:00+00:00")
+    middle = _run_dir(tmp_path, "b2", base, [1.0], ts="2026-01-01T01:00:00+00:00")
+    argv = ["--summarize", str(first), str(last), str(middle)]
+
+    assert _ab.main(argv) == 0
+
+    assert list(tmp_path.glob("*/_ab.md")) == [last / "_ab.md"]
+    (last / "_ab.md").write_text("committed", encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match="already exists"):
+        _ab.main(argv)
+    assert (last / "_ab.md").read_text(encoding="utf-8") == "committed"
+    assert "# A/B: base" in capsys.readouterr().out
+
+
 def test_table_pools_every_repetition_of_both_runs_per_commit(tmp_path: Path) -> None:
     # PR 69's ours K=1 turns/s: base 66c50f9, fix 3ec23f6, run base, fix, base, fix.
     base, fix = "6" * 40, "3" * 40

@@ -916,3 +916,11 @@ def test_validate_ledger_skips_unparseable_lines_without_hiding_outliers(
     assert "WARNING results/2026-01-01-abc1234-list/list_index.py.out:" in out
     assert "CONC W-delta K=1 | ours | turns/s" in out
     assert "1 outlier warning(s) in 1 run(s)" in out
+
+
+def test_a_record_names_the_versions_of_the_codec_and_the_pool() -> None:
+    """Both move a number; the container library that starts the server does not."""
+    versions = run_all._facts.versions()
+    assert {"psycopg-pool", "backports.zstd"} <= set(versions)
+    assert versions["psycopg-pool"] != "not-installed"
+    assert "testcontainers" not in versions

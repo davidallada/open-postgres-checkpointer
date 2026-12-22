@@ -5,7 +5,7 @@ fix, and copies each run's ledger directory (``<date>-<sha>-ab<n>``, or ``-NAME-
 ``--tag``) into ``benchmarks/results/``. It never replaces one that is there. With no harness
 arguments that is every arm, upstream with and without pipeline mode, so the benchmark rule
 holds. Then it prints one table over every repetition of every run and writes it to the last
-run's ``_ab.md``.
+run's ``_ab.md``, never over a table already there.
 
 The table is read from each run's output (its record's ``stdout_path``), not the cells:
 cells are gitignored, so the ``.out`` is what a committed ledger keeps. ``--summarize DIR...``
@@ -90,6 +90,10 @@ def _record(d: Path) -> dict[str, Any]:
         msg = f"{d}: an A/B needs one run record per directory, got {len(records)}"
         raise SystemExit(msg)
     return records[0]
+
+
+def _ran_at(d: Path) -> datetime:
+    return datetime.fromisoformat(_record(d)["ts"])
 
 
 def summarize(dirs: Sequence[Path]) -> str:
@@ -300,8 +304,14 @@ def main(argv: list[str]) -> int:
 
     table = summarize(dirs)
     sys.stdout.write("\n" + table)
-    (dirs[-1] / TABLE).write_text(table, encoding="utf-8")
-    sys.stdout.write(f"# table: {dirs[-1] / TABLE}\n")
+    # --summarize's directories come in any order; the record's ts says which ran last
+    last = max(dirs, key=_ran_at) if args.summarize else dirs[-1]
+    path = last / TABLE
+    if path.exists():
+        msg = f"# bench-ab: {path} already exists; the table above was not written"
+        raise SystemExit(msg)
+    path.write_text(table, encoding="utf-8")
+    sys.stdout.write(f"# table: {path}\n")
     return 0
 
 

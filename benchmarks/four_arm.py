@@ -159,7 +159,7 @@ async def sequential(
     graph_arms: dict[str, tuple[str, ...]],
     n: int,
     reps: int,
-    empty: dict[str, int],
+    empty: dict[str, gf.Measurement],
 ) -> None:
     gf.emit(f"\n## Sequential — one thread, N={n} turns through graph.ainvoke")
     for workload, arms in graph_arms.items():
@@ -197,7 +197,7 @@ async def sequential(
             cpu = [x for r in rs for x in r.step_cpu_ms]
             vs_upstream = (
                 f"bytes/upstream={rs[0].m.total_bytes / ref[0].m.total_bytes:.3f} "
-                f"above-empty/upstream={(rs[0].m.total_bytes - empty[name]) / (ref[0].m.total_bytes - empty['upstream']):.3f} "
+                f"above-empty/upstream={(rs[0].m.total_bytes - empty[name].total_bytes) / (ref[0].m.total_bytes - empty['upstream'].total_bytes):.3f} "
                 if ref
                 else ""
             )
@@ -526,7 +526,6 @@ async def run(args: Any) -> None:
     gf.emit(f"pool size: {gf.POOL_SIZE} connections on every pooled arm")
     gf.emit(gf.STATISTICS_LINE)
     t0 = time.perf_counter()
-    empty: dict[str, int] = {}
     graph_arms, shape_arms = (
         {
             workload: kept
@@ -541,10 +540,8 @@ async def run(args: Any) -> None:
         }
         for table in (GRAPH_ARMS, SHAPE_ARMS)
     )
-    for name in dict.fromkeys(a for arms in graph_arms.values() for a in arms):
-        empty[name] = await gf.empty_schema_bytes(base_uri, gf.ARMS[name])
-        gf.emit(f"EMPTY {name:<18} schema bytes after setup + VACUUM={empty[name]:,}")
-        _cell(name, "empty-schema", 0, "total_bytes", empty[name], "bytes")
+    names = dict.fromkeys(a for arms in graph_arms.values() for a in arms)
+    empty = await gf.empty_schemas(HARNESS, base_uri, [gf.ARMS[n] for n in names])
     ns = [int(x) for x in args.ns.split(",")]
     for n in ns:
         await sequential(base_uri, graph_arms | shape_arms, n, args.reps, empty)

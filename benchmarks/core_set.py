@@ -310,7 +310,7 @@ def change_updates(mode: str, steps: int, k: int) -> list[list[Any]]:
     return out
 
 
-async def _disk(uri: str, name: str, wl: str, n: int, empty: int) -> str:
+async def _disk(uri: str, name: str, wl: str, n: int, empty: gf.Measurement) -> str:
     """Bytes per table and index after ``VACUUM``, as cells; returns the report's disk part."""
     m = await gf.measure(
         uri,
@@ -319,24 +319,12 @@ async def _disk(uri: str, name: str, wl: str, n: int, empty: int) -> str:
         gf.PAYLOAD_SQL_UPSTREAM,
         gf.COMPRESSION_SQL_UPSTREAM,
     )
-    _cell(name, wl, n, "total_bytes", m.total_bytes, "bytes")
-    _cell(name, wl, n, "bytes_above_empty_schema", m.total_bytes - empty, "bytes")
-    _cell(
-        name,
-        wl,
-        n,
-        "used_bytes_above_empty_schema",
-        m.used_bytes - empty,
-        "bytes",
-    )
+    gf.emit_disk_cells(HARNESS, name, wl, n, m, empty)
     for table, free in m.free_per_table:
         _cell(name, wl, n, f"table_free_bytes:{table}", free, "bytes")
-    _cell(name, wl, n, "index_bytes", m.index_bytes, "bytes")
-    for table, size in m.per_table:
-        _cell(name, wl, n, f"table_bytes:{table}", size, "bytes")
     return (
-        f"total={m.total_bytes:>14,} above-empty={m.total_bytes - empty:>14,} "
-        f"used-above-empty={m.total_bytes - empty - m.free_bytes:>14,} "
+        f"total={m.total_bytes:>14,} above-empty={m.total_bytes - empty.total_bytes:>14,} "
+        f"used-above-empty={m.used_bytes - empty.used_bytes:>14,} "
         f"per-table={dict(m.per_table)}"
     )
 
@@ -392,7 +380,7 @@ async def thread(
     steps: int,
     expected: Mapping[str, Any],
     points: set[int],
-    empty: int,
+    empty: gf.Measurement,
     *,
     encrypted: bool = False,
     history: bool = False,
@@ -514,7 +502,7 @@ def _fold(updates: Sequence[list[Any]]) -> list[BaseMessage]:
 
 
 async def big_appends(
-    base_uri: str, mbs: Sequence[float], steps: int, empty: dict[str, int]
+    base_uri: str, mbs: Sequence[float], steps: int, empty: dict[str, gf.Measurement]
 ) -> None:
     for mb in mbs:
         gf.emit(f"\n## 1. Big appends — +{mb:g} MB per step, {steps} steps")
@@ -542,7 +530,11 @@ async def big_appends(
 
 
 async def change_modes(
-    base_uri: str, modes: Sequence[str], steps: int, k: int, empty: dict[str, int]
+    base_uri: str,
+    modes: Sequence[str],
+    steps: int,
+    k: int,
+    empty: dict[str, gf.Measurement],
 ) -> None:
     for mode in modes:
         gf.emit(f"\n## 2. Change mode {mode} — {steps} steps, k={k}")
@@ -577,7 +569,7 @@ async def long_thread(
     steps: int,
     every: int,
     kinds: Sequence[str],
-    empty: dict[str, int],
+    empty: dict[str, gf.Measurement],
 ) -> None:
     gf.emit(
         f"\n## 3. Long thread — {steps} steps of ~{LONG_MSG_BYTES} B, every {every}"
@@ -603,7 +595,9 @@ async def long_thread(
             await gf.drop_db(base_uri, gf.bench_db_name(f"core_b3-{kind}_{name}"))
 
 
-async def deep_history(base_uri: str, steps: int, empty: dict[str, int]) -> None:
+async def deep_history(
+    base_uri: str, steps: int, empty: dict[str, gf.Measurement]
+) -> None:
     gf.emit(
         f"\n## 4. Deep history — {steps} steps of ~{LONG_MSG_BYTES} B, "
         f"read at depths {DEPTHS} and the oldest"
@@ -721,7 +715,7 @@ async def fleet(
     threads: int,
     mbs: Sequence[float],
     rounds: int,
-    empty: dict[str, int],
+    empty: dict[str, gf.Measurement],
 ) -> None:
     gf.emit(
         f"\n## 5. Large-thread fleet — {threads} threads, first message "
@@ -877,7 +871,7 @@ async def elephant_and_mice(
     mouse_steps: int,
     elephant_mb: float,
     burst: int,
-    empty: dict[str, int],
+    empty: dict[str, gf.Measurement],
 ) -> None:
     gf.emit(
         f"\n## 6. Elephant and mice — {mice} threads of {mouse_steps} steps of "
@@ -990,7 +984,11 @@ async def elephant_and_mice(
 
 
 async def supervisor(
-    base_uri: str, steps: int, fanout: int, result_kb: float, empty: dict[str, int]
+    base_uri: str,
+    steps: int,
+    fanout: int,
+    result_kb: float,
+    empty: dict[str, gf.Measurement],
 ) -> None:
     size = int(result_kb * 1024)
     gf.emit(
@@ -1082,7 +1080,9 @@ async def supervisor(
             await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
 
 
-async def retention(base_uri: str, steps: int, empty: dict[str, int]) -> None:
+async def retention(
+    base_uri: str, steps: int, empty: dict[str, gf.Measurement]
+) -> None:
     gf.emit(f"\n## 8. Retention under writes — {steps} steps of {RETAIN_MSG_BYTES} B")
     updates = [[_msg("k", t, RETAIN_MSG_BYTES)] for t in range(steps)]
     expected = _fold(updates)
@@ -1213,7 +1213,7 @@ def small_updates(variant: str, steps: int) -> tuple[str, list[Any]]:
 
 
 async def small_floor(
-    base_uri: str, steps: int, sizes: Sequence[int], empty: dict[str, int]
+    base_uri: str, steps: int, sizes: Sequence[int], empty: dict[str, gf.Measurement]
 ) -> None:
     gf.emit(f"\n## 9. Small-value floor — {steps} steps")
     for variant in ("tiny-append", *(f"scratch{n}" for n in sizes), "edge", *WIDE):
@@ -1258,11 +1258,8 @@ async def run(args: Any) -> None:
     cache_bytes = gf.ARMS["ours"].cache_bytes or gf.DEFAULT_BASE_CACHE_BYTES
     gf.emit(f"ours base cache: {cache_bytes:,} bytes")
     t0 = time.perf_counter()
-    empty: dict[str, int] = {}
-    for name in [n for n in ARMS if n in _arms("plain") or n in _arms("delta")]:
-        empty[name] = await gf.empty_schema_bytes(base_uri, gf.ARMS[name])
-        gf.emit(f"EMPTY {name:<8} schema bytes after setup + VACUUM={empty[name]:,}")
-        _cell(name, "empty-schema", 0, "total_bytes", empty[name], "bytes")
+    names = [n for n in ARMS if n in _arms("plain") or n in _arms("delta")]
+    empty = await gf.empty_schemas(HARNESS, base_uri, [gf.ARMS[n] for n in names])
     benches = {int(b) for b in args.benches.split(",")}
     if 1 in benches:
         mbs = [float(x) for x in args.big_mb.split(",")]
@@ -1359,10 +1356,19 @@ def main() -> None:
         parser.error("--cache-mb must be above 0")
     if args.change_k < 1:
         parser.error("--change-k must be at least 1")
+    if args.long_every < 1:
+        parser.error("--long-every must be at least 1")
+    if min(args.mice, args.burst) < 1:
+        parser.error("--mice and --burst must be at least 1")
     # {"text": ""} alone serializes to 7 bytes and _edit rewrites 7 characters: below
     # this _sized never ends or _edit has no room
-    if min(int(x) for x in args.small_bytes.split(",")) < 32:
+    small = [int(x) for x in args.small_bytes.split(",")]
+    if min(small) < 32:
         parser.error("--small-bytes must each be at least 32")
+    # msgpack's string header grows at these lengths, so the serialized size skips
+    # these and _sized never ends
+    if skipped := sorted({39, 264, 65545, 65546} & set(small)):
+        parser.error(f"--small-bytes: no value serializes to exactly {skipped} bytes")
     asyncio.run(run(args))
 
 

@@ -59,11 +59,13 @@ TRACKED_SETTINGS = (
 KEY_DEPENDENCIES = (
     "open-postgres-checkpointer",
     "psycopg",
+    "psycopg-pool",
+    # the zstd the codec runs on below Python 3.14; "not-installed" from 3.14 on
+    "backports.zstd",
     "ormsgpack",
     "langgraph-checkpoint",
     "langgraph",
     "langgraph-checkpoint-postgres",
-    "testcontainers",
 )
 
 #: ``loadavg[0] / nproc`` at or above this marks the run ``contended``.  0.7 is a

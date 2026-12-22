@@ -308,11 +308,12 @@ async def sample(i: int, t0: float, saver: Any, uri: str, run: Run) -> dict[str,
         "db_bytes": db_bytes,
         "stats": dataclasses.asdict(saver.stats()),
     }
-    _lat(ARM, "soak", i, "put_ms", puts)
-    _lat(ARM, "soak", i, "get_tuple_ms", get_ms)
-    _lat(ARM, "soak", i, "turn_ms", turn_ms)
-    _cell(ARM, "soak", i, "rss_kb", point["rss_kb"], "KB")
-    _cell(ARM, "soak", i, "db_bytes", db_bytes, "bytes")
+    # n stays 0: the runner prints one table per (workload, n)
+    _lat(ARM, "soak", 0, "put_ms", puts, sample=i)
+    _lat(ARM, "soak", 0, "get_tuple_ms", get_ms, sample=i)
+    _lat(ARM, "soak", 0, "turn_ms", turn_ms, sample=i)
+    _cell(ARM, "soak", 0, "rss_kb", point["rss_kb"], "KB", sample=i)
+    _cell(ARM, "soak", 0, "db_bytes", db_bytes, "bytes", sample=i)
     gf.emit("SAMPLE " + json.dumps(point, sort_keys=True))
     return point
 
