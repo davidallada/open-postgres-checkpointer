@@ -20,6 +20,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
 from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -149,6 +150,24 @@ async def test_after_rehydrate_upstream_reads_every_checkpoint_state_and_history
         # with no side row left, our key holds back none of upstream's deletes
         await upstream.aprune(["t", "g-plain"], strategy="keep_latest")
         await upstream.adelete_thread("g-sub")
+
+
+async def test_rehydrate_on_dict_row_connections_restores_every_checkpoint(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """``dict_row`` is what upstream's saver asks of a caller's connections."""
+    await grow(ours, "t", 12)
+    listed = [t async for t in ours.alist(None)]
+    assert await _ours_left(db) != (0, 0)
+
+    report = await rehydrate(db, conn_kwargs={"row_factory": dict_row})
+
+    assert report.patches > 0
+    assert await _ours_left(db) == (0, 0)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        assert [t async for t in upstream.alist(None)] == [
+            without_token(t) for t in listed
+        ]
 
 
 async def test_a_base_many_patches_share_is_fetched_once_per_batch(
@@ -338,22 +357,26 @@ async def test_a_saver_that_finds_patching_off_in_put_writes_holds_no_base(
 
 class _CountingPolls:
     """The connection ``_wait_for_older_transactions`` polls on; sets ``looping`` at its
-    second poll, which it sends only after its first found a transaction to wait for."""
+    third poll, which it sends only after its second found a transaction of its first
+    still running."""
 
     def __init__(self, conn: AsyncConnection[Any], looping: asyncio.Event) -> None:
         self._conn = conn
         self._looping = looping
         self._polls = 0
 
-    async def execute(self, query: Any, params: Any = None) -> Any:
-        self._polls += 1
-        if self._polls == 2:
+    def cursor(self, **kwargs: Any) -> Any:
+        self._polls += 1  # one cursor per poll
+        if self._polls == 3:
             self._looping.set()
-        return await self._conn.execute(query, params)
+        return self._conn.cursor(**kwargs)
 
 
 async def _rehydrate_around(
-    open_txn: AsyncConnection[Any], uri: str, monkeypatch: pytest.MonkeyPatch
+    open_txn: AsyncConnection[Any],
+    uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    conn_kwargs: dict[str, Any] | None = None,
 ) -> bool:
     """Run ``rehydrate(uri)`` while ``open_txn`` holds a transaction open, and commit it
     once rehydrate is either seen polling again for older transactions or scanning. True
@@ -377,7 +400,7 @@ async def _rehydrate_around(
 
     monkeypatch.setattr(rehydrate_module, "_scan", scan)
     monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", wait)
-    task = asyncio.create_task(rehydrate(uri))
+    task = asyncio.create_task(rehydrate(uri, conn_kwargs=conn_kwargs))
     signals = [asyncio.create_task(e.wait()) for e in (scanned, looping)]
     async with asyncio.timeout(30):  # a hang guard, not a latency claim
         await asyncio.wait([task, *signals], return_when=asyncio.FIRST_COMPLETED)
@@ -441,8 +464,12 @@ async def test_rehydrate_names_the_sessions_it_waits_for(
     assert f"pid {pid} (report-job)" in caplog.text
 
 
+@pytest.mark.parametrize("row_factory", [tuple_row, dict_row])
 async def test_rehydrate_waits_for_a_put_that_started_before_patching_was_off(
-    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+    row_factory: Any,
 ) -> None:
     await grow(ours, "t", 3)
     # a put of ours in flight: its transaction began before the switch and has not ended
@@ -453,7 +480,9 @@ async def test_rehydrate_waits_for_a_put_that_started_before_patching_was_off(
                VALUES ('t', '', 'late', '01', 'opc:zstd:msgpack', %s)""",
             (_patch.compress(b"x" * 1000),),
         )
-        waited = await _rehydrate_around(late, db, monkeypatch)
+        waited = await _rehydrate_around(
+            late, db, monkeypatch, {"row_factory": row_factory}
+        )
 
     assert waited
     assert await _ours_left(db) == (0, 0)

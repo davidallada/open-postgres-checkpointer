@@ -212,11 +212,12 @@ refuses calls in child processes with `CheckpointerError`.
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
-  `sweep_expired` on the sync saver) on a schedule: it deletes whole threads no put of ours
-  touched for `idle_for`, on the database's clock. Make `idle_for` longer than your longest run;
-  a run whose thread was swept gets `ThreadConflictError` at its next put. Each call deletes at
-  most `max_threads` (100 by default) threads and returns a `SweepReport`; call it again while
-  `report.more` is true. Threads counted in `report.failed` are tried again on the next call.
+  `sweep_expired` on the sync saver) on a schedule: it deletes whole threads that no root put or
+  fenced root write of ours touched for `idle_for`, on the database's clock. Make `idle_for` longer
+  than your longest run; a run whose thread was swept gets `ThreadConflictError` at its next put.
+  Each call deletes at most `max_threads` (100 by default) threads and returns a `SweepReport`;
+  call it again while `report.more` is true. Threads counted in `report.failed` are tried again
+  on the next call.
 
   ```python
   while (await saver.asweep_expired(idle_for)).more:
@@ -411,7 +412,9 @@ heap and B-tree index overhead, and never writes to the database (`--thread-quer
 `SET TRANSACTION READ ONLY` via a server-side cursor). Sampling spreads `--max-bytes` of decoded
 bytes across the selected threads and redistributes unused budget from smaller threads to both
 earlier and later cut threads, so a corpus that fits under `--max-bytes` is read whole regardless
-of thread order while memory stays a small multiple of `--max-bytes`. Within each thread's share,
+of thread order while memory stays a small multiple of `--max-bytes` plus the two largest
+values: a read stops at the value that fills its share, and the server sends none after it.
+Within each thread's share,
 pending writes get at least half and whatever its blobs leave unused, so a thread that fits under
 its share is read whole. When the cap cuts a thread's blobs or pending writes, both are trimmed to
 their shared checkpoint prefix so neither table is over-represented in the cut sample; the report

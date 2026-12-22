@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import shlex
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -73,7 +74,7 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     assert "patched" not in text
     assert "compressed=4" in text
     assert "skipped_locked=1" in text
-    assert "--after-thread t-05" in text
+    assert "--after-thread=t-05" in text
 
     dry_text = compact_module.CompactReport(dry_run=True).format_text()
     assert "dry run" in dry_text.lower()
@@ -85,6 +86,34 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     ).format_text()
     assert "--after-thread" not in no_cursor_text
     assert "has_more=true" in no_cursor_text
+
+
+@pytest.mark.parametrize(
+    "thread_id",
+    ["acme corp", "o'brien", 'say "hi"', "-x", "--json", ""],
+    ids=["space", "apostrophe", "quotes", "dash", "like-an-option", "empty"],
+)
+def test_the_resume_hint_pasted_into_the_command_resumes_after_that_id(
+    thread_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pasted into a shell, the printed option gives ``opc compact`` the thread id."""
+    text = compact_module.CompactReport(
+        has_more=True, last_thread_id=thread_id
+    ).format_text()
+    hint = text.partition("; pass ")[2].partition(" to continue.")[0]
+    seen: list[object] = []
+
+    async def fake_compact(
+        _conn_string: str = "", **kwargs: object
+    ) -> compact_module.CompactReport:
+        seen.append(kwargs["after_thread"])
+        return compact_module.CompactReport()
+
+    monkeypatch.setattr(compact_module, "compact", fake_compact)
+
+    compact_module.main(shlex.split(hint))
+
+    assert seen == [thread_id]
 
 
 async def test_compact_refuses_invalid_arguments_before_connecting() -> None:

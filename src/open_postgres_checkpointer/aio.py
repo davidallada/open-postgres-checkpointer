@@ -104,6 +104,7 @@ from langgraph.checkpoint.serde.types import (
 )
 from psycopg import AsyncConnection, Connection
 from psycopg.errors import (
+    DeadlockDetected,
     ForeignKeyViolation,
     SerializationFailure,
     UniqueViolation,
@@ -237,8 +238,9 @@ class SweepReport:
     deleted or re-created since it was picked, or upstream wrote a newer checkpoint."""
     failed: int
     """Candidates whose delete failed with ``ForeignKeyViolation`` (a patching writer
-    committed against a value it deleted) or ``SerializationFailure``; the next call
-    tries them again."""
+    committed against a value it deleted), ``SerializationFailure`` or
+    ``DeadlockDetected`` (a prune of the same thread); the next call tries them
+    again."""
     more: bool
     """Whether more idle threads were found than the call's ``max_threads``."""
     thread_ids: tuple[str, ...] = field(default=(), compare=False)
@@ -452,10 +454,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self._codec_state = _CodecState(
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
         )
-        self._owns_codec = True
+        # Set on a with_allowlist() clone: the saver that owns the codec thread, kept alive
+        # as long as the clone is, because its __del__ shuts that thread.
+        self._owner: AsyncOpenPostgresCheckpointer | None = None
 
     def __del__(self) -> None:
-        if getattr(self, "_owns_codec", False) and not self._codec_state.closed:
+        # no _owner: __init__ failed before it made the codec thread
+        if getattr(self, "_owner", self) is None and not self._codec_state.closed:
             msg = (
                 f"unclosed {type(self).__name__}; use 'async with' or call "
                 "'await saver.aclose()' to shut down its codec worker thread"
@@ -467,10 +472,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self, extra_allowlist: Collection[tuple[str, ...]]
     ) -> BaseCheckpointSaver[str]:
         """Clone with a stricter msgpack allowlist; the clone shares this saver's codec
-        thread without owning its shutdown."""
+        thread without owning its shutdown, and keeps the owning saver alive."""
         clone = super().with_allowlist(extra_allowlist)
         if clone is not self:
-            cast("AsyncOpenPostgresCheckpointer", clone)._owns_codec = False
+            cast("AsyncOpenPostgresCheckpointer", clone)._owner = self._owner or self
         return clone
 
     def _check_open(self, *, check_pool: bool = False) -> None:
@@ -510,7 +515,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         since callers who passed a pool own its lifecycle. Calling it on a clone returned
         by ``with_allowlist`` is a no-op so the owning saver stays usable.
         """
-        if not self._owns_codec or self._codec_state.closed:
+        if self._owner is not None or self._codec_state.closed:
             return
         self._codec_state.closed = True
         self._base_cache.clear()
@@ -1134,7 +1139,16 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         row, so a run that read the thread before is refused at its next put.
 
         One transaction: it first waits for any put or write holding the thread's head row,
-        so the delete includes what they commit.
+        so the delete includes what they commit. Rarely, it can miss one: when this saver's
+        first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
+        between their two commits does not wait for the second. What that one stored stays,
+        and `asweep_expired` does not find it until something writes to the thread again.
+        Deleting the thread once more removes it.
+
+        Raises:
+            psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
+                ``adelete_for_runs``) ran at the same moment. Nothing was deleted, and
+                retrying is safe.
         """
         await self.aprune([thread_id], strategy="delete")
 
@@ -1183,6 +1197,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         - It fails with ``psycopg.errors.ForeignKeyViolation`` when a writer committed a
           patch against a full copy this one deletes (the foreign key's check reads the
           latest snapshot).
+        - It, or a delete of the same thread running meanwhile, fails with
+          ``psycopg.errors.DeadlockDetected`` when each waits for rows the other locked.
 
         Raises:
             TypeError: ``thread_ids`` is a single string.
@@ -1481,8 +1497,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         dry_run: bool = False,
         filter: dict[str, Any] | None = None,  # noqa: A002 -- alist's name
     ) -> SweepReport:
-        """Delete whole threads that no root-namespace put of this saver touched for
-        `idle_for`, on the database's clock; at most `max_threads` per call.
+        """Delete whole threads that no root-namespace put or fenced root-namespace write
+        ([`aput_writes`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput_writes])
+        of this saver touched for `idle_for`, on the database's clock; at most
+        `max_threads` per call.
 
         The application calls it on a schedule of its choosing; the saver starts no task.
         Each thread goes in its own transaction, deleting what `adelete_thread` deletes,
@@ -1525,6 +1543,28 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if max_threads < 1:
             msg = f"max_threads must be at least 1; got {max_threads!r}"
             raise ValueError(msg)
+        return await self._sweep_expired(
+            idle_for,
+            max_threads=max_threads,
+            dry_run=dry_run,
+            filter=filter,
+            left_alone=set(),
+        )
+
+    async def _sweep_expired(
+        self,
+        idle_for: timedelta,
+        *,
+        max_threads: int,
+        dry_run: bool,
+        filter: dict[str, Any] | None,  # noqa: A002 -- alist's name
+        left_alone: set[str],
+    ) -> SweepReport:
+        """One ``asweep_expired`` pass over the idle threads not in ``left_alone``.
+
+        The threads this pass skips or fails to delete are added to ``left_alone``, so a
+        caller that passes the same set to its next pass tries each thread once.
+        """
         # 1. Pick the idle threads, oldest first. One extra tells whether more wait.
         candidates = await self._fetch(
             _sql.SWEEP_CANDIDATES_MATCHING_SQL if filter else _sql.SWEEP_CANDIDATES_SQL,
@@ -1533,6 +1573,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 "limit": max_threads + 1,
                 "dry_run": dry_run,
                 "filter": Jsonb(filter),  # only the matching statement names it
+                "left_alone": list(left_alone),
             },
         )
         more = len(candidates) > max_threads
@@ -1559,13 +1600,19 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     candidate = remaining.popleft()
                     try:
                         deleted = await self._sweep_thread(conn, candidate, idle_for)
-                    except (ForeignKeyViolation, SerializationFailure):
+                    except (
+                        ForeignKeyViolation,
+                        SerializationFailure,
+                        DeadlockDetected,
+                    ):
                         failed += 1
+                        left_alone.add(candidate["thread_id"])
                     else:
                         if deleted:
                             swept.append(candidate["thread_id"])
                         else:
                             skipped += 1
+                            left_alone.add(candidate["thread_id"])
                     # returned now, the pool gives it to whoever has waited longest
                     if self.pool.get_stats()["requests_waiting"]:
                         break

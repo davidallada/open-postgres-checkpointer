@@ -17,8 +17,9 @@ class MigrationError(CheckpointerError):
     ones this saver writes, so it refuses instead of guessing.
 
     `setup()` also raises it when its deadline runs out while waiting for the migration
-    lock or while colliding with a concurrent `setup()` creating the same schema. Neither
-    is a schema mismatch: call `setup()` again once the other session finishes.
+    lock, while colliding with a concurrent `setup()` creating the same schema, or while
+    waiting for a table that an open transaction holds. None of these is a schema mismatch:
+    call `setup()` again once the other session finishes or that transaction ends.
     """
 
 

@@ -1021,6 +1021,8 @@ def _build_context(commit: dict[str, Any]) -> dict[str, Any]:
     """Resolve a server, capture the facts, and write the harness-side context."""
     provenance = "DATABASE_URI (external)" if os.environ.get("DATABASE_URI") else ""
     uri = _server.database_uri()
+    # Raises for a server that is down, before anything of an earlier run is removed.
+    _connect(uri).close()
     if not provenance:
         provenance = f"throwaway {_server.postgres_image()} testcontainer"
         # One server for every harness, so the recorded facts are the facts of the
@@ -1164,19 +1166,6 @@ def main(argv: list[str]) -> int:
     schema = load_schema()
     host_start = _facts.host_sample()
     commit = _facts.commit_facts(HERE.parent)
-    if args.ledger:
-        stamp = f"{time.strftime('%Y-%m-%d', time.gmtime())}-{commit['short_sha']}"
-        run_dir = RESULTS / (f"{stamp}-{args.tag}" if args.tag else stamp)
-        # A same-day re-run at the same sha replaces the directory: cells are appended,
-        # and a harness this run did not select must not leave its old files behind.
-        if run_dir.exists():
-            shutil.rmtree(run_dir)
-        run_dir.mkdir(parents=True)
-        where = f"# ledger: {run_dir.relative_to(HERE.parent)}"
-    else:
-        run_dir = Path(tempfile.mkdtemp(prefix="opc-bench-"))
-        where = f"# output: {run_dir} (no ledger; --ledger writes one)"
-
     units = _units(selected, extra, split=args.jobs > 1)
     distinct = set(timeouts.values())
     timeout_note = (
@@ -1189,17 +1178,30 @@ def main(argv: list[str]) -> int:
         if args.jobs > 1
         else ""
     )
+    if args.jobs > 1:
+        os.environ.setdefault(
+            _server.MAX_CONNECTIONS_ENV, str(_CONNECTIONS_PER_JOB * args.jobs)
+        )
+    context = _build_context(commit)
+    # Only now that the server is up. A same-day re-run at the same sha replaces the
+    # directory: cells are appended, and a harness this run did not select must not leave
+    # its old files behind.
+    if args.ledger:
+        stamp = f"{time.strftime('%Y-%m-%d', time.gmtime())}-{commit['short_sha']}"
+        run_dir = RESULTS / (f"{stamp}-{args.tag}" if args.tag else stamp)
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+        run_dir.mkdir(parents=True)
+        where = f"# ledger: {run_dir.relative_to(HERE.parent)}"
+    else:
+        run_dir = Path(tempfile.mkdtemp(prefix="opc-bench-"))
+        where = f"# output: {run_dir} (no ledger; --ledger writes one)"
     sys.stdout.write(
         f"# bench: {selection}: {len(selected)} harness(es){jobs_note} ({timeout_note})\n"
         f"{where}\n"
     )
     sys.stdout.flush()
 
-    if args.jobs > 1:
-        os.environ.setdefault(
-            _server.MAX_CONNECTIONS_ENV, str(_CONNECTIONS_PER_JOB * args.jobs)
-        )
-    context = _build_context(commit)
     context["_samples"] = {"start": host_start}
     context["host"] = _facts.host_facts(host_start, host_start)
     (run_dir / "_context.json").write_text(

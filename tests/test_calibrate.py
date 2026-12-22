@@ -463,6 +463,57 @@ def test_breakdown_puts_a_subgraph_channel_holding_most_bytes_first() -> None:
     )
 
 
+_BASE = 64 * 1024
+
+
+def _working_set(*namespaces: tuple[str, int, int]) -> int:
+    """The p95 thread base of one thread whose ``(checkpoint_ns, first, last)`` namespaces
+    each end holding one incompressible base of ``_BASE`` bytes, and whose checkpoint ids
+    start at ``first`` and end at ``last``."""
+    rng = random.Random(7)
+    checkpoints: list[dict[str, Any]] = []
+    blobs: list[dict[str, Any]] = []
+    for ns, first, last in namespaces:
+        cps, ns_blobs, _ = _make_thread(
+            "t", "messages", [rng.randbytes(_BASE)] * 2, checkpoint_ns=ns
+        )
+        for cp, at in zip(cps, (first, last), strict=True):
+            cp["checkpoint_id"] = f"{at:012d}"
+        checkpoints += cps
+        blobs += ns_blobs
+    cal = _Calibrator(active_threads=64)
+    cal.process_thread("t", checkpoints, blobs, [])
+    report = cal.build_report(
+        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
+    )
+    return report.corpus.p95_thread_base_bytes
+
+
+def test_a_thread_without_subgraphs_holds_the_root_base() -> None:
+    assert _working_set(("", 1, 2)) == _BASE
+
+
+def test_finished_subgraph_calls_do_not_add_up() -> None:
+    calls = [(f"child:{i}", 10 * i, 10 * i + 5) for i in range(1, 41)]
+    assert _working_set(("", 1, 500), *calls) == 2 * _BASE
+
+
+def test_parallel_subgraph_calls_add_up() -> None:
+    calls = [(f"child:{i}", 10 + i, 50 + i) for i in range(4)]
+    assert _working_set(("", 1, 500), *calls) == 5 * _BASE
+
+
+def test_a_reused_subgraph_namespace_counts_for_as_long_as_it_is_used() -> None:
+    """A ``checkpointer=True`` subgraph keeps one namespace, with no task id, across
+    turns, so it is held beside every call made between its first and last put."""
+    calls = [(f"child:{i}", 10 * i, 10 * i + 5) for i in range(1, 11)]
+    assert _working_set(("", 1, 500), ("notes", 2, 400), *calls) == 3 * _BASE
+
+
+def test_the_root_base_counts_beside_a_later_subgraph_call() -> None:
+    assert _working_set(("", 1, 2), ("child:1", 10, 11)) == 2 * _BASE
+
+
 def test_text_report_names_what_the_cap_cut_and_the_top_channels() -> None:
     base = _dummy_report()
     group = calibrate_module.ChannelBytes(

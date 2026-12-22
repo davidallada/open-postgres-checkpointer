@@ -1,10 +1,11 @@
-"""``just bench-ab <base> <fix> [-- <harness args>]``: an A/B of two commits on one host.
+"""``just bench-ab <base> <fix> [--tag NAME] [-- <harness args>]``: A/B two commits on one host.
 
 Runs the ``four-arm`` case on a clean checkout of each commit in the order base, fix, base,
-fix, and copies each run's ledger directory (``<date>-<sha>-ab<n>``) into
-``benchmarks/results/``. With no harness arguments that is every arm, upstream with and
-without pipeline mode, so the benchmark rule holds. Then it prints one table over every
-repetition of every run and writes it to the last run's ``_ab.md``.
+fix, and copies each run's ledger directory (``<date>-<sha>-ab<n>``, or ``-NAME-ab<n>`` with
+``--tag``) into ``benchmarks/results/``. It never replaces one that is there. With no harness
+arguments that is every arm, upstream with and without pipeline mode, so the benchmark rule
+holds. Then it prints one table over every repetition of every run and writes it to the last
+run's ``_ab.md``.
 
 The table is read from each run's output (its record's ``stdout_path``), not the cells:
 cells are gitignored, so the ``.out`` is what a committed ledger keeps. ``--summarize DIR...``
@@ -20,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -203,13 +205,18 @@ def _run(tree: Path, tag: str, harness_args: list[str]) -> Path:
         msg = f"# bench-ab: {tag} in {tree} exited {proc.returncode} before writing a ledger"
         raise SystemExit(msg)
     passed = proc.returncode == 0
+    if passed and (RESULTS / ledger.name).exists():
+        kept = Path(tempfile.mkdtemp(prefix="opc-ab-kept-")) / ledger.name
+        shutil.copytree(ledger, kept)
+        msg = f"# bench-ab: {RESULTS / ledger.name} already exists; this run is kept at {kept}"
+        raise SystemExit(msg)
     # A failed run is kept outside benchmarks/results/, so it is never read as a result.
     dest = (
         RESULTS / ledger.name
         if passed
         else Path(tempfile.gettempdir()) / f"opc-ab-failed-{ledger.name}"
     )
-    if dest.exists():
+    if dest.exists():  # an earlier failed run's copy, outside the ledger
         shutil.rmtree(dest)
     shutil.copytree(ledger, dest)
     if not passed:
@@ -219,6 +226,23 @@ def _run(tree: Path, tag: str, harness_args: list[str]) -> Path:
         )
         raise SystemExit(msg)
     return dest
+
+
+def _refuse_taken(shas: list[str], tags: list[str]) -> None:
+    """Stop before hours of runs whose ledger directory today's results already hold."""
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    taken = [
+        path.name
+        for tag in tags
+        for sha in shas
+        if (path := RESULTS / f"{today}-{sha[:7]}-{tag}").exists()
+    ]
+    if taken:
+        msg = (
+            f"# bench-ab: {RESULTS} already has {', '.join(taken)}; "
+            "pass --tag NAME to keep both"
+        )
+        raise SystemExit(msg)
 
 
 def main(argv: list[str]) -> int:
@@ -234,6 +258,13 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("commits", nargs="*", metavar="COMMIT", help="base, then fix")
     parser.add_argument(
+        "--tag",
+        default="",
+        metavar="NAME",
+        help="name the run directories <date>-<sha>-NAME-ab<n>, to keep a second A/B "
+        "beside the first ([A-Za-z0-9._-])",
+    )
+    parser.add_argument(
         "--summarize",
         nargs="+",
         type=Path,
@@ -244,9 +275,9 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(own)
 
     if args.summarize:
-        if args.commits or harness_args:
+        if args.commits or harness_args or args.tag:
             parser.error(
-                "--summarize runs nothing: name no commits or harness arguments"
+                "--summarize runs nothing: name no commits, tag or harness arguments"
             )
         dirs: list[Path] = args.summarize
     else:
@@ -259,13 +290,13 @@ def main(argv: list[str]) -> int:
         ]
         if shas[0] == shas[1]:
             parser.error("base and fix are the same commit")
+        tags = [f"{args.tag}-ab{n}" if args.tag else f"ab{n}" for n in (1, 2)]
+        _refuse_taken(shas, tags)
         with tempfile.TemporaryDirectory(prefix="opc-ab-") as tmp:
             trees = {sha: Path(tmp) / sha for sha in shas}
             for sha, tree in trees.items():
                 checkout(repo, sha, tree)
-            dirs = [
-                _run(trees[sha], f"ab{n}", harness_args) for n in (1, 2) for sha in shas
-            ]
+            dirs = [_run(trees[sha], tag, harness_args) for tag in tags for sha in shas]
 
     table = summarize(dirs)
     sys.stdout.write("\n" + table)

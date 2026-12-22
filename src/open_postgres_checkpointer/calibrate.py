@@ -24,6 +24,7 @@ import sys
 from collections import Counter, deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, cast
 
 import psycopg
@@ -257,7 +258,9 @@ class CorpusStats:
     max_blob_bytes: int
     """Largest decoded blob size in bytes."""
     p95_thread_base_bytes: int
-    """95th-percentile active base working set per thread (under the recommended config)."""
+    """95th percentile over threads (under the recommended config) of the bases one thread
+    holds at once: the root namespace's, plus the largest total over subgraph namespaces
+    active at the same time, each from its first checkpoint to its last."""
     max_single_base_bytes: int
     """Largest single patchable base encountered (at most 128 MiB)."""
     oversized_blobs: int
@@ -441,6 +444,40 @@ class _WriteAcc:
 
 def _namespace_kind(checkpoint_ns: str) -> Literal["root", "subgraph"]:
     return "root" if checkpoint_ns == "" else "subgraph"
+
+
+def _namespace_spans(
+    checkpoint_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, tuple[str, str]]:
+    """The first and last checkpoint id of each namespace; ids are time-ordered."""
+    spans: dict[str, tuple[str, str]] = {}
+    for cp in checkpoint_rows:
+        ns, cp_id = str(cp["checkpoint_ns"]), str(cp["checkpoint_id"])
+        first, last = spans.get(ns, (cp_id, cp_id))
+        spans[ns] = (min(first, cp_id), max(last, cp_id))
+    return spans
+
+
+def _peak_base_bytes(
+    held: Mapping[str, int], spans: Mapping[str, tuple[str, str]]
+) -> int:
+    """The most base bytes one thread needs at once: the root namespace's, plus the
+    largest total over subgraph namespaces whose spans overlap.
+
+    A finished subgraph call gets no further put, so calls made one after another do not
+    add up. A namespace with no checkpoint to date it always counts.
+    """
+    always = 0
+    changes: list[tuple[str, bool, int]] = []
+    for ns, size in held.items():
+        span = spans.get(ns)
+        if not ns or span is None:
+            always += size
+        else:
+            # False sorts first: a span starting on another's last id overlaps it
+            changes += [(span[0], False, size), (span[1], True, -size)]
+    running = accumulate(change for _, _, change in sorted(changes))
+    return always + max(running, default=0)
 
 
 def _band_index(raw_len: int) -> int:
@@ -783,7 +820,9 @@ class _Calibrator:
                 histories.setdefault((ns, channel), []).append((ver, raw, comp_len))
 
         # 4. Replay every channel history across the candidate grid, caching zstd patches.
-        thread_active_bases: dict[_patch.PatchConfig, int] = dict.fromkeys(_GRID, 0)
+        thread_active_bases: dict[_patch.PatchConfig, Counter[str]] = {
+            cfg: Counter() for cfg in _GRID
+        }
         for (ns, channel), steps in histories.items():
             cacheable = not channel.startswith("__")
             prefix_cache: dict[int, _patch.Base] = {}
@@ -873,10 +912,11 @@ class _Calibrator:
                     acc.blob_bytes + acc.side_row_bytes - stored_before
                 )
                 if base_idx is not None:
-                    thread_active_bases[cfg] += base_raw_len
+                    thread_active_bases[cfg][ns] += base_raw_len
 
-        for cfg, active_bytes in thread_active_bases.items():
-            self._cfg_acc[cfg].thread_base_bytes.append(active_bytes)
+        spans = _namespace_spans(checkpoint_rows)
+        for cfg, held in thread_active_bases.items():
+            self._cfg_acc[cfg].thread_base_bytes.append(_peak_base_bytes(held, spans))
 
         return thread_raw_bytes
 
@@ -1159,12 +1199,13 @@ async def _fetch_budgeted_rows(
             name="opc_calibrate_blobs", binary=True, row_factory=dict_row
         ) as cur,
     ):
-        await cur.execute(query, params)
+        await cur.execute(query, {**params, "budget": max(budget, 1)})
         while batch := await cur.fetchmany(16):
             for i, row in enumerate(batch):
                 rows.append(row)
                 total += _row_raw_bytes(row)
                 if total >= budget:
+                    # the first unread row is used for its key only
                     if i + 1 < len(batch):
                         return rows, total, batch[i + 1]
                     tail = await cur.fetchmany(1)
@@ -1198,10 +1239,16 @@ async def _fetch_thread_sample(
     # share before any write is read; blobs take the rest, and writes cut at half are read
     # again with whatever the blobs left.
     write_rows, write_bytes, next_write = await _fetch_budgeted_rows(
-        conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params, budget // 2
+        conn,
+        _sql.CALIBRATE_THREAD_WRITES_SQL,
+        params,
+        budget // 2,
     )
     blob_rows, blob_bytes, next_blob = await _fetch_budgeted_rows(
-        conn, blobs_sql, params, budget - write_bytes
+        conn,
+        blobs_sql,
+        params,
+        budget - write_bytes,
     )
     if (
         next_write is not None
@@ -1209,7 +1256,10 @@ async def _fetch_thread_sample(
         and budget - blob_bytes > write_bytes
     ):
         write_rows, _, next_write = await _fetch_budgeted_rows(
-            conn, _sql.CALIBRATE_THREAD_WRITES_SQL, params, budget - blob_bytes
+            conn,
+            _sql.CALIBRATE_THREAD_WRITES_SQL,
+            params,
+            budget - blob_bytes,
         )
     blob_channels: set[tuple[str, str]] = set()
     if next_blob is not None:
@@ -1298,9 +1348,10 @@ async def calibrate(
             Spread across the selected threads, with any unused budget from smaller threads
             redistributed to earlier and later cut threads so a corpus fitting under
             ``max_bytes`` is read whole regardless of thread order while keeping memory a
-            small multiple of ``max_bytes``. Within each thread's share, pending writes get
-            at least half and whatever blobs leave unused; when a thread is cut, blobs and
-            pending writes are trimmed to their common checkpoint prefix.
+            small multiple of ``max_bytes`` plus the two largest values. Within each
+            thread's share, pending writes get at least half and whatever blobs leave
+            unused; when a thread is cut, blobs and pending writes are trimmed to their
+            common checkpoint prefix.
         active_threads: Expected concurrent/hot threads held in one saver process, used to
             size ``recommended_base_cache_bytes`` (default 64).
         thread_ids: Optional explicit sequence of thread IDs to analyze instead of sampling.

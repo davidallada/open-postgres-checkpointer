@@ -1,7 +1,9 @@
-"""All SQL statements for the saver, thread listing, and ``rehydrate``, built from fixed fragments.
+"""The SQL statements of the saver, thread listing, ``rehydrate``, ``calibrate`` and
+``compact``, built from fixed fragments.
 
-Migrations live in ``_migrations.py``. Centralizing SQL here keeps every query,
-lock-ordering invariant, and ``LiteralString`` fragment in one reviewable module.
+Migrations live in ``_migrations.py``, and the statements of ``ext`` in ``ext/_sql.py``,
+which builds on fragments of this module. A rule about ``opc_thread_head`` must hold there
+too: a fork and an import write that table as well.
 """
 
 from __future__ import annotations
@@ -24,6 +26,14 @@ def _ensure_head(cond: LiteralString) -> LiteralString:
     statement's rows are still uncommitted: the delete would not see them, and they would
     be left with no head row. When the sweep deleted the row first, ``held`` finds no row,
     so ``head`` inserts a new one.
+
+    One race is left open. When two of these statements start at once on a thread with no
+    head row, one inserts it; the other's ``head`` waits for that commit, then does nothing,
+    so it holds no lock on the row. A delete that runs after the first commit and before the
+    second does not wait for the second statement, whose rows are then left with no head
+    row: no sweep finds them until the next put or write to the thread gives it a new one.
+    Locking the row there (``DO UPDATE``) would close it, by a change to the SQL every
+    subgraph put runs.
     """
     return f"""held AS (
     SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s AND {cond} FOR KEY SHARE
@@ -151,7 +161,7 @@ created AS (
     RETURNING 1
 ),
 -- A subgraph put is not fenced, but gives its thread a head row as a write does
--- (_PUT_WRITES_SQL), or a run swept under leaves its subgraph's checkpoints with no row.
+-- (_put_writes_sql), or a run swept under leaves its subgraph's checkpoints with no row.
 {_ensure_head("%(checkpoint_ns)s <> ''")},
 gate AS (
     SELECT refused,
@@ -683,7 +693,10 @@ LIMIT %(limit)s
 
 
 def walk_sql(
-    anchor: LiteralString, *, count_scope: LiteralString = ""
+    anchor: LiteralString,
+    *,
+    count_scope: LiteralString = "",
+    stop: LiteralString = "",
 ) -> LiteralString:
     """The ``walk`` CTE: from each ``anchor`` row up its real parent chain, until every
     channel it looks for is seeded. One primary-key probe per hop.
@@ -715,7 +728,8 @@ def walk_sql(
     keeps each checkpoint's first row.
 
     Delta history (`delta_history_sql`) reads the walk; lifecycle (``RETAIN_CHAINS_SQL``)
-    keeps every checkpoint it visits.
+    keeps every checkpoint it visits, and adds ``stop``, a further condition on the row
+    ``w`` a hop starts from.
     """
     # True when checkpoint `c` holds a value for channel `ch`: the seed rule above. OFFSET 0
     # keeps it a key probe per hop: without it the planner may hash the thread's every blob
@@ -759,7 +773,7 @@ WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id, parent_checkpoint_id, a
               SELECT count(*) FROM checkpoints
               WHERE thread_id = %(thread_id)s{count_scope}
           )
-      )
+      ){stop}
 )
 """  # noqa: S608 -- interpolates only this module's fixed fragments
 
@@ -874,14 +888,16 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # One READ COMMITTED transaction per thread: lock its head row, then decide and delete.
 
 
+# `left_alone`: threads an earlier pass of the same run could not delete, so none is tried
+# twice. Empty from `asweep_expired`.
 _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
-    WHERE touched_at < now() - %(idle_for)s
+    WHERE touched_at < now() - %(idle_for)s AND thread_id <> ALL (%(left_alone)s::text[])
     ORDER BY touched_at"""
 
 
 def _sweep_candidates_sql(idle: LiteralString) -> LiteralString:
-    """The threads no root put of ours touched for `idle_for`, oldest first, one more than
-    a pass takes so the caller learns whether more are waiting.
+    """The threads no root put or fenced root write of ours touched for `idle_for`, oldest
+    first, one more than a pass takes so the caller learns whether more are waiting.
 
     `has_newer_root` is computed only when `%(dry_run)s` is true (CASE guarantees
     short-circuiting so real sweeps pay no extra `checkpoints` probes and still decide in
@@ -1013,19 +1029,47 @@ ORDER BY c.checkpoint_ns, c.checkpoint_id DESC
 # metadata counts updates for since their last snapshot (a snapshotted channel drops out of
 # the counters, pregel/_loop.py). Walking every versioned channel would follow `__start__`
 # and `branch:to:*`, which are never seeded, to the root.
-_RETAIN_ANCHOR: LiteralString = """
-    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{}'::text[],
-           ARRAY(SELECT ch
-                 FROM jsonb_object_keys(c.metadata -> 'counters_since_delta_snapshot') ch
-                 WHERE c.checkpoint -> 'channel_versions' ? ch),
+# None when the counters are not an object, whose keys jsonb_object_keys refuses to list.
+_RETAIN_CHANNELS: LiteralString = """ARRAY(
+               SELECT ch
+               FROM jsonb_object_keys(
+                   CASE WHEN jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
+                        THEN c.metadata -> 'counters_since_delta_snapshot' END) ch
+               WHERE c.checkpoint -> 'channel_versions' ? ch)"""
+_RETAIN_ANCHOR: LiteralString = f"""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{{}}'::text[],
+           {_RETAIN_CHANNELS},
            c.checkpoint_id
     FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[]) AS k(checkpoint_ns, checkpoint_id)
     JOIN checkpoints c
       ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = k.checkpoint_ns
      AND c.checkpoint_id = k.checkpoint_id
-    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'"""
+    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'"""  # noqa: S608 -- this module's fixed fragments
+
+# Kept checkpoints share history, so a walk ends at another one that looks for every
+# channel it still needs: that one's walk covers the rest. Not in a namespace where some
+# parent is not older than its child: the older walk stops at an ancestor newer than its
+# start, so it can fall short of the newer one's. The kept keys are one jsonb object and
+# those namespaces one array, each built once; a hashed subquery would be scanned at every
+# hop when it outgrew work_mem.
+_RETAIN_MERGE: LiteralString = f"""
+      AND NOT (
+          w.depth > 0
+          AND (SELECT jsonb_object_agg(jsonb_build_array(ns, id)::text, true)
+               FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[]) AS k(ns, id))
+              ? jsonb_build_array(w.checkpoint_ns, w.checkpoint_id)::text
+          AND w.checkpoint_ns <> ALL (ARRAY(
+              SELECT DISTINCT checkpoint_ns FROM checkpoints
+              WHERE thread_id = %(thread_id)s AND parent_checkpoint_id >= checkpoint_id))
+          AND EXISTS (
+              SELECT 1 FROM checkpoints c
+              WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = w.checkpoint_ns
+                AND c.checkpoint_id = w.checkpoint_id
+                AND w.remaining <@ {_RETAIN_CHANNELS}
+              OFFSET 0)
+      )"""  # noqa: S608 -- this module's fixed fragments
 RETAIN_CHAINS_SQL = (
-    walk_sql(_RETAIN_ANCHOR)  # noqa: S608 -- this module's fixed fragments
+    walk_sql(_RETAIN_ANCHOR, stop=_RETAIN_MERGE)  # noqa: S608 -- this module's fixed fragments
     + "SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk"
 )
 
@@ -1272,9 +1316,15 @@ WHERE thread_id = %(thread_id)s
 ORDER BY checkpoint_ns, checkpoint_id ASC
 """
 
+# The blob and pending-write reads leave out every payload after `budget` stored bytes, so
+# a batch of rows cannot overshoot the cap; the reader stops there (stored <= decoded).
+
 # Non-empty blobs of one thread on an upstream database (no opc_blob_patch table).
 CALIBRATE_THREAD_BLOBS_UPSTREAM_SQL: LiteralString = """
-SELECT checkpoint_ns, channel, version, type, blob, NULL::text AS base_version
+SELECT checkpoint_ns, channel, version, type,
+       CASE WHEN sum(octet_length(blob)) OVER (ORDER BY version, checkpoint_ns, channel) - octet_length(blob)
+                 < %(budget)s THEN blob END AS blob,
+       NULL::text AS base_version
 FROM checkpoint_blobs
 WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
 ORDER BY version, checkpoint_ns, channel
@@ -1283,7 +1333,10 @@ ORDER BY version, checkpoint_ns, channel
 # Non-empty blobs of one thread on an OPC database, joined with opc_blob_patch so existing
 # patches can be decoded back to raw serde bytes before re-simulating thresholds.
 CALIBRATE_THREAD_BLOBS_OPC_SQL: LiteralString = """
-SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.blob, p.base_version
+SELECT b.checkpoint_ns, b.channel, b.version, b.type,
+       CASE WHEN sum(octet_length(b.blob)) OVER (ORDER BY b.version, b.checkpoint_ns, b.channel) - octet_length(b.blob)
+                 < %(budget)s THEN b.blob END AS blob,
+       p.base_version
 FROM checkpoint_blobs b
 LEFT JOIN opc_blob_patch p
   ON p.thread_id = b.thread_id
@@ -1306,7 +1359,9 @@ WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
 # Pending writes of one thread; calibration decodes any opc:zstd:* writes back to raw
 # serde bytes before evaluating min_compress_bytes.
 CALIBRATE_THREAD_WRITES_SQL: LiteralString = """
-SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, type, blob
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, type,
+       CASE WHEN sum(octet_length(blob)) OVER (ORDER BY checkpoint_id, checkpoint_ns, task_id, idx) - octet_length(blob)
+                 < %(budget)s THEN blob END AS blob
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type IS NOT NULL AND blob IS NOT NULL
 ORDER BY checkpoint_id, checkpoint_ns, task_id, idx

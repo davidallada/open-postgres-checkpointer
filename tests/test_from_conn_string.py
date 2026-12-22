@@ -649,3 +649,40 @@ async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None
         del clone
         gc.collect()
     gc.collect()
+
+
+@pytest.mark.parametrize("depth", [1, 2], ids=["clone", "clone-of-a-clone"])
+async def test_a_clone_keeps_its_owner_until_both_are_gone(depth: int) -> None:
+    import gc
+    import warnings
+    import weakref
+
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    allow = [{(_Item.__module__, _Item.__qualname__)}, {("builtins", "complex")}]
+
+    def only_the_clone() -> tuple[Any, weakref.ref[Any]]:
+        owner = AsyncOpenPostgresCheckpointer(pool, serde=strict)
+        clone: Any = owner
+        for extra in allow[:depth]:
+            previous, clone = clone, clone.with_allowlist(extra)
+            assert clone is not previous
+        return clone, weakref.ref(owner)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        clone, owner = only_the_clone()
+        gc.collect()
+        assert owner() is not None
+        assert await clone._on_codec_thread(lambda: "ran") == "ran"
+
+    # no reference cycle: the owner goes with the last clone, without the collector
+    gc.disable()
+    try:
+        with pytest.warns(
+            ResourceWarning, match="unclosed AsyncOpenPostgresCheckpointer"
+        ):
+            del clone
+        assert owner() is None
+    finally:
+        gc.enable()

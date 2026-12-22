@@ -67,5 +67,5 @@ setup_ssh_agent() {
   echo "[setup-ssh-agent] Done. SSH_AUTH_SOCK=${SSH_AUTH_SOCK}"
 }
 
-setup_ssh_agent "$@"
+setup_ssh_agent "$@" || { unset -f setup_ssh_agent; return 1; }
 unset -f setup_ssh_agent

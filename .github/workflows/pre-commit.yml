@@ -11,8 +11,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
 
@@ -30,8 +28,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.13.10"
-      # --frozen so a stale uv.lock fails here instead of being silently resolved
-      # (and possibly rewritten) mid-run, matching ci.yml's lock discipline.
+      # --frozen installs what uv.lock says, without checking it against pyproject.toml or
+      # rewriting it mid-run. ci.yml's `uv lock --check` is what fails on a stale lock.
       - run: uv run --frozen pre-commit run --all-files --show-diff-on-failure
         env:
           # The gitleaks hook is `language: golang`: installing it builds gitleaks from

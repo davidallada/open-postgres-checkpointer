@@ -227,7 +227,7 @@ async def grow(
     gf.emit(
         f"LARGE {wl:<20} {name:<9} runs={len(starts)} total={m.total_bytes:>14,} "
         f"above-empty={m.total_bytes - empty:>14,} "
-        f"per-table={dict(m.per_table)} dead={m.dead_tuples} "
+        f"per-table={dict(m.per_table)} "
         f"aput p50/p95={_p(puts)} get p50/p95={_p(get_ms)} "
         f"client cpu/run p50/p95={_p(run_cpu)} rss growth={peak_kb / 1024:.1f}MB "
         f"seed={seed_s:.0f}s roundtrip=ok"

@@ -34,7 +34,7 @@ def test_db_uri_targets_the_bench_database(base: str) -> None:
 
 def _result() -> Any:
     """A report-ready Result."""
-    m = gf.Measurement("l", 1, 0, 0, 0, 0, 0, 0, 0, "pglz", (), ())
+    m = gf.Measurement("l", 1, 0, 0, 0, 0, 0, 0, "pglz", (), ())
     times = [1.0] * 12
     return gf.Result(
         workload="W1",
@@ -59,7 +59,7 @@ def test_s1_sequential_rotates_the_arms_per_repeat(
 ) -> None:
     s1 = importlib.import_module("four_arm")
     order: list[tuple[int, str]] = []
-    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, 0, "pglz", (), ())
+    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, "pglz", (), ())
 
     async def run_cell(_uri: str, wl: str, arm: Any, n: int, rep: int) -> Any:
         order.append((rep, arm.name))
@@ -169,7 +169,7 @@ def test_s6_sequential_rotates_the_arms_per_repeat(
 ) -> None:
     s6 = importlib.import_module("list_index")
     order: list[tuple[int, str]] = []
-    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, 0, "pglz", (), ())
+    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, "pglz", (), ())
 
     async def run_cell(_uri: str, wl: str, arm: Any, n: int, rep: int) -> Any:
         order.append((rep, arm.name))
@@ -213,3 +213,28 @@ def test_timed_reads_time_only_warm_pool_connections(
 
     assert len(wall) == gf.READ_SAMPLES
     assert max(wall) == pytest.approx(1.0)
+
+
+def test_disk_cells_report_no_dead_tuple_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``measure`` runs ``VACUUM`` before it reads anything, so the count was always 0."""
+    metrics: list[str] = []
+
+    def cell(*args: object) -> None:
+        metrics.append(str(args[4]))
+
+    monkeypatch.setattr(gf, "cell", cell)
+
+    m = gf.Measurement(
+        **{
+            f.name: () if f.name.endswith("per_table") else 0
+            for f in dataclasses.fields(gf.Measurement)
+        }
+    )
+
+    gf.emit_disk_cells("h.py", "upstream", "W1", 1, m, 0, 0.0)
+
+    assert "total_bytes" in metrics
+    assert "dead_tuples" not in metrics
+    assert "n_dead_tup" not in gf.SIZE_SQL
