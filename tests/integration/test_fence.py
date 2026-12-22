@@ -3,8 +3,8 @@
 
 The saver-level cases mirror the design's experiment E2 (E2.1-E2.6); the Pregel races run
 real graphs. A race is made deterministic, not timed: either a barrier holds the first put
-inside its statement, or :class:`~.conftest.Racing` holds each run's first put until both
-runs have read the thread.
+inside its statement, or :class:`~.conftest.Racing` holds each run's first fenced write
+(a put or its pending writes) until both runs have read the thread.
 """
 
 from __future__ import annotations
@@ -531,7 +531,8 @@ async def test_a_full_copies_saver_fences_a_racing_put(
 
 
 async def _race(saver: Racing, first: Awaitable[Any], second: Awaitable[Any]) -> None:
-    """Run both with their first puts held until both have read; exactly one may win."""
+    """Run both with their first fenced writes held until both have read; exactly one may
+    win."""
     saver.go, saver.reads = asyncio.Event(), set()
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
         results = await asyncio.gather(first, second, return_exceptions=True)
