@@ -11,8 +11,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
 
