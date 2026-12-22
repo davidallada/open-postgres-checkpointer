@@ -674,6 +674,7 @@ def test_patch_config_defaults_and_validation() -> None:
             min_compress_bytes=MIN_COMPRESS_BYTES,
             min_patch_bytes=MIN_PATCH_BYTES,
             patch_fraction=PATCH_FRACTION,
+            compression_level=3,
         )
         == DEFAULT_PATCH_CONFIG
     )
@@ -703,6 +704,12 @@ def test_patch_config_defaults_and_validation() -> None:
         ({"min_patch_bytes": None}, "min_patch_bytes"),
         ({"patch_fraction": None}, "patch_fraction"),
         ({"patch_fraction": "0.5"}, "patch_fraction"),
+        ({"compression_level": 0}, "compression_level"),
+        ({"compression_level": -1}, "compression_level"),
+        ({"compression_level": 23}, "compression_level"),
+        ({"compression_level": True}, "compression_level"),
+        ({"compression_level": 3.0}, "compression_level"),
+        ({"compression_level": None}, "compression_level"),
     ):
         with pytest.raises(ValueError, match=pattern):
             PatchConfig(**bad_kwargs)  # type: ignore[arg-type]
@@ -763,6 +770,37 @@ def test_encode_respects_custom_patch_config() -> None:
         "msgpack",
         mid_raw,
     )
+
+
+def test_compression_level_sets_full_copies_and_leaves_patches_alone() -> None:
+    raw = _text(20_000)
+    grown = raw + b" one more turn " + _text(500)
+    # ADR-0053: the level-3 frame every release before `compression_level` wrote
+    level_3 = zstd.compress(
+        raw,
+        options={
+            zstd.CompressionParameter.compression_level: 3,
+            zstd.CompressionParameter.checksum_flag: 1,
+        },
+    )
+    base = Base.from_raw("1", raw, len(level_3))
+    default_patch = encode(
+        "msgpack", grown, base, version="2", config=DEFAULT_PATCH_CONFIG
+    )
+    assert default_patch.base_version == "1"
+
+    sizes: dict[int, int] = {}
+    for level in (1, 3, 19, 22):
+        config = PatchConfig(compression_level=level)
+        full = encode("msgpack", raw, None, version="1", config=config)
+        assert decode(full.typ, full.blob, None, "full") == ("msgpack", raw)
+        sizes[level] = len(full.blob)
+        patch = encode("msgpack", grown, base, version="2", config=config)
+        assert patch == default_patch
+
+    default = encode("msgpack", raw, None, version="1", config=DEFAULT_PATCH_CONFIG)
+    assert default == Encoded(FULL_PREFIX + "msgpack", level_3, None)
+    assert sizes[1] > sizes[3] > sizes[19] >= sizes[22]
 
 
 def test_base_cache_and_stored_as_base_respect_min_base_bytes() -> None:

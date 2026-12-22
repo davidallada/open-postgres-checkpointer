@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `PatchConfig(compression_level=N)`: the zstd level, 1 to 22, of the full copies a put stores
+  ([ADR-0053](docs/adr/0053-full-copy-compression-level.md), #56). The default, 3, writes the same
+  bytes as before. Patches and pending writes stay at level 3. `CalibrationReport.to_dict()` and
+  `opc-calibrate --json` now include the field in each configuration.
 - `ext.aexport_thread_stream` and `ext.aimport_thread_stream` (sync: `export_thread_stream`,
   `import_thread_stream`): a thread as a stream of bytes, bundle format version 2, exported and
   imported in memory that does not grow with the thread's length. Values stay plain upstream bytes;
@@ -59,8 +63,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Leaving `OpenPostgresCheckpointer.from_conn_string`'s block while another thread is in a call no
+  longer leaves that thread waiting forever. The call has five seconds to finish; after that, or
+  on Ctrl-C, it is cancelled and raises `CheckpointerError`.
+- `opc sweep --older-than` refuses an uppercase `M`. It read `6M` as six minutes, so a sweep meant
+  for threads idle for six months deleted nearly every idle thread. Minutes are a lowercase `m`;
+  give months in days (`180d`).
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
+- Leaving `open_pool()`, and so `from_conn_string`, no longer waits for as long as Postgres is
+  frozen when the pool was checking its idle connections at that moment, and a timeout or
+  cancellation around the block is no longer lost there.
+- `setup()` also clears an inherited `lock_timeout` and, on Postgres 17 and later,
+  `transaction_timeout` while it migrates, and restores them afterwards, as it did for
+  `statement_timeout`. While a concurrent index build waited for an older writer, a `lock_timeout`
+  cancelled it on every retry and a `transaction_timeout` ended the session, so `setup()` failed
+  and left an invalid index.
+- `setup()` raises `MigrationError` at its deadline when another open transaction blocks writes to
+  a migration ledger, or is still creating it. It used to wait for as long as that transaction
+  lasted.
+- The sync saver could hang for good when Python's garbage collector closed one of its iterators,
+  such as `list()`'s, before it was read to its end, at the moment the same thread was making
+  another call.
 - `ext.aimport_thread` and `ext.import_thread` sent each table's rows in one statement, so a thread
   with 1 GiB or more in one table could be exported but not imported: Postgres closed the
   connection. Rows now go in about 8 MiB at a time, still in one transaction. One value that alone

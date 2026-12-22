@@ -85,7 +85,8 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
    full copy is stored and becomes the new base. Values under `min_compress_bytes` (default
    `MIN_COMPRESS_BYTES`, `256`) stay plain. All three thresholds are configurable via
    `PatchConfig` and can be calibrated against an existing database with `opc-calibrate`
-   ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)).
+   ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)). So is the zstd level of
+   full copies, `3` by default ([ADR-0053](adr/0053-full-copy-compression-level.md)).
 3. One statement, array parameters, `ON CONFLICT`. A retried `put` is a no-op.
 4. On the base saver's paths, serializing, compressing, patching and decoding run on one thread per
    saver, never on the event loop. Bulk `ext/` reads decode on a worker thread instead
