@@ -36,6 +36,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `asweep_expired`, `sweep_expired` and `opc sweep` count a thread whose delete deadlocks, for
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report.
+- `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
+  saver asks for. Before, it did not wait for older transactions and then always failed its final
+  check.
 
 ## [1.4.0] - 2026-12-16
 
