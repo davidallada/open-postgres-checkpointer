@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import shlex
 import sys
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple, cast
@@ -153,7 +154,7 @@ class CompactReport:
         if self.has_more:
             if self.last_thread_id is not None:
                 lines.append(
-                    f"More threads remain (has_more=true); pass --after-thread {self.last_thread_id} to continue."
+                    f"More threads remain (has_more=true); pass --after-thread {shlex.quote(self.last_thread_id)} to continue."
                 )
             else:
                 lines.append(

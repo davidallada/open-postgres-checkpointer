@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import shlex
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -85,6 +86,22 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     ).format_text()
     assert "--after-thread" not in no_cursor_text
     assert "has_more=true" in no_cursor_text
+
+
+@pytest.mark.parametrize(
+    "thread_id",
+    ["acme corp", "o'brien", 'say "hi"'],
+    ids=["space", "apostrophe", "quotes"],
+)
+def test_the_resume_hint_keeps_an_id_with_spaces_or_quotes_whole(
+    thread_id: str,
+) -> None:
+    """Pasted into a shell, the printed ``--after-thread`` value is the thread id."""
+    text = compact_module.CompactReport(
+        has_more=True, last_thread_id=thread_id
+    ).format_text()
+    hint = text.partition("; pass ")[2].partition(" to continue.")[0]
+    assert shlex.split(hint) == ["--after-thread", thread_id]
 
 
 async def test_compact_refuses_invalid_arguments_before_connecting() -> None:

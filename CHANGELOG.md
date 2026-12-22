@@ -29,6 +29,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
   by one, as before.
 
+### Fixed
+
+- `opc compact` quotes the thread id in its "pass `--after-thread` to continue" hint, so the
+  printed option still works when the id holds spaces or quotes.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added
