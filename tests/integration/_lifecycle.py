@@ -447,7 +447,8 @@ async def namespaces(uri: str, thread: str) -> set[str]:
 
 
 async def schema_of(uri: str) -> dict[str, list[tuple[Any, ...]]]:
-    """Columns, indexes and recorded migrations: everything a migration can change."""
+    """Columns, indexes, constraints, sequences, storage settings and both migration
+    ledgers: everything a migration can change. A row of ours starts with an ``opc_`` name."""
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         columns = await conn.execute(
             """SELECT table_name, column_name, ordinal_position, data_type,
@@ -463,12 +464,39 @@ async def schema_of(uri: str) -> dict[str, list[tuple[Any, ...]]]:
                JOIN pg_index i ON i.indexrelid = format('%I.%I', x.schemaname, x.indexname)::regclass
                WHERE x.schemaname = 'public' ORDER BY 1"""
         )
+        constraints = await conn.execute(
+            """SELECT r.relname, c.conname, pg_get_constraintdef(c.oid), c.convalidated
+               FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid
+               WHERE c.connamespace = 'public'::regnamespace ORDER BY 1, 2"""
+        )
+        sequences = await conn.execute(
+            """SELECT sequencename, data_type::text, start_value, increment_by,
+                      min_value, max_value, cycle
+               FROM pg_sequences WHERE schemaname = 'public' ORDER BY 1"""
+        )
+        storage = await conn.execute(
+            """SELECT relname, reloptions FROM pg_class
+               WHERE relnamespace = 'public'::regnamespace AND reloptions IS NOT NULL
+               ORDER BY 1"""
+        )
         ledger = await conn.execute("SELECT v FROM checkpoint_migrations ORDER BY v")
-        return {
+        schema = {
             "columns": await columns.fetchall(),
             "indexes": await indexes.fetchall(),
+            "constraints": await constraints.fetchall(),
+            "sequences": await sequences.fetchall(),
+            "storage": await storage.fetchall(),
             "ledger": await ledger.fetchall(),
+            "our_ledger": [],
         }
+        # upstream's database has no ledger of ours
+        exists = await conn.execute("SELECT to_regclass('opc_migrations') IS NOT NULL")
+        if await exists.fetchone() == (True,):
+            ours = await conn.execute(
+                "SELECT 'opc_migrations', v FROM opc_migrations ORDER BY v"
+            )
+            schema["our_ledger"] = await ours.fetchall()
+        return schema
 
 
 async def wait_for_lock(
