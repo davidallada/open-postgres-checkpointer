@@ -10,11 +10,13 @@ import signal
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from open_postgres_checkpointer import CheckpointerError
+from open_postgres_checkpointer import CheckpointerError, OpenPostgresCheckpointer
 from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer.sync import (
     _end_calls,
@@ -25,6 +27,8 @@ from open_postgres_checkpointer.sync import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
+
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
 
 def test_a_call_racing_loop_close_raises_checkpointer_error(
@@ -64,51 +68,94 @@ def test_a_call_after_gate_closing_raises_without_submitting() -> None:
         loop.close()
 
 
-def test_an_iterator_collected_while_a_call_is_submitted_does_not_deadlock(
+@contextmanager
+def _saver_on_a_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[OpenPostgresCheckpointer]:
+    """A sync saver without a database, on a loop running in its own thread, that reads
+    iterators one item at a time."""
+    monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)
+    runner.start()
+    no_database = cast("AsyncOpenPostgresCheckpointer", SimpleNamespace(serde=None))
+    try:
+        yield OpenPostgresCheckpointer(no_database, loop, _LoopGate())
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        runner.join()
+        loop.close()
+
+
+def test_an_iterator_stopped_early_is_closed_before_the_caller_goes_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Garbage collection can run at any allocation, so also while the thread holds the
-    gate's lock. An abandoned iterator it frees there closes itself with a call of its own."""
+    closed = threading.Event()
 
-    async def work(result: str) -> str:
-        return result
-
-    loop = asyncio.new_event_loop()
-    gate = _LoopGate()
-    results: list[str] = []
-
-    def iterator() -> Generator[object]:
-        cycle: list[object] = []
+    async def rows() -> AsyncGenerator[int]:
         try:
-            cycle.append((yield cycle))
+            while True:
+                yield 1
         finally:
-            results.append(_run_on(loop, work("closed"), gate))
+            await asyncio.sleep(0.1)
+            closed.set()
 
+    with _saver_on_a_loop(monkeypatch) as saver:
+        for _ in saver._iterate(rows()):
+            break
+        assert closed.is_set()
+
+
+def test_an_iterator_collected_during_a_call_does_not_wait_for_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garbage collection can run at any allocation, so also while this thread submits a
+    call or waits for its result, with a lock held that the loop needs. An abandoned
+    iterator it frees there must not wait to be closed. Here that would last until the
+    call has run."""
+    called = asyncio.Event()
+    closed = threading.Event()
+
+    async def rows() -> AsyncGenerator[int]:
+        try:
+            while True:
+                yield 1
+        finally:
+            await called.wait()
+            closed.set()
+
+    async def call() -> None:
+        called.set()
+
+    listing = rows()  # held here, else the collection may close it before its iterator
     submit = asyncio.run_coroutine_threadsafe
 
-    def submit_and_collect(*args: Any) -> Any:
+    def collect_and_submit(*args: Any) -> Any:
         monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
         gc.collect()
         return submit(*args)
 
-    def call() -> None:
-        abandoned = iterator()
-        cycle: Any = next(abandoned)
-        cycle.append(abandoned)  # only the garbage collector can free it now
-        del abandoned, cycle
-        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit_and_collect)
-        results.append(_run_on(loop, work("returned"), gate))
+    def abandon_an_iterator_and_call(saver: OpenPostgresCheckpointer) -> None:
+        iterator = saver._iterate(listing)
+        next(iterator)
+        cycle: list[object] = [iterator]
+        cycle.append(cycle)  # only the collection above can free it now
+        del iterator, cycle
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", collect_and_submit)
+        saver._run(call())
 
-    runner = threading.Thread(target=loop.run_forever, daemon=True)
-    runner.start()
-    caller = threading.Thread(target=call, daemon=True)
-    caller.start()
-    caller.join(timeout=10)  # a deadlock must fail the test, not hang it
-    loop.call_soon_threadsafe(loop.stop)
-    runner.join()
-    loop.close()
-
-    assert results == ["closed", "returned"]
+    gc.disable()
+    try:
+        with _saver_on_a_loop(monkeypatch) as saver:
+            caller = threading.Thread(
+                target=abandon_an_iterator_and_call, args=(saver,), daemon=True
+            )
+            caller.start()
+            caller.join(timeout=10)  # a deadlock must fail the test, not hang it
+            assert not caller.is_alive()
+            assert closed.wait(timeout=10)
+    finally:
+        gc.enable()
 
 
 @pytest.mark.skipif(
