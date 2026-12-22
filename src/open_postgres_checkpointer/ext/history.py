@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from langgraph.checkpoint.base import get_checkpoint_id, writes_sort_key
@@ -74,8 +75,11 @@ def _decode_channel_history(
     held: Mapping[_patch.Key, _patch.Base],
     channel_spec: ChannelProtocol[Any, Any, Any] | None,
     limit: int | None,
-) -> list[ChannelVersion]:
-    """Build newest-first `ChannelVersion` entries from `_ext_sql.CHANNEL_HISTORY_*_SQL` rows.
+) -> Iterator[ChannelVersion]:
+    """Newest-first `ChannelVersion` entries from `_ext_sql.CHANNEL_HISTORY_*_SQL` rows.
+
+    A plain channel's are decoded as they are taken; a replayed history is built before
+    this returns.
 
     The rows start at the newest wanted entry. With a ``limit`` they stop at the hop the
     oldest one is read from, which then counts as a change of its own; the newest ``limit``
@@ -95,7 +99,7 @@ def _decode_channel_history(
             writes_by_cp.setdefault(row["checkpoint_id"], []).append(row)
 
     if not chain_rows:
-        return []
+        return iter(())
 
     # Oldest checkpoint first (depth decreases down to 0 at target).
     chain_rows.sort(key=lambda r: -r["depth"])
@@ -111,7 +115,7 @@ def _decode_channel_history(
         prev_version = ver
 
     if not changed_indices:
-        return []
+        return iter(())
 
     has_delta = any(row["is_delta"] for row in chain_rows)
 
@@ -119,14 +123,18 @@ def _decode_channel_history(
     # where `counters_since_delta_snapshot` is empty).
     decoded_blobs: dict[str, Any] = {}
 
+    def _has_blob(version: str) -> bool:
+        vrow = stored.rows.get((thread_id, checkpoint_ns, channel, version))
+        return vrow is not None and vrow.typ != "empty"
+
     def _load_blob(version: str) -> tuple[bool, Any]:
         if version in decoded_blobs:
             return True, decoded_blobs[version]
-        key = (thread_id, checkpoint_ns, channel, version)
-        vrow = stored.rows.get(key)
-        if vrow is None or vrow.typ == "empty":
+        if not _has_blob(version):
             return False, None
-        val = saver.serde.loads_typed(stored.raw(key))
+        val = saver.serde.loads_typed(
+            stored.raw((thread_id, checkpoint_ns, channel, version))
+        )
         decoded_blobs[version] = val
         return True, val
 
@@ -138,32 +146,54 @@ def _decode_channel_history(
         has_newest_blob and isinstance(newest_blob_val, _DeltaSnapshot)
     )
 
-    if not is_delta_channel:
-        out: list[ChannelVersion] = []
+    needs_spec = (
+        f"channel {channel!r} is a DeltaChannel; pass channel_spec "
+        + "(e.g. graph.channels[channel]) to replay its history"
+    )
+
+    def _plain_entries() -> Iterator[ChannelVersion]:
+        """Ends at a snapshot, which makes the whole history a replay."""
+        nonlocal is_delta_channel
+        made = 0
         for idx in reversed(changed_indices):
-            if len(out) == limit:
-                break
+            if made == limit:
+                return
             row = chain_rows[idx]
-            changed_ver: str = row["version"]
-            found_blob, val = _load_blob(changed_ver)
-            if found_blob:
-                if isinstance(val, _DeltaSnapshot):
-                    is_delta_channel = True
-                    break
-                out.append(_make_entry(thread_id, checkpoint_ns, row, val))
-            elif row["has_inline"]:
-                out.append(_make_entry(thread_id, checkpoint_ns, row, row["inline"]))
+            found_blob, val = _load_blob(row["version"])
+            if isinstance(val, _DeltaSnapshot):
+                if channel_spec is None:
+                    raise ValueError(needs_spec)
+                is_delta_channel = True
+                return
+            if found_blob or row["has_inline"]:
+                made += 1
+                yield _make_entry(
+                    thread_id, checkpoint_ns, row, val if found_blob else row["inline"]
+                )
+
+    if not is_delta_channel:
+        # Handed out undecoded only when no older value can change what was yielded before
+        # it: there is no spec to replay with, no base the database left out (a stale one
+        # starts the read over), and no snapshot, whose checkpoint has an inline marker.
+        if (
+            channel_spec is None
+            and not any(
+                r["blob"] is None and r["type"] != "empty" for _, r in value_rows
+            )
+            and not any(
+                chain_rows[i]["has_inline"] and _has_blob(chain_rows[i]["version"])
+                for i in changed_indices
+            )
+        ):
+            return _plain_entries()
+        plain = list(_plain_entries())
         if not is_delta_channel:
-            return out
+            return iter(plain)
 
     # DeltaChannel forward replay path: replay once from the latest seed at or before the
     # earliest requested changed checkpoint so cost is O(N) instead of O(N^2).
     if channel_spec is None:
-        msg = (
-            f"channel {channel!r} is a DeltaChannel; pass channel_spec "
-            + "(e.g. graph.channels[channel]) to replay its history"
-        )
-        raise ValueError(msg)
+        raise ValueError(needs_spec)
 
     target_indices = changed_indices[-limit:] if limit is not None else changed_indices
     wanted_set = set(target_indices)
@@ -228,8 +258,7 @@ def _decode_channel_history(
                 _make_entry(thread_id, checkpoint_ns, row, copy.deepcopy(ch.get()))
             )
 
-    replayed.reverse()
-    return replayed
+    return reversed(replayed)
 
 
 async def aget_channel_history(
@@ -259,9 +288,12 @@ async def aget_channel_history(
     chain is replayed forward once from the nearest snapshot instead of re-replaying per
     checkpoint as `graph.aget_state_history` does ([ADR-0034](adr/0034-channel-history-to-build.md)).
 
-    Read a long history in pages: without `limit`, every version is built, each a copy of the
-    value at that point, before the first one is yielded, so for a `DeltaChannel` memory
-    grows with the square of the number of versions.
+    A plain channel's values are decoded as the iterator is read, so stopping early saves
+    the rest; an old value that cannot be read raises when it is reached.
+
+    Read a long `DeltaChannel` history in pages: without `limit`, every version is built,
+    each a copy of the value at that point, before the first one is yielded, so memory grows
+    with the square of the number of versions.
 
     Args:
         saver: Checkpointer whose database to query.
@@ -291,7 +323,7 @@ async def aget_channel_history(
     if before is not None and before_id is None:
         return  # as `alist`'s: no checkpoint is older than one with no id
 
-    async def read(held: Mapping[_patch.Key, _patch.Base]) -> list[ChannelVersion]:
+    async def read(held: Mapping[_patch.Key, _patch.Base]) -> Iterator[ChannelVersion]:
         rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
             _ext_sql.CHANNEL_HISTORY_BY_ID_SQL
             if checkpoint_id
@@ -320,10 +352,16 @@ async def aget_channel_history(
             limit,
         )
 
-    for entry in await read_with_held_bases(
+    entries = await read_with_held_bases(
         saver, [thread_id], checkpoint_ns, [channel], read
-    ):
-        yield entry
+    )
+    # Off the event loop too, in batches that double: a caller that stops early has paid for
+    # less than twice what it took, and one that reads on does not change threads per entry.
+    size = 1
+    while batch := await asyncio.to_thread(list, islice(entries, size)):
+        for entry in batch:
+            yield entry
+        size *= 2
 
 
 def get_channel_history(

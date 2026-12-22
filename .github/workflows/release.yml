@@ -1,8 +1,8 @@
 name: release
 
 # A pushed `v*` tag on a commit of main, or a manual run on main (button 2 after the
-# prepare-release workflow), runs CI and the PostgreSQL matrix on that commit, builds the
-# sdist and wheel once, publishes them through PyPI trusted publishing, then opens the
+# prepare-release workflow), runs CI and the PostgreSQL matrix on that commit, publishes the
+# sdist and wheel CI built and smoke-tested through PyPI trusted publishing, then opens the
 # GitHub Release. A manual run takes its version from __version__ and creates the tag itself,
 # after every check and before PyPI. The `pypi` environment and its trusted publisher are
 # configured on GitHub and PyPI, not here (CONTRIBUTING.md, "Release process").
@@ -17,14 +17,8 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  # Blocks packages listed as known malware (OSV) before uv installs them.
-  UV_MALWARE_CHECK: "1"
-
 jobs:
-  build:
+  check:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
@@ -61,7 +55,7 @@ jobs:
               exit 1
             fi
             if git rev-parse -q --verify "refs/tags/v${version}" > /dev/null; then
-              echo "::error::v${version} is already tagged. Merge the release/v... PR that prepare release opened, wait for CI on main, then run release again"
+              echo "::error::v${version} is already tagged. If an earlier release run made the tag and stopped at PyPI or later, open that run and choose 'Re-run failed jobs'. For a new version, merge the release/v... PR that prepare release opened, wait for CI on main, then run release again"
               exit 1
             fi
           elif [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
@@ -86,42 +80,25 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           version="${TAG#v}"
+          # The changelog section headed "## [$1]", up to the next "## [".
+          section() {
+            awk -v head="## [$1]" '
+              index($0, head) == 1 { found = 1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md
+          }
           mkdir notes
-          # The section headed "## [<version>]", up to the next "## [".
-          awk -v head="## [${version}]" '
-            index($0, head) == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md > notes/notes.md
+          section "${version}" > notes/notes.md
           if ! grep -q '[^[:space:]]' notes/notes.md; then
             echo "::error::CHANGELOG.md has no section headed ## [${version}]"
             exit 1
           fi
           # A change still under [Unreleased] would ship in this build but not in its notes.
-          if awk -v head="## [Unreleased]" '
-            index($0, head) == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md | grep -q '[^[:space:]]'; then
+          if [[ "$(section Unreleased)" =~ [^[:space:]] ]]; then
             echo "::error::CHANGELOG.md has entries under ## [Unreleased]; move them into ## [${version}]"
             exit 1
           fi
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          version: "0.13.10"
-      - name: Build sdist and wheel
-        # Pin SOURCE_DATE_EPOCH to the commit timestamp so release artifacts are reproducible.
-        run: |
-          SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)" uv build --no-sources
-      - name: Check package hygiene and metadata
-        run: |
-          uvx check-wheel-contents@0.6.3 dist/*-py3-none-any.whl
-          uvx twine@7.0.0 check --strict dist/*-py3-none-any.whl dist/*.tar.gz
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: release-notes
@@ -129,7 +106,9 @@ jobs:
           if-no-files-found: error
 
   ci:
-    # The full CI gate on the tagged commit; nothing publishes unless it passes.
+    # The full CI gate on the tagged commit; nothing publishes unless it passes. Its build
+    # job makes the `dist` artifact that the jobs below attest and publish, and its
+    # verify-dist job installs those same files.
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read  # actions/checkout in ci.yml
@@ -143,7 +122,7 @@ jobs:
   attest:
     # SLSA build provenance stored in GitHub (verifiable via `gh attestation verify`).
     # Runs after CI passes, in an isolated job with no checkout or test code.
-    needs: [build, ci, pg-matrix]
+    needs: [check, ci, pg-matrix]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
@@ -163,9 +142,10 @@ jobs:
 
   tag:
     # A manual run creates the tag here: after every check, before PyPI takes the version,
-    # so a refused or failed run leaves neither. A token-made tag starts no second run.
+    # so a run that a check stops leaves neither. One refused or failed at PyPI leaves the
+    # tag, and goes on with "Re-run failed jobs". A token-made tag starts no second run.
     if: github.event_name == 'workflow_dispatch'
-    needs: [build, ci, pg-matrix, attest]
+    needs: [check, ci, pg-matrix, attest]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
@@ -174,7 +154,7 @@ jobs:
       - name: Create the tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
             -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" > /dev/null
@@ -184,7 +164,7 @@ jobs:
     # Every tag, pre-releases included. Runs when `tag` is skipped (a pushed tag), not when
     # any job it needs failed.
     if: ${{ !cancelled() && !failure() }}
-    needs: [build, ci, pg-matrix, attest, tag]
+    needs: [check, ci, pg-matrix, attest, tag]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     environment:
@@ -204,7 +184,7 @@ jobs:
   github-release:
     # As publish-pypi: `tag`, an ancestor, is skipped on a pushed tag.
     if: ${{ !cancelled() && !failure() }}
-    needs: [build, publish-pypi]
+    needs: [check, publish-pypi]
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
@@ -225,8 +205,8 @@ jobs:
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
-          TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           flags=()
           if [ "${PRERELEASE}" = "true" ]; then flags+=(--prerelease); fi

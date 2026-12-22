@@ -1144,7 +1144,16 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         row, so a run that read the thread before is refused at its next put.
 
         One transaction: it first waits for any put or write holding the thread's head row,
-        so the delete includes what they commit.
+        so the delete includes what they commit. Rarely, it can miss one: when this saver's
+        first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
+        between their two commits does not wait for the second. What that one stored stays,
+        and `asweep_expired` does not find it until something writes to the thread again.
+        Deleting the thread once more removes it.
+
+        Raises:
+            psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
+                ``adelete_for_runs``) ran at the same moment. Nothing was deleted, and
+                retrying is safe.
         """
         await self.aprune([thread_id], strategy="delete")
 
@@ -1193,6 +1202,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         - It fails with ``psycopg.errors.ForeignKeyViolation`` when a writer committed a
           patch against a full copy this one deletes (the foreign key's check reads the
           latest snapshot).
+        - It, or a delete of the same thread running meanwhile, fails with
+          ``psycopg.errors.DeadlockDetected`` when each waits for rows the other locked.
 
         Raises:
             TypeError: ``thread_ids`` is a single string.
@@ -1491,8 +1502,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         dry_run: bool = False,
         filter: dict[str, Any] | None = None,  # noqa: A002 -- alist's name
     ) -> SweepReport:
-        """Delete whole threads that no root-namespace put of this saver touched for
-        `idle_for`, on the database's clock; at most `max_threads` per call.
+        """Delete whole threads that no root-namespace put or fenced root-namespace write
+        ([`aput_writes`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput_writes])
+        of this saver touched for `idle_for`, on the database's clock; at most
+        `max_threads` per call.
 
         The application calls it on a schedule of its choosing; the saver starts no task.
         Each thread goes in its own transaction, deleting what `adelete_thread` deletes,

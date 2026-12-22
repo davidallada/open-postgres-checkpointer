@@ -48,6 +48,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`
   entries are built from: a plain channel's `N` versions, or a `DeltaChannel`'s writes back to the
   nearest snapshot. It fetched the channel's whole history before. The entries are the same.
+- `ext.aget_channel_history` decodes a plain channel's versions as they are read, so a caller that
+  stops early does not pay for the rest. It decoded every version before it yielded the first. The
+  entries are the same; an old value that cannot be read now raises when it is reached. A
+  `DeltaChannel`'s history, and any read given a `channel_spec`, is still built before the first
+  entry.
 - `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
   the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
   cache.

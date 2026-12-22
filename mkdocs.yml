@@ -2,7 +2,6 @@ site_name: Open Postgres Checkpointer
 site_url: https://davidallada.github.io/open-postgres-checkpointer/
 repo_url: https://github.com/davidallada/open-postgres-checkpointer
 repo_name: davidallada/open-postgres-checkpointer
-edit_uri: edit/main/docs/
 copyright: Copyright &copy; 2026 David Allada
 docs_dir: docs
 theme:

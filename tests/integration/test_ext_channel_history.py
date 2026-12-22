@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 import pytest
 from langgraph.channels.delta import DeltaChannel
+from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import (
@@ -30,7 +31,7 @@ from ._lifecycle import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncGenerator, Sequence
 
 
 pytestmark = pytest.mark.integration
@@ -104,6 +105,62 @@ async def test_plain_channel_history_emits_only_changed_versions_newest_first(
     assert [e.value for e in tags] == ["d", "c", "b", "a"]
     assert [e async for e in aget_channel_history(saver, config("t"), "nope")] == []
     assert [e async for e in aget_channel_history(saver, config("gone"), "notes")] == []
+
+
+async def test_a_plain_history_decodes_no_more_than_the_caller_reads(
+    saver: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = [["x" * 2048, *range(step)] for step in range(1, 9)]
+    for step, value in enumerate(values, start=1):
+        await put_values(
+            saver,
+            "t",
+            f"{step:02}",
+            {"notes": value},
+            versions={"notes": f"{step:02}"},
+            parent=f"{step - 1:02}" if step > 1 else None,
+        )
+    decoded: list[Any] = []
+    loads_typed = saver.serde.loads_typed
+
+    def record(data: tuple[str, bytes]) -> Any:
+        decoded.append(loads_typed(data))
+        return decoded[-1]
+
+    monkeypatch.setattr(saver.serde, "loads_typed", record)
+
+    history = aget_channel_history(saver, config("t"), "notes")
+    assert (await anext(history)).value == values[-1]
+    assert decoded == [values[-1]]
+    await cast("AsyncGenerator[ChannelVersion]", history).aclose()
+
+    decoded.clear()
+    whole = [e.value async for e in aget_channel_history(saver, config("t"), "notes")]
+    assert whole == decoded == values[::-1]
+
+
+async def test_history_replays_when_only_an_older_value_is_a_snapshot(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """A channel that was a ``DeltaChannel`` with a snapshot at every step and is a plain
+    list now: nothing but the older value itself says that its history is a replay, and
+    without a spec that is refused before the first entry."""
+    old, new = ["a"], ["a", "b"]
+    await put_values(
+        saver, "t", "01", {"log": _DeltaSnapshot(old)}, versions={"log": "1"}
+    )
+    await put_values(saver, "t", "02", {"log": new}, versions={"log": "2"}, parent="01")
+    spec = big_graph().compile().channels["log"]
+
+    with pytest.raises(ValueError, match="channel_spec"):
+        await anext(aget_channel_history(saver, config("t"), "log"))
+    got = [
+        e.value
+        async for e in aget_channel_history(
+            saver, config("t"), "log", channel_spec=spec
+        )
+    ]
+    assert got == [new, old]
 
 
 async def _expected_history(

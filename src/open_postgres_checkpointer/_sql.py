@@ -1,7 +1,9 @@
-"""All SQL statements for the saver, thread listing, and ``rehydrate``, built from fixed fragments.
+"""The SQL statements of the saver, thread listing, ``rehydrate``, ``calibrate`` and
+``compact``, built from fixed fragments.
 
-Migrations live in ``_migrations.py``. Centralizing SQL here keeps every query,
-lock-ordering invariant, and ``LiteralString`` fragment in one reviewable module.
+Migrations live in ``_migrations.py``, and the statements of ``ext`` in ``ext/_sql.py``,
+which builds on fragments of this module. A rule about ``opc_thread_head`` must hold there
+too: a fork and an import write that table as well.
 """
 
 from __future__ import annotations
@@ -24,6 +26,14 @@ def _ensure_head(cond: LiteralString) -> LiteralString:
     statement's rows are still uncommitted: the delete would not see them, and they would
     be left with no head row. When the sweep deleted the row first, ``held`` finds no row,
     so ``head`` inserts a new one.
+
+    One race is left open. When two of these statements start at once on a thread with no
+    head row, one inserts it; the other's ``head`` waits for that commit, then does nothing,
+    so it holds no lock on the row. A delete that runs after the first commit and before the
+    second does not wait for the second statement, whose rows are then left with no head
+    row: no sweep finds them until the next put or write to the thread gives it a new one.
+    Locking the row there (``DO UPDATE``) would close it, by a change to the SQL every
+    subgraph put runs.
     """
     return f"""held AS (
     SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s AND {cond} FOR KEY SHARE
@@ -151,7 +161,7 @@ created AS (
     RETURNING 1
 ),
 -- A subgraph put is not fenced, but gives its thread a head row as a write does
--- (_PUT_WRITES_SQL), or a run swept under leaves its subgraph's checkpoints with no row.
+-- (_put_writes_sql), or a run swept under leaves its subgraph's checkpoints with no row.
 {_ensure_head("%(checkpoint_ns)s <> ''")},
 gate AS (
     SELECT refused,
@@ -886,8 +896,8 @@ _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FRO
 
 
 def _sweep_candidates_sql(idle: LiteralString) -> LiteralString:
-    """The threads no root put of ours touched for `idle_for`, oldest first, one more than
-    a pass takes so the caller learns whether more are waiting.
+    """The threads no root put or fenced root write of ours touched for `idle_for`, oldest
+    first, one more than a pass takes so the caller learns whether more are waiting.
 
     `has_newer_root` is computed only when `%(dry_run)s` is true (CASE guarantees
     short-circuiting so real sweeps pay no extra `checkpoints` probes and still decide in

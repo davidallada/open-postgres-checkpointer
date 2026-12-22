@@ -73,7 +73,8 @@ echo "==> Installing pre-commit hooks..."
 # bare EACCES. `--git-path hooks` is load-bearing: in a worktree `.git` is a file
 # and the hooks live in the shared common dir, not `./.git/hooks`.
 hooks_dir=$(git rev-parse --path-format=absolute --git-path hooks)
-if [ ! -w "$hooks_dir" ]; then
+# mkdir because a clone made with an empty git template has no hooks dir yet.
+if ! mkdir -p "$hooks_dir" || [ ! -w "$hooks_dir" ]; then
     echo "post-create: $hooks_dir is not writable (uid mismatch between host and container user; see docs/devcontainer.md)" >&2
     exit 1
 fi
@@ -89,8 +90,6 @@ common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
 case "$common_dir" in
     "$workspace"/*)
         uv run pre-commit install
-        uv run pre-commit install --hook-type post-checkout
-        uv run pre-commit install --hook-type post-merge
         ;;
     *)
         echo "    Skipped: this is a linked worktree, and its hooks live in"
