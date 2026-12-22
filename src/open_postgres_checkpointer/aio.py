@@ -104,6 +104,7 @@ from langgraph.checkpoint.serde.types import (
 )
 from psycopg import AsyncConnection, Connection
 from psycopg.errors import (
+    DeadlockDetected,
     ForeignKeyViolation,
     SerializationFailure,
     UniqueViolation,
@@ -237,8 +238,9 @@ class SweepReport:
     deleted or re-created since it was picked, or upstream wrote a newer checkpoint."""
     failed: int
     """Candidates whose delete failed with ``ForeignKeyViolation`` (a patching writer
-    committed against a value it deleted) or ``SerializationFailure``; the next call
-    tries them again."""
+    committed against a value it deleted), ``SerializationFailure`` or
+    ``DeadlockDetected`` (a prune of the same thread); the next call tries them
+    again."""
     more: bool
     """Whether more idle threads were found than the call's ``max_threads``."""
     thread_ids: tuple[str, ...] = field(default=(), compare=False)
@@ -1553,7 +1555,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     candidate = remaining.popleft()
                     try:
                         deleted = await self._sweep_thread(conn, candidate, idle_for)
-                    except (ForeignKeyViolation, SerializationFailure):
+                    except (
+                        ForeignKeyViolation,
+                        SerializationFailure,
+                        DeadlockDetected,
+                    ):
                         failed += 1
                     else:
                         if deleted:

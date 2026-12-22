@@ -68,7 +68,8 @@ class SweepSummary:
     skipped: int
     """Candidates left alone (locked by a put, changed, or holding a newer root checkpoint)."""
     failed: int
-    """Candidates whose delete failed with ``ForeignKeyViolation`` or ``SerializationFailure``."""
+    """Candidates whose delete failed with ``ForeignKeyViolation``, ``SerializationFailure``
+    or ``DeadlockDetected``."""
     more: bool
     """Whether more idle threads remain past this invocation."""
     batches: int

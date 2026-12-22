@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
+from psycopg.conninfo import make_conninfo
 from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import (
@@ -767,6 +768,35 @@ async def test_a_thread_whose_delete_fails_is_counted_and_the_pass_goes_on(
     report = await racing.asweep_expired(timedelta(0))
 
     assert report == SweepReport(swept=1, skipped=0, failed=1, more=False)
+    assert await root_ids(db, "bad") == ["01"]
+    assert await root_ids(db, "good") == []
+
+
+async def test_a_thread_whose_delete_deadlocks_is_counted_and_the_pass_goes_on(
+    db: str,
+) -> None:
+    # the sweep checks for a deadlock late enough for the other side to have joined it,
+    # and the other side never checks, so the sweep's delete is the one refused
+    sweeper_uri = make_conninfo(db, options="-c deadlock_timeout=5s")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(sweeper_uri) as saver:
+        await put_checkpoint(saver, config("bad"), "01")  # longest idle, swept first
+        await put_checkpoint(saver, config("good"), "01")
+        async with await AsyncConnection.connect(db) as other:
+            await other.execute("SET deadlock_timeout = '10min'")
+            await other.execute(
+                "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+            )
+            sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
+            # the sweep holds the head row and waits for the checkpoint row
+            await wait_for_lock(db, marker="checkpoints")
+            await other.execute(
+                "SELECT FROM opc_thread_head WHERE thread_id = 'bad' FOR UPDATE"
+            )
+            await other.rollback()
+            report = await sweep
+
+    assert report == SweepReport(swept=1, skipped=0, failed=1, more=False)
+    assert report.thread_ids == ("good",)
     assert await root_ids(db, "bad") == ["01"]
     assert await root_ids(db, "good") == []
 
