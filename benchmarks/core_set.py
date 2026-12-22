@@ -1382,8 +1382,13 @@ def main() -> None:
         parser.error("--change-k must be at least 1")
     # {"text": ""} alone serializes to 7 bytes and _edit rewrites 7 characters: below
     # this _sized never ends or _edit has no room
-    if min(int(x) for x in args.small_bytes.split(",")) < 32:
+    small = [int(x) for x in args.small_bytes.split(",")]
+    if min(small) < 32:
         parser.error("--small-bytes must each be at least 32")
+    # msgpack's string header grows at these lengths, so the serialized size skips
+    # these and _sized never ends
+    if skipped := sorted({39, 264, 65545, 65546} & set(small)):
+        parser.error(f"--small-bytes: no value serializes to exactly {skipped} bytes")
     asyncio.run(run(args))
 
 

@@ -89,6 +89,10 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
         ["--cache-mb", "0"],
         ["--change-k", "0"],
         ["--small-bytes", "200,12"],
+        ["--small-bytes", "200,39"],
+        ["--small-bytes", "264"],
+        ["--small-bytes", "65545"],
+        ["--small-bytes", "65546"],
         ["--benches", "10"],
         ["--modes", "bogus"],
         ["--long-kinds", "plain,bogus"],
@@ -97,6 +101,10 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
         "no-cache-reads-as-default",
         "summary-every-0-steps",
         "value-below-overhead",
+        "size-past-fixstr",
+        "size-past-str8",
+        "size-past-str16",
+        "size-past-str16-by-two",
         "unknown-bench-runs-nothing",
         "unknown-mode-fails-late",
         "unknown-long-kind-runs-nothing",
@@ -166,3 +174,9 @@ def test_core_set_long_kinds_runs_only_those_threads(
     )
 
     assert ran == [("b3-mixed", "upstream")]
+
+
+@pytest.mark.parametrize("size", [32, 38, 40, 263, 265, 65544, 65547])
+def test_a_value_beside_a_refused_size_is_built_to_it(size: int) -> None:
+    text = core_set._sized(0, size)
+    assert len(core_set._SERDE.dumps_typed({"text": text})[1]) == size
