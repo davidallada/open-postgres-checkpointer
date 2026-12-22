@@ -34,9 +34,9 @@ DEFAULT_CONNECT_TIMEOUT: Final = 10
 DEFAULT_APPLICATION_NAME: Final = "open-postgres-checkpointer"
 #: How long leaving ``open_pool`` waits for its background sweep to stop (as long as
 #: ``AsyncConnectionPool.close()`` waits for the pool's workers), and how often it repeats
-#: the cancellation meanwhile.
+#: the cancellation meanwhile: a frozen server costs two for each idle connection.
 _SWEEP_STOP_S: Final = 5.0
-_SWEEP_CANCEL_EVERY_S: Final = 0.05
+_SWEEP_CANCEL_EVERY_S: Final = 0.005
 
 
 def merge_conn_kwargs(
@@ -137,12 +137,19 @@ async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
     One cancellation is not enough: ``pool.check()`` catches it for the connection it is
     checking and goes on to the next, whose check waits as long as the server does not
     answer. ``asyncio.wait`` keeps the sweep's cancellation apart from the caller's own,
-    which must get through.
+    which is raised once the sweep has ended: ``asyncio.run()`` cancels a task left behind
+    only once, and would wait for the server.
     """
     deadline = time.monotonic() + _SWEEP_STOP_S
+    cancelled: asyncio.CancelledError | None = None
     while not sweep.done() and time.monotonic() < deadline:
         sweep.cancel()
-        await asyncio.wait([sweep], timeout=_SWEEP_CANCEL_EVERY_S)
+        try:
+            await asyncio.wait([sweep], timeout=_SWEEP_CANCEL_EVERY_S)
+        except asyncio.CancelledError as e:
+            cancelled = e
+    if cancelled is not None:
+        raise cancelled
 
 
 def one_round_trip(
