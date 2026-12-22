@@ -100,9 +100,10 @@ record three earlier decisions that had no number. The design and its current st
 | [0042](0042-pool-only-constructors.md) | The savers take a pool, not a connection, a pipeline or a sync pool | Accepted |
 | [0043](0043-migration-lock-timeout.md) | Migration statements wait one second for a table lock, then retry | Accepted |
 | [0044](0044-ext-module.md) | Opt-in `ext` submodule for extended operations | Accepted |
-| [0045](0045-configurable-patch-thresholds-and-calibration.md) | Configurable patch thresholds (`PatchConfig`) and corpus calibration | Accepted |
+| [0045](0045-configurable-patch-thresholds-and-calibration.md) | Configurable patch thresholds (`PatchConfig`) and corpus calibration | Superseded by [ADR-0053](0053-full-copy-compression-level.md) |
 | [0046](0046-migration-statement-timeout.md) | Clear and restore `statement_timeout` during migrations | Accepted |
 | [0047](0047-fence-aput-writes.md) | Fence `aput_writes` with a per-read claim | Accepted |
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
 | [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Proposed |
+| [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
