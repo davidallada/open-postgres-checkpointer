@@ -129,6 +129,9 @@ async def test_every_sample_of_a_soak_lands_in_one_table(
     async def aget_tuple(_config: object) -> None:
         return None
 
+    def proc_kb(_name: str) -> int:  # the real one reads /proc, which only Linux has
+        return 1
+
     saver = SimpleNamespace(
         aget_tuple=aget_tuple,
         put_ms=[],
@@ -154,6 +157,7 @@ async def test_every_sample_of_a_soak_lands_in_one_table(
         "ts": facts.now_iso(),
     }
     monkeypatch.setattr(soak.gf, "_CONTEXT", context)
+    monkeypatch.setattr(soak.gf, "proc_kb", proc_kb)
     monkeypatch.setenv("OPC_BENCH_CELLS", str(cells))
     monkeypatch.setattr(soak.AsyncConnection, "connect", connect)
     run = soak.Run(deadline=0.0, live=["t"] * 10)
