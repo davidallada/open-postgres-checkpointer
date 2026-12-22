@@ -356,6 +356,7 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
                 "thread_id": "t",
                 "checkpoint_ns": "",
                 "channel": "m",
+                "before": None,
                 "limit": None,
                 "held_version": None,
             },
@@ -368,6 +369,7 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
                 "thread_id": "t",
                 "checkpoint_ns": "",
                 "channel": "m",
+                "before": f"{_CHAIN - 5:06d}",
                 "limit": 10,
                 "held_version": "000001",
             },
@@ -381,6 +383,7 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
                 "checkpoint_ns": "",
                 "checkpoint_id": f"{_CHAIN:06d}",
                 "channel": "m",
+                "before": None,
                 "limit": None,
                 "held_version": None,
             },
@@ -440,7 +443,7 @@ async def test_per_row_lookups_probe_the_key_on_a_long_thread_among_many(
         await _long_thread_among_many(conn)
         prepared = text
         for dollar, name in zip(
-            ("$1", "$2", "$3", "$4", "$5", "$6"), args, strict=False
+            ("$1", "$2", "$3", "$4", "$5", "$6", "$7"), args, strict=False
         ):
             prepared = prepared.replace("%(" + name + ")s", dollar)
         await conn.execute("PREPARE probe AS " + prepared)

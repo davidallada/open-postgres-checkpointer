@@ -270,13 +270,24 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
       ``opc_blob_patch`` base, with a NULL ``blob`` when it is only a base and
       ``%(held_version)s`` names it: the caller holds it in the base cache);
     - ``w``: pending writes for ``%(channel)s`` (only on an ``is_delta`` chain), but not
-      the target's own, which come after its value.
+      the newest hop's, which come after its value.
 
-    ``needed`` holds what the newest ``%(limit)s`` changes of the channel's version are
-    read from: the hops back to the oldest of those changes, then on to the nearest hop
-    that holds a value to replay from. It is the whole chain when ``%(limit)s`` is NULL,
-    the chain has fewer changes, or no such value exists.
+    ``needed`` holds what the wanted entries are read from: the hops from the newest of
+    them back to the oldest, then on to the nearest hop that holds a value to replay from.
+    The wanted entries are the newest ``%(limit)s`` (all when NULL) whose checkpoint id is
+    below ``%(before)s`` (any when NULL), as ``alist``'s ``before`` reads.
     """
+    # Whether hop `s` holds a value a DeltaChannel can replay from. OFFSET 0: a primary-key
+    # probe per hop, never a hash of the channel's blobs.
+    has_value: LiteralString = """(
+          coalesce(s.inline, 'null') <> 'null'
+          OR EXISTS (
+              SELECT 1 FROM checkpoint_blobs
+              WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+                AND channel = %(channel)s AND version = s.version AND type <> 'empty'
+              OFFSET 0
+          )
+      )"""
     return f"""
 WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
     SELECT 0, t.checkpoint_id, t.parent_checkpoint_id, t.checkpoint_id
@@ -335,39 +346,41 @@ chain AS MATERIALIZED (
         LIMIT 1
     ) c
 ),
--- where the version differs from the parent's, newest first; numeric takes any int limit
-changes AS (
-    SELECT depth, row_number() OVER (ORDER BY depth) AS nth
+has_delta AS (
+    SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
+),
+-- The wanted entries: where the version differs from the parent's. A plain channel that
+-- was cleared there has no entry, so it must not count toward a limit. Here and in
+-- `needed`, OFFSET 0 keeps the sort inside, so LIMIT stops probing for values at the last
+-- hop it takes.
+wanted AS MATERIALIZED (
+    SELECT s.depth
     FROM (
-        SELECT depth, version, lag(version) OVER (ORDER BY depth DESC) AS parent_version
-        FROM chain
-    ) v
-    WHERE version IS NOT NULL AND version IS DISTINCT FROM parent_version
+        SELECT c.*, lag(version) OVER (ORDER BY depth DESC) AS parent_version
+        FROM chain c
+        ORDER BY depth
+        OFFSET 0
+    ) s
+    WHERE s.version IS NOT NULL AND s.version IS DISTINCT FROM s.parent_version
+      AND (%(before)s::text IS NULL OR s.checkpoint_id < %(before)s::text)
+      AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
+           OR s.has_inline OR {has_value})
+    LIMIT least(%(limit)s::numeric, 9223372036854775807)::bigint  -- takes any int, or NULL
 ),
 needed AS MATERIALIZED (
     SELECT * FROM chain
-    WHERE depth <= coalesce((
-        SELECT s.depth
-        -- OFFSET 0 keeps the sort inside, so LIMIT 1 stops probing at the first match
-        FROM (
-            SELECT depth, version, inline FROM chain
-            WHERE depth >= (SELECT depth FROM changes WHERE nth = %(limit)s::numeric)
-            ORDER BY depth
-            OFFSET 0
-        ) s
-        WHERE s.version IS NOT NULL
-          AND (
-              coalesce(s.inline, 'null') <> 'null'
-              -- OFFSET 0: a primary-key probe per hop, never a hash of the channel's blobs
-              OR EXISTS (
-                  SELECT 1 FROM checkpoint_blobs
-                  WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
-                    AND channel = %(channel)s AND version = s.version AND type <> 'empty'
-                  OFFSET 0
-              )
-          )
-        LIMIT 1
-    ), (SELECT max(depth) FROM chain))
+    WHERE depth >= (SELECT min(depth) FROM wanted)
+      AND depth <= coalesce((
+          SELECT s.depth
+          FROM (
+              SELECT * FROM chain
+              WHERE depth >= (SELECT max(depth) FROM wanted)
+              ORDER BY depth
+              OFFSET 0
+          ) s
+          WHERE s.version IS NOT NULL AND {has_value}
+          LIMIT 1
+      ), (SELECT max(depth) FROM chain))
 ),
 vers AS MATERIALIZED (
     SELECT DISTINCT version FROM needed WHERE version IS NOT NULL
@@ -386,9 +399,6 @@ fetch_keys AS (
     SELECT version, base_version FROM blob_keys
     UNION
     SELECT base_version, NULL FROM blob_keys WHERE base_version IS NOT NULL
-),
-has_delta AS (
-    SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
 )
 SELECT 'c'::text AS kind, c.depth, c.checkpoint_id, c.parent_checkpoint_id,
        c.version, c.inline, c.has_inline, (SELECT need_writes FROM has_delta) AS is_delta,
@@ -423,7 +433,7 @@ CROSS JOIN LATERAL (
       AND checkpoint_id = c.checkpoint_id AND channel = %(channel)s
     OFFSET 0
 ) cw
-WHERE c.depth > 0
+WHERE c.depth > (SELECT min(depth) FROM needed)
 """  # noqa: S608 -- interpolates only fixed predicates
 
 

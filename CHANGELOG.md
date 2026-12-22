@@ -10,6 +10,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
+- `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
+  entry's `config` to get the next one.
 
 ### Changed
 
@@ -19,6 +21,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
   the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
   cache.
+
+### Fixed
+
+- `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
+  it yields no entry, so it could yield fewer entries than there were.
 
 ## [1.4.0] - 2026-12-16
 
