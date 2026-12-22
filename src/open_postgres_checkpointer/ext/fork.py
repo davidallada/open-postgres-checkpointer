@@ -18,6 +18,7 @@ async def afork_thread(
     *,
     checkpoint_id: str,
     include_subgraphs: bool = True,
+    include_history: bool = True,
 ) -> None:
     """Create a new thread branched from `checkpoint_id` of `source_thread_id`.
 
@@ -35,6 +36,14 @@ async def afork_thread(
     that checkpoint copies them as pending writes; LangGraph re-snapshots the channel on
     resume, so the forked graph state is unaffected.
 
+    With `include_history=False` the fork starts at `checkpoint_id` and holds no older
+    checkpoint than a run needs to go on from there: `checkpoint_id` with its values and
+    pending writes, the latest checkpoint of each subgraph with a history of its own, those
+    of the subgraph calls `checkpoint_id` itself started (an interrupted one resumes), and
+    the ancestors each of these replays a `DeltaChannel` from. A copied checkpoint whose
+    parent is not copied has no parent, as after
+    [`aprune`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aprune].
+
     Args:
         saver: Checkpointer whose database to fork within.
         source_thread_id: Existing thread ID to branch from.
@@ -42,6 +51,8 @@ async def afork_thread(
         checkpoint_id: Root-namespace checkpoint ID in `source_thread_id` to fork at.
         include_subgraphs: Whether to include subgraph checkpoints started from copied
             root checkpoints (default `True`).
+        include_history: Whether to copy the checkpoints before `checkpoint_id` (default
+            `True`), or only what continuing from it needs.
 
     Raises:
         ValueError: `target_thread_id` already has rows (including from a racing fork or put).
@@ -50,12 +61,15 @@ async def afork_thread(
             lineage still use this saver's format.
     """
     (missing,) = await saver._copy_rows(  # pyright: ignore[reportPrivateUsage]
-        _ext_sql.FORK_THREAD_SQL,
+        _ext_sql.FORK_THREAD_SQL
+        if include_history
+        else _ext_sql.FORK_THREAD_SHALLOW_SQL,
         source_thread_id,
         target_thread_id,
         "fork_thread",
         checkpoint_id=str(checkpoint_id),
         include_subgraphs=include_subgraphs,
+        thread_id=str(source_thread_id),
     )
     if missing:
         msg = (
@@ -72,6 +86,7 @@ def fork_thread(
     *,
     checkpoint_id: str,
     include_subgraphs: bool = True,
+    include_history: bool = True,
 ) -> None:
     """[`afork_thread`][open_postgres_checkpointer.ext.afork_thread] for the sync saver."""
     saver._run(  # pyright: ignore[reportPrivateUsage]
@@ -81,5 +96,6 @@ def fork_thread(
             target_thread_id,
             checkpoint_id=checkpoint_id,
             include_subgraphs=include_subgraphs,
+            include_history=include_history,
         )
     )

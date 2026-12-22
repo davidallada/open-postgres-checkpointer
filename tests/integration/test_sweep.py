@@ -33,12 +33,14 @@ from ._lifecycle import (
     META,
     TABLES,
     Barrier,
+    backdate,
     barrier,
     big_graph,
     config,
     continuing_config,
     counts,
     execute,
+    fail_checkpoint_deletes,
     fetch,
     head_row,
     id_versioned_checkpoint,
@@ -49,6 +51,7 @@ from ._lifecycle import (
     put_checkpoint,
     read_config,
     root_ids,
+    tagged,
     user_message,
     wait_for_lock,
 )
@@ -60,19 +63,6 @@ if TYPE_CHECKING:
     from psycopg.abc import Query
 
 pytestmark = pytest.mark.integration
-
-
-# ── helpers ─────────────────────────────────────────────────────────────────────────────
-
-
-async def _backdate(uri: str, thread: str) -> None:
-    """The database clock, faked: the thread was last written two hours ago."""
-    await execute(
-        uri,
-        """UPDATE opc_thread_head SET touched_at = now() - interval '2 hours'
-           WHERE thread_id = %s""",
-        (thread,),
-    )
 
 
 # ── expiry and the sweeper (E2.7-E2.10) ─────────────────────────────────────────────────
@@ -119,7 +109,7 @@ async def test_e2_7_a_thread_re_created_at_generation_0_after_the_sweep_picked_i
     # before the transaction that locks "t" starts.
     for thread in ("a", "t"):
         await racing.aput_writes(config(thread, "01"), [("m", "old")], "task")
-    await _backdate(db, "a")  # swept first
+    await backdate(db, "a")  # swept first
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
@@ -174,7 +164,7 @@ async def test_a_thread_upstream_still_writes_is_not_picked_again_by_the_next_sw
     await put_checkpoint(racing, config("t"), "01")
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t", "01"), id_versioned_checkpoint("02"), META, {})
-    await _backdate(db, "t")
+    await backdate(db, "t")
     await racing.asweep_expired(timedelta(hours=1))
 
     report = await racing.asweep_expired(timedelta(hours=1))
@@ -186,7 +176,7 @@ async def _idle_pass(
     saver: AsyncOpenPostgresCheckpointer, db: str, thread: str
 ) -> SweepReport:
     """One sweep pass with ``thread`` idle past the threshold."""
-    await _backdate(db, thread)
+    await backdate(db, thread)
     return await saver.asweep_expired(timedelta(hours=1))
 
 
@@ -265,7 +255,7 @@ async def test_a_thread_written_after_the_sweep_picked_it_is_not_swept(
     await put_checkpoint(racing, config("t"), "01")
     read = await read_config(racing, "t")
     await put_checkpoint(racing, read, "02")
-    await _backdate(db, "t")
+    await backdate(db, "t")
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(hours=1)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
@@ -283,7 +273,7 @@ async def test_a_thread_of_writes_only_gets_a_head_row_that_writes_never_refresh
 ) -> None:
     await racing.aput_writes(config("w", "01"), [("m", "v")], "task-1")
     assert await head_row(db, "w") == (None, 0)
-    await _backdate(db, "w")
+    await backdate(db, "w")
     await racing.aput_writes(config("w", "01"), [("m", "v")], "task-2")
 
     report = await racing.asweep_expired(timedelta(hours=1))
@@ -304,7 +294,7 @@ async def test_a_thread_written_only_in_full_copies_mode_has_a_head_row_and_expi
         await app.ainvoke(user_message("hi"), config("t"))
         assert (await head_row(db, "t") or (None,))[0] == await newest_root_id(db, "t")
         assert (await counts(db, "t"))["opc_blob_patch"] == 0
-        await _backdate(db, "t")
+        await backdate(db, "t")
 
         report = await plain.asweep_expired(timedelta(hours=1))
 
@@ -676,7 +666,7 @@ async def test_a_sweep_deletes_every_namespace_and_side_row_of_a_graph_thread(
             """SELECT 1 FROM checkpoint_writes
                WHERE thread_id = 't' AND type LIKE 'opc:%%' LIMIT 1""",
         )  # a pending write this saver compressed
-        await _backdate(db, "t")
+        await backdate(db, "t")
 
         report = await ours.asweep_expired(timedelta(hours=1))
 
@@ -770,21 +760,7 @@ async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_o
 async def test_a_thread_whose_delete_fails_is_counted_and_the_pass_goes_on(
     racing: Racing, db: str, sqlstate: str
 ) -> None:
-    """The failure is injected at the database, where a patching writer or a concurrent
-    transaction would raise it."""
-    await execute(
-        db,
-        """CREATE FUNCTION test_fail() RETURNS trigger AS $$
-           BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = TG_ARGV[0]; END
-           $$ LANGUAGE plpgsql""",
-    )
-    await execute(
-        db,
-        sql.SQL(
-            """CREATE TRIGGER test_fail BEFORE DELETE ON checkpoints FOR EACH ROW
-               WHEN (OLD.thread_id = 'bad') EXECUTE FUNCTION test_fail({})"""
-        ).format(sql.Literal(sqlstate)),
-    )
+    await fail_checkpoint_deletes(db, "bad", sqlstate)
     await put_checkpoint(racing, config("bad"), "01")
     await put_checkpoint(racing, config("good"), "01")
 
@@ -831,3 +807,58 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
     assert await root_ids(db, "t1") == []
     assert await root_ids(db, "t2") == ["01", "02"]
     assert await root_ids(db, "t3") == []
+
+
+# ── which threads, and which were swept (ADR-0051) ──────────────────────────────────────
+
+
+async def test_a_filtered_sweep_takes_only_threads_whose_latest_root_checkpoint_matches(
+    racing: Racing, db: str
+) -> None:
+    """One sweep per tenant, each with its own ``idle_for``: ``limit`` counts matching
+    threads only, so another tenant's older threads cannot fill the call."""
+    await put_checkpoint(racing, tagged("b1", tenant="b"), "01")
+    await put_checkpoint(racing, tagged("was-a", tenant="a"), "01")
+    await put_checkpoint(racing, tagged("was-a", tenant="b"), "02")
+    await put_checkpoint(racing, tagged("a1", tenant="a", plan="free"), "01")
+    await put_checkpoint(racing, tagged("a2", tenant="a"), "01")
+    await racing.aput_writes(  # a head row, but no root checkpoint to match
+        config("writes-only", "01"), [("m", "x")], "task"
+    )
+
+    tenant_a = {"tenant": "a"}
+    preview = await racing.asweep_expired(timedelta(0), filter=tenant_a, dry_run=True)
+    first = await racing.asweep_expired(timedelta(0), filter=tenant_a, max_threads=1)
+    second = await racing.asweep_expired(timedelta(0), filter=tenant_a, max_threads=1)
+
+    assert preview.thread_ids == ("a1", "a2")
+    assert (first.thread_ids, first.more) == (("a1",), True)
+    assert (second.thread_ids, second.more) == (("a2",), False)
+    left = await fetch(db, "SELECT thread_id FROM opc_thread_head ORDER BY 1")
+    assert left == [("b1",), ("was-a",), ("writes-only",)]
+
+
+async def test_a_sweep_names_the_threads_it_deleted_and_not_the_ones_it_left(
+    racing: Racing, db: str
+) -> None:
+    """Oldest first, so an application can delete what it keeps beside each thread; a
+    skipped thread is not named, by the sweep or by its dry run."""
+    for hours, thread in ((3, "old"), (2, "upstream-wrote"), (1, "newer")):
+        await put_checkpoint(racing, config(thread), "01")
+        await execute(
+            db,
+            """UPDATE opc_thread_head SET touched_at = now() - make_interval(hours => %s)
+               WHERE thread_id = %s""",
+            (hours, thread),
+        )
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(
+            config("upstream-wrote", "01"), id_versioned_checkpoint("02"), META, {}
+        )
+
+    preview = await racing.asweep_expired(timedelta(0), dry_run=True)
+    report = await racing.asweep_expired(timedelta(0))
+
+    assert preview.thread_ids == report.thread_ids == ("old", "newer")
+    # the names do not take part in equality, so code comparing counts keeps working
+    assert report == SweepReport(swept=2, skipped=1, failed=0, more=False)

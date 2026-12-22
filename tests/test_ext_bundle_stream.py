@@ -1,0 +1,219 @@
+"""The version 2 export bundle (ADR-0052): its bytes, and what the reader refuses.
+
+The streams here are built by hand from the format ADR-0052 documents, never by the
+exporter, so a change to either side's reading of the format fails a test.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import struct
+import sys
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer.ext import aimport_thread_stream
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterable
+
+    from psycopg import AsyncConnection
+    from psycopg_pool import AsyncConnectionPool
+
+
+class _TrapPool:
+    """A pool no refused bundle may reach."""
+
+    closed = False
+    name = "trap"
+
+    def connection(self) -> Any:
+        msg = "a small bad bundle must be refused before a connection is taken"
+        raise AssertionError(msg)
+
+
+def record(header: dict[str, Any], payload: bytes = b"") -> bytes:
+    """One record: the header's length, the header, then ``size`` bytes of value."""
+    text = json.dumps(header).encode()
+    return struct.pack(">I", len(text)) + text + payload
+
+
+THREAD = record({"kind": "thread", "format_version": 2, "thread_id": "t"})
+CHECKPOINT_FIELDS: dict[str, Any] = {
+    "kind": "checkpoint",
+    "checkpoint_ns": "",
+    "checkpoint_id": "01",
+    "parent_checkpoint_id": None,
+    "type": None,
+    "checkpoint": {"id": "01", "v": 4},
+    "metadata": {"step": 0},
+}
+CHECKPOINT = record(CHECKPOINT_FIELDS)
+BLOB_FIELDS: dict[str, Any] = {
+    "kind": "blob",
+    "checkpoint_ns": "",
+    "channel": "ch",
+    "version": "1",
+    "type": "msgpack",
+    "size": 3,
+}
+BLOB = record(BLOB_FIELDS, b"\x00\x01\xff")
+WRITE_FIELDS: dict[str, Any] = {
+    "kind": "write",
+    "checkpoint_ns": "",
+    "checkpoint_id": "01",
+    "task_id": "task",
+    "task_path": "",
+    "idx": 0,
+    "channel": "ch",
+    "type": "msgpack",
+    "size": 1,
+}
+WRITE = record(WRITE_FIELDS, b"x")
+
+
+def end(checkpoints: int, blobs: int, writes: int) -> bytes:
+    return record(
+        {"kind": "end", "checkpoints": checkpoints, "blobs": blobs, "writes": writes}
+    )
+
+
+GOOD = THREAD + CHECKPOINT + BLOB + WRITE + end(1, 1, 1)
+
+
+def frame(content: bytes) -> bytes:
+    return zstd.compress(content, options={zstd.CompressionParameter.checksum_flag: 1})
+
+
+def _corrupt_content() -> bytes:
+    """A frame that still parses, whose content no longer matches its checksum."""
+    good = frame(GOOD)
+    return good[:-1] + bytes([good[-1] ^ 0xFF])
+
+
+async def _import(chunks: Iterable[bytes] | AsyncIterator[bytes]) -> str:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _TrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        return await aimport_thread_stream(saver, chunks)
+
+
+@pytest.mark.parametrize(
+    ("data", "match"),
+    [
+        pytest.param(b"", "truncated", id="empty"),
+        pytest.param(frame(GOOD)[:-6], "truncated", id="cut-inside-the-frame"),
+        pytest.param(b"not zstd at all", "invalid export bundle", id="not-zstd"),
+        pytest.param(_corrupt_content(), "invalid export bundle", id="bad-checksum"),
+        pytest.param(frame(GOOD) + b"x", "after its end", id="trailing-byte"),
+        pytest.param(frame(GOOD) + frame(GOOD), "after its end", id="second-frame"),
+        pytest.param(
+            frame(GOOD + BLOB), "after its end", id="record-after-the-end-record"
+        ),
+        pytest.param(
+            frame(GOOD + b"x"), "after its end", id="byte-after-the-end-record"
+        ),
+        pytest.param(
+            frame(GOOD + BLOB[:-1]),
+            "after its end",
+            id="cut-record-after-the-end-record",
+        ),
+        pytest.param(
+            frame(THREAD + CHECKPOINT + BLOB + WRITE), "no end record", id="no-end"
+        ),
+        pytest.param(
+            frame(THREAD + CHECKPOINT + end(1, 1, 0)), "end record counts", id="counts"
+        ),
+        pytest.param(frame(GOOD[:-2]), "no end record", id="cut-record"),
+        pytest.param(
+            frame(CHECKPOINT + end(1, 0, 0)), "does not start with", id="no-thread"
+        ),
+        pytest.param(
+            frame(
+                record({"kind": "thread", "format_version": 3, "thread_id": "t"})
+                + end(0, 0, 0)
+            ),
+            "unsupported export bundle format_version 3",
+            id="version",
+        ),
+        pytest.param(
+            frame(THREAD + THREAD + end(0, 0, 0)), "unknown record", id="two-threads"
+        ),
+        pytest.param(
+            frame(THREAD + record({"kind": "surprise"}) + end(0, 0, 0)),
+            "unknown record",
+            id="unknown-kind",
+        ),
+        pytest.param(
+            frame(THREAD + struct.pack(">I", 4) + b"\xff\xff{}" + end(0, 0, 0)),
+            "invalid export bundle",
+            id="header-not-json",
+        ),
+        pytest.param(
+            frame(THREAD + record({**BLOB_FIELDS, "size": -1}) + end(0, 1, 0)),
+            "'size'",
+            id="negative-size",
+        ),
+        pytest.param(
+            frame(THREAD + record({**WRITE_FIELDS, "size": None}) + end(0, 0, 1)),
+            "'size'",
+            id="write-without-value",
+        ),
+        pytest.param(
+            frame(THREAD + record({**CHECKPOINT_FIELDS, "metadata": 1}) + end(1, 0, 0)),
+            "'metadata'",
+            id="field-type",
+        ),
+        pytest.param(
+            frame(
+                THREAD
+                + record({**CHECKPOINT_FIELDS, "checkpoint": {"id": "02"}})
+                + end(1, 0, 0)
+            ),
+            "holds a checkpoint with id",
+            id="id-mismatch",
+        ),
+        pytest.param(
+            frame(
+                THREAD
+                + record({**BLOB_FIELDS, "type": "opc:zstd:msgpack"}, b"abc")
+                + end(0, 1, 0)
+            ),
+            "non-portable encoding",
+            id="opc-blob",
+        ),
+        pytest.param(
+            frame(
+                THREAD
+                + record({**WRITE_FIELDS, "type": "opc:zstd:msgpack"}, b"x")
+                + end(0, 0, 1)
+            ),
+            "non-portable encoding",
+            id="opc-write",
+        ),
+    ],
+)
+@pytest.mark.parametrize("chunk", [1, 1 << 20], ids=["bytewise", "whole"])
+async def test_a_damaged_stream_is_refused_before_the_database(
+    data: bytes, match: str, chunk: int
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        await _import([data[i : i + chunk] for i in range(0, len(data), chunk)])
+
+
+async def test_a_version_1_bundle_is_named_as_one() -> None:
+    with pytest.raises(ValueError, match=r"ThreadExport\.from_bytes"):
+        await _import([gzip.compress(b"{}")])
+
+
+@pytest.mark.parametrize("data", [b"bytes", bytearray(b"bytes"), "text"])
+async def test_one_bytes_value_is_refused_as_the_chunks(data: Any) -> None:
+    with pytest.raises(TypeError, match="iterable of bytes chunks"):
+        await _import(data)

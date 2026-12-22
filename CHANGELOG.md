@@ -6,15 +6,61 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `ext.aexport_thread_stream` and `ext.aimport_thread_stream` (sync: `export_thread_stream`,
+  `import_thread_stream`): a thread as a stream of bytes, bundle format version 2, exported and
+  imported in memory that does not grow with the thread's length. Values stay plain upstream bytes;
+  one zstd stream with a 64 MiB window stores what each version of a channel added instead of the
+  whole value again. An import commits only after the bundle's end record, counts and checksum were
+  read, so a truncated or damaged bundle writes nothing. `ThreadExport` and version 1 bundles are
+  unchanged ([ADR-0052](docs/adr/0052-streamed-export-bundle.md), #56).
+- `opc export`, `opc import` and `opc inspect`: one thread to a version 2 bundle file or stdout, a
+  bundle of either version into an unoccupied thread, and what a bundle holds, read without a
+  database. A failed export leaves no file under its final name, and an existing one is replaced only
+  with `--force` (#56).
+- Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
+  what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
+  streaming standby.
+- `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
+  latest checkpoints, in one round trip.
+- `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
+  entry's `config` to get the next one.
+- `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
+  from it (ADR-0054). The default still copies the whole lineage.
+- `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
+  `rehydrate_sync` and `compact_sync` (#56).
+- `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
+  thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
+  own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
+  threads a sweep would delete; reports still compare equal by their counts
+  ([ADR-0051](docs/adr/0051-retention-by-metadata-and-thinning.md)).
+- `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
+  `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
+  `last_thread_id` resumes the pass.
+
 ### Changed
 
+- `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`
+  entries are built from: a plain channel's `N` versions, or a `DeltaChannel`'s writes back to the
+  nearest snapshot. It fetched the channel's whole history before. The entries are the same.
+- `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
+  the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
+  cache.
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at
   most (#53).
+- `adelete_thread`, `aprune`, `adelete_for_runs`, `acopy_thread` and `ext.afork_thread` (and their
+  sync twins) send the two statements that open their transaction together with psycopg's
+  pipeline mode, one network round trip fewer per call (per thread for `aprune` with
+  `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
+  by one, as before.
 
 ### Fixed
 
+- `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
+  it yields no entry, so it could yield fewer entries than there were.
 - `setup()` also clears an inherited `lock_timeout` and, on Postgres 17 and later,
   `transaction_timeout` while it migrates, and restores them afterwards, as it did for
   `statement_timeout`. While a concurrent index build waited for an older writer, a `lock_timeout`
