@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from langgraph.checkpoint.base import get_checkpoint_id
 from langgraph.checkpoint.serde.types import (
@@ -14,7 +14,7 @@ from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointTuple
@@ -24,23 +24,33 @@ if TYPE_CHECKING:
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
 
-def held_bases(
+_T = TypeVar("_T")
+
+
+async def read_with_held_bases(
     saver: AsyncOpenPostgresCheckpointer,
     thread_id: str,
     checkpoint_ns: str,
     channels: Iterable[str],
-) -> dict[_patch.Key, _patch.Base]:
-    """The bases ``saver`` holds for ``channels``. Call it on the event loop, the one thread
-    that uses the base cache. It leaves the cache's order and counters, which serve the
-    saver's own puts and reads, as they are."""
-    held = saver._base_cache.scope_bases(  # pyright: ignore[reportPrivateUsage]
+    read: Callable[[Mapping[_patch.Key, _patch.Base]], Awaitable[_T]],
+) -> _T:
+    """``read``, given the bases ``saver`` holds for ``channels`` so that the database need
+    not send them; given none, once more, when a held one turns out not to be the stored one.
+
+    It leaves the base cache's order and counters, which serve the saver's own puts and
+    reads, as they are."""
+    bases = saver._base_cache.scope_bases(  # pyright: ignore[reportPrivateUsage]
         thread_id, checkpoint_ns
     )
-    return {
-        (thread_id, checkpoint_ns, channel, held[channel].version): held[channel]
+    held = {
+        (thread_id, checkpoint_ns, channel, bases[channel].version): bases[channel]
         for channel in channels
-        if channel in held
+        if channel in bases
     }
+    try:
+        return await read(held)
+    except _patch.StaleCachedBaseError:
+        return await read({})
 
 
 def stored_values(
@@ -222,11 +232,7 @@ async def aget_channel_values(
             lambda: _decode_channel_values(saver, thread_id, checkpoint_ns, rows, held)
         )
 
-    held = held_bases(saver, thread_id, checkpoint_ns, unique)
-    try:
-        return await read(held)
-    except _patch.StaleCachedBaseError:
-        return await read({})
+    return await read_with_held_bases(saver, thread_id, checkpoint_ns, unique, read)
 
 
 def get_channel_values(

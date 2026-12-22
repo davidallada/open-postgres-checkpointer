@@ -14,7 +14,7 @@ from langgraph.checkpoint.serde.types import (
 
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.reads import held_bases, stored_values
+from open_postgres_checkpointer.ext.reads import read_with_held_bases, stored_values
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
@@ -302,12 +302,9 @@ async def aget_channel_history(
             limit,
         )
 
-    held = held_bases(saver, thread_id, checkpoint_ns, [channel])
-    try:
-        entries = await read(held)
-    except _patch.StaleCachedBaseError:
-        entries = await read({})
-    for entry in entries:
+    for entry in await read_with_held_bases(
+        saver, thread_id, checkpoint_ns, [channel], read
+    ):
         yield entry
 
 
