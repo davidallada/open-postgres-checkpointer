@@ -1,6 +1,6 @@
 name: Bug report
 description: Something behaves differently than documented or expected.
-labels: ["bug", "needs-review"]
+labels: ["bug"]
 body:
   - type: markdown
     attributes:

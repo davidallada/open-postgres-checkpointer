@@ -17,7 +17,7 @@
 #
 # Every PR uses `prefix: "chore"` + `include: "scope"`, so Dependabot renders
 # `chore(deps): …` / `chore(deps-dev): …` titles — Conventional-Commits clean.
-# The `needs-review` label flags each PR as awaiting human eyes.
+# `labels: []` keeps Dependabot from creating and adding its default labels.
 
 version: 2
 updates:
@@ -33,9 +33,7 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
-    labels:
-      - "deps"
-      - "needs-review"
+    labels: []
     ignore:
       # AGENTS.md "Dependency holds": pytest is held at 9.1.1 (9.2 fails test collection
       # on Python 3.14). Lift this entry together with that hold.
@@ -62,9 +60,7 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
-    labels:
-      - "deps"
-      - "needs-review"
+    labels: []
     groups:
       actions-minor-and-patch:
         update-types: ["minor", "patch"]
@@ -82,9 +78,7 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
-    labels:
-      - "deps"
-      - "needs-review"
+    labels: []
     groups:
       pre-commit-minor-and-patch:
         update-types: ["minor", "patch"]
@@ -102,9 +96,7 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
-    labels:
-      - "deps"
-      - "needs-review"
+    labels: []
 
   # Dev container features and their lock file. The base image tag in devcontainer.json is
   # not covered: bump it by hand.
@@ -118,6 +110,4 @@ updates:
     commit-message:
       prefix: "chore"
       include: "scope"
-    labels:
-      - "deps"
-      - "needs-review"
+    labels: []

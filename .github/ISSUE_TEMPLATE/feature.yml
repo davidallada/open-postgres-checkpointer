@@ -1,6 +1,6 @@
 name: Feature request
 description: Something the saver should do that it does not.
-labels: ["enhancement", "needs-review"]
+labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
