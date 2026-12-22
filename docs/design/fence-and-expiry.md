@@ -285,8 +285,9 @@ The application calls it (on a schedule of its choosing); the saver starts no ta
    would starve every other candidate (`test_a_thread_upstream_still_writes_is_not_picked_again_by_the_next_sweep` failed before the
    change, `measured`). It also moves `head_id` to the newest root checkpoint and keeps `seq`
    (see "A head behind the newest root checkpoint", below).
-3. Returns counts: swept, skipped because busy or changed, skipped on a `ForeignKeyViolation` or
-   `SerializationFailure` (left for the next call), and whether more candidates remain.
+3. Returns counts: swept, skipped because busy or changed, skipped on a `ForeignKeyViolation`,
+   `SerializationFailure` or `DeadlockDetected` (left for the next call), and whether more
+   candidates remain.
 
 | Case (E2, `measured`) | Result |
 |---|---|

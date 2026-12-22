@@ -191,10 +191,11 @@ class _ReadBetweenPuts(_Jittered):
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         self.reads += 1
-        if self.reads == 2:  # the second run's opening read waits for the first put
+        read = self.reads  # self.reads moves on while this read is in flight
+        if read == 2:  # the second run's opening read waits for the first put
             await self.first_put.wait()
         found = await super().aget_tuple(config)
-        if self.reads == 2:
+        if read == 2:
             self.second_read.set()
         return found
 
@@ -221,7 +222,8 @@ async def test_a_run_refused_by_the_fence_is_recorded_not_raised(fresh_db: str) 
     outcomes: list[Any] = []
 
     async def recorded(app: Any, inputs: list[Any], durability: Durability) -> None:
-        outcomes.extend(await _fenced_outcomes(app, inputs, durability))
+        async with asyncio.timeout(60):  # a hang guard, not a latency claim
+            outcomes.extend(await _fenced_outcomes(app, inputs, durability))
 
     build, inputs, _ = _SCENARIOS_HERE["concurrent"]
     async with _ReadBetweenPuts.from_conn_string(fresh_db) as s:

@@ -42,6 +42,7 @@ from ._lifecycle import (
     counts,
     execute,
     install_barrier,
+    namespaces,
     put_values,
     read_back,
     run_turns,
@@ -83,12 +84,14 @@ async def _run_exit_turns(app: Any, thread: str, turns: int) -> None:
 
 
 async def test_aget_latest_tuples_matches_aget_tuple_and_skips_missing(
-    saver: AsyncOpenPostgresCheckpointer,
+    saver: AsyncOpenPostgresCheckpointer, db: str, full_copies: bool
 ) -> None:
-    await put_values(saver, "t1", "01", {"big": ["a" * 2048], "n": 1})
+    big = [_content(i) for i in range(20)]  # does not compress away, so it patches
+    await put_values(saver, "t1", "01", {"big": big, "n": 1})
     await put_values(
-        saver, "t1", "02", {"big": ["a" * 2048, "b" * 128], "n": 2}, parent="01"
+        saver, "t1", "02", {"big": [*big, _content(20)], "n": 2}, parent="01"
     )
+    assert (await counts(db, "t1"))["opc_blob_patch"] == (0 if full_copies else 1)
     await put_values(saver, "t2", "01", {"big": ["c" * 2048], "n": 10})
     await saver.aput_writes(config("t2", "01"), [("pw", {"k": "v"})], "task-1")
     saver._base_cache.clear()
@@ -439,7 +442,7 @@ async def test_afork_thread_copies_only_lineage_and_can_continue(
 
 
 async def test_afork_thread_subgraph_inclusion_and_exclusion(
-    saver: AsyncOpenPostgresCheckpointer,
+    saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     app = _subgraph_graph().compile(checkpointer=saver)
     await run_turns(app, "src", 2)
@@ -460,8 +463,9 @@ async def test_afork_thread_subgraph_inclusion_and_exclusion(
     # one subgraph namespace per turn: two at the fork point, a third after it
     assert len(nss_at_fork - {""}) == 2
     assert len(await _namespaces(saver, "src") - nss_at_fork) == 1
-    assert await _namespaces(saver, "with-sub") == nss_at_fork
-    assert await _namespaces(saver, "no-sub") == {""}
+    # every table: an excluded subgraph's blobs or writes would not show in a listing
+    assert await namespaces(db, "with-sub") == nss_at_fork
+    assert await namespaces(db, "no-sub") == {""}
 
 
 async def _namespaces(saver: AsyncOpenPostgresCheckpointer, thread: str) -> set[str]:

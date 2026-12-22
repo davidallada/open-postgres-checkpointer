@@ -190,6 +190,11 @@
         },
         "ts": {
           "type": "string"
+        },
+        "sample": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Which sample of a time series the cell is (soak.py, counted from 0)."
         }
       }
     },
@@ -271,6 +276,11 @@
         },
         "ts": {
           "type": "string"
+        },
+        "sample": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Which sample of a time series the cell is (soak.py, counted from 0)."
         }
       }
     },

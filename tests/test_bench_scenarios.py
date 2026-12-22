@@ -40,7 +40,7 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
     Pooled, the with-index puts have a p50 of 1.2 ms (100 of 120 puts) and fail the bar;
     the median of the three repetitions' p50s is 1.0 ms and meets it.
     """
-    # repetition-major, the arms interleaved: (without, with) per repetition
+    # repetition-major, the arms in gf.rotated order: repetition 1 runs `with` first
     put_ms = [[1.0] * 10, [1.2] * 100, [1.0] * 10, [1.0] * 10, [1.0] * 10, [1.0] * 10]
 
     class _Saver:
@@ -88,7 +88,14 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
     [
         ["--cache-mb", "0"],
         ["--change-k", "0"],
+        ["--long-every", "0"],
+        ["--mice", "0"],
+        ["--burst", "0"],
         ["--small-bytes", "200,12"],
+        ["--small-bytes", "200,39"],
+        ["--small-bytes", "264"],
+        ["--small-bytes", "65545"],
+        ["--small-bytes", "65546"],
         ["--benches", "10"],
         ["--modes", "bogus"],
         ["--long-kinds", "plain,bogus"],
@@ -96,7 +103,14 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
     ids=[
         "no-cache-reads-as-default",
         "summary-every-0-steps",
+        "measure-every-0-steps",
+        "no-mice",
+        "no-burst",
         "value-below-overhead",
+        "size-past-fixstr",
+        "size-past-str8",
+        "size-past-str16",
+        "size-past-str16-by-two",
         "unknown-bench-runs-nothing",
         "unknown-mode-fails-late",
         "unknown-long-kind-runs-nothing",
@@ -127,9 +141,9 @@ def test_core_set_measures_the_empty_schema_of_selected_arms_only(
     async def server_line(_uri: str) -> str:
         return "server"
 
-    async def empty_schema_bytes(_uri: str, arm: Any) -> int:
+    async def empty_schema(_uri: str, arm: Any) -> Any:
         measured.append(arm.name)
-        return 0
+        return SimpleNamespace(total_bytes=0)
 
     def cell(*_args: Any) -> None:
         return None
@@ -137,7 +151,7 @@ def test_core_set_measures_the_empty_schema_of_selected_arms_only(
     monkeypatch.setattr(core_set, "_SELECTED", core_set._SELECTED)  # run() resets it
     monkeypatch.setattr(core_set._server, "database_uri", lambda: "postgresql://x")
     monkeypatch.setattr(gf, "server_line", server_line)
-    monkeypatch.setattr(gf, "empty_schema_bytes", empty_schema_bytes)
+    monkeypatch.setattr(gf, "empty_schema", empty_schema)
     monkeypatch.setattr(core_set, "_cell", cell)
 
     args = SimpleNamespace(arms=frozenset({"ours"}), cache_mb=None, benches="0")
@@ -166,3 +180,39 @@ def test_core_set_long_kinds_runs_only_those_threads(
     )
 
     assert ran == [("b3-mixed", "upstream")]
+
+
+@pytest.mark.parametrize("size", [32, 38, 40, 263, 265, 65544, 65547])
+def test_a_value_beside_a_refused_size_is_built_to_it(size: int) -> None:
+    text = core_set._sized(0, size)
+    assert len(core_set._SERDE.dumps_typed({"text": text})[1]) == size
+
+
+def test_large_threads_refuses_a_memory_bound_of_no_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    large = importlib.import_module("large_threads")
+
+    async def run(_args: Any) -> None:
+        pytest.fail("reached run()")
+
+    monkeypatch.setattr(large, "run", run)
+    monkeypatch.setattr(sys, "argv", ["large_threads.py", "--k", "0"])
+    with pytest.raises(SystemExit) as exited:
+        large.main()
+    assert exited.value.code == 2
+
+
+def test_a_memory_bound_with_no_arm_selected_builds_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conversations for ``--k`` threads are megabytes each."""
+    large = importlib.import_module("large_threads")
+
+    def conversation(*_: object) -> None:
+        pytest.fail("built a conversation")
+
+    monkeypatch.setattr(large, "conversation", conversation)
+    selected = frozenset({"upstream-delta", "ours-delta"})
+
+    asyncio.run(large.memory_bound("postgresql://x", 2, 1.0, selected))

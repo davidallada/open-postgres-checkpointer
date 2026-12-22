@@ -12,12 +12,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from psycopg import OperationalError
 
 BENCH = Path(__file__).resolve().parents[1] / "benchmarks"
 sys.path.insert(0, str(BENCH))
 run_all = importlib.import_module("run_all")
 _facts = importlib.import_module("_facts")
 _stats = importlib.import_module("_stats")
+_BUILD_CONTEXT = run_all._build_context  # the real one: ``fake_suite`` replaces it
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -96,6 +98,31 @@ def test_rerun_into_the_same_ledger_directory_replaces_it(
     record = json.loads((run_dir / "h.py.json").read_text(encoding="utf-8"))
     assert record["cells"] == 2
     assert not (run_dir / "other.py.json").exists()
+
+
+@pytest.mark.parametrize("server", ["cannot start", "refuses connections"])
+def test_a_rerun_without_a_server_keeps_the_earlier_results(
+    fake_suite: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch, server: str
+) -> None:
+    results = fake_suite(_TWO_CELLS)
+    assert run_all.main(["h", "--ledger", "--quiet"]) == 0
+    (run_dir,) = results.iterdir()
+    before = sorted(p.name for p in run_dir.iterdir())
+    monkeypatch.setattr(run_all, "_build_context", _BUILD_CONTEXT)
+    if server == "cannot start":
+
+        def database_uri() -> str:
+            msg = "no Docker daemon"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(run_all._server, "database_uri", database_uri)
+    else:
+        monkeypatch.setenv("DATABASE_URI", "host=127.0.0.1 port=1 dbname=x")
+
+    with pytest.raises((RuntimeError, OperationalError)):
+        run_all.main(["h", "--ledger", "--quiet"])
+
+    assert sorted(p.name for p in run_dir.iterdir()) == before
 
 
 @pytest.mark.parametrize("tag", ["x/../../escape", "x/y", "a b"])
@@ -198,13 +225,14 @@ def test_contention_during_a_harness_marks_its_record(
 
 def test_timed_out_harness_output_is_text(tmp_path: Path) -> None:
     """On a timeout the captured output is bytes; it must be decoded, not repr()'d."""
+    # the timeout counts the interpreter's start: leave a slow host room to print first
     harness = tmp_path / "slow.py"
     harness.write_text(
-        "import time\nprint('line one\\nline two', flush=True)\ntime.sleep(30)\n",
+        "import time\nprint('line one\\nline two', flush=True)\ntime.sleep(60)\n",
         encoding="utf-8",
     )
     record = run_all._run_one(
-        harness, [], 1, tmp_path, _run_context(), run_all.load_schema()
+        harness, [], 5, tmp_path, _run_context(), run_all.load_schema()
     )
     assert record["verdict"] == "TIMEOUT"
     assert (tmp_path / "slow.py.out").read_text(encoding="utf-8") == (
@@ -487,6 +515,8 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
         harnesses.append(h)
     monkeypatch.setattr(run_all, "discover", lambda: harnesses)
     monkeypatch.setenv("STAMP_DIR", str(tmp_path))
+    # main() sets this for two jobs when unset, and it would outlive the test
+    monkeypatch.setenv("OPC_POSTGRES_MAX_CONNECTIONS", "200")
 
     assert run_all.main(["all", "--ledger", "--quiet", "--jobs", "2"]) == 0
 
@@ -499,13 +529,17 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
     assert a["start"] < b["end"]
     assert b["start"] < a["end"]
     assert {a["tag"], b["tag"]} == {"j0_", "j1_"}
+    durations: list[float] = []
     for n in ("a.py", "b.py"):
         record = json.loads((run_dir / f"{n}.json").read_text(encoding="utf-8"))
+        durations.append(record["duration_s"])
         # Two harnesses wrote to the server at once: neither owns its checkpoint count.
         assert record["checkpoints"] is None
     env = json.loads((run_dir / "_env.json").read_text(encoding="utf-8"))
     assert env["jobs"] == 2
-    assert env["wall_clock_s"] < 2 * 0.5 + 0.4  # elapsed, not the sum of durations
+    # elapsed, not the sum of durations: at least half a sleep under it, however slow
+    # the interpreters were to start
+    assert env["wall_clock_s"] < sum(durations) - 0.25
 
 
 def test_one_job_hands_no_database_tag(
@@ -889,3 +923,11 @@ def test_validate_ledger_skips_unparseable_lines_without_hiding_outliers(
     assert "WARNING results/2026-01-01-abc1234-list/list_index.py.out:" in out
     assert "CONC W-delta K=1 | ours | turns/s" in out
     assert "1 outlier warning(s) in 1 run(s)" in out
+
+
+def test_a_record_names_the_versions_of_the_codec_and_the_pool() -> None:
+    """Both move a number; the container library that starts the server does not."""
+    versions = run_all._facts.versions()
+    assert {"psycopg-pool", "backports.zstd"} <= set(versions)
+    assert versions["psycopg-pool"] != "not-installed"
+    assert "testcontainers" not in versions

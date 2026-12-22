@@ -67,8 +67,8 @@ Row counts were checked in all four tables (`checkpoints`, `checkpoint_blobs`,
 |---|---|---|
 | `adelete_thread`, three patches on one base | `test_upstream_delete_thread_removes_our_rows_with_its_own` | every row of the thread gone; other thread untouched |
 | `aprune(strategy="delete")` | `test_upstream_prune_delete_removes_our_rows_with_its_own` | every row gone |
-| `aprune("keep_latest")`, the kept value is a patch whose base only a dropped checkpoint names | `test_upstream_prune_keep_latest_fails_whole_when_it_would_drop_a_kept_base` | `ForeignKeyViolation`; every count unchanged |
-| The same, upstream in pipeline mode | `test_upstream_in_pipeline_mode_fails_the_same_prune_whole_and_stays_usable` | `ForeignKeyViolation`, counts unchanged; the next call raises the tag error (no hang) |
+| `aprune("keep_latest")`, the kept value is a patch whose base only a dropped checkpoint names | `test_an_upstream_prune_that_would_drop_a_kept_patchs_base_fails_whole` (`test_patch_failures.py`) | `ForeignKeyViolation`; every count unchanged |
+| The same, upstream in pipeline mode | `test_upstream_in_pipeline_mode_fails_a_prune_dropping_a_kept_base_whole_and_stays_usable` | `ForeignKeyViolation`, counts unchanged; the next call raises the tag error (no hang) |
 | `aprune("keep_latest")`, kept value a full copy; dropped values are a base and its patches | `test_upstream_prune_keep_latest_drops_unkept_patches_with_their_base` | succeeds; 1 checkpoint, 1 blob, 1 write, 0 side rows left |
 | `aprune("keep_latest")` on a `DeltaChannel` thread of ours | `test_upstream_prune_keep_latest_refuses_our_delta_thread_untouched` | upstream's own `NotImplementedError`; counts unchanged |
 

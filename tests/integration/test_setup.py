@@ -56,6 +56,14 @@ def _upstreams(
 _OURS = {"opc_blob_patch", "opc_migrations", "opc_patching_off", "opc_thread_head"}
 
 
+@pytest.fixture
+async def db(fresh_db: str) -> str:
+    """These tests are about setup(), so theirs runs it, not the session's copy."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        await saver.setup()
+    return fresh_db
+
+
 async def test_setup_builds_upstreams_schema_plus_our_own_tables(
     fresh_db: str, upstream_written_db: UpstreamWrittenDb
 ) -> None:
@@ -580,7 +588,7 @@ async def _interrupted_at(uri: str, version: int) -> None:
     await execute(uri, _migrations.OPC_MIGRATIONS[version])
 
 
-@pytest.mark.parametrize("version", range(1, _migrations.OPC_HEAD + 1))
+@pytest.mark.parametrize("version", range(_migrations.OPC_HEAD + 1))
 async def test_setup_completes_after_one_stopped_before_a_version_was_recorded(
     fresh_db: str, version: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -58,6 +58,10 @@ RECENT = 20
 #: Samples between exports: a whole-thread export is an occasional admin call, not a
 #: per-minute one, and its decode competes with the workload for the GIL.
 EXPORT_EVERY = 10
+#: Seconds ``opc-calibrate`` may take. It reads a 128 MiB sample at most and took 1.7 s after
+#: the committed 3-hour soak; this is far past a healthy run and well inside the hour the
+#: ``soak`` case's time limit leaves after its 3 hours.
+CALIBRATE_TIMEOUT_S = 600
 
 
 #: What each channel stores, root namespace against subgraph ones: which one grows.
@@ -304,11 +308,12 @@ async def sample(i: int, t0: float, saver: Any, uri: str, run: Run) -> dict[str,
         "db_bytes": db_bytes,
         "stats": dataclasses.asdict(saver.stats()),
     }
-    _lat(ARM, "soak", i, "put_ms", puts)
-    _lat(ARM, "soak", i, "get_tuple_ms", get_ms)
-    _lat(ARM, "soak", i, "turn_ms", turn_ms)
-    _cell(ARM, "soak", i, "rss_kb", point["rss_kb"], "KB")
-    _cell(ARM, "soak", i, "db_bytes", db_bytes, "bytes")
+    # n stays 0: the runner prints one table per (workload, n)
+    _lat(ARM, "soak", 0, "put_ms", puts, sample=i)
+    _lat(ARM, "soak", 0, "get_tuple_ms", get_ms, sample=i)
+    _lat(ARM, "soak", 0, "turn_ms", turn_ms, sample=i)
+    _cell(ARM, "soak", 0, "rss_kb", point["rss_kb"], "KB", sample=i)
+    _cell(ARM, "soak", 0, "db_bytes", db_bytes, "bytes", sample=i)
     gf.emit("SAMPLE " + json.dumps(point, sort_keys=True))
     return point
 
@@ -342,7 +347,22 @@ def calibrate(uri: str, threads: int) -> None:
     ]
     t0 = time.perf_counter()
     # sys.executable and fixed arguments: nothing here comes from outside the harness.
-    out = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)  # noqa: S603
+    try:
+        out = subprocess.run(  # noqa: S603
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=CALIBRATE_TIMEOUT_S,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+        # Neither exception's message shows it; a timeout holds bytes even with text=True.
+        said = err.stderr or ""
+        sys.stderr.write(
+            said.decode(errors="replace") if isinstance(said, bytes) else said
+        )
+        raise
     took = time.perf_counter() - t0
     gf.emit(
         f"\n## opc-calibrate --active-threads {threads}: {took:.1f}s\n{out.stdout}{out.stderr}"
@@ -362,14 +382,14 @@ async def main_async(args: argparse.Namespace) -> None:
     run = Run(deadline=t0 + args.minutes * 60, live=[""] * args.threads)
     async with gf.open_saver(uri, gf.ARMS[ARM]) as saver:
         graph = graph_builder.compile(checkpointer=saver)
-        workers = [
-            asyncio.create_task(worker(w, graph, run)) for w in range(args.threads)
-        ]
-        # Every worker names its first thread before a sample reads it.
-        await asyncio.sleep(0)
-        samples = await sampler(t0, saver, uri, run, args.sample_s)
-        await asyncio.gather(*workers)
-        await sample(samples, t0, saver, uri, run)
+        # A worker or the sampler that fails cancels the rest: the soak ends with its error.
+        async with asyncio.TaskGroup() as tasks:
+            for w in range(args.threads):
+                tasks.create_task(worker(w, graph, run))
+            # Every worker names its first thread before a sample reads it.
+            await asyncio.sleep(0)
+            sampling = tasks.create_task(sampler(t0, saver, uri, run, args.sample_s))
+        await sample(sampling.result(), t0, saver, uri, run)
         gf.emit(
             f"\nfinal stats: {json.dumps(dataclasses.asdict(saver.stats()), sort_keys=True)}"
         )

@@ -1,5 +1,9 @@
-"""``from_conn_string`` raises a bad conninfo's own connection error at once, as upstream's
-does, instead of the pool's timeout that hides it."""
+"""How a saver is built, checked and closed, without a server: ``from_conn_string`` raises
+a bad conninfo's own connection error at once, as upstream's does, instead of the pool's
+timeout that hides it, and refuses bad pool arguments; the pool's checkout check, probe and
+connection defaults; what the constructor refuses; ``aclose``, allowlist clones and the
+unclosed-saver warning. Also ``aprune``'s thread-id deduplication and which full copies a
+page load keeps for the base cache."""
 
 from __future__ import annotations
 
@@ -442,6 +446,13 @@ async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
         right.close()
         await _connection.check_connection_fast(conn)
         assert calls == 3
+
+        conn_no_socket = _FakeConn()
+        conn_no_socket.fileno = lambda: -1
+        await _connection.check_connection_fast(
+            cast("AsyncConnection[Any]", conn_no_socket)
+        )
+        assert calls == 4
     finally:
         left.close()
         right.close()
@@ -649,3 +660,40 @@ async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None
         del clone
         gc.collect()
     gc.collect()
+
+
+@pytest.mark.parametrize("depth", [1, 2], ids=["clone", "clone-of-a-clone"])
+async def test_a_clone_keeps_its_owner_until_both_are_gone(depth: int) -> None:
+    import gc
+    import warnings
+    import weakref
+
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    allow = [{(_Item.__module__, _Item.__qualname__)}, {("builtins", "complex")}]
+
+    def only_the_clone() -> tuple[Any, weakref.ref[Any]]:
+        owner = AsyncOpenPostgresCheckpointer(pool, serde=strict)
+        clone: Any = owner
+        for extra in allow[:depth]:
+            previous, clone = clone, clone.with_allowlist(extra)
+            assert clone is not previous
+        return clone, weakref.ref(owner)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        clone, owner = only_the_clone()
+        gc.collect()
+        assert owner() is not None
+        assert await clone._on_codec_thread(lambda: "ran") == "ran"
+
+    # no reference cycle: the owner goes with the last clone, without the collector
+    gc.disable()
+    try:
+        with pytest.warns(
+            ResourceWarning, match="unclosed AsyncOpenPostgresCheckpointer"
+        ):
+            del clone
+        assert owner() is None
+    finally:
+        gc.enable()

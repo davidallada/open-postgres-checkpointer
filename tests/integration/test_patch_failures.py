@@ -274,7 +274,8 @@ async def test_a_put_cancelled_between_dump_and_execute_leaves_the_next_put_work
 
     monkeypatch.setattr(ours, "_fetch", stall_the_put)
     task = asyncio.create_task(put_step(ours, last, 4, step_value(4)))
-    await stalled.wait()
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        await stalled.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -361,7 +362,7 @@ async def test_corrupted_patch_or_missing_side_row_raises_patch_error_across_all
 ) -> None:
     """End-to-end PatchError coverage on aget_tuple, alist, and aget_delta_channel_history."""
     last = await grow(ours, "t", 3)
-    # Also attach a child checkpoint whose delta-history walk reads checkpoint '02' as seed.
+    # Also attach a child checkpoint whose delta-history walk reads checkpoint '03' as seed.
     child_cp = empty_checkpoint()
     child_cp["id"] = "c04"
     child_cp["channel_versions"] = {"m": "03"}

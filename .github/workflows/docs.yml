@@ -3,9 +3,7 @@ name: docs
 on:
   push:
     branches: [main]
-    # Duplicated below rather than a YAML anchor: GitHub Actions' workflow parser
-    # does not support anchors/aliases.
-    paths:
+    paths: &docs_paths
       - "docs/**"
       - "mkdocs.yml"
       - ".github/workflows/docs.yml"
@@ -18,13 +16,7 @@ on:
       - "uv.lock"
   # PRs build (but never deploy), so `--strict` actually gates a change.
   pull_request:
-    paths:
-      - "docs/**"
-      - "mkdocs.yml"
-      - ".github/workflows/docs.yml"
-      - "src/**"
-      - "pyproject.toml"
-      - "uv.lock"
+    paths: *docs_paths
   workflow_dispatch:
 
 permissions: {}
@@ -36,8 +28,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
 

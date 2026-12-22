@@ -269,8 +269,9 @@ async def scenario_toast(saver: AsyncPostgresSaver) -> None:
     """A value large enough to be TOASTed: bytea crosses the 2 KiB threshold."""
 
     def big(state: ChatState) -> dict[str, list[HumanMessage]]:
-        # ~8 KiB body: far beyond Postgres' 2 KiB toast threshold, so the bytea
-        # lands out of line in pg_toast (the corpus test asserts octet > 2 KiB).
+        # ~8 KiB body: far beyond Postgres' 2 KiB toast threshold, so the bytea is
+        # compressed. One letter compresses to ~300 B, which stays in the row, not in
+        # pg_toast (the corpus test asserts octet > 2 KiB).
         return {"messages": [HumanMessage(content="L" * (8 * 1024))]}
 
     g: Any = StateGraph(ChatState)
@@ -430,7 +431,7 @@ async def main() -> None:
             "langgraph": importlib.metadata.version("langgraph"),
             "langchain_core": importlib.metadata.version("langchain-core"),
             "psycopg": importlib.metadata.version("psycopg"),
-            "checkpoint_schema_envelope_v": 4,  # observed in every row's `checkpoint.v`
+            "checkpoint_schema_envelope_v": await _envelope_version(uri),
             "postgres_server": server,
             "generated_utc": datetime.now(UTC).isoformat(),
             "generator": "tests/corpus/generate.py",
@@ -451,6 +452,16 @@ async def main() -> None:
             with target.open("w", encoding="utf-8") as fh:
                 fh.write(content)
             print(f"wrote {target} ({len(content)} bytes)", flush=True)  # noqa: T201 — CLI progress
+
+
+async def _envelope_version(uri: str) -> int:
+    """The one ``checkpoint.v`` that every row holds."""
+    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
+        cur = await conn.execute(
+            "SELECT DISTINCT (checkpoint ->> 'v')::int FROM checkpoints"
+        )
+        ((version,),) = await cur.fetchall()
+        return int(version)
 
 
 async def _server_version(uri: str) -> str:

@@ -291,19 +291,18 @@ async def _new_database(
     """A new database on the session's server, a copy of ``template`` (by default
     Postgres's own, so empty); dropped on exit. Yields its URI."""
     name = f"{prefix}_{uuid.uuid4().hex[:12]}"
-    admin = await AsyncConnection.connect(postgres_uri, autocommit=True)
-    await admin.execute(
-        sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
-            sql.Identifier(name), sql.Identifier(template)
-        )
-    )
-    try:
-        yield make_conninfo(postgres_uri, dbname=name)
-    finally:
+    async with await AsyncConnection.connect(postgres_uri, autocommit=True) as admin:
         await admin.execute(
-            sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
+            sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                sql.Identifier(name), sql.Identifier(template)
+            )
         )
-        await admin.close()
+        try:
+            yield make_conninfo(postgres_uri, dbname=name)
+        finally:
+            await admin.execute(
+                sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
+            )
 
 
 @pytest.fixture
@@ -313,12 +312,24 @@ async def fresh_db(postgres_uri: str) -> AsyncIterator[str]:
         yield uri
 
 
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def migrated_template(postgres_uri: str) -> AsyncIterator[str]:
+    """The name of a database our ``setup()`` migrated once per session. Only ever cloned
+    (:func:`db`): Postgres refuses to copy a database that has a session open."""
+    async with _new_database(postgres_uri, "migrated_template") as uri:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+            await saver.setup()
+        name = conninfo_to_dict(uri)["dbname"]
+        assert isinstance(name, str)
+        yield name
+
+
 @pytest.fixture
-async def db(fresh_db: str) -> str:
-    """The URI of a fresh database our ``setup()`` has migrated."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        await saver.setup()
-    return fresh_db
+async def db(postgres_uri: str, migrated_template: str) -> AsyncIterator[str]:
+    """The URI of a test's own migrated database, a copy of :func:`migrated_template`,
+    dropped after the test. Not :func:`fresh_db`."""
+    async with _new_database(postgres_uri, "db", migrated_template) as uri:
+        yield uri
 
 
 @pytest.fixture(params=[False, True], ids=["patches", "full-copies"])
@@ -355,17 +366,20 @@ async def ours_full(db: str) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
 
 
 class Racing(AsyncOpenPostgresCheckpointer):
-    """Once ``go`` is set to a fresh event, holds each run's first fenced write (``aput`` or
-    ``aput_writes``) until two are held: a run reads the thread before its first write, so
-    both runs have read before either writes."""
+    """Once ``go`` is set to a fresh event and ``reads`` to an empty set, holds each run's
+    fenced writes (``aput`` and ``aput_writes``) until those of two reads are held: a run
+    reads the thread before its first write, so both runs have read before either writes.
+    Reads are counted, not writes, because one run sends several writes at once."""
 
     go: asyncio.Event | None = None
-    held = 0
+    reads: set[str]
 
-    async def _hold_for_race(self) -> None:
+    async def _hold_for_race(self, config: RunnableConfig) -> None:
         if self.go is not None and not self.go.is_set():
-            self.held += 1
-            if self.held == 2:
+            # the token's last part is the id its read minted, shared by the run's writes
+            token = config.get("configurable", {})[HEAD_TOKEN_KEY]
+            self.reads.add(json.loads(token)[3])
+            if len(self.reads) == 2:
                 self.go.set()
             await self.go.wait()
 
@@ -376,7 +390,7 @@ class Racing(AsyncOpenPostgresCheckpointer):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        await self._hold_for_race()
+        await self._hold_for_race(config)
         return await super().aput(config, checkpoint, metadata, new_versions)
 
     async def aput_writes(
@@ -386,7 +400,7 @@ class Racing(AsyncOpenPostgresCheckpointer):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        await self._hold_for_race()
+        await self._hold_for_race(config)
         await super().aput_writes(config, writes, task_id, task_path)
 
 

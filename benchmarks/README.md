@@ -170,7 +170,7 @@ not a result):
   load per core of 0.7 or more, or a PSI IO "full avg10" of 10 % or more (`_facts.py`). Its
   timings are not a measurement.
 
-Each harness's own output (`.out`) has more: client CPU, peak RSS growth, dead tuples, stored
+Each harness's own output (`.out`) has more: client CPU, peak RSS growth, stored
 value kinds, the concurrent split of each `put`. Every harness that measures disk also
 records the used figure, which subtracts heap and TOAST free space (`pg_freespacemap`, read
 after `VACUUM`): `used_bytes_above_empty_schema` beside `bytes_above_empty_schema`, else
@@ -178,7 +178,12 @@ after `VACUUM`): `used_bytes_above_empty_schema` beside `bytes_above_empty_schem
 different pool connections each fill their own insertion page, so a saver that writes
 concurrently shows free space that is not stored data, and so does a run on a busy server.
 Compare arms on the used figure. The map is approximate (1/256
-of a page). `core_set.py`'s `encrypted` change mode needs pycryptodome, which is not a
+of a page). The records committed in `results/` before this paragraph was written, and any run
+of a commit without it, subtracted the empty schema's free space twice from
+`used_bytes_above_empty_schema` (and `core_set.py`'s printed `used-above-empty`): those figures
+are lower than today's by that free space (about 8 KB for upstream and 16 KB for ours on
+Postgres 16), so don't compare old and new ones byte for byte.
+`core_set.py`'s `encrypted` change mode needs pycryptodome, which is not a
 project dependency (`uv run --with pycryptodome …`), and is skipped without it.
 
 ## Running a harness by name
@@ -231,17 +236,20 @@ An A/B between two commits runs both on one host, interleaved, and quotes the ta
 
     just bench-ab <base> <fix>                                 # every arm, as the rule asks
     just bench-ab <base> <fix> -- --ks 1 --reps 3              # your harness arguments
+    just bench-ab <base> <fix> --tag second                    # keep a second A/B beside the first
     just bench-ab --summarize <dir> <dir> ...                  # table runs already in the ledger
 
 It runs the `four-arm` case on a clean clone of each commit in the order base, fix, base, fix,
 so a drifting host does not land on one side only. Each run is an ordinary ledger directory,
-`<date>-<sha>-ab1` and `-ab2`, copied into `benchmarks/results/`. A failed run stops the A/B; its
+`<date>-<sha>-ab1` and `-ab2`, copied into `benchmarks/results/`. An A/B whose directories are
+already there stops before it runs; `--tag NAME` names them `-NAME-ab1` and `-NAME-ab2`. A failed run stops the A/B; its
 directory is copied to the temporary directory as `opc-ab-failed-<run>`, never into the ledger. With no harness arguments
 every arm runs, upstream with and without pipeline mode; arguments that narrow the arms narrow
 what the result can claim.
 
 It then prints one table over every repetition of every run and writes it to the last run's
-`_ab.md`: for each line, arm and metric, the number of repetitions, the median, min..max and
+`_ab.md` (last by each run record's `ts`, in whatever order `--summarize` names them; a table
+already there is never replaced): for each line, arm and metric, the number of repetitions, the median, min..max and
 spread (max - min) of base and of fix, the change in the median, and a `note` column flagging
 noise-dominated rows (`noise`, when `|change| <= max(base_spread, fix_spread)` with non-zero
 spread) and per-side outlier repetitions (`base outlier` / `fix outlier`, when a side has

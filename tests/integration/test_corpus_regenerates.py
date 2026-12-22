@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from ..corpus import generate
-from ..corpus._rows import CORPUS
+from ..corpus._rows import CORPUS, read_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,6 +36,8 @@ def _shape(path: Path) -> Counter[tuple[Any, ...]]:
             out[
                 kind,
                 row["checkpoint_ns"].split(":")[0],
+                # the format version: the saver's SQL depends on it
+                row["checkpoint"]["v"],
                 tuple(sorted(row["checkpoint"])),
                 tuple(sorted(row["metadata"])),
                 row["metadata"].get("source"),
@@ -55,6 +57,14 @@ async def test_upstream_generator_still_writes_the_committed_shapes(
 ) -> None:
     monkeypatch.setattr(generate, "_THIS_DIR", tmp_path)
     await generate.main()
+
+    provenance = json.loads((tmp_path / "provenance.json").read_text(encoding="utf-8"))
+    assert {
+        row["checkpoint"]["v"]
+        for f in tmp_path.glob("*.jsonl")
+        for row in read_rows(f)
+        if row["kind"] == "checkpoint"
+    } == {provenance["checkpoint_schema_envelope_v"]}
 
     committed = sorted(CORPUS.glob("*.jsonl"))
     assert committed

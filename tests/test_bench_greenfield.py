@@ -34,7 +34,7 @@ def test_db_uri_targets_the_bench_database(base: str) -> None:
 
 def _result() -> Any:
     """A report-ready Result."""
-    m = gf.Measurement("l", 1, 0, 0, 0, 0, 0, 0, 0, "pglz", (), ())
+    m = gf.Measurement("l", 1, 0, 0, 0, 0, 0, 0, "pglz", (), ())
     times = [1.0] * 12
     return gf.Result(
         workload="W1",
@@ -59,7 +59,7 @@ def test_s1_sequential_rotates_the_arms_per_repeat(
 ) -> None:
     s1 = importlib.import_module("four_arm")
     order: list[tuple[int, str]] = []
-    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, 0, "pglz", (), ())
+    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, "pglz", (), ())
 
     async def run_cell(_uri: str, wl: str, arm: Any, n: int, rep: int) -> Any:
         order.append((rep, arm.name))
@@ -70,7 +70,15 @@ def test_s1_sequential_rotates_the_arms_per_repeat(
     monkeypatch.setattr(s1, "_lat", _ignore)
     monkeypatch.setattr(s1, "_cell", _ignore)
     arms = ("upstream", "ours", "ours-core")
-    asyncio.run(s1.sequential("uri", {"W-graph": arms}, 1, 3, dict.fromkeys(arms, 0)))
+    asyncio.run(
+        s1.sequential(
+            "uri",
+            {"W-graph": arms},
+            1,
+            3,
+            dict.fromkeys(arms, dataclasses.replace(m, total_bytes=0)),
+        )
+    )
     assert [name for rep, name in order if rep == 1] == [
         "ours",
         "ours-core",
@@ -169,7 +177,7 @@ def test_s6_sequential_rotates_the_arms_per_repeat(
 ) -> None:
     s6 = importlib.import_module("list_index")
     order: list[tuple[int, str]] = []
-    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, 0, "pglz", (), ())
+    m = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, "pglz", (), ())
 
     async def run_cell(_uri: str, wl: str, arm: Any, n: int, rep: int) -> Any:
         order.append((rep, arm.name))
@@ -182,7 +190,11 @@ def test_s6_sequential_rotates_the_arms_per_repeat(
     monkeypatch.setattr(s6, "_BASE", {"W-graph": ("upstream",)})
     monkeypatch.setattr(s6, "_lat", _ignore)
     monkeypatch.setattr(s6, "_cell", _ignore)
-    asyncio.run(s6.sequential("uri", 1, 3, dict.fromkeys(arms, 0)))
+    asyncio.run(
+        s6.sequential(
+            "uri", 1, 3, dict.fromkeys(arms, dataclasses.replace(m, total_bytes=0))
+        )
+    )
     assert next(name for rep, name in order if rep == 1) == "upstream+root_idx"
 
 
@@ -213,3 +225,56 @@ def test_timed_reads_time_only_warm_pool_connections(
 
     assert len(wall) == gf.READ_SAMPLES
     assert max(wall) == pytest.approx(1.0)
+
+
+def test_disk_cells_report_no_dead_tuple_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``measure`` runs ``VACUUM`` before it reads anything, so the count was always 0."""
+    metrics: list[str] = []
+
+    def cell(*args: object) -> None:
+        metrics.append(str(args[4]))
+
+    monkeypatch.setattr(gf, "cell", cell)
+
+    m = gf.Measurement(
+        **{
+            f.name: () if f.name.endswith("per_table") else 0
+            for f in dataclasses.fields(gf.Measurement)
+        }
+    )
+
+    gf.emit_disk_cells("h.py", "upstream", "W1", 1, m, m, 0)
+
+    assert "total_bytes" in metrics
+    assert "dead_tuples" not in metrics
+    assert "n_dead_tup" not in gf.SIZE_SQL
+
+
+def test_used_bytes_above_an_empty_schema_leave_its_free_space_out_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The baseline is what the empty schema stores, not the size of its files."""
+    cells: dict[str, object] = {}
+    empty = gf.Measurement(
+        "e", 0, 100, 0, 0, 0, 0, 0, "pglz", (), (("checkpoints", 8),)
+    )
+    full = gf.Measurement(
+        "f", 1, 1000, 0, 0, 0, 0, 0, "pglz", (), (("checkpoints", 50),)
+    )
+    core_set = importlib.import_module("core_set")
+
+    def cell(*args: object) -> None:
+        cells[str(args[4])] = args[5]
+
+    async def measure(*_: object) -> Any:
+        return full
+
+    monkeypatch.setattr(gf, "cell", cell)
+    monkeypatch.setattr(gf, "measure", measure)
+    line = asyncio.run(core_set._disk("uri", "upstream", "W1", 1, empty))
+    assert f"used-above-empty={858:>14,} " in line
+
+    assert cells["used_bytes_above_empty_schema"] == 950 - 92
+    assert cells["bytes_above_empty_schema"] == 900

@@ -48,6 +48,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`
   entries are built from: a plain channel's `N` versions, or a `DeltaChannel`'s writes back to the
   nearest snapshot. It fetched the channel's whole history before. The entries are the same.
+- `ext.aget_channel_history` decodes a plain channel's versions as they are read, so a caller that
+  stops early does not pay for the rest. It decoded every version before it yielded the first. The
+  entries are the same; an old value that cannot be read now raises when it is reached. A
+  `DeltaChannel`'s history, and any read given a `channel_spec`, is still built before the first
+  entry.
 - `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
   the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
   cache.
@@ -60,6 +65,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pipeline mode, one network round trip fewer per call (per thread for `aprune` with
   `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
   by one, as before.
+- `ThreadExport.to_bytes()` compresses at gzip level 6 instead of 9: 1.2 to 2.3 times as fast in two
+  measurements, for a bundle at most 1 % larger. Bundles written before are read as before.
 
 ### Fixed
 
@@ -90,6 +97,31 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connection. Rows now go in about 8 MiB at a time, still in one transaction. One value that alone
   is too large for a statement (more than 1 GiB less 4 KiB) is refused with a `ValueError` that
   names its row.
+- `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
+  quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
+  empty or starts with `-`.
+- `asweep_expired`, `sweep_expired` and `opc sweep` count a thread whose delete deadlocks, for
+  example with a prune of the same thread, as `failed` and go on to the next one. Before,
+  `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
+  `ext.sweep_thin` count a deadlocked prune the same way.
+- `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
+  saver asks for. Before, it did not wait for older transactions and then always failed its final
+  check.
+- `calibrate` no longer advises far more `base_cache_bytes` than a graph with many subgraph
+  calls uses. It added up the bases of every namespace of a thread; it now counts the root
+  namespace's plus the largest total of subgraph namespaces active at the same time.
+- `opc sweep` tries each thread once per run. A locked or failing thread stays the longest
+  idle, so every batch picked it again: it was counted again in `skipped` or `failed` and used
+  up `--max-threads`. A batch that deletes nothing no longer ends the run.
+- A saver's `with_allowlist` clone keeps the saver alive. With `LANGGRAPH_STRICT_MSGPACK` on,
+  `compile()` keeps only the clone, so a graph returned by a function that built the saver
+  failed with "cannot schedule new futures after shutdown".
+- `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
+  time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. The
+  server now sends no value past the cap.
+- `aprune`, `asweep_thin` and `adelete_for_runs` walk history that kept `DeltaChannel` checkpoints
+  share once, not once per kept checkpoint, so the rows visited grow with the thread instead of
+  with its square. What they keep is unchanged.
 
 ## [1.4.0] - 2026-12-16
 

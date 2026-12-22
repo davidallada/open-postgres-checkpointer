@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 
 import psycopg
 from psycopg import AsyncConnection
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import CheckpointerError
@@ -253,8 +253,9 @@ async def _wait_for_older_transactions(conn: AsyncConnection[Any]) -> None:
     older: list[str] | None = None
     warn_at = time.monotonic() + _WARN_EVERY_S
     while True:
-        cur = await conn.execute(_sql.OLDER_TRANSACTIONS_SQL, {"older": older})
-        rows = await cur.fetchall()
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(_sql.OLDER_TRANSACTIONS_SQL, {"older": older})
+            rows = await cur.fetchall()
         if not rows:
             return
         older = [vxid for vxid, _, _ in rows]
@@ -381,8 +382,9 @@ async def rehydrate(
             return report
 
         # 4. Check that no row of ours is left.
-        cur = await conn.execute(_sql.REHYDRATE_LEFT_SQL)
-        side_rows, ours_left = cast("tuple[int, int]", await cur.fetchone())
+        async with conn.cursor(row_factory=tuple_row) as left:
+            await left.execute(_sql.REHYDRATE_LEFT_SQL)
+            side_rows, ours_left = cast("tuple[int, int]", await left.fetchone())
         if (side_rows, ours_left) != (0, 0):
             msg = (
                 f"{side_rows} patch side rows and {ours_left} values or pending writes "

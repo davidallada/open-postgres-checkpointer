@@ -45,7 +45,13 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _subgraph_graph, saver_with_cursor
+from .conftest import (
+    _Chat,
+    _chat_graph,
+    _new_database,
+    _subgraph_graph,
+    saver_with_cursor,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -57,10 +63,13 @@ class _CustomRecord:
 
 
 async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
-    saver: AsyncOpenPostgresCheckpointer, fresh_db: str
+    saver: AsyncOpenPostgresCheckpointer, postgres_uri: str
 ) -> None:
     # Build a rich thread with patches, DeltaChannel history, pending writes, and subgraphs.
-    app = big_graph().compile(checkpointer=saver)
+    builder = big_graph()
+    builder.add_node("child", _chat_graph(_Chat).compile())
+    builder.add_edge("model", "child")
+    app = builder.compile(checkpointer=saver)
     await run_turns(app, "src", 5)
     head = await saver.aget_tuple(config("src"))
     assert head is not None
@@ -70,6 +79,7 @@ async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
 
     bundle = await aexport_thread(saver, "src")
     assert bundle is not None
+    assert any(c.checkpoint_ns.startswith("child:") for c in bundle.checkpoints)
     # Every exported blob and write must be plain upstream format (no opc:* tags).
     assert all(not b.type.startswith("opc:") for b in bundle.blobs)
     assert all(w.type is None or not w.type.startswith("opc:") for w in bundle.writes)
@@ -78,22 +88,26 @@ async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
     restored = ThreadExport.from_bytes(bundle.to_bytes())
     assert restored == bundle
 
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as dst_saver:
+    async with (
+        _new_database(postgres_uri, "import_target") as target,
+        AsyncOpenPostgresCheckpointer.from_conn_string(target) as dst_saver,
+    ):
         await dst_saver.setup()
         imported_id = await aimport_thread(dst_saver, restored, target_thread_id="dst")
         assert imported_id == "dst"
         assert await read_back(dst_saver, "dst") == expected
 
         # Imported rows are plain upstream format, so upstream's saver reads them directly.
-        async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        async with AsyncPostgresSaver.from_conn_string(target) as upstream:
             up_head = await upstream.aget_tuple(config("dst"))
             assert up_head is not None
             assert up_head.checkpoint["id"] == head.checkpoint["id"]
 
         # Continuing execution on the imported thread works cleanly.
-        dst_app = big_graph().compile(checkpointer=dst_saver)
+        dst_app = builder.compile(checkpointer=dst_saver)
         await dst_app.ainvoke(
-            {"messages": [{"role": "user", "content": "after-import"}]}, config("dst")
+            {"messages": [{"role": "user", "content": "after-import"}]},
+            config("dst"),
         )
         final_state = await dst_app.aget_state(config("dst"))
         assert any(

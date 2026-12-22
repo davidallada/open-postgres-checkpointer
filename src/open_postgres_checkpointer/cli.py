@@ -83,7 +83,8 @@ class SweepSummary:
     skipped: int
     """Candidates left alone (locked by a put, changed, or holding a newer root checkpoint)."""
     failed: int
-    """Candidates whose delete failed with ``ForeignKeyViolation`` or ``SerializationFailure``."""
+    """Candidates whose delete failed with ``ForeignKeyViolation``, ``SerializationFailure``
+    or ``DeadlockDetected``."""
     more: bool
     """Whether more idle threads remain past this invocation."""
     batches: int
@@ -234,6 +235,9 @@ async def _sweep(
         batches = 0
         processed = 0
         more = False
+        # skipped or failed once; a locked thread stays the longest idle, so without
+        # this every batch would pick it again
+        left_alone: set[str] = set()
 
         while True:
             limit = (
@@ -241,8 +245,12 @@ async def _sweep(
                 if max_threads is None
                 else min(batch_size, max_threads - processed)
             )
-            report = await saver.asweep_expired(
-                older_than, max_threads=limit, dry_run=False
+            report = await saver._sweep_expired(  # pyright: ignore[reportPrivateUsage]
+                older_than,
+                max_threads=limit,
+                dry_run=False,
+                filter=None,
+                left_alone=left_alone,
             )
             total_swept += report.swept
             total_skipped += report.skipped
@@ -254,11 +262,6 @@ async def _sweep(
             if not more:
                 break
             if max_threads is not None and processed >= max_threads:
-                break
-            if report.swept == 0:
-                # No thread was deleted in this batch (all candidates were locked,
-                # skipped, or failed); stop rather than spin or double-count locked
-                # rows — callers see more=true and retry on the next run.
                 break
 
         return SweepSummary(

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import uuid
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
@@ -13,6 +14,7 @@ from langchain_core.messages import AIMessage, AnyMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, sql
+from psycopg.rows import dict_row
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -150,6 +152,65 @@ async def test_calibrate_max_bytes_cuts_a_single_large_thread(db: str) -> None:
 
     assert capped.corpus.truncated_by_bytes is True
     assert capped.corpus.raw_blob_bytes < budget + capped.corpus.max_blob_bytes
+
+
+_MIB = 1024 * 1024
+
+
+@pytest.mark.parametrize("schema", ["ours", "upstream"])
+async def test_calibrate_max_bytes_bounds_the_bytes_read_of_large_values(
+    fresh_db: str, schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the cap one value per read is fetched, not the rest of a batch of them."""
+    saver_class = (
+        AsyncOpenPostgresCheckpointer if schema == "ours" else AsyncPostgresSaver
+    )
+    async with saver_class.from_conn_string(fresh_db) as saver:
+        await saver.setup()
+    # 20 blobs and 20 pending writes of 1 MiB, then one small blob after them
+    await execute(
+        fresh_db,
+        """INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+           SELECT 'big', '', 'm', lpad(i::text, 4, '0'), 'bytes',
+                  decode(repeat(md5(i::text), 65536), 'hex')
+           FROM generate_series(1, 20) i
+           UNION ALL SELECT 'big', '', 'm', '9999', 'bytes', 'small'""",
+    )
+    await execute(
+        fresh_db,
+        """INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id,
+                                          task_id, idx, channel, type, blob)
+           SELECT 'big', '', lpad(i::text, 4, '0'), 'task', 0, 'm', 'bytes',
+                  decode(repeat(md5(i::text), 65536), 'hex')
+           FROM generate_series(1, 20) i""",
+    )
+    module = importlib.import_module("open_postgres_checkpointer.calibrate")
+    received = 0
+
+    def counting(cursor: Any) -> Any:
+        make = dict_row(cursor)
+
+        def row(values: Any) -> Any:
+            nonlocal received
+            received += sum(len(v) for v in values if isinstance(v, bytes))
+            return make(values)
+
+        return row
+
+    monkeypatch.setattr(module, "dict_row", counting)
+
+    whole = await calibrate(fresh_db, thread_ids=["big"], max_bytes=64 * _MIB)
+
+    assert (whole.corpus.blobs_sampled, whole.corpus.writes_sampled) == (21, 20)
+    assert whole.corpus.raw_blob_bytes == 20 * _MIB + len("small")
+    assert whole.corpus.raw_write_bytes == 20 * _MIB
+    received = 0
+
+    capped = await calibrate(fresh_db, thread_ids=["big"], max_bytes=4 * _MIB)
+
+    assert capped.corpus.truncated_by_bytes is True
+    # the writes read takes its half, 2 MiB; the blobs read the other
+    assert received <= 4 * _MIB
 
 
 async def test_calibrate_max_bytes_cuts_pending_writes(db: str) -> None:

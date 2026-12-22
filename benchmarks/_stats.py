@@ -27,7 +27,7 @@ import math
 import os
 import statistics
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -90,15 +90,16 @@ class Cell(TypedDict):
     versions: dict[str, str]
     commit: dict[str, Any]
     ts: str
+    #: Which sample of a time series this is, where a harness takes one (``soak.py``).
+    sample: NotRequired[int]
 
 
 def quantile(samples: Sequence[float], q: float) -> float:
     """Linear-interpolated quantile, NumPy's default method, on sorted samples.
 
-    Hand-rolled rather than :func:`statistics.quantiles` because that function
-    needs ``n >= 2`` for every cut point and interpolates between *cut points*,
-    not between order statistics — the two disagree in the tail, which is exactly
-    where p99 lives.
+    Not :func:`statistics.quantiles`, which takes a number of equal groups and returns
+    all their cut points: one arbitrary *q* (0.495, say) would mean picking a group
+    count that lands on it.
     """
     if not samples:
         msg = "quantile of an empty sample"
@@ -157,9 +158,9 @@ def summarize(samples: Sequence[float]) -> Stats:
 def mann_whitney_u(a: Sequence[float], b: Sequence[float]) -> float:
     """Two-sided Mann-Whitney U p-value, normal approximation with tie correction.
 
-    The normal approximation is the reason :data:`MIN_LATENCY_SAMPLES` is a hard
-    floor rather than advice: below roughly ten per arm it is not trustworthy, and
-    a p-value nobody can trust is worse than no p-value.
+    The normal approximation is not trustworthy below roughly ten per arm.
+    :func:`latency_cell` refuses fewer than :data:`MIN_LATENCY_SAMPLES`; this function
+    and :func:`compare` do not, so a verdict printed from a short run is only a hint.
     """
     if not a or not b:
         msg = "Mann-Whitney U over an empty arm"

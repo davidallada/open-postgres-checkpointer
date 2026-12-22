@@ -7,7 +7,9 @@ import importlib
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -15,6 +17,11 @@ BENCH = Path(__file__).resolve().parents[1] / "benchmarks"
 sys.path.insert(0, str(BENCH))
 _ab = importlib.import_module("_ab")
 _facts = importlib.import_module("_facts")
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+pytestmark = pytest.mark.usefixtures("isolated_git_config")
 
 
 def _conc(rep: int, arm: str, turns_per_s: float) -> str:
@@ -52,6 +59,27 @@ def _run_dir(
     }
     (d / "four_arm.py.json").write_text(json.dumps(record), encoding="utf-8")
     return d
+
+
+def test_summarize_writes_the_table_beside_the_last_run_and_keeps_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The directories can be named in any order; a committed table is never replaced."""
+    base, fix = "6" * 40, "3" * 40
+    first = _run_dir(tmp_path, "b", base, [1.0], ts="2026-01-01T00:00:00+00:00")
+    last = _run_dir(tmp_path, "f", fix, [2.0], ts="2026-01-01T02:00:00+00:00")
+    middle = _run_dir(tmp_path, "b2", base, [1.0], ts="2026-01-01T01:00:00+00:00")
+    argv = ["--summarize", str(first), str(last), str(middle)]
+
+    assert _ab.main(argv) == 0
+
+    assert list(tmp_path.glob("*/_ab.md")) == [last / "_ab.md"]
+    (last / "_ab.md").write_text("committed", encoding="utf-8")
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match="already exists"):
+        _ab.main(argv)
+    assert (last / "_ab.md").read_text(encoding="utf-8") == "committed"
+    assert "# A/B: base" in capsys.readouterr().out
 
 
 def test_table_pools_every_repetition_of_both_runs_per_commit(tmp_path: Path) -> None:
@@ -457,3 +485,80 @@ def test_stats_outlier_and_noise_helpers() -> None:
     assert not _stats.is_outlier_metric("aput p95 (ms)")
     assert not _stats.is_outlier_metric("puts")
     assert not _stats.is_outlier_metric("rss growth (MB)")
+
+
+def _fake_commits(
+    monkeypatch: pytest.MonkeyPatch, results: Path, run: Callable[..., Path]
+) -> None:
+    """``main`` with two made-up commits, no checkout and *run* in place of the harness."""
+
+    def rev_parse(*args: str, cwd: Path) -> str:
+        return args[-1].removesuffix("^{commit}") * 40
+
+    def no_checkout(*_: object) -> None:
+        pass
+
+    monkeypatch.setattr(_ab, "RESULTS", results)
+    monkeypatch.setattr(_ab, "_git", rev_parse)
+    monkeypatch.setattr(_ab, "checkout", no_checkout)
+    monkeypatch.setattr(_ab, "_run", run)
+
+
+def test_an_ab_whose_directories_are_taken_stops_before_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    (tmp_path / f"{today}-{'a' * 7}-ab1").mkdir()
+
+    def run(*_: object) -> Path:
+        pytest.fail("ran a harness")
+
+    _fake_commits(monkeypatch, tmp_path, run)
+
+    with pytest.raises(SystemExit, match="--tag"):
+        _ab.main(["a", "b"])
+
+
+def test_a_tag_names_the_run_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    (tmp_path / f"{today}-{'a' * 7}-ab1").mkdir()
+    tags: list[str] = []
+
+    def run(_tree: Path, tag: str, _args: list[str]) -> Path:
+        tags.append(tag)
+        return tmp_path
+
+    def table(_dirs: object) -> str:
+        return ""
+
+    _fake_commits(monkeypatch, tmp_path, run)
+    monkeypatch.setattr(_ab, "summarize", table)
+
+    assert _ab.main(["a", "b", "--tag", "again"]) == 0
+
+    assert tags == ["again-ab1", "again-ab1", "again-ab2", "again-ab2"]
+
+
+def test_a_passed_run_never_replaces_a_ledger_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree, scratch, results = tmp_path / "tree", tmp_path / "tmp", tmp_path / "results"
+    (tree / "benchmarks").mkdir(parents=True)
+    (tree / "benchmarks" / "run_all.py").write_text(
+        _FAILING_RUNNER.replace("sys.exit(1)", "sys.exit(0)"), encoding="utf-8"
+    )
+    earlier = results / "2026-01-01-abc1234-ab1"
+    earlier.mkdir(parents=True)
+    (earlier / "four_arm.py.out").write_text("first", encoding="utf-8")
+    scratch.mkdir()
+    monkeypatch.setattr(_ab, "RESULTS", results)
+    monkeypatch.setattr(_ab.tempfile, "tempdir", str(scratch))
+
+    with pytest.raises(SystemExit, match="already exists"):
+        _ab._run(tree, "ab1", [])
+
+    assert (earlier / "four_arm.py.out").read_text(encoding="utf-8") == "first"
+    (kept,) = scratch.glob("opc-ab-kept-*/*/four_arm.py.out")
+    assert kept.read_text(encoding="utf-8") == "Traceback ..."

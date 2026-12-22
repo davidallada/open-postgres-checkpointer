@@ -31,17 +31,17 @@ class _ReservedTagSerde(JsonPlusSerializer):
 
 
 @pytest.fixture(params=[False, True], ids=["patching-on", "patching-off"])
-async def patching_off_db(db: str, request: Any) -> str:
+async def patching_db(db: str, request: Any) -> str:
     if request.param:
         await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
     return db
 
 
 async def test_aput_refuses_a_serde_tag_in_the_reserved_prefix(
-    patching_off_db: str,
+    patching_db: str,
 ) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        patching_off_db, serde=_ReservedTagSerde()
+        patching_db, serde=_ReservedTagSerde()
     ) as saver:
         put = saver.aput(
             config("t"), new_checkpoint("1", {"m": ["x"]}, {"m": "1"}), {}, {"m": "1"}
@@ -49,19 +49,19 @@ async def test_aput_refuses_a_serde_tag_in_the_reserved_prefix(
         with pytest.raises(CheckpointerError, match="reserved"):
             await asyncio.wait_for(put, _HANG_S)
 
-    assert set((await counts(patching_off_db, "t")).values()) == {0}
+    assert set((await counts(patching_db, "t")).values()) == {0}
 
 
 async def test_aput_writes_refuses_a_serde_tag_in_the_reserved_prefix(
-    patching_off_db: str,
+    patching_db: str,
 ) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(patching_off_db) as plain:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(patching_db) as plain:
         parent = await plain.aput(config("t"), new_checkpoint("1", {}, {}), {}, {})
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        patching_off_db, serde=_ReservedTagSerde()
+        patching_db, serde=_ReservedTagSerde()
     ) as saver:
         writes = saver.aput_writes(parent, [("m", ["x"])], "task")
         with pytest.raises(CheckpointerError, match="reserved"):
             await asyncio.wait_for(writes, _HANG_S)
 
-    assert (await counts(patching_off_db, "t"))["checkpoint_writes"] == 0
+    assert (await counts(patching_db, "t"))["checkpoint_writes"] == 0

@@ -373,6 +373,15 @@ def test_with_allowlist_reaches_the_async_saver(fresh_db: str) -> None:
     assert got.checkpoint["channel_values"]["v"] == _Payload("hello")
 
 
+def test_closing_the_sync_saver_closes_its_allowlist_clone(db: str) -> None:
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    with OpenPostgresCheckpointer.from_conn_string(db, serde=strict) as base:
+        saver = base.with_allowlist({(_Payload.__module__, _Payload.__qualname__)})
+
+    with pytest.raises(CheckpointerError, match="closed"):
+        saver.get_tuple(config("t"))
+
+
 def test_sync_with_allowlist_returns_self_when_serde_unchanged(
     sync_saver: OpenPostgresCheckpointer,
 ) -> None:
@@ -566,14 +575,36 @@ def test_sync_from_conn_string_configures_pool_size(db: str) -> None:
         assert saver._saver.pool.max_size == 8
         _put(saver, config("t"), "01")
         assert saver.get_tuple(config("t")) is not None
+        named = (
+            "SELECT 1 FROM pg_stat_activity WHERE application_name = 'opc-sync-test'"
+        )
+        assert asyncio.run(fetch(db, named))
 
 
-def test_early_break_from_sync_iterators_leaves_no_warnings(db: str) -> None:
+def test_early_break_from_sync_iterators_leaves_no_warnings(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # one item per page, so the first next() leaves both listings unfinished
+    monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
+    listings: list[AsyncGeneratorType[Any, Any]] = []
+
+    def recorded(real: Callable[..., object]) -> Callable[..., object]:
+        def spy(*args: Any, **kwargs: Any) -> object:
+            listing = cast("AsyncGeneratorType[Any, Any]", real(*args, **kwargs))
+            listings.append(listing)
+            return listing
+
+        return spy
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.listing.alist_threads", recorded(alist_threads)
+    )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with OpenPostgresCheckpointer.from_conn_string(db) as saver:
             for i in range(5):
                 _put(saver, config(f"t{i}"), f"0{i}")
+            monkeypatch.setattr(saver._saver, "alist", recorded(saver._saver.alist))
             # Break out of both iterators after the first item inside the block.
             assert next(saver.list(None)) is not None
             assert next(list_threads(saver)) is not None
@@ -582,6 +613,8 @@ def test_early_break_from_sync_iterators_leaves_no_warnings(db: str) -> None:
             assert next(held_list) is not None
             held_threads = list_threads(saver)
             assert next(held_threads) is not None
+        # closed by the time the block is left: the list keeps them alive
+        assert [listing.ag_frame for listing in listings] == [None] * 4
         del held_list, held_threads
         gc.collect()
 

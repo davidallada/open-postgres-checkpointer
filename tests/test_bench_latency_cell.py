@@ -60,6 +60,8 @@ def test_cell_median_stays_true_to_the_whole_run(
     lo = gf._stats.quantile(_SKEWED, 0.495)
     hi = gf._stats.quantile(_SKEWED, 0.505)
     assert lo <= cell["value"] <= hi
+    # `run_all` prints its figures from the stored samples, not from `value`
+    assert lo <= gf._stats.quantile(cell["samples"], 0.5) <= hi
 
 
 def test_cell_p95_stays_true_to_the_whole_run(
@@ -70,6 +72,7 @@ def test_cell_p95_stays_true_to_the_whole_run(
     lo = gf._stats.quantile(_SKEWED, 0.94)
     hi = gf._stats.quantile(_SKEWED, 0.96)
     assert lo <= cell["stats"]["p95"] <= hi
+    assert lo <= gf._stats.quantile(cell["samples"], 0.95) <= hi
 
 
 @pytest.mark.parametrize("n", [150, gf.CELL_SAMPLES])

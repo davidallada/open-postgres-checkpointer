@@ -94,6 +94,7 @@ if TYPE_CHECKING:
         AsyncIterator,
         Awaitable,
         Callable,
+        Iterable,
         Iterator,
         Mapping,
         Sequence,
@@ -213,7 +214,6 @@ SELECT c.relname                                        AS table_name,
        COALESCE(pg_relation_size(c.reltoastrelid, 'main'), 0) AS toast_main,
        pg_indexes_size(c.oid)                           AS index_bytes,
        COALESCE(s.n_live_tup, 0)                        AS live_tuples,
-       COALESCE(s.n_dead_tup, 0)                        AS dead_tuples,
        COALESCE((SELECT sum(avail) FROM pg_freespace(c.oid)), 0)
      + CASE WHEN c.reltoastrelid <> 0
             THEN COALESCE((SELECT sum(avail) FROM pg_freespace(c.reltoastrelid)), 0)
@@ -257,7 +257,6 @@ class Measurement:
     payload_bytes: int
     blob_raw: int
     blob_stored: int
-    dead_tuples: int
     compression: str
     per_table: tuple[tuple[str, int], ...]
     #: Heap and TOAST free space per table (pg_freespacemap, after VACUUM). A table's bytes
@@ -312,7 +311,6 @@ async def measure(
         for r in rows
     )
     indexes = sum(int(cast("int", r["index_bytes"])) for r in rows)
-    dead = sum(int(cast("int", r["dead_tuples"])) for r in rows)
     methods = sorted(
         {str(r["method"]) for r in compression if r["method"] is not None}
     ) or ["(none: stored inline, uncompressed)"]
@@ -326,7 +324,6 @@ async def measure(
         payload_bytes=int(cast("int", row["payload_bytes"])),
         blob_raw=int(cast("int", row["blob_raw"])),
         blob_stored=int(cast("int", row["blob_stored"])),
-        dead_tuples=dead,
         compression=", ".join(methods),
         per_table=tuple(
             (str(r["table_name"]), int(cast("int", r["total_bytes"]))) for r in rows
@@ -353,27 +350,43 @@ _CONTEXT = _stats.load_context()
 
 
 def cell(
-    harness: str, arm: str, workload: str, n: int, metric: str, value: float, unit: str
+    harness: str,
+    arm: str,
+    workload: str,
+    n: int,
+    metric: str,
+    value: float,
+    unit: str,
+    *,
+    sample: int | None = None,
 ) -> None:
     """A one-value ledger cell (an exact count, or one observation of a time or a rate,
     told apart by *unit*); nothing outside run_all."""
     if _CONTEXT is not None:
-        _stats.emit(
-            _stats.value_cell(
-                harness=harness,
-                arm=arm,
-                workload=workload,
-                n=n,
-                metric=metric,
-                value=value,
-                unit=unit,
-                context=_CONTEXT,
-            )
+        cell = _stats.value_cell(
+            harness=harness,
+            arm=arm,
+            workload=workload,
+            n=n,
+            metric=metric,
+            value=value,
+            unit=unit,
+            context=_CONTEXT,
         )
+        if sample is not None:
+            cell["sample"] = sample
+        _stats.emit(cell)
 
 
 def latency(
-    harness: str, arm: str, workload: str, n: int, metric: str, samples: Sequence[float]
+    harness: str,
+    arm: str,
+    workload: str,
+    n: int,
+    metric: str,
+    samples: Sequence[float],
+    *,
+    sample: int | None = None,
 ) -> None:
     """A latency cell in ms: its value and spread from every sample, of which it stores
     :data:`CELL_SAMPLES`; or a line saying why not."""
@@ -400,6 +413,8 @@ def latency(
                 ordered[round(i * last / (CELL_SAMPLES - 1))]
                 for i in range(CELL_SAMPLES)
             ]
+        if sample is not None:
+            cell["sample"] = sample
         _stats.emit(cell)
 
 
@@ -409,10 +424,10 @@ def emit_disk_cells(
     workload: str,
     n: int,
     m: Measurement,
-    empty: int,
-    peak_rss_kb: int,
+    empty: Measurement,
+    peak_rss_kb: int | None = None,
 ) -> None:
-    """The disk and memory cells of one measured cell: *empty* is the arm's empty-schema bytes."""
+    """The disk and memory cells of one measured cell: *empty* is the arm's empty schema."""
     cell(harness, arm, workload, n, "total_bytes", m.total_bytes, "bytes")
     cell(
         harness,
@@ -420,7 +435,7 @@ def emit_disk_cells(
         workload,
         n,
         "bytes_above_empty_schema",
-        m.total_bytes - empty,
+        m.total_bytes - empty.total_bytes,
         "bytes",
     )
     cell(
@@ -429,14 +444,14 @@ def emit_disk_cells(
         workload,
         n,
         "used_bytes_above_empty_schema",
-        m.used_bytes - empty,
+        m.used_bytes - empty.used_bytes,
         "bytes",
     )
     cell(harness, arm, workload, n, "index_bytes", m.index_bytes, "bytes")
-    cell(harness, arm, workload, n, "dead_tuples", m.dead_tuples, "count")
     for table, size in m.per_table:
         cell(harness, arm, workload, n, f"table_bytes:{table}", size, "bytes")
-    cell(harness, arm, workload, n, "peak_rss_growth_kb", peak_rss_kb, "KB")
+    if peak_rss_kb is not None:
+        cell(harness, arm, workload, n, "peak_rss_growth_kb", peak_rss_kb, "KB")
 
 
 def p50_p95(xs: Sequence[float]) -> str:
@@ -537,8 +552,8 @@ async def new_db(base_uri: str, name: str) -> str:
     return db_uri(base_uri, slug)
 
 
-async def empty_schema_bytes(base_uri: str, arm: Arm) -> int:
-    """Bytes of every table and index *arm* creates, after its setup and VACUUM, before a write.
+async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
+    """Every table and index *arm* creates, after its setup and VACUUM, before a write.
 
     Disk bars are judged on an arm's bytes above this, so a fixed schema cost, ours or
     upstream's, is not charged to the thread.
@@ -548,7 +563,23 @@ async def empty_schema_bytes(base_uri: str, arm: Arm) -> int:
         pass
     m = await measure(uri, arm.name, 0, PAYLOAD_SQL_UPSTREAM, COMPRESSION_SQL_UPSTREAM)
     await drop_db(base_uri, bench_db_name(f"empty_{arm.name}"))
-    return m.total_bytes
+    return m
+
+
+async def empty_schemas(
+    harness: str, base_uri: str, arms: Iterable[Arm]
+) -> dict[str, Measurement]:
+    """Each arm's :func:`empty_schema` by name, printed and as a cell."""
+    empty: dict[str, Measurement] = {}
+    for arm in arms:
+        m = empty[arm.name] = await empty_schema(base_uri, arm)
+        emit(
+            f"EMPTY {arm.name:<24} schema bytes after setup + VACUUM={m.total_bytes:,}"
+        )
+        cell(
+            harness, arm.name, "empty-schema", 0, "total_bytes", m.total_bytes, "bytes"
+        )
+    return empty
 
 
 async def server_line(base_uri: str) -> str:

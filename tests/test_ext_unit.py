@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import subprocess
+import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -41,7 +43,24 @@ class _ClosedTrapPool:
         raise AssertionError(msg)
 
 
-def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
+def test_importing_ext_loads_none_of_its_modules() -> None:
+    code = (
+        "import sys, open_postgres_checkpointer.ext; "
+        "loaded = [m for m in sys.modules "
+        "if m.startswith('open_postgres_checkpointer.ext.')]; "
+        "assert not loaded, loaded"
+    )
+    proc = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_ext_exports_every_name_and_none_from_top_level() -> None:
     expected = {
         "EXPORT_FORMAT_VERSION",
         "ChannelVersion",

@@ -2,13 +2,20 @@
 # on post-checkout/post-merge); otherwise always-run hooks like no-commit-to-branch
 # trip on `git pull` / `git checkout` on main.
 default_stages: [pre-commit]
+# What a plain `pre-commit install` installs: every stage a hook below uses.
+default_install_hook_types: [pre-commit, post-checkout, post-merge]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
     hooks:
+      # Without these arguments both look only at staged files or an unfinished merge, so
+      # CI, which runs on a clean checkout, would pass either problem.
       - id: check-added-large-files
+        args: [--enforce-all]
+        exclude: ^uv\.lock$
       - id: check-merge-conflict
+        args: [--assume-in-merge]
       - id: check-toml
       - id: check-yaml
       # AGENTS.md hard rule 1: work goes on a branch and a PR, never straight to main.
@@ -24,7 +31,6 @@ repos:
     rev: 57b21406f092110c18776e39b0bda50d37c945c8  # frozen: v2.4.3
     hooks:
       - id: codespell
-        additional_dependencies: ["tomli"]
         # Corpus fixtures hold base64 row bytes, not prose.
         exclude: ^tests/corpus/.*\.jsonl$
 
@@ -51,7 +57,7 @@ repos:
     rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8  # frozen: v1.33.1
     hooks:
       - id: zizmor
-        args: [--config, zizmor.yml, --no-progress, --min-severity=medium]
+        args: [--no-progress, --min-severity=medium]
 
   # Fails when a hook applies to no file in the repo.
   - repo: meta

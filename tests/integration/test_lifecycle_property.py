@@ -17,6 +17,7 @@ patches on and in full-copies mode. After each operation:
 from __future__ import annotations
 
 import random
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -30,7 +31,7 @@ from ._lifecycle import big_graph, config, counts, read_back, run_turns
 from ._sync import AsAsync
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable
 
 pytestmark = pytest.mark.integration
 
@@ -73,6 +74,13 @@ def _runs_newest(before: dict[tuple[str, str], Any]) -> set[tuple[str, str]]:
     return set(newest.values())
 
 
+async def _patches_removed(db: str, thread: str, prune: Awaitable[None]) -> int:
+    """Await ``prune``; how many of ``thread``'s patch rows it removed."""
+    before = (await counts(db, thread))["opc_blob_patch"]
+    await prune
+    return before - (await counts(db, thread))["opc_blob_patch"]
+
+
 def _assert_kept(
     before: dict[tuple[str, str], Any],
     after: dict[tuple[str, str], Any],
@@ -106,7 +114,7 @@ async def test_random_lifecycle_sequences_keep_what_they_must(
     # each thread's last read-back: only delete_for_runs changes a thread other than the
     # op's own, and that branch reads those threads back itself
     last = {"t": await read_back(tier_saver, "t")}
-    deleted = 0
+    deleted: Counter[str] = Counter()  # checkpoints, by the operation
     replays = 0
     pruned_patches = 0
     for i, op in enumerate(ops):
@@ -116,24 +124,26 @@ async def test_random_lifecycle_sequences_keep_what_they_must(
         if op == "put":
             await run_turns(app, thread, 1, run_id=f"{seed}-{i}")
         elif op == "fork":
-            at = rng.choice(sorted(before))
+            # an earlier delete_runs may have emptied the thread
+            at = rng.choice(sorted(before) or [("", None)])
             await app.ainvoke(
                 {"messages": [{"role": "user", "content": f"fork-{i}"}]},
                 config(thread, at[1], run_id=f"{seed}-{i}"),
             )
         elif op == "prune":
-            pruned_patches += (await counts(db, thread))["opc_blob_patch"]
-            await tier_saver.aprune([thread])
+            pruned_patches += await _patches_removed(
+                db, thread, tier_saver.aprune([thread])
+            )
             must_keep = _newest(set(before), 1)
         elif op == "thin":
             n = rng.randint(1, 4)
-            pruned_patches += (await counts(db, thread))["opc_blob_patch"]
-            await tier_saver.aprune([thread], keep_last=n)
+            pruned_patches += await _patches_removed(
+                db, thread, tier_saver.aprune([thread], keep_last=n)
+            )
             must_keep = _newest(set(before), n) | _runs_newest(before)
         elif op == "delete_runs":
             runs = sorted({v[1]["run_id"] for v in before.values()})
-            gone = set(rng.sample(runs, max(1, len(runs) // 3)))
-            pruned_patches += (await counts(db, thread))["opc_blob_patch"]
+            gone = set(rng.sample(runs, min(len(runs), max(1, len(runs) // 3))))
             await tier_saver.adelete_for_runs(sorted(gone))
             must_keep = {k for k, v in before.items() if v[1]["run_id"] not in gone}
             # the runs go from every thread: copies share their run ids
@@ -156,10 +166,10 @@ async def test_random_lifecycle_sequences_keep_what_they_must(
         after = last[thread] = await read_back(tier_saver, thread)
 
         _assert_kept(before, after, must_keep, op)
-        deleted += len(before.keys() - after.keys())
+        deleted[op] += len(before.keys() - after.keys())
         replays += sum(1 for k in must_keep if any(before[k][3].values()))
 
     # the sequence reaches what the property is about
-    assert deleted >= 5
+    assert deleted["prune"] > 0
     assert (replays >= 10) is delta
     assert (pruned_patches > 0) is not full_copies

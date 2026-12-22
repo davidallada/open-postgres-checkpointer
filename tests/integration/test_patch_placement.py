@@ -253,7 +253,7 @@ async def test_upstream_prune_delete_removes_our_rows_with_its_own(
     assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
 
 
-async def test_upstream_in_pipeline_mode_fails_the_same_prune_whole_and_stays_usable(
+async def test_upstream_in_pipeline_mode_fails_a_prune_dropping_a_kept_base_whole_and_stays_usable(
     db: str,
     conn: AsyncConnection[Any],
     ours_full: AsyncOpenPostgresCheckpointer,

@@ -40,17 +40,19 @@ fi
 # release.yml refuses a release whose notes are empty.
 awk 'index($0, "## [Unreleased]") == 1 { found = 1; next }
      found && /^## \[/ { exit }
-     found { print }' "$changelog" | grep -q '[^[:space:]]' ||
+     found && NF { entries = 1; exit }
+     END { exit !entries }' "$changelog" ||
   refuse "no ## [Unreleased] entries in $changelog to release"
 
 sed -i "s/^__version__ = \".*\"$/__version__ = \"$version\"/" "$version_file"
 grep -qx "__version__ = \"$version\"" "$version_file" || refuse "could not set __version__ in $version_file"
 
-today=$(date -u +%F)
+heading="## [$version] - $(date -u +%F)"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-awk -v head="## [$version] - $today" '{ print } $0 == "## [Unreleased]" { print ""; print head }' \
+awk -v head="$heading" '{ print } index($0, "## [Unreleased]") == 1 { print ""; print head }' \
   "$changelog" > "$tmp"
 cat "$tmp" > "$changelog"
+grep -qxF "$heading" "$changelog" || refuse "could not add $heading to $changelog"
 
 echo "$version"

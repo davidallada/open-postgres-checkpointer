@@ -230,14 +230,15 @@ Two threads captured in `deltachannel.jsonl`:
   channel name has *two* on-disk regimes (pure delta vs periodic snapshot), and
   a reader must sniff the blob's decoded type.
 
-### TOAST — large values are out of line
+### TOAST — past the threshold, not out of line
 
-`toast_value.jsonl`: a `messages` message with an 8 KiB body. Its bytea
-`octet_length` (~10.7 KB) is an order of magnitude above `pg_column_size` (a
-toast pointer + header) — Postgres stores it **out of line in `pg_toast`** past
-the 2 KiB threshold. The corpus preserves it as ordinary base64 text; the test
-asserts a captured blob's octet length exceeds 2 KiB so a "cut corpus" cannot
-silently drop the big-value row.
+`toast_value.jsonl`: a `messages` message with an 8 KiB body of one letter. Its bytea
+`octet_length` (~8 KB) is past the 2 KiB toast threshold, so Postgres compresses it, to
+about 300 bytes (`pg_column_size`, measured on 16): small enough to stay in the row, with
+nothing in `pg_toast`. The rows Postgres stores **out of line** are in `chat.jsonl`, whose
+longer message lists do not compress that far. The corpus preserves the value as ordinary
+base64 text; the test asserts a captured blob's octet length exceeds 2 KiB so a "cut
+corpus" cannot silently drop the big-value row.
 
 ---
 
