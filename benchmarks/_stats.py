@@ -159,9 +159,9 @@ def summarize(samples: Sequence[float]) -> Stats:
 def mann_whitney_u(a: Sequence[float], b: Sequence[float]) -> float:
     """Two-sided Mann-Whitney U p-value, normal approximation with tie correction.
 
-    The normal approximation is the reason :data:`MIN_LATENCY_SAMPLES` is a hard
-    floor rather than advice: below roughly ten per arm it is not trustworthy, and
-    a p-value nobody can trust is worse than no p-value.
+    The normal approximation is not trustworthy below roughly ten per arm.
+    :func:`latency_cell` refuses fewer than :data:`MIN_LATENCY_SAMPLES`; this function
+    and :func:`compare` do not, so a verdict printed from a short run is only a hint.
     """
     if not a or not b:
         msg = "Mann-Whitney U over an empty arm"
