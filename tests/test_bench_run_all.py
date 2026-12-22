@@ -515,6 +515,8 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
         harnesses.append(h)
     monkeypatch.setattr(run_all, "discover", lambda: harnesses)
     monkeypatch.setenv("STAMP_DIR", str(tmp_path))
+    # main() sets this for two jobs when unset, and it would outlive the test
+    monkeypatch.setenv("OPC_POSTGRES_MAX_CONNECTIONS", "200")
 
     assert run_all.main(["all", "--ledger", "--quiet", "--jobs", "2"]) == 0
 
