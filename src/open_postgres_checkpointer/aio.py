@@ -1522,6 +1522,28 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if max_threads < 1:
             msg = f"max_threads must be at least 1; got {max_threads!r}"
             raise ValueError(msg)
+        return await self._sweep_expired(
+            idle_for,
+            max_threads=max_threads,
+            dry_run=dry_run,
+            filter=filter,
+            left_alone=set(),
+        )
+
+    async def _sweep_expired(
+        self,
+        idle_for: timedelta,
+        *,
+        max_threads: int,
+        dry_run: bool,
+        filter: dict[str, Any] | None,  # noqa: A002 -- alist's name
+        left_alone: set[str],
+    ) -> SweepReport:
+        """One ``asweep_expired`` pass over the idle threads not in ``left_alone``.
+
+        The threads this pass skips or fails to delete are added to ``left_alone``, so a
+        caller that passes the same set to its next pass tries each thread once.
+        """
         # 1. Pick the idle threads, oldest first. One extra tells whether more wait.
         candidates = await self._fetch(
             _sql.SWEEP_CANDIDATES_MATCHING_SQL if filter else _sql.SWEEP_CANDIDATES_SQL,
@@ -1530,6 +1552,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 "limit": max_threads + 1,
                 "dry_run": dry_run,
                 "filter": Jsonb(filter),  # only the matching statement names it
+                "left_alone": list(left_alone),
             },
         )
         more = len(candidates) > max_threads
@@ -1562,11 +1585,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                         DeadlockDetected,
                     ):
                         failed += 1
+                        left_alone.add(candidate["thread_id"])
                     else:
                         if deleted:
                             swept.append(candidate["thread_id"])
                         else:
                             skipped += 1
+                            left_alone.add(candidate["thread_id"])
                     # returned now, the pool gives it to whoever has waited longest
                     if self.pool.get_stats()["requests_waiting"]:
                         break

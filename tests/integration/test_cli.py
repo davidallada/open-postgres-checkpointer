@@ -7,15 +7,25 @@ import json
 import os
 import subprocess
 import sys
+from datetime import timedelta
 
 import pytest
+from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     _migrations,
 )
+from open_postgres_checkpointer.cli import _sweep
 
-from ._lifecycle import config, execute, fetch, put_checkpoint, root_ids
+from ._lifecycle import (
+    config,
+    execute,
+    fail_checkpoint_deletes,
+    fetch,
+    put_checkpoint,
+    root_ids,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -159,3 +169,47 @@ async def test_opc_forwards_calibrate_and_rehydrate_subcommands(db: str) -> None
     reh = _run_opc("rehydrate", db, "--dry-run")
     assert reh.returncode == 0, reh.stderr
     assert "RehydrateReport(" in reh.stdout
+
+
+@pytest.mark.parametrize("fate", ["locked", "failing"])
+@pytest.mark.parametrize(
+    ("max_threads", "swept", "more"), [(None, 13, False), (12, 11, True)]
+)
+async def test_opc_sweep_tries_a_thread_it_cannot_delete_once(
+    db: str, fate: str, max_threads: int | None, swept: int, more: bool
+) -> None:
+    threads = [f"t{i:02}" for i in range(14)]  # t00 is the longest idle
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for thread in threads:
+            await put_checkpoint(saver, config(thread), "01")
+    if fate == "failing":
+        await fail_checkpoint_deletes(db, "t00", "40001")
+
+    async with await AsyncConnection.connect(db) as holder:
+        if fate == "locked":
+            await holder.execute(
+                "SELECT FROM opc_thread_head WHERE thread_id = 't00' FOR UPDATE"
+            )
+        summary = await _sweep(
+            db, older_than=timedelta(0), batch_size=3, max_threads=max_threads
+        )
+
+    assert summary.swept == swept
+    assert summary.skipped == (1 if fate == "locked" else 0)
+    assert summary.failed == (1 if fate == "failing" else 0)
+    assert summary.more is more
+    assert await root_ids(db, "t00") == ["01"]
+
+
+async def test_opc_sweep_goes_past_a_batch_of_locked_threads(db: str) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for thread in ("a", "b", "c", "d"):
+            await put_checkpoint(saver, config(thread), "01")
+
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(
+            "SELECT FROM opc_thread_head WHERE thread_id IN ('a', 'b') FOR UPDATE"
+        )
+        summary = await _sweep(db, older_than=timedelta(0), batch_size=2)
+
+    assert (summary.swept, summary.skipped, summary.more) == (2, 2, False)

@@ -874,8 +874,10 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # One READ COMMITTED transaction per thread: lock its head row, then decide and delete.
 
 
+# `left_alone`: threads an earlier pass of the same run could not delete, so none is tried
+# twice. Empty from `asweep_expired`.
 _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
-    WHERE touched_at < now() - %(idle_for)s
+    WHERE touched_at < now() - %(idle_for)s AND thread_id <> ALL (%(left_alone)s::text[])
     ORDER BY touched_at"""
 
 

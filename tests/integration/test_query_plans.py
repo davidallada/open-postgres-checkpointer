@@ -686,20 +686,27 @@ _IDLE, _HISTORY = 200, 50
     [
         pytest.param(
             _sql.SWEEP_CANDIDATES_MATCHING_SQL,
-            "interval, bigint, boolean, jsonb",
-            {"idle_for": "0", "limit": 11, "dry_run": False, "filter": '{"k": "rare"}'},
+            "interval, bigint, boolean, jsonb, text[]",
+            {
+                "idle_for": "0",
+                "limit": 11,
+                "dry_run": False,
+                "filter": '{"k": "rare"}',
+                "left_alone": "{}",
+            },
             1,
             _IDLE,  # each one's latest root checkpoint
             id="sweep-rare",
         ),
         pytest.param(
             _sql.SWEEP_CANDIDATES_MATCHING_SQL,
-            "interval, bigint, boolean, jsonb",
+            "interval, bigint, boolean, jsonb, text[]",
             {
                 "idle_for": "0",
                 "limit": 11,
                 "dry_run": False,
                 "filter": '{"k": "usual"}',
+                "left_alone": "{}",
             },
             11,
             12,  # it stops at the limit; one thread in the way may be the rare one

@@ -46,6 +46,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   namespace's plus the largest total of subgraph namespaces active at the same time.
 - A put of a value larger than `base_cache_bytes` no longer asks the database for the parent's
   copy. It read that copy on every put and then threw it away.
+- `opc sweep` tries each thread once per run. A locked or failing thread stays the longest
+  idle, so every batch picked it again: it was counted again in `skipped` or `failed` and used
+  up `--max-threads`. A batch that deletes nothing no longer ends the run.
 
 ## [1.4.0] - 2026-12-16
 

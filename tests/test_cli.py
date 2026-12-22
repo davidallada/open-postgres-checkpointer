@@ -234,12 +234,13 @@ def test_cli_sweep_loops_batches_respects_max_threads_and_formats_output(
     ]
 
     class _FakeSaver:
-        async def asweep_expired(
+        async def _sweep_expired(
             self,
             idle_for: timedelta,
             *,
-            max_threads: int = 100,
-            dry_run: bool = False,
+            max_threads: int,
+            dry_run: bool,
+            **_kwargs: Any,
         ) -> SweepReport:
             batch_calls.append((idle_for, max_threads, dry_run))
             return responses.pop(0)
@@ -351,57 +352,43 @@ def test_cli_sweep_dry_run_calls_once_without_looping(
     assert calls == [(timedelta(days=7), cli_module.DEFAULT_SWEEP_BATCH_SIZE, True)]
 
 
-@pytest.mark.parametrize(
-    ("skipped", "failed"),
-    [
-        (0, 10),  # all candidates failed
-        (10, 0),  # all candidates skipped/locked
-        (3, 2),  # mixed skipped and failed
-    ],
-    ids=["all-failed", "all-skipped", "mixed-skipped-and-failed"],
-)
-def test_cli_sweep_stops_when_batch_deletes_nothing_to_avoid_infinite_loop(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    skipped: int,
-    failed: int,
+def test_cli_sweep_goes_on_past_a_batch_that_deletes_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    calls = 0
+    """The threads a batch leaves alone are not picked again, so the next one moves on."""
+    passed: list[set[str]] = []
+    responses = [
+        SweepReport(swept=0, skipped=1, failed=1, more=True),
+        SweepReport(swept=2, skipped=0, failed=0, more=False),
+    ]
 
-    class _NoProgressSaver:
-        async def asweep_expired(
-            self,
-            idle_for: timedelta,
-            *,
-            max_threads: int = 100,
-            dry_run: bool = False,
+    class _FakeSaver:
+        async def _sweep_expired(
+            self, _idle_for: timedelta, *, left_alone: set[str], **_kwargs: Any
         ) -> SweepReport:
-            nonlocal calls
-            calls += 1
-            return SweepReport(swept=0, skipped=skipped, failed=failed, more=True)
+            passed.append(left_alone)
+            return responses.pop(0)
 
     @asynccontextmanager
-    async def fake_from_conn_string(
-        *_a: Any, **_kw: Any
-    ) -> AsyncGenerator[_NoProgressSaver]:
-        yield _NoProgressSaver()
+    async def fake_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_FakeSaver]:
+        yield _FakeSaver()
 
     monkeypatch.setattr(
         "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
         fake_from_conn_string,
     )
 
-    cli_module.main(["sweep", "--older-than", "1h", "--batch-size", "10", "--json"])
+    cli_module.main(["sweep", "--older-than", "1h", "--batch-size", "2", "--json"])
     payload = json.loads(capsys.readouterr().out)
-    assert calls == 1
     assert payload == {
-        "swept": 0,
-        "skipped": skipped,
-        "failed": failed,
-        "more": True,
-        "batches": 1,
+        "swept": 2,
+        "skipped": 1,
+        "failed": 1,
+        "more": False,
+        "batches": 2,
         "dry_run": False,
     }
+    assert passed[0] is passed[1]  # one set for the whole run
 
 
 def test_cli_sweep_validates_arguments() -> None:
@@ -431,7 +418,7 @@ def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
         return made[-1]
 
     class _LoopSaver:
-        async def asweep_expired(self, *_a: Any, **_kw: Any) -> SweepReport:
+        async def _sweep_expired(self, *_a: Any, **_kw: Any) -> SweepReport:
             ran_on.append(asyncio.get_running_loop())
             return SweepReport(0, 0, 0, False)
 
