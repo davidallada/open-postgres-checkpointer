@@ -66,6 +66,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `statement_timeout`. While a concurrent index build waited for an older writer, a `lock_timeout`
   cancelled it on every retry and a `transaction_timeout` ended the session, so `setup()` failed
   and left an invalid index.
+- `setup()` raises `MigrationError` at its deadline when another open transaction holds a migration
+  ledger. It used to wait for as long as that transaction lasted.
 
 ## [1.4.0] - 2026-12-16
 

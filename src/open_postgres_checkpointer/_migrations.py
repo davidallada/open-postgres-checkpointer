@@ -232,9 +232,13 @@ _log = logging.getLogger(__name__)
 
 
 async def _apply(
-    conn: AsyncConnection[Any], statement: LiteralString, *, concurrent: bool
+    conn: AsyncConnection[Any],
+    statement: LiteralString,
+    params: tuple[int] | None = None,
+    *,
+    concurrent: bool = False,
 ) -> None:
-    """Run one migration statement, waiting only briefly for a table lock."""
+    """Run one migration or ledger statement, waiting only briefly for a table lock."""
     if concurrent:
         # CREATE INDEX CONCURRENTLY cannot run in a transaction, blocks no writer, and
         # must outwait the transactions older than it: a limit would only fail the build.
@@ -242,7 +246,7 @@ async def _apply(
         return
     async with conn.transaction():
         await conn.execute(_SET_DDL_LOCK_TIMEOUT)
-        await conn.execute(statement)
+        await conn.execute(statement, params)
 
 
 async def _recorded_head(
@@ -371,7 +375,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
             # Clear the session's or role's timeouts for the migration pass so a short
             # app timeout neither preempts _SET_DDL_LOCK_TIMEOUT's retry loop nor cancels
             # a backfill or CREATE INDEX CONCURRENTLY on a large adopted database
-            # (ADR-0043, ADR-0046). Saved via current_setting and restored via set_config
+            # (ADR-0046, ADR-0055). Saved via current_setting and restored via set_config
             # (not RESET, which would lose one installed by a pool's configure callback).
             await cur.execute(
                 "SELECT name, current_setting(name, true) FROM unnest(%s::text[]) AS name",
@@ -408,8 +412,8 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
         while True:
             try:
                 # 3a. Create both ledgers if missing, then read their heads.
-                await conn.execute(MIGRATIONS[0])
-                await conn.execute(OPC_MIGRATIONS[0])
+                await _apply(conn, MIGRATIONS[0])
+                await _apply(conn, OPC_MIGRATIONS[0])
                 upstream_head = _require_ledger(
                     await _recorded_head(conn, "checkpoint_migrations"),
                     "checkpoint_migrations",
@@ -426,8 +430,10 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     await _apply(
                         conn, MIGRATIONS[version], concurrent=index is not None
                     )
-                    await conn.execute(
-                        "INSERT INTO checkpoint_migrations (v) VALUES (%s)", (version,)
+                    await _apply(
+                        conn,
+                        "INSERT INTO checkpoint_migrations (v) VALUES (%s)",
+                        (version,),
                     )
                 # 3c. Ours, after upstream's: the side table's keys reference
                 #     checkpoint_blobs.
@@ -442,8 +448,8 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     await _apply(
                         conn, OPC_MIGRATIONS[version], concurrent=index is not None
                     )
-                    await conn.execute(
-                        "INSERT INTO opc_migrations (v) VALUES (%s)", (version,)
+                    await _apply(
+                        conn, "INSERT INTO opc_migrations (v) VALUES (%s)", (version,)
                     )
                 break
             except LockNotAvailable as exc:

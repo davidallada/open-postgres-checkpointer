@@ -109,3 +109,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Proposed |
 | [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Proposed |
 | [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Proposed |
+| [0055](0055-migration-inherited-timeouts.md) | Migrations clear every inherited timeout, and bound the ledger statements too | Proposed |
