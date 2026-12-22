@@ -170,7 +170,7 @@ not a result):
   load per core of 0.7 or more, or a PSI IO "full avg10" of 10 % or more (`_facts.py`). Its
   timings are not a measurement.
 
-Each harness's own output (`.out`) has more: client CPU, peak RSS growth, dead tuples, stored
+Each harness's own output (`.out`) has more: client CPU, peak RSS growth, stored
 value kinds, the concurrent split of each `put`. Every harness that measures disk also
 records the used figure, which subtracts heap and TOAST free space (`pg_freespacemap`, read
 after `VACUUM`): `used_bytes_above_empty_schema` beside `bytes_above_empty_schema`, else
