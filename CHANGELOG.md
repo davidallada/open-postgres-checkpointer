@@ -12,6 +12,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at
   most (#53).
+- `adelete_thread`, `aprune`, `adelete_for_runs`, `acopy_thread` and `ext.afork_thread` (and their
+  sync twins) send the two statements that open their transaction together with psycopg's
+  pipeline mode, one network round trip fewer per call (per thread for `aprune` with
+  `keep_latest` and `adelete_for_runs`). libpq before 14 has no pipeline mode and sends them one
+  by one, as before.
 
 ## [1.4.0] - 2026-12-16
 

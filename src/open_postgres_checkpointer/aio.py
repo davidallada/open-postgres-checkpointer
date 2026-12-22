@@ -1198,7 +1198,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self._base_cache.drop_threads(set(threads))
         if strategy == "delete":
             params = {"thread_ids": threads}
-            async with self._connection() as conn, conn.transaction():
+            async with (
+                self._connection() as conn,
+                conn.transaction(),
+                _connection.one_round_trip(conn),
+            ):
                 await conn.execute(_sql.DELETE_LOCK_SQL, params)
                 await conn.execute(_sql.DELETE_THREADS_SQL, params)
             return
@@ -1309,11 +1313,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             conn.transaction(),
             conn.cursor(row_factory=dict_row) as cur,
         ):
-            await cur.execute(_sql.SNAPSHOT_SQL)
-
             # 1. Read the thread's checkpoints and let the policy pick what it keeps.
             params: dict[str, Any] = {"thread_id": thread_id}
-            await cur.execute(_sql.RETAIN_CHECKPOINTS_SQL, params)
+            async with _connection.one_round_trip(conn):
+                await conn.execute(_sql.SNAPSHOT_SQL)
+                await cur.execute(_sql.RETAIN_CHECKPOINTS_SQL, params)
             rows = await cur.fetchall()
             kept = policy(rows)
 
@@ -1402,12 +1406,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     conn.transaction(),
                     conn.cursor(row_factory=tuple_row) as cur,
                 ):
-                    # 1. Wait for any other copy to the same target.
-                    await cur.execute(_sql.COPY_LOCK_SQL, params)
-                    # 2. Copy in one statement. It copies nothing when the target has
-                    # rows (occupied), or when rehydrate has turned patching off and
-                    # the rows to copy hold rows of ours (refused).
-                    await cur.execute(statement, params)
+                    async with _connection.one_round_trip(conn):
+                        # 1. Wait for any other copy to the same target.
+                        await conn.execute(_sql.COPY_LOCK_SQL, params)
+                        # 2. Copy in one statement. It copies nothing when the target has
+                        # rows (occupied), or when rehydrate has turned patching off and
+                        # the rows to copy hold rows of ours (refused).
+                        await cur.execute(statement, params)
                     occupied, refused, copied, *rest = cast(
                         "tuple[bool, bool, int, *tuple[object, ...]]",
                         await cur.fetchone(),
