@@ -243,7 +243,7 @@ refuses calls in child processes with `CheckpointerError`.
 ## Command-line operations
 
 The package installs a unified `opc` CLI (also runnable as `python -m open_postgres_checkpointer`)
-for schema setup, scheduled thread expiry, calibration, and rollback:
+for schema setup, scheduled thread expiry, calibration, rollback, and moving one thread:
 
 - `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently (`--json`,
   `--prepare-threshold {N|none}`).
@@ -253,6 +253,11 @@ for schema setup, scheduled thread expiry, calibration, and rollback:
   or positive integer seconds.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+- `opc export --thread-id ID --output FILE [CONNINFO]` — writes one thread to a bundle file
+  (`--force`, `--json`, `--prepare-threshold {N|none}`).
+- `opc import --input FILE [CONNINFO]` — reads a bundle into a thread that has no rows
+  (`--target-thread-id`, `--json`, `--prepare-threshold {N|none}`).
+- `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.
@@ -313,6 +318,32 @@ Preview what a schedule would delete without mutating anything using
 `opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` runs a single
 preview pass capped at `--max-threads` (or `--batch-size`, default `100`, when `--max-threads`
 is omitted); `more=true` means additional eligible threads remain beyond that count.
+
+### Moving one thread (`opc export`, `opc import`, `opc inspect`)
+
+```bash
+# Write one thread to a file, look at it, and read it into another database
+opc export "$SOURCE_URI" --thread-id t1 --output t1.bundle
+opc inspect t1.bundle
+opc import "$TARGET_URI" --input t1.bundle
+
+# Or copy it under another ID without a file
+opc export "$DB_URI" --thread-id t1 --output - | opc import "$DB_URI" --input - --target-thread-id t1-copy
+```
+
+- **The bundle** is format version 2 ([ADR-0052](adr/0052-streamed-export-bundle.md)): plain upstream
+  rows as one zstd stream, written and read in memory that does not grow with the thread. `opc import`
+  and `opc inspect` also read version 1 files, written by `ThreadExport.to_bytes()`, which they hold
+  in memory whole.
+- **Export** writes to a temporary file beside `FILE` and renames it once the bundle is complete, so a
+  failed export leaves nothing under that name. An existing file is replaced only with `--force`. The
+  file is readable by its owner only (mode `0600`), since it holds the thread's messages in the clear.
+  The export keeps one connection and one snapshot open while it runs.
+- **Import** needs a database `opc setup` has run on and a thread ID with no rows, and prints that ID.
+  It runs in one transaction: a truncated or damaged bundle writes nothing. Import only from a trusted
+  source: the values are stored as given and reach the application's serializer on the next read.
+- **Inspect** reads the bundle to its end, so it also finds a truncated or damaged one (exit code 1). It
+  never deserializes a value.
 
 ## Calibrating configuration from existing data
 
