@@ -1118,3 +1118,7 @@ async def test_warm_aget_tuple_recovers_from_stale_wire_skipped_base(db: str) ->
         loaded = await saver.aget_tuple(c2)
         assert loaded is not None
         assert loaded.checkpoint["channel_values"]["m"] == items2
+        # dropped, not only read around: a put that patches against the wrong bytes
+        # stores a value no other saver can read
+        kept = saver._base_cache.get(("t-stale", "", "m"))
+        assert kept is None or kept.prefix.dict_content == cached.prefix.dict_content
