@@ -224,13 +224,21 @@ _RACE_ERRORS: Final = (
 # to reset on a pooled connection.
 _SET_DDL_LOCK_TIMEOUT: Final[LiteralString] = "SET LOCAL lock_timeout = '1s'"
 _LOCK_BUSY_PAUSE_S: Final = 2.0
+#: The settings migrate() clears for its pass: inherited from a role or a pool, each would
+#: cancel a backfill or a CREATE INDEX CONCURRENTLY that has to outwait older writers.
+#: transaction_timeout exists from Postgres 17 on.
+_CLEARED_TIMEOUTS: Final = ["statement_timeout", "lock_timeout", "transaction_timeout"]
 _log = logging.getLogger(__name__)
 
 
 async def _apply(
-    conn: AsyncConnection[Any], statement: LiteralString, *, concurrent: bool
+    conn: AsyncConnection[Any],
+    statement: LiteralString,
+    params: tuple[int] | None = None,
+    *,
+    concurrent: bool = False,
 ) -> None:
-    """Run one migration statement, waiting only briefly for a table lock."""
+    """Run one migration or ledger statement, waiting only briefly for a table lock."""
     if concurrent:
         # CREATE INDEX CONCURRENTLY cannot run in a transaction, blocks no writer, and
         # must outwait the transactions older than it: a limit would only fail the build.
@@ -238,7 +246,7 @@ async def _apply(
         return
     async with conn.transaction():
         await conn.execute(_SET_DDL_LOCK_TIMEOUT)
-        await conn.execute(statement)
+        await conn.execute(statement, params)
 
 
 async def _recorded_head(
@@ -357,23 +365,27 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     #    holder and the waiters deadlock.
     deadline = time.monotonic() + _LOCK_WAIT_S
     # Inside the try: a cancellation landing once the server granted the lock or cleared
-    # statement_timeout must still clean up, or the pooled connection keeps it. Unlocking
-    # a lock not held only returns false.
+    # a timeout must still clean up, or the pooled connection keeps it. Unlocking a lock
+    # not held only returns false.
     exiting_normally = False
     got_lock = False
-    prev_statement_timeout: str | None = None
+    prev_timeouts: dict[str, str] = {}
     try:
         async with conn.cursor(row_factory=tuple_row) as cur:
-            # Clear any session/role statement_timeout for the migration pass so a short
-            # app timeout neither preempts _SET_DDL_LOCK_TIMEOUT's retry loop nor cancels
-            # a backfill or CREATE INDEX CONCURRENTLY on a large adopted database
-            # (ADR-0046). Saved via current_setting and restored via set_config (not
-            # RESET, which would lose a timeout installed by a pool's configure callback).
-            await cur.execute("SELECT current_setting('statement_timeout')")
-            timeout_row = await cur.fetchone()
-            if timeout_row is not None and str(timeout_row[0]) != "0":
-                prev_statement_timeout = str(timeout_row[0])
-                await cur.execute("SELECT set_config('statement_timeout', '0', false)")
+            # Clear them for the pass, so that none preempts _SET_DDL_LOCK_TIMEOUT's retry
+            # loop either (ADR-0046, ADR-0055). Restored via set_config, not RESET, which
+            # would lose one installed by a pool's configure callback.
+            await cur.execute(
+                "SELECT name, current_setting(name, true) FROM unnest(%s::text[]) AS name",
+                (_CLEARED_TIMEOUTS,),
+            )
+            prev_timeouts = {
+                name: value
+                for name, value in await cur.fetchall()
+                if value not in (None, "0")
+            }
+            for name in prev_timeouts:
+                await cur.execute("SELECT set_config(%s, '0', false)", (name,))
             while True:
                 await cur.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))
                 got_lock = await cur.fetchone() == (True,)
@@ -398,8 +410,8 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
         while True:
             try:
                 # 3a. Create both ledgers if missing, then read their heads.
-                await conn.execute(MIGRATIONS[0])
-                await conn.execute(OPC_MIGRATIONS[0])
+                await _apply(conn, MIGRATIONS[0])
+                await _apply(conn, OPC_MIGRATIONS[0])
                 upstream_head = _require_ledger(
                     await _recorded_head(conn, "checkpoint_migrations"),
                     "checkpoint_migrations",
@@ -416,8 +428,10 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     await _apply(
                         conn, MIGRATIONS[version], concurrent=index is not None
                     )
-                    await conn.execute(
-                        "INSERT INTO checkpoint_migrations (v) VALUES (%s)", (version,)
+                    await _apply(
+                        conn,
+                        "INSERT INTO checkpoint_migrations (v) VALUES (%s)",
+                        (version,),
                     )
                 # 3c. Ours, after upstream's: the side table's keys reference
                 #     checkpoint_blobs.
@@ -432,8 +446,8 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     await _apply(
                         conn, OPC_MIGRATIONS[version], concurrent=index is not None
                     )
-                    await conn.execute(
-                        "INSERT INTO opc_migrations (v) VALUES (%s)", (version,)
+                    await _apply(
+                        conn, "INSERT INTO opc_migrations (v) VALUES (%s)", (version,)
                     )
                 break
             except LockNotAvailable as exc:
@@ -467,8 +481,8 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     finally:
         if not conn.closed:
             try:
-                # Unlock while statement_timeout is still 0 so a short caller timeout
-                # cannot cancel the unlock before restoring the session setting.
+                # Unlock while the timeouts are still 0 so a short caller timeout
+                # cannot cancel the unlock before restoring the session settings.
                 async with conn.cursor(row_factory=tuple_row) as unlock:
                     await unlock.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
                     released = await unlock.fetchone() == (True,)
@@ -484,14 +498,13 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                         "pooler')."
                     )
                     _log.warning(msg)
-                if prev_statement_timeout is not None:
+                for name, value in prev_timeouts.items():
                     await conn.execute(
-                        "SELECT set_config('statement_timeout', %s, false)",
-                        (prev_statement_timeout,),
+                        "SELECT set_config(%s, %s, false)", (name, value)
                     )
             except BaseException:
                 # Kill the libpq session directly so a pooled connection can never carry a
-                # leaked advisory lock or cleared statement_timeout back into the pool
+                # leaked advisory lock or cleared timeout back into the pool
                 # (even with close_returns=True).
                 conn.pgconn.finish()
                 if exiting_normally:
