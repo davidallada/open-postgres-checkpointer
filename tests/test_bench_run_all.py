@@ -500,13 +500,17 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
     assert a["start"] < b["end"]
     assert b["start"] < a["end"]
     assert {a["tag"], b["tag"]} == {"j0_", "j1_"}
+    durations: list[float] = []
     for n in ("a.py", "b.py"):
         record = json.loads((run_dir / f"{n}.json").read_text(encoding="utf-8"))
+        durations.append(record["duration_s"])
         # Two harnesses wrote to the server at once: neither owns its checkpoint count.
         assert record["checkpoints"] is None
     env = json.loads((run_dir / "_env.json").read_text(encoding="utf-8"))
     assert env["jobs"] == 2
-    assert env["wall_clock_s"] < 2 * 0.5 + 0.4  # elapsed, not the sum of durations
+    # elapsed, not the sum of durations: at least half a sleep under it, however slow
+    # the interpreters were to start
+    assert env["wall_clock_s"] < sum(durations) - 0.25
 
 
 def test_one_job_hands_no_database_tag(
