@@ -110,3 +110,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Proposed |
 | [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
 | [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Proposed |
+| [0055](0055-migration-inherited-timeouts.md) | Migrations clear every inherited timeout, and bound the ledger statements too | Proposed |

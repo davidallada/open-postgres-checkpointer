@@ -624,10 +624,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         When both are current it only reads the two ledgers, so a role without ``CREATE``
         on the schema can call it at boot. When migrations need to run, ``setup()``
-        temporarily clears any session ``statement_timeout`` for the migration pass (so
-        short application timeouts do not preempt its 1 s DDL lock retries or cancel
-        backfills and ``CREATE INDEX CONCURRENTLY``) and restores the prior value on exit
-        ([ADR-0046](adr/0046-migration-statement-timeout.md)).
+        temporarily clears any session ``statement_timeout``, ``lock_timeout`` and
+        ``transaction_timeout`` for the migration pass (so short application timeouts do
+        not preempt its 1 s DDL lock retries or cancel backfills and ``CREATE INDEX
+        CONCURRENTLY``) and restores the prior values on exit
+        ([ADR-0055](adr/0055-migration-inherited-timeouts.md)).
 
         Raises:
             MigrationError: a ledger is ahead of the heads this saver knows, or setup()

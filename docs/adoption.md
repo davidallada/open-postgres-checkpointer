@@ -134,6 +134,42 @@ Calling `await saver.setup()` at startup is safe across rolling replicas: concur
 serialized by the migration lock, and on an already-current database `setup()` only reads the two
 migration ledgers.
 
+### Close a sync stream you stop reading
+
+Closing a `graph.stream()` waits for its running nodes and checkpoint writes. When a client
+disconnects, FastAPI leaves the stream of a sync generator endpoint to Python's garbage collector,
+which can close it in the middle of another call. The wait may then never end, and the process hangs.
+The cause is in LangGraph and does not depend on the checkpointer
+([langgraph#9738](https://github.com/langchain-ai/langgraph/issues/9738)): under load, a test app hung
+within 10 seconds in 17 of 18 runs, spread over this saver, LangGraph's own and the in-memory one
+([issue #156](https://github.com/davidallada/open-postgres-checkpointer/issues/156)).
+
+In an ASGI app, use the async saver with `graph.astream()`. The same test ran through 1,301
+disconnects without a hang. If the graph has to stay sync, close the stream yourself:
+
+```python
+import anyio
+from fastapi.responses import StreamingResponse
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
+
+
+@app.get("/threads/{thread_id}/stream")
+def stream_turn(thread_id: str):
+    async def body():
+        config = {"configurable": {"thread_id": thread_id}}
+        stream = graph.stream(inputs, config, stream_mode="custom")
+        try:
+            async for chunk in iterate_in_threadpool(stream):
+                yield chunk
+        finally:
+            with anyio.CancelScope(shield=True):  # the disconnect cancelled this task
+                await run_in_threadpool(stream.close)
+
+    return StreamingResponse(body())
+```
+
+Elsewhere, read a stream to its end or open it with `contextlib.closing`.
+
 ### Sync frameworks with separate startup/shutdown hooks (Flask, Django, Celery)
 
 Because `OpenPostgresCheckpointer` is constructed only through `from_conn_string`, frameworks
@@ -256,7 +292,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc sweep --older-than DURATION [CONNINFO]` — loops `asweep_expired` across batches until
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
-  or positive integer seconds.
+  or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
+  `M` is refused: write six months as `180d`.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
 - `opc export --thread-id ID --output FILE [CONNINFO]` — writes one thread to a bundle file
