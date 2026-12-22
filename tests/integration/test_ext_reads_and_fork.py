@@ -22,11 +22,14 @@ from open_postgres_checkpointer.ext import (
     aexport_thread,
     afork_thread,
     aget_channel_values,
+    aget_latest_channel_values,
     aget_latest_tuples,
     fork_thread,
     get_channel_values,
+    get_latest_channel_values,
     get_latest_tuples,
     portability,
+    reads,
 )
 from open_postgres_checkpointer.rehydrate import rehydrate
 
@@ -58,6 +61,12 @@ def _own_history_graph(schema: type[Any]) -> Any:
     g.add_edge(START, "child")
     g.add_edge("child", END)
     return g
+
+
+async def _latest_big(
+    saver: AsyncOpenPostgresCheckpointer, threads: list[str]
+) -> dict[str, dict[str, Any]]:
+    return await aget_latest_channel_values(saver, threads, ["big"])
 
 
 async def _run_exit_turns(app: Any, thread: str, turns: int) -> None:
@@ -146,6 +155,13 @@ async def test_aget_latest_tuples_root_tokens_carry_a_claim_that_fences_aput_wri
             aget_latest_tuples,
             ["bulk"],
             id="aget_latest_tuples",
+        ),
+        pytest.param(
+            reads,
+            "_decode_channel_values",
+            _latest_big,
+            ["bulk"],
+            id="aget_latest_channel_values",
         ),
     ],
 )
@@ -298,6 +314,70 @@ async def test_aget_channel_values_at_a_checkpoint_id_that_does_not_exist_is_emp
     await put_values(saver, "t", "01", {"big": ["a" * 2048], "k": 1})
 
     assert await aget_channel_values(saver, config("t", "00"), ["big", "k"]) == {}
+
+
+# ── aget_latest_channel_values ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("ns", ["", "sub"])
+async def test_aget_latest_channel_values_match_aget_channel_values_of_each_thread(
+    saver: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch, ns: str
+) -> None:
+    """Every thread and both namespaces share checkpoint ids, and so version strings."""
+    for thread in ("t1", "t2"):
+        for at in ("", "sub"):
+            base = [f"{thread}-{at}-{_content(i)}" for i in range(20)]
+            values = {"big": base, "flag": False, "none": None, "other": ["y" * 2048]}
+            await put_values(saver, thread, "01", values, ns=at)
+            values = {**values, "big": [*base, "tail"], "flag": thread == "t1"}
+            await put_values(saver, thread, "02", values, parent="01", ns=at)
+    await put_values(saver, "none-of-them", "01", {"other": 1}, ns=ns)
+    channels = ["none", "big", "flag", "absent", "big"]
+    want = {
+        thread: await aget_channel_values(
+            saver, config(thread, checkpoint_ns=ns), channels
+        )
+        for thread in ("t2", "none-of-them", "t1")
+    }
+    statements: list[Any] = []
+    fetch = saver._fetch
+
+    async def counted(query: Any, params: Any) -> Any:
+        statements.append(query)
+        return await fetch(query, params)
+
+    monkeypatch.setattr(saver, "_fetch", counted)
+
+    got = await aget_latest_channel_values(
+        saver,
+        ["t2", "no-such", "none-of-them", "t1", "t2"],
+        channels,
+        checkpoint_ns=ns,
+    )
+
+    assert got == want
+    assert list(got) == ["t2", "none-of-them", "t1"]
+    assert got["none-of-them"] == {}
+    assert got["t1"]["big"][-1] == "tail"
+    assert len(statements) == 1
+
+
+@pytest.mark.parametrize("turns", [3, 4], ids=["snapshot", "counted"])
+async def test_aget_latest_channel_values_refuse_a_delta_channel(
+    saver: AsyncOpenPostgresCheckpointer, turns: int
+) -> None:
+    app = big_graph().compile(checkpointer=saver)
+    await run_turns(app, "t", turns)
+    await put_values(saver, "plain", "01", {"messages": ["m"], "notes": ["n"]})
+
+    with pytest.raises(ValueError, match=r"'messages' of thread 't' is a DeltaChannel"):
+        await aget_latest_channel_values(saver, ["plain", "t"], ["messages"])
+
+    notes = (await app.aget_state(config("t"))).values["notes"]
+    assert await aget_latest_channel_values(saver, ["plain", "t"], ["notes"]) == {
+        "plain": {"notes": ["n"]},
+        "t": {"notes": notes},
+    }
 
 
 # ── afork_thread ────────────────────────────────────────────────────────────────────────
@@ -611,8 +691,9 @@ def _checkpoint(checkpoint_id: str) -> Any:
     return cp
 
 
+@pytest.mark.parametrize("include_history", [True, False])
 async def test_afork_thread_refuses_mid_rehydrate_then_succeeds_after(
-    fresh_db: str,
+    fresh_db: str, include_history: bool
 ) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
         await saver.setup()
@@ -624,11 +705,19 @@ async def test_afork_thread_refuses_mid_rehydrate_then_succeeds_after(
         await execute(fresh_db, "INSERT INTO opc_patching_off DEFAULT VALUES")
 
         with pytest.raises(CheckpointerError, match="rehydrate"):
-            await afork_thread(saver, "src", "dst", checkpoint_id="02")
+            await afork_thread(
+                saver,
+                "src",
+                "dst",
+                checkpoint_id="02",
+                include_history=include_history,
+            )
         assert set((await counts(fresh_db, "dst")).values()) == {0}
 
         await rehydrate(fresh_db)
-        await afork_thread(saver, "src", "dst", checkpoint_id="02")
+        await afork_thread(
+            saver, "src", "dst", checkpoint_id="02", include_history=include_history
+        )
         assert await saver.aget_tuple(config("dst")) is not None
 
 
@@ -695,8 +784,37 @@ async def test_get_channel_values_sync_parity(db: str) -> None:
     assert got[0]["big"] != got[1]["big"]
 
 
+async def test_get_latest_channel_values_sync_parity(db: str) -> None:
+    sub_ns, _ = await _parity_source(db)
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        got = [
+            get_latest_channel_values(saver, ["t2", "absent", "t1"], ["big", "k"]),
+            get_latest_channel_values(
+                saver, ["t1", "t2"], ["messages"], checkpoint_ns=sub_ns
+            ),
+        ]
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
+        want = [
+            await aget_latest_channel_values(
+                async_saver, ["t2", "absent", "t1"], ["big", "k"]
+            ),
+            await aget_latest_channel_values(
+                async_saver, ["t1", "t2"], ["messages"], checkpoint_ns=sub_ns
+            ),
+        ]
+
+    assert got == want
+    assert [{t: sorted(v) for t, v in g.items()} for g in got] == [
+        {"t2": ["big", "k"], "t1": []},
+        {"t1": ["messages"]},
+    ]
+
+
+@pytest.mark.parametrize("include_history", [True, False])
 @pytest.mark.parametrize("include_subgraphs", [True, False])
-async def test_fork_thread_sync_parity(db: str, include_subgraphs: bool) -> None:
+async def test_fork_thread_sync_parity(
+    db: str, include_subgraphs: bool, include_history: bool
+) -> None:
     _, mid = await _parity_source(db)
     with OpenPostgresCheckpointer.from_conn_string(db) as saver:
         fork_thread(
@@ -705,6 +823,7 @@ async def test_fork_thread_sync_parity(db: str, include_subgraphs: bool) -> None
             "sync-fork",
             checkpoint_id=mid,
             include_subgraphs=include_subgraphs,
+            include_history=include_history,
         )
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as async_saver:
         await afork_thread(
@@ -713,6 +832,7 @@ async def test_fork_thread_sync_parity(db: str, include_subgraphs: bool) -> None
             "async-fork",
             checkpoint_id=mid,
             include_subgraphs=include_subgraphs,
+            include_history=include_history,
         )
         got = await read_back(async_saver, "sync-fork")
         want = await read_back(async_saver, "async-fork")

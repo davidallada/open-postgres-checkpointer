@@ -43,10 +43,12 @@ upstream on disk by construction.
 | `delete_for_runs` | Ships |
 | Second-writer fence | Ships |
 | Thread expiry and a sweeper method the application calls | Ships |
+| Expiry by metadata filter; thinning idle threads (`open_postgres_checkpointer.ext.asweep_thin`) | Ships ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
-| Extended reads, thread forking, and portable export/import (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `afork_thread`, `aexport_thread`, `aimport_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md)) |
+| Export and import of a thread as a stream, in memory that does not grow with it (`open_postgres_checkpointer.ext`: `aexport_thread_stream`, `aimport_thread_stream`) | Ships ([ADR-0052](adr/0052-streamed-export-bundle.md)) |
+| Extended reads, thread forking, and portable export/import (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `aget_latest_channel_values`, `afork_thread`, `aexport_thread`, `aimport_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md), [ADR-0054](adr/0054-fork-without-history.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`
@@ -191,7 +193,10 @@ database's clock ([fence and expiry design](design/fence-and-expiry.md)).
   deletes nothing and counts, from the same candidate query, what a sweep would delete or skip.
   A thread that expires under a live run is deleted, and the run's next `put` is refused
   ([ADR-0023](adr/0023-expiry-under-live-run.md)). The last-write time has no index, so head
-  updates stay HOT ([ADR-0024](adr/0024-no-head-time-index.md)).
+  updates stay HOT ([ADR-0024](adr/0024-no-head-time-index.md)). With `filter`, only threads whose
+  latest root checkpoint's metadata contains it are candidates, so each tenant can have its own
+  period; `ext.asweep_thin` prunes idle threads instead of deleting them and never writes their
+  head rows ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)).
 - **Adopted databases.** `setup()` backfills a head row per existing thread; a thread upstream
   creates later gets one on our first write ([ADR-0020](adr/0020-head-rows-for-upstream-threads.md)).
   Head rows are written in every mode, and `rehydrate` leaves them

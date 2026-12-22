@@ -812,7 +812,9 @@ def test_cli_text_and_json_output_and_arg_forwarding(
         active_threads: int = DEFAULT_ACTIVE_THREADS,
         thread_ids: Any = None,
         thread_query: str | None = None,
+        conn_kwargs: Any = None,
     ) -> CalibrationReport:
+        assert conn_kwargs is None
         calls.append(
             {
                 "conn_string": conn_string,
@@ -884,6 +886,35 @@ def test_cli_uses_psycopg_event_loop_factory(monkeypatch: pytest.MonkeyPatch) ->
 
     calibrate_module.main(["dbname=x"])
     assert ran_on == made
+
+
+def test_calibrate_sync_forwards_its_arguments_and_returns_the_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+    expected = _dummy_report()
+
+    async def fake_calibrate(conn_string: str, **kwargs: Any) -> CalibrationReport:
+        seen.append((conn_string, kwargs))
+        return expected
+
+    monkeypatch.setattr(calibrate_module, "calibrate", fake_calibrate)
+    arguments: dict[str, Any] = {
+        "max_threads": 5,
+        "max_bytes": 4096,
+        "active_threads": 7,
+        "thread_ids": ["t1"],
+        "thread_query": "SELECT 1",
+        "conn_kwargs": {"application_name": "sync-calibrate"},
+    }
+
+    assert calibrate_module.calibrate_sync("postgresql://fake", **arguments) is expected
+    assert seen == [("postgresql://fake", arguments)]
+
+
+async def test_calibrate_sync_refuses_running_event_loop() -> None:
+    with pytest.raises(RuntimeError, match="await calibrate"):
+        calibrate_module.calibrate_sync("postgresql://fake")
 
 
 def test_cli_errors_and_interrupt(

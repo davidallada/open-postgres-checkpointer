@@ -106,4 +106,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
 | [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Proposed |
+| [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Proposed |
+| [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Proposed |
 | [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
+| [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Proposed |
