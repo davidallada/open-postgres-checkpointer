@@ -91,7 +91,7 @@ upsert_ruleset() {
   local payload="$2"
 
   if [[ "${DRY_RUN}" == "true" ]]; then
-    echo "[dry-run] upsert ruleset '${name}' on ${REPO}"
+    echo "[dry-run] upsert ruleset '${name}' on ${REPO}: ${payload}"
     return 0
   fi
 
@@ -126,7 +126,7 @@ JSON
 TOPICS_JSON='{"names":["langgraph","langchain","postgresql","postgres","checkpointer","zstd","python","asyncio"]}'
 
 if [[ "${DRY_RUN}" == "true" ]]; then
-  echo "[dry-run] PATCH repos/${REPO}: homepage=${HOMEPAGE}, delete_branch_on_merge=true, secret_scanning + push_protection=enabled"
+  echo "[dry-run] PATCH repos/${REPO}: ${REPO_PATCH_JSON}"
   echo "[dry-run] PUT repos/${REPO}/topics: ${TOPICS_JSON}"
   echo "[dry-run] PUT repos/${REPO}/private-vulnerability-reporting"
   echo "[dry-run] PUT repos/${REPO}/vulnerability-alerts"
@@ -145,10 +145,13 @@ else
 fi
 
 # 2. GitHub Actions runner variable, SHA-pinning enforcement, token permissions, and fork PR approval
+ACTIONS_JSON='{"enabled":true,"allowed_actions":"all","sha_pinning_required":true}'
+WORKFLOW_TOKEN_JSON='{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
+
 if [[ "${DRY_RUN}" == "true" ]]; then
   echo "[dry-run] gh variable set CI_RUNNER --body ${CI_RUNNER} --repo ${REPO}"
-  echo "[dry-run] PUT repos/${REPO}/actions/permissions (sha_pinning_required=true)"
-  echo "[dry-run] PUT repos/${REPO}/actions/permissions/workflow (default_workflow_permissions=read, can_approve_pull_request_reviews=false)"
+  echo "[dry-run] PUT repos/${REPO}/actions/permissions: ${ACTIONS_JSON}"
+  echo "[dry-run] PUT repos/${REPO}/actions/permissions/workflow: ${WORKFLOW_TOKEN_JSON}"
   echo "[dry-run] PUT repos/${REPO}/actions/permissions/fork-pr-contributor-approval (approval_policy=all_external_contributors)"
 else
   # Ensure public fork PRs run on GitHub-hosted runners rather than self-hosted runners.
@@ -156,19 +159,8 @@ else
   gh variable set CI_RUNNER --body "${CI_RUNNER}" --repo "${REPO}"
 
   echo "Hardening GitHub Actions permissions (SHA pinning, read-only token, fork PR approval)..."
-  gh api -X PUT "repos/${REPO}/actions/permissions" --input - >/dev/null <<'JSON'
-{
-  "enabled": true,
-  "allowed_actions": "all",
-  "sha_pinning_required": true
-}
-JSON
-  gh api -X PUT "repos/${REPO}/actions/permissions/workflow" --input - >/dev/null <<'JSON'
-{
-  "default_workflow_permissions": "read",
-  "can_approve_pull_request_reviews": false
-}
-JSON
+  gh api -X PUT "repos/${REPO}/actions/permissions" --input - <<<"${ACTIONS_JSON}" >/dev/null
+  gh api -X PUT "repos/${REPO}/actions/permissions/workflow" --input - <<<"${WORKFLOW_TOKEN_JSON}" >/dev/null
   gh api -X PUT "repos/${REPO}/actions/permissions/fork-pr-contributor-approval" \
     -f approval_policy="all_external_contributors" >/dev/null
 fi
@@ -276,7 +268,7 @@ JSON
 
 for ENV_NAME in pypi; do
   if [[ "${DRY_RUN}" == "true" ]]; then
-    echo "[dry-run] PUT repos/${REPO}/environments/${ENV_NAME} (reviewer=${MAINTAINER}, v* tags + main only)"
+    echo "[dry-run] PUT repos/${REPO}/environments/${ENV_NAME} (v* tags + main only): ${ENV_JSON}"
     continue
   fi
 
