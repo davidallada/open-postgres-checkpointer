@@ -65,8 +65,7 @@ def _manifest_with_pid(home: Path, pid: int) -> None:
 
 
 #: A runner that prints its arguments and the ledger line run_all.py prints, then fails.
-_RUNNER = """import json, sys, time
-time.sleep(2)
+_RUNNER = """import json, sys
 print(json.dumps(sys.argv[1:]))
 print("# ledger: benchmarks/results/2026-01-01-abc1234-t1")
 sys.exit(3)
@@ -74,7 +73,7 @@ sys.exit(3)
 
 
 def test_start_returns_at_once_with_the_manifest(tmp_path: Path) -> None:
-    repo = _repo(tmp_path, _RUNNER)
+    repo = _repo(tmp_path, "import time\ntime.sleep(2)\n")
     home = tmp_path / "home"
     out = _script(repo, home, "start", "--case", "supervisor", "--", "--tag", "x")
     assert out.returncode == 0, out.stderr
@@ -105,6 +104,7 @@ def test_start_returns_at_once_with_the_manifest(tmp_path: Path) -> None:
         "x",
     ]
     assert json.loads((home / "opc-bench" / "manifest.json").read_text()) == manifest
+    _wait_record(repo, home)
 
 
 def test_exit_record_carries_the_exit_code_and_the_ledger_dir_the_run_printed(
@@ -150,6 +150,7 @@ def test_start_refuses_a_second_run(tmp_path: Path) -> None:
     second = _script(repo, home, "start")
     assert second.returncode != 0
     assert "one run per workspace" in second.stderr
+    _wait_record(repo, home)
 
 
 def test_wait_times_out_while_the_run_is_going(tmp_path: Path) -> None:
