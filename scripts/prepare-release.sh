@@ -40,7 +40,8 @@ fi
 # release.yml refuses a release whose notes are empty.
 awk 'index($0, "## [Unreleased]") == 1 { found = 1; next }
      found && /^## \[/ { exit }
-     found { print }' "$changelog" | grep -q '[^[:space:]]' ||
+     found && NF { entries = 1; exit }
+     END { exit !entries }' "$changelog" ||
   refuse "no ## [Unreleased] entries in $changelog to release"
 
 sed -i "s/^__version__ = \".*\"$/__version__ = \"$version\"/" "$version_file"
