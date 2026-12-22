@@ -194,10 +194,38 @@ refuses calls in child processes with `CheckpointerError`.
   its first `max_threads` idle threads a sweep would delete or skip. Do not loop a dry run on
   `report.more`, which it never clears; for a full count, pass a `max_threads` above your thread
   count.
+
+  `report.thread_ids` names the threads the call deleted, so you can delete what you keep beside
+  them.
+
+  **A period per tenant.** Pass `filter` to sweep only threads whose latest root checkpoint's
+  metadata contains it, as `alist_threads` matches. The key must be in config `metadata` on every
+  run. A sweep without `filter` takes every idle thread, so once one tenant needs a longer period,
+  filter every sweep:
+
+  ```python
+  for plan, idle_for in {"free": timedelta(days=30), "paid": timedelta(days=365)}.items():
+      while (await saver.asweep_expired(idle_for, filter={"plan": plan})).more:
+          pass
+  ```
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
+- **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
+  thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
+  holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
+  back, since a thinned thread is still idle:
+
+  ```python
+  from open_postgres_checkpointer.ext import asweep_thin
+
+  report = await asweep_thin(saver, timedelta(days=7), keep_last=1)
+  while report.more:
+      report = await asweep_thin(
+          saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
+      )
+  ```
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
@@ -345,6 +373,8 @@ async with AsyncOpenPostgresCheckpointer.from_conn_string(
     ...
 ```
 
+Synchronous code calls `calibrate_sync` with the same arguments instead.
+
 ## Compacting existing upstream history in place
 
 Adopting an existing `langgraph-checkpoint-postgres` database requires no data migration, so
@@ -442,6 +472,45 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   tested. Session mode keeps one server connection per client and has neither constraint; it is
   not tested either, nor is any pooler other than PgBouncer.
 
+## Reading from a replica
+
+To move reads off the primary, build a second saver on a pool to a hot standby. It needs no
+option of its own:
+
+```python
+async with (
+    AsyncOpenPostgresCheckpointer.from_conn_string(PRIMARY_URI) as saver,
+    AsyncOpenPostgresCheckpointer.from_conn_string(REPLICA_URI) as replica,
+):
+    app = builder.compile(checkpointer=saver)  # runs
+    history = builder.compile(checkpointer=replica)  # get_state, get_state_history
+```
+
+`tests/integration/test_read_replica.py` runs this against a streaming hot standby:
+
+- **Reads work.** `aget_tuple`, `alist`, a graph's `aget_state` (with `DeltaChannel` history),
+  `alist_threads`, and `aget_latest_tuples` and `aget_channel_values` from `ext`.
+- **Writes fail** with `psycopg.errors.ReadOnlySqlTransaction`: `aput`, `aput_writes`,
+  `adelete_thread`, `aprune`, `acopy_thread`, and so any graph run on the replica's saver.
+- **Run `setup()` on the primary.** On the standby it only succeeds once the primary's migrations
+  have been replayed there, when it has nothing to do. Until then the replica's saver raises
+  `MigrationError` on first use.
+
+A standby can lag, so a read may miss the newest checkpoints, and a thread it has not received yet
+reads as `None`. What that means for the primary depends on what you pass it:
+
+- **To a graph, pass the `thread_id` alone.** A config taken from a state or tuple names a
+  `checkpoint_id`, and LangGraph treats a run from it as time travel: it reads that checkpoint again
+  on the primary and continues from there. The fence does not refuse this, because that read is
+  fresh. If the primary had moved on, the thread's latest state silently loses the newer turns
+  (their checkpoints stay in its history). Any old config does the same, replica or not.
+- **Straight to the primary's saver, a lagging config is refused.** `aput` and `aput_writes` raise
+  `ThreadConflictError` when the thread has moved on since the replica's read, and write nothing.
+
+PostgreSQL can also cancel a long read on a standby that conflicts with replay
+([hot standby conflicts](https://www.postgresql.org/docs/current/hot-standby.html#HOT-STANDBY-CONFLICT));
+the saver does not retry it. Not tested.
+
 ## Supported versions
 
 | | Supported |
@@ -486,7 +555,7 @@ never regenerated to match the code; a new format adds files beside them.
 **Python API stability.** From 1.0.0 on, the public Python API is everything listed in
 `open_postgres_checkpointer.__all__` together with `open_postgres_checkpointer.rehydrate`
 (`rehydrate`, `rehydrate_sync`, `RehydrateReport`, `DEFAULT_BATCH_BYTES`), the `opc-rehydrate`
-CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `CalibrationReport`, `CorpusStats`,
+CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `calibrate_sync`, `CalibrationReport`, `CorpusStats`,
 `ChannelBytes`, `StorageEstimate`, `DEFAULT_MAX_THREADS`, `DEFAULT_MAX_BYTES`, `DEFAULT_ACTIVE_THREADS`), the
 `opc-calibrate` CLI, `open_postgres_checkpointer.compact` (`compact`, `compact_sync`,
 `CompactReport`, `DEFAULT_BATCH_BYTES`), and the unified `opc` CLI (`setup`, `sweep`, `calibrate`, `rehydrate`, `compact`). Everything in `_`-prefixed modules (`_connection`, `_sql`, `_patch`,
