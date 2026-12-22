@@ -1,7 +1,9 @@
-"""All SQL statements for the saver, thread listing, and ``rehydrate``, built from fixed fragments.
+"""The SQL statements of the saver, thread listing, ``rehydrate``, ``calibrate`` and
+``compact``, built from fixed fragments.
 
-Migrations live in ``_migrations.py``. Centralizing SQL here keeps every query,
-lock-ordering invariant, and ``LiteralString`` fragment in one reviewable module.
+Migrations live in ``_migrations.py``, and the statements of ``ext`` in ``ext/_sql.py``,
+which builds on fragments of this module. A rule about ``opc_thread_head`` must hold there
+too: a fork and an import write that table as well.
 """
 
 from __future__ import annotations
@@ -24,6 +26,14 @@ def _ensure_head(cond: LiteralString) -> LiteralString:
     statement's rows are still uncommitted: the delete would not see them, and they would
     be left with no head row. When the sweep deleted the row first, ``held`` finds no row,
     so ``head`` inserts a new one.
+
+    One race is left open. When two of these statements start at once on a thread with no
+    head row, one inserts it; the other's ``head`` waits for that commit, then does nothing,
+    so it holds no lock on the row. A delete that runs after the first commit and before the
+    second does not wait for the second statement, whose rows are then left with no head
+    row: no sweep finds them until the next put or write to the thread gives it a new one.
+    Locking the row there (``DO UPDATE``) would close it, by a change to the SQL every
+    subgraph put runs.
     """
     return f"""held AS (
     SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s AND {cond} FOR KEY SHARE
@@ -151,7 +161,7 @@ created AS (
     RETURNING 1
 ),
 -- A subgraph put is not fenced, but gives its thread a head row as a write does
--- (_PUT_WRITES_SQL), or a run swept under leaves its subgraph's checkpoints with no row.
+-- (_put_writes_sql), or a run swept under leaves its subgraph's checkpoints with no row.
 {_ensure_head("%(checkpoint_ns)s <> ''")},
 gate AS (
     SELECT refused,
@@ -886,8 +896,8 @@ _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FRO
 
 
 def _sweep_candidates_sql(idle: LiteralString) -> LiteralString:
-    """The threads no root put of ours touched for `idle_for`, oldest first, one more than
-    a pass takes so the caller learns whether more are waiting.
+    """The threads no root put or fenced root write of ours touched for `idle_for`, oldest
+    first, one more than a pass takes so the caller learns whether more are waiting.
 
     `has_newer_root` is computed only when `%(dry_run)s` is true (CASE guarantees
     short-circuiting so real sweeps pay no extra `checkpoints` probes and still decide in
@@ -1306,14 +1316,14 @@ WHERE thread_id = %(thread_id)s
 ORDER BY checkpoint_ns, checkpoint_id ASC
 """
 
-# The blob and pending-write reads leave out the payload of a value stored in more than
-# `inline` bytes: calibration asks for each such value by key, and only while its byte cap
-# has room, so a batch of rows cannot overshoot the cap by the values in it.
+# The blob and pending-write reads leave out every payload after `budget` stored bytes, so
+# a batch of rows cannot overshoot the cap; the reader stops there (stored <= decoded).
 
 # Non-empty blobs of one thread on an upstream database (no opc_blob_patch table).
 CALIBRATE_THREAD_BLOBS_UPSTREAM_SQL: LiteralString = """
 SELECT checkpoint_ns, channel, version, type,
-       CASE WHEN octet_length(blob) <= %(inline)s THEN blob END AS blob,
+       CASE WHEN sum(octet_length(blob)) OVER (ORDER BY version, checkpoint_ns, channel) - octet_length(blob)
+                 < %(budget)s THEN blob END AS blob,
        NULL::text AS base_version
 FROM checkpoint_blobs
 WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
@@ -1324,7 +1334,8 @@ ORDER BY version, checkpoint_ns, channel
 # patches can be decoded back to raw serde bytes before re-simulating thresholds.
 CALIBRATE_THREAD_BLOBS_OPC_SQL: LiteralString = """
 SELECT b.checkpoint_ns, b.channel, b.version, b.type,
-       CASE WHEN octet_length(b.blob) <= %(inline)s THEN b.blob END AS blob,
+       CASE WHEN sum(octet_length(b.blob)) OVER (ORDER BY b.version, b.checkpoint_ns, b.channel) - octet_length(b.blob)
+                 < %(budget)s THEN b.blob END AS blob,
        p.base_version
 FROM checkpoint_blobs b
 LEFT JOIN opc_blob_patch p
@@ -1349,22 +1360,11 @@ WHERE thread_id = %(thread_id)s AND type <> 'empty' AND blob IS NOT NULL
 # serde bytes before evaluating min_compress_bytes.
 CALIBRATE_THREAD_WRITES_SQL: LiteralString = """
 SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, type,
-       CASE WHEN octet_length(blob) <= %(inline)s THEN blob END AS blob
+       CASE WHEN sum(octet_length(blob)) OVER (ORDER BY checkpoint_id, checkpoint_ns, task_id, idx) - octet_length(blob)
+                 < %(budget)s THEN blob END AS blob
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type IS NOT NULL AND blob IS NOT NULL
 ORDER BY checkpoint_id, checkpoint_ns, task_id, idx
-"""
-
-# One value the reads above left out, by primary key.
-CALIBRATE_BLOB_VALUE_SQL: LiteralString = """
-SELECT blob FROM checkpoint_blobs
-WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
-  AND channel = %(channel)s AND version = %(version)s
-"""
-CALIBRATE_WRITE_VALUE_SQL: LiteralString = """
-SELECT blob FROM checkpoint_writes
-WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
-  AND checkpoint_id = %(checkpoint_id)s AND task_id = %(task_id)s AND idx = %(idx)s
 """
 
 # ── compact (compact.py) ────────────────────────────────────────────────────────────────

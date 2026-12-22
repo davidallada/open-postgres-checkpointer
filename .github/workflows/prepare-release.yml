@@ -18,10 +18,6 @@ concurrency:
   group: prepare-release
   cancel-in-progress: false
 
-env:
-  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-
 jobs:
   prepare:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}

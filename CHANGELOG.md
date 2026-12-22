@@ -48,6 +48,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`
   entries are built from: a plain channel's `N` versions, or a `DeltaChannel`'s writes back to the
   nearest snapshot. It fetched the channel's whole history before. The entries are the same.
+- `ext.aget_channel_history` decodes a plain channel's versions as they are read, so a caller that
+  stops early does not pay for the rest. It decoded every version before it yielded the first. The
+  entries are the same; an old value that cannot be read now raises when it is reached. A
+  `DeltaChannel`'s history, and any read given a `channel_spec`, is still built before the first
+  entry.
 - `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
   the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
   cache.
@@ -100,8 +105,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `calibrate` no longer advises far more `base_cache_bytes` than a graph with many subgraph
   calls uses. It added up the bases of every namespace of a thread; it now counts the root
   namespace's plus the largest total of subgraph namespaces active at the same time.
-- A put of a value larger than `base_cache_bytes` no longer asks the database for the parent's
-  copy. It read that copy on every put and then threw it away.
 - `opc sweep` tries each thread once per run. A locked or failing thread stays the longest
   idle, so every batch picked it again: it was counted again in `skipped` or `failed` and used
   up `--max-threads`. A batch that deletes nothing no longer ends the run.
@@ -109,8 +112,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `compile()` keeps only the clone, so a graph returned by a function that built the saver
   failed with "cannot schedule new futures after shutdown".
 - `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
-  time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. A
-  value stored in more than 64 KiB is now fetched on its own, and only while the cap has room.
+  time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. The
+  server now sends no value past the cap.
 - `aprune`, `asweep_thin` and `adelete_for_runs` walk history that kept `DeltaChannel` checkpoints
   share once, not once per kept checkpoint, so the rows visited grow with the thread instead of
   with its square. What they keep is unchanged.

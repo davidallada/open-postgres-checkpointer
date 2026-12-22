@@ -68,6 +68,7 @@ async def test_a_failed_worker_ends_the_soak_at_once(
     assert cancelled == [1]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in is a #! script")
 @pytest.mark.parametrize(
     ("then", "error"),
     [

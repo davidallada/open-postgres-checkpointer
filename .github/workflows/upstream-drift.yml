@@ -15,8 +15,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Force Node 24 for JS actions so older self-hosted runners stay compatible.
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
 
@@ -57,14 +55,15 @@ jobs:
         run: >
           uv pip install --exclude-newer '0 days'
           -P langgraph -P langgraph-checkpoint -P langgraph-checkpoint-postgres
-          -P psycopg -P psycopg-binary
+          -P psycopg -P psycopg-binary -P psycopg-pool -P backports.zstd
           langgraph langgraph-checkpoint langgraph-checkpoint-postgres 'psycopg[binary]'
+          psycopg-pool backports.zstd
       - id: versions
         name: Record the resolved versions
         run: >
           uv run --no-sync python -c
           "import importlib.metadata as m;
-          [print(p, m.version(p)) for p in ('langgraph', 'langgraph-checkpoint', 'langgraph-checkpoint-postgres', 'psycopg', 'psycopg-binary')]"
+          [print(p, m.version(p)) for p in ('langgraph', 'langgraph-checkpoint', 'langgraph-checkpoint-postgres', 'psycopg', 'psycopg-binary', 'psycopg-pool', 'backports.zstd')]"
       - id: imports
         name: Import the upgraded stack
         run: uv run --no-sync python -c "import psycopg, langgraph.checkpoint.postgres.aio, open_postgres_checkpointer"

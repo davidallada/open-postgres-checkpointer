@@ -319,15 +319,6 @@ wheels = [
 ]
 
 [[package]]
-name = "codespell"
-version = "2.4.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/80/19/45e941380f69c042b43423513d201e6592346f992394347f5e7174c31407/codespell-2.4.3.tar.gz", hash = "sha256:cbe085e331227b37bb86ef8bddd08dc768c704ee9a07ca869852c093fa2793e2", size = 352773, upload-time = "2026-07-15T11:51:54.159Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/8b/bf/bdb951d34eb169140b546f44be9ec4525d1acefb9eb5572071f5492b19fc/codespell-2.4.3-py3-none-any.whl", hash = "sha256:af2505b335e8573dbd2d384d1c4ef498f4006f4ba2d6fceca01e55b91f52628a", size = 340736, upload-time = "2026-07-15T11:51:52.925Z" },
-]
-
-[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1119,7 +1110,6 @@ c = [
 [package.dev-dependencies]
 dev = [
     { name = "basedpyright" },
-    { name = "codespell" },
     { name = "coverage" },
     { name = "langchain-core" },
     { name = "langgraph" },
@@ -1138,7 +1128,6 @@ docs = [
     { name = "mkdocstrings", extra = ["python"] },
 ]
 lint = [
-    { name = "codespell" },
     { name = "ruff" },
 ]
 test = [
@@ -1171,7 +1160,6 @@ provides-extras = ["binary", "c"]
 [package.metadata.requires-dev]
 dev = [
     { name = "basedpyright", specifier = ">=1.20" },
-    { name = "codespell", specifier = ">=2.3" },
     { name = "coverage", extras = ["toml"], specifier = ">=7.6" },
     { name = "langchain-core", specifier = ">=1" },
     { name = "langgraph", specifier = ">=1.2.20" },
@@ -1183,16 +1171,13 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-randomly", specifier = ">=3.15" },
     { name = "ruff", specifier = ">=0.11" },
-    { name = "testcontainers", specifier = ">=4" },
+    { name = "testcontainers", specifier = ">=4.15" },
 ]
 docs = [
     { name = "mkdocs-material", specifier = ">=9.5" },
     { name = "mkdocstrings", extras = ["python"], specifier = ">=0.26" },
 ]
-lint = [
-    { name = "codespell", specifier = ">=2.3" },
-    { name = "ruff", specifier = ">=0.11" },
-]
+lint = [{ name = "ruff", specifier = ">=0.11" }]
 test = [
     { name = "coverage", extras = ["toml"], specifier = ">=7.6" },
     { name = "langchain-core", specifier = ">=1" },
@@ -1203,7 +1188,7 @@ test = [
     { name = "pytest", specifier = ">=9" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-randomly", specifier = ">=3.15" },
-    { name = "testcontainers", specifier = ">=4" },
+    { name = "testcontainers", specifier = ">=4.15" },
 ]
 type = [{ name = "basedpyright", specifier = ">=1.20" }]
 
