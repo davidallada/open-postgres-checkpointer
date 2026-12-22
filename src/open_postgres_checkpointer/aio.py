@@ -83,7 +83,7 @@ import logging
 import random
 import uuid
 import warnings
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -1471,8 +1471,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         The application calls it on a schedule of its choosing; the saver starts no task.
         Each thread goes in its own transaction, deleting what `adelete_thread` deletes,
-        so a write that committed before the delete is deleted with it. It first locks the
-        thread's head row and checks it again. It skips, without waiting, a thread that:
+        so a write that committed before the delete is deleted with it. The transactions
+        share one pooled connection, given back between two threads whenever another
+        client waits for one. Each first locks the thread's head row and checks it again.
+        It skips, without waiting, a thread that:
 
         - a put is writing;
         - was written, deleted or re-created since this call picked it;
@@ -1514,38 +1516,29 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             return SweepReport(
                 swept=len(candidates) - skipped, skipped=skipped, failed=0, more=more
             )
-        # 2. Delete each in its own transaction.
+        # 2. Delete each in its own transaction, on one connection while no client waits for
+        # one: a sweep must not make a live put or read queue behind its other threads.
         skipped = failed = 0
         swept: set[str] = set()
-        for candidate in candidates:
-            # the candidate's thread_id, seq and touched_at, which the lock re-checks;
-            # never the pre-lock has_newer_root, as the delete decides in its own snapshot
-            params = {
-                "thread_id": candidate["thread_id"],
-                "seq": candidate["seq"],
-                "touched_at": candidate["touched_at"],
-                "idle_for": idle_for,
-            }
-            deleted = False
-            try:
-                async with (
-                    self._connection() as conn,
-                    conn.transaction(),
-                    conn.cursor(row_factory=tuple_row) as cur,
-                ):
-                    await cur.execute(_sql.SWEEP_LOCK_SQL, params)
-                    # no row: a put holds the head row, or the thread changed since
-                    # it was picked
-                    if await cur.fetchone() is not None:
-                        await cur.execute(_sql.SWEEP_DELETE_SQL, params)
-                        (deleted,) = cast("tuple[bool]", await cur.fetchone())
-            except (ForeignKeyViolation, SerializationFailure):
-                failed += 1
-                continue
-            if deleted:
-                swept.add(candidate["thread_id"])
-            else:
-                skipped += 1
+        remaining = deque(candidates)
+        while remaining:
+            async with self._connection() as conn:
+                while remaining:
+                    # a held connection outlives neither the saver nor its pool
+                    self._check_open(check_pool=True)
+                    candidate = remaining.popleft()
+                    try:
+                        deleted = await self._sweep_thread(conn, candidate, idle_for)
+                    except (ForeignKeyViolation, SerializationFailure):
+                        failed += 1
+                    else:
+                        if deleted:
+                            swept.add(candidate["thread_id"])
+                        else:
+                            skipped += 1
+                    # returned now, the pool gives it to whoever has waited longest
+                    if self.pool.get_stats()["requests_waiting"]:
+                        break
         # 3. Drop the swept threads' cached bases, in one scan of the cache. A base of
         # a swept thread held meanwhile is safe, as aput retries a patch whose base is
         # gone.
@@ -1556,6 +1549,27 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             failed=failed,
             more=more,
         )
+
+    async def _sweep_thread(
+        self, conn: AsyncConnection[Any], candidate: DictRow, idle_for: timedelta
+    ) -> bool:
+        """Delete one sweep candidate in its own transaction; whether it was deleted."""
+        # the candidate's thread_id, seq and touched_at, which the lock re-checks; never
+        # the pre-lock has_newer_root, as the delete decides in its own snapshot
+        params = {
+            "thread_id": candidate["thread_id"],
+            "seq": candidate["seq"],
+            "touched_at": candidate["touched_at"],
+            "idle_for": idle_for,
+        }
+        async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(_sql.SWEEP_LOCK_SQL, params)
+            # no row: a put holds the head row, or the thread changed since it was picked
+            if await cur.fetchone() is None:
+                return False
+            await cur.execute(_sql.SWEEP_DELETE_SQL, params)
+            (deleted,) = cast("tuple[bool]", await cur.fetchone())
+            return deleted
 
     # ── reads ───────────────────────────────────────────────────────────────
 

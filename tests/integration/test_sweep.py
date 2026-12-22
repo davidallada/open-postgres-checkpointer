@@ -22,6 +22,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
+    CheckpointerError,
     SweepReport,
     ThreadConflictError,
     _sql,
@@ -580,6 +581,78 @@ async def test_a_sweep_taking_exactly_max_threads_says_none_are_waiting(
     report = await racing.asweep_expired(timedelta(0), max_threads=n)
 
     assert report == SweepReport(swept=n, skipped=0, failed=0, more=False)
+
+
+@pytest.mark.parametrize(("threads", "checkouts"), [(0, 1), (3, 2)])
+async def test_a_sweep_nobody_waits_on_checks_out_one_connection_for_all_its_threads(
+    racing: Racing, threads: int, checkouts: int
+) -> None:
+    """One checkout picks the candidates and one more serves every thread's
+    transaction, however many threads there are; none when there are none (#53)."""
+    for i in range(threads):
+        await put_checkpoint(racing, config(f"t{i}"), "01")
+    before = racing.pool.get_stats().get("requests_num", 0)
+
+    report = await racing.asweep_expired(timedelta(0))
+
+    assert report == SweepReport(swept=threads, skipped=0, failed=0, more=False)
+    assert racing.pool.get_stats().get("requests_num", 0) - before == checkouts
+
+
+async def test_a_sweep_hands_its_connection_to_a_waiting_client_between_threads(
+    racing: Racing, db: str
+) -> None:
+    """On a saturated pool a queued read waits for one thread's delete, never for the
+    rest of the sweep: the fairness PR #64's version of #53 lost."""
+    for i in range(3):
+        await put_checkpoint(racing, config(f"t{i}"), "01")
+    sent: list[str] = []
+    arrived, go = asyncio.Event(), asyncio.Event()
+
+    class HeldAtItsFirstLock(AsyncCursor[Any]):
+        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+            if query is _sql.SWEEP_LOCK_SQL:
+                sent.append("sweep")
+                arrived.set()
+                await go.wait()
+            elif query is _sql.GET_LATEST_SQL:
+                sent.append("read")
+            return await super().execute(query, *args, **kwargs)
+
+    async with (
+        saver_with_cursor(db, HeldAtItsFirstLock, pool_size=1) as saver,
+        asyncio.timeout(30),
+        asyncio.TaskGroup() as tasks,
+    ):
+        sweep = tasks.create_task(saver.asweep_expired(timedelta(0)))
+        await arrived.wait()
+        tasks.create_task(saver.aget_tuple(config("other")))
+        while not saver.pool.get_stats()["requests_waiting"]:
+            await asyncio.sleep(0.01)
+        go.set()
+
+    assert sweep.result() == SweepReport(swept=3, skipped=0, failed=0, more=False)
+    assert sent == ["sweep", "read", "sweep", "sweep"]
+
+
+async def test_a_saver_closed_during_a_sweep_stops_it_before_the_next_thread(
+    racing: Racing, db: str
+) -> None:
+    """Holding the connection does not outlive the saver: the sweep still checks that it
+    is open before each thread, as its checkout per thread did."""
+    for i in range(3):
+        await put_checkpoint(racing, config(f"t{i}"), "01")
+    async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (saver, arrived, go):
+        sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
+        async with asyncio.timeout(30):
+            await arrived.wait()
+            await saver.aclose()
+            go.set()
+            with pytest.raises(CheckpointerError, match="closed"):
+                await sweep
+
+    left = await fetch(db, "SELECT count(*) FROM opc_thread_head")
+    assert left == [(2,)]
 
 
 @pytest.mark.parametrize(
