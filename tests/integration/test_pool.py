@@ -42,6 +42,7 @@ from ._lifecycle import (
     execute,
     fetch,
     install_barrier,
+    listing_index_valid,
     messages,
     new_checkpoint,
     opc_ledger,
@@ -582,6 +583,43 @@ async def test_setup_clears_and_restores_short_statement_timeout_across_lock_wai
             assert await cur.fetchone() == ("200ms",)
             with pytest.raises(QueryCanceled):
                 await conn.execute("SELECT pg_sleep(0.4)")
+
+
+@pytest.mark.parametrize("setting", ["lock_timeout", "transaction_timeout"])
+async def test_an_inherited_timeout_does_not_cancel_setups_concurrent_index_build(
+    db: str, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    """CREATE INDEX CONCURRENTLY outwaits older writers with no limit (ADR-0043), also
+    when the role or the pool sets one, and the pooled connection gets its own back."""
+    ((supported,),) = await fetch(
+        db, "SELECT current_setting(%s, true) IS NOT NULL", (setting,)
+    )
+    if not supported:
+        pytest.skip(f"this server has no {setting}")
+    monkeypatch.setattr(_migrations, "_LOCK_WAIT_S", 0.5)
+    monkeypatch.setattr(_migrations, "_LOCK_BUSY_PAUSE_S", 0.05)
+    # as a database set up before version 8, which builds the listing index
+    await execute(db, "DROP INDEX opc_checkpoints_root_latest")
+    await execute(db, "DELETE FROM opc_migrations WHERE v >= 8")
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, min_size=1, max_size=1, conn_kwargs={"options": f"-c {setting}=200"}
+    ) as saver:
+        async with await AsyncConnection.connect(db) as open_writer:
+            await open_writer.execute(
+                """INSERT INTO checkpoints (thread_id, checkpoint_id, checkpoint, metadata)
+                   VALUES ('open', '1', '{}', '{}')"""
+            )
+            setup = asyncio.create_task(saver.setup())
+            await asyncio.wait([setup], timeout=1.5)  # past both limits set above
+            assert not setup.done()
+            await open_writer.rollback()
+            await setup
+
+        assert await listing_index_valid(db) is True
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute("SELECT current_setting(%s)", (setting,))
+            assert await cur.fetchone() == ("200ms",)
 
 
 async def test_setup_restores_configure_callback_statement_timeout(

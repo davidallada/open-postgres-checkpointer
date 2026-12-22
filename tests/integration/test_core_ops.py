@@ -340,6 +340,7 @@ async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times
     """No index orders a thread's checkpoints across namespaces, so a listing that pages
     with a keyset cursor re-reads every row below the cursor on every page."""
     page, per_ns = 10, 200
+    table_rows = 6 * per_ns
     async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
         for thread in ("t", "other"):
             for ns in ("", "child:1", "child:2"):
@@ -374,7 +375,7 @@ async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times
         await saver.adelete_thread("warm-up")  # pays the one-time head check
         shapes: list[tuple[RunnableConfig | None, int]] = [
             ({"configurable": {"thread_id": "t"}}, 3 * per_ns),
-            (None, 6 * per_ns),
+            (None, table_rows),
         ]
         for where, rows in shapes:
             sent.clear()
@@ -388,8 +389,10 @@ async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times
                 assert explained is not None
                 read += rows_read(explained[0][0]["Plan"], "checkpoints")
             # one pass for the keys and one probe per row listed; paging with the
-            # cursor reads about rows * rows / (2 * page): 32,680 for the thread
-            assert read <= 2 * rows, (where, read)
+            # cursor reads about rows * rows / (2 * page): 32,680 for the thread.
+            # The pass may read the whole table: another session's snapshot keeps VACUUM from
+            # marking pages all-visible, and the planner then takes a sequential scan
+            assert read <= table_rows + rows, (where, read)
 
 
 # ── feature 4: delta history along the real parent chain ────────────────────
