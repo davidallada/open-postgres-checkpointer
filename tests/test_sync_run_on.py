@@ -52,10 +52,17 @@ def test_a_call_racing_loop_close_raises_checkpointer_error(
         loop.close()
 
 
-def test_a_call_after_gate_closing_raises_without_submitting() -> None:
+def test_a_call_after_gate_closing_raises_without_submitting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def work() -> None:  # pragma: no cover - never awaited
         pass
 
+    def submitted(*_args: object) -> None:
+        # the loop never runs, so a real submission would leave the call waiting on it
+        pytest.fail("the call was submitted to the loop")
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submitted)
     loop = asyncio.new_event_loop()
     gate = _LoopGate()
     gate.closing = True

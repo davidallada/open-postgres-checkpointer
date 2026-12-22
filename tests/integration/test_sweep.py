@@ -4,8 +4,7 @@ re-created is never swept, and a put or writes racing the sweep or delete of the
 go with it.
 
 The saver-level cases mirror the design's experiment E2 (E2.7-E2.10). A race is made
-deterministic, not timed: a barrier holds a statement, or :class:`~.conftest.Racing`
-holds each run's first put until both runs have read the thread.
+deterministic, not timed: a barrier or a paused cursor holds a statement.
 """
 
 from __future__ import annotations
@@ -52,11 +51,12 @@ from ._lifecycle import (
     put_checkpoint,
     read_config,
     root_ids,
+    run_turns,
     tagged,
     user_message,
     wait_for_lock,
 )
-from .conftest import Racing, _Chat, _chat_graph, _subgraph_graph, saver_with_cursor
+from .conftest import _Chat, _chat_graph, _subgraph_graph, saver_with_cursor
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
@@ -82,17 +82,17 @@ async def _delete_upstream(_saver: AsyncOpenPostgresCheckpointer, db: str) -> No
     "delete", [_delete_ours, _delete_upstream], ids=["ours", "upstream"]
 )
 async def test_e2_7_a_thread_deleted_and_re_created_after_the_sweep_picked_it_is_not_swept(
-    racing: Racing,
+    ours: AsyncOpenPostgresCheckpointer,
     db: str,
     delete: Callable[[AsyncOpenPostgresCheckpointer, str], Awaitable[None]],
 ) -> None:
-    app = _chat_graph(_Chat).compile(checkpointer=racing)
+    app = _chat_graph(_Chat).compile(checkpointer=ours)
     await app.ainvoke(user_message("old"), config("t"))
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
             await arrived.wait()  # the candidate is picked
-        await delete(racing, db)
+        await delete(ours, db)
         await app.ainvoke(user_message("new"), config("t"))
         go.set()
         report = await sweep
@@ -102,21 +102,21 @@ async def test_e2_7_a_thread_deleted_and_re_created_after_the_sweep_picked_it_is
 
 
 async def test_e2_7_a_thread_re_created_at_generation_0_after_the_sweep_picked_it_is_not_swept(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     # Writes to a thread with no head row give it generation 0, the generation an adopted
     # thread's backfilled row has too, so the generation alone cannot tell the re-created
     # thread from the candidate (#118). "t" is re-created while the sweep works on "a",
     # before the transaction that locks "t" starts.
     for thread in ("a", "t"):
-        await racing.aput_writes(config(thread, "01"), [("m", "old")], "task")
+        await ours.aput_writes(config(thread, "01"), [("m", "old")], "task")
     await backdate(db, "a")  # swept first
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
             await arrived.wait()  # both candidates are picked; "a" is next
-        await racing.adelete_thread("t")
-        await racing.aput_writes(config("t", "01"), [("m", "new")], "task")
+        await ours.adelete_thread("t")
+        await ours.aput_writes(config("t", "01"), [("m", "new")], "task")
         assert await head_row(db, "t") == (None, 0)
         go.set()
         report = await sweep
@@ -126,17 +126,17 @@ async def test_e2_7_a_thread_re_created_at_generation_0_after_the_sweep_picked_i
 
 
 async def test_e2_8_a_thread_whose_head_row_a_put_holds_is_skipped_without_waiting(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    await put_checkpoint(racing, config("t"), "01")
-    read = await read_config(racing, "t")
+    await put_checkpoint(ours, config("t"), "01")
+    read = await read_config(ours, "t")
     await install_barrier(db, "checkpoints", "t")
     async with barrier(db) as held:
-        put = asyncio.create_task(put_checkpoint(racing, read, "02"))
+        put = asyncio.create_task(put_checkpoint(ours, read, "02"))
         await held.reached()  # the put holds the head row, uncommitted
         # a hang guard, not a latency claim: a sweep that waited would wait on the barrier
         async with asyncio.timeout(30):
-            report = await racing.asweep_expired(timedelta(0))
+            report = await ours.asweep_expired(timedelta(0))
         await held.release()
         await put
 
@@ -145,30 +145,30 @@ async def test_e2_8_a_thread_whose_head_row_a_put_holds_is_skipped_without_waiti
 
 
 async def test_e2_9_a_thread_upstream_wrote_a_newer_root_checkpoint_to_is_not_swept(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t", "01"), id_versioned_checkpoint("02"), META, {})
 
-    report = await racing.asweep_expired(timedelta(0))
+    report = await ours.asweep_expired(timedelta(0))
 
     assert report == SweepReport(swept=0, skipped=1, failed=0, more=False)
     assert await root_ids(db, "t") == ["01", "02"]
 
 
 async def test_a_thread_upstream_still_writes_is_not_picked_again_by_the_next_sweep(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """Upstream's write is activity: left idle-looking, the thread would be picked first on
     every pass, and max_threads of them would starve every other candidate."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t", "01"), id_versioned_checkpoint("02"), META, {})
     await backdate(db, "t")
-    await racing.asweep_expired(timedelta(hours=1))
+    await ours.asweep_expired(timedelta(hours=1))
 
-    report = await racing.asweep_expired(timedelta(hours=1))
+    report = await ours.asweep_expired(timedelta(hours=1))
 
     assert report == SweepReport(swept=0, skipped=0, failed=0, more=False)
 
@@ -182,16 +182,16 @@ async def _idle_pass(
 
 
 async def test_a_thread_upstream_wrote_last_expires_one_idle_period_later(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """A rolling deploy (ADR-0009): an upstream replica writes the thread last, then nothing
     writes it again. The first idle pass counts that write as activity, the next sweeps."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t", "01"), id_versioned_checkpoint("02"), META, {})
 
-    assert await _idle_pass(racing, db, "t") == SweepReport(0, 1, 0, False)
-    assert await _idle_pass(racing, db, "t") == SweepReport(1, 0, 0, False)
+    assert await _idle_pass(ours, db, "t") == SweepReport(0, 1, 0, False)
+    assert await _idle_pass(ours, db, "t") == SweepReport(1, 0, 0, False)
     assert await root_ids(db, "t") == []
 
 
@@ -199,69 +199,67 @@ async def test_a_thread_upstream_wrote_last_expires_one_idle_period_later(
     "ids", [["02", "01"], ["03", "02", "01"]], ids=["two-first-runs", "reversed-import"]
 )
 async def test_a_thread_whose_tokenless_puts_left_its_head_behind_still_expires(
-    racing: Racing, db: str, ids: list[str]
+    ours: AsyncOpenPostgresCheckpointer, db: str, ids: list[str]
 ) -> None:
     """Puts without a token committing out of id order (two first runs on a new thread, or
     an import copying ``alist()``, newest first) leave the head below the newest root
     checkpoint, which the sweep cannot tell from an upstream write."""
     for checkpoint_id in ids:
-        await put_checkpoint(racing, config("t"), checkpoint_id)
+        await put_checkpoint(ours, config("t"), checkpoint_id)
     assert (await head_row(db, "t") or (None,))[0] == "01"
 
-    assert await _idle_pass(racing, db, "t") == SweepReport(0, 1, 0, False)
-    assert await _idle_pass(racing, db, "t") == SweepReport(1, 0, 0, False)
+    assert await _idle_pass(ours, db, "t") == SweepReport(0, 1, 0, False)
+    assert await _idle_pass(ours, db, "t") == SweepReport(1, 0, 0, False)
     assert await root_ids(db, "t") == []
 
 
 async def test_a_thread_whose_fenced_put_came_from_a_lagging_clock_still_expires(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """A run on a host whose clock is behind writes an id older than the one it read; the
     fence admits it (its parent is the head). The refresh moves the head to the newest root
     checkpoint and keeps the generation, so a token read before it still matches."""
-    await put_checkpoint(racing, config("t"), "05")
-    read = await read_config(racing, "t")
-    await put_checkpoint(racing, continuing_config(read, "05"), "03")
+    await put_checkpoint(ours, config("t"), "05")
+    read = await read_config(ours, "t")
+    await put_checkpoint(ours, continuing_config(read, "05"), "03")
     head = await head_row(db, "t")
     assert head is not None
     assert head[0] == "03"
 
-    assert await _idle_pass(racing, db, "t") == SweepReport(0, 1, 0, False)
+    assert await _idle_pass(ours, db, "t") == SweepReport(0, 1, 0, False)
     assert await head_row(db, "t") == ("05", head[1])
-    assert await _idle_pass(racing, db, "t") == SweepReport(1, 0, 0, False)
+    assert await _idle_pass(ours, db, "t") == SweepReport(1, 0, 0, False)
     assert await root_ids(db, "t") == []
 
 
 async def test_e2_10_only_a_thread_idle_past_the_threshold_is_swept_then_its_run_is_refused(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    await put_checkpoint(racing, config("t"), "01")
-    running = await read_config(racing, "t")
+    await put_checkpoint(ours, config("t"), "01")
+    running = await read_config(ours, "t")
 
-    assert await racing.asweep_expired(timedelta(hours=1)) == SweepReport(
-        0, 0, 0, False
-    )
-    assert await racing.asweep_expired(timedelta(0)) == SweepReport(1, 0, 0, False)
+    assert await ours.asweep_expired(timedelta(hours=1)) == SweepReport(0, 0, 0, False)
+    assert await ours.asweep_expired(timedelta(0)) == SweepReport(1, 0, 0, False)
     with pytest.raises(ThreadConflictError):
-        await put_checkpoint(racing, running, "02")
+        await put_checkpoint(ours, running, "02")
     assert await root_ids(db, "t") == []
     assert await head_row(db, "t") is None
 
 
 async def test_a_thread_written_after_the_sweep_picked_it_is_not_swept(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """A retried put refreshes the clock but keeps the generation: only the sweep's idle
     re-check, not its generation check, sees that write."""
-    await put_checkpoint(racing, config("t"), "01")
-    read = await read_config(racing, "t")
-    await put_checkpoint(racing, read, "02")
+    await put_checkpoint(ours, config("t"), "01")
+    read = await read_config(ours, "t")
+    await put_checkpoint(ours, read, "02")
     await backdate(db, "t")
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(hours=1)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
             await arrived.wait()
-        await put_checkpoint(racing, read, "02")
+        await put_checkpoint(ours, read, "02")
         go.set()
         report = await sweep
 
@@ -270,14 +268,14 @@ async def test_a_thread_written_after_the_sweep_picked_it_is_not_swept(
 
 
 async def test_a_thread_of_writes_only_gets_a_head_row_that_writes_never_refresh(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    await racing.aput_writes(config("w", "01"), [("m", "v")], "task-1")
+    await ours.aput_writes(config("w", "01"), [("m", "v")], "task-1")
     assert await head_row(db, "w") == (None, 0)
     await backdate(db, "w")
-    await racing.aput_writes(config("w", "01"), [("m", "v")], "task-2")
+    await ours.aput_writes(config("w", "01"), [("m", "v")], "task-2")
 
-    report = await racing.asweep_expired(timedelta(hours=1))
+    report = await ours.asweep_expired(timedelta(hours=1))
 
     assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
     assert await fetch(db, "SELECT 1 FROM checkpoint_writes") == []
@@ -291,8 +289,8 @@ async def test_a_thread_written_only_in_full_copies_mode_has_a_head_row_and_expi
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, full_copies_only=True
     ) as plain:
-        app = _chat_graph(_Chat).compile(checkpointer=plain)
-        await app.ainvoke(user_message("hi"), config("t"))
+        app = big_graph(delta=False).compile(checkpointer=plain)
+        await run_turns(app, "t", 3)  # enough for patches, were they on
         assert (await head_row(db, "t") or (None,))[0] == await newest_root_id(db, "t")
         assert (await counts(db, "t"))["opc_blob_patch"] == 0
         await backdate(db, "t")
@@ -305,26 +303,26 @@ async def test_a_thread_written_only_in_full_copies_mode_has_a_head_row_and_expi
 
 
 async def test_writes_racing_the_sweep_of_their_thread_still_expire(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """The writes are inserted, uncommitted, when the sweep runs: they hold the head row,
     so the sweep skips the thread rather than deleting it under them, and the next sweep
     takes the thread and the writes."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     await install_barrier(db, "checkpoint_writes", "t")
     async with barrier(db) as held:
         writes = asyncio.create_task(
-            racing.aput_writes(config("t", "01"), [("m", "v")], "task-1")
+            ours.aput_writes(config("t", "01"), [("m", "v")], "task-1")
         )
         await held.reached()
         # a hang guard, not a latency claim: a sweep that waited would wait on the barrier
         async with asyncio.timeout(30):
-            first = await racing.asweep_expired(timedelta(0))
+            first = await ours.asweep_expired(timedelta(0))
         await held.release()
         await writes
 
     assert first == SweepReport(swept=0, skipped=1, failed=0, more=False)
-    assert await racing.asweep_expired(timedelta(0)) == SweepReport(1, 0, 0, False)
+    assert await ours.asweep_expired(timedelta(0)) == SweepReport(1, 0, 0, False)
 
     assert await fetch(db, "SELECT 1 FROM checkpoint_writes") == []
 
@@ -377,7 +375,7 @@ async def _sweeper_held_before_its_lock(
 
 @_KEY_SHARE_WRITERS
 async def test_a_write_committing_after_the_sweeps_snapshot_but_before_its_lock_is_swept_too(
-    racing: Racing,
+    ours: AsyncOpenPostgresCheckpointer,
     db: str,
     write: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
 ) -> None:
@@ -385,11 +383,11 @@ async def test_a_write_committing_after_the_sweeps_snapshot_but_before_its_lock_
     to skip and no newer row version to re-check. A sweep that deleted in the snapshot it
     had before it locked would miss the write's rows and leave them with no head row,
     where no sweep finds them."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     async with _sweeper_held_before_its_lock(db) as (sweeper, held):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         await held.reached()  # past its snapshot, the head row not yet locked
-        await write(racing, "t")  # commits
+        await write(ours, "t")  # commits
         await held.release()
         report = await sweep
 
@@ -400,7 +398,7 @@ async def test_a_write_committing_after_the_sweeps_snapshot_but_before_its_lock_
 
 @_KEY_SHARE_WRITERS
 async def test_a_write_arriving_while_the_sweep_holds_the_head_row_waits_then_still_expires(
-    racing: Racing,
+    ours: AsyncOpenPostgresCheckpointer,
     db: str,
     write: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
 ) -> None:
@@ -408,12 +406,12 @@ async def test_a_write_arriving_while_the_sweep_holds_the_head_row_waits_then_st
     sweep has deleted the thread it gives the thread a new head row, so the next sweep
     takes it. Neither can commit between the two statements, so the delete's snapshot
     holds every committed write or the write gets a row of its own."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     async with paused_before(db, _sql.SWEEP_DELETE_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
             await arrived.wait()  # the head row is locked
-        writing = asyncio.create_task(write(racing, "t"))
+        writing = asyncio.create_task(write(ours, "t"))
         # either writer's statement opens with the switch; the activity view truncates
         await wait_for_lock(db, marker="opc_patching_off")
         go.set()
@@ -422,7 +420,7 @@ async def test_a_write_arriving_while_the_sweep_holds_the_head_row_waits_then_st
 
     assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
     assert await head_row(db, "t") == (None, 0)
-    assert await racing.asweep_expired(timedelta(0)) == SweepReport(1, 0, 0, False)
+    assert await ours.asweep_expired(timedelta(0)) == SweepReport(1, 0, 0, False)
     assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
 
 
@@ -441,20 +439,20 @@ _DELETES = pytest.mark.parametrize(
 
 @_DELETES
 async def test_a_put_racing_the_delete_of_its_thread_is_deleted_too(
-    racing: Racing,
+    ours: AsyncOpenPostgresCheckpointer,
     db: str,
     delete: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
 ) -> None:
     """The put has moved the head and written its checkpoint, uncommitted, when the delete
     starts: the delete waits for it and must then delete what it wrote, or those rows are
     left with no head row, where no sweep finds them."""
-    await put_checkpoint(racing, config("t"), "01")
-    read = await read_config(racing, "t")
+    await put_checkpoint(ours, config("t"), "01")
+    read = await read_config(ours, "t")
     await install_barrier(db, "checkpoints", "t")
     async with barrier(db) as held:
-        put = asyncio.create_task(put_checkpoint(racing, read, "02", ["v"]))
+        put = asyncio.create_task(put_checkpoint(ours, read, "02", ["v"]))
         await held.reached()
-        deleting = asyncio.create_task(delete(racing, "t"))
+        deleting = asyncio.create_task(delete(ours, "t"))
         await held.reached(2)  # the delete waits on the put's head row
         await held.release()
         await put
@@ -466,19 +464,19 @@ async def test_a_put_racing_the_delete_of_its_thread_is_deleted_too(
 
 @_DELETES
 async def test_writes_racing_the_delete_of_their_thread_are_deleted_too(
-    racing: Racing,
+    ours: AsyncOpenPostgresCheckpointer,
     db: str,
     delete: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
 ) -> None:
     """As for a put: the writes hold the head row, uncommitted, when the delete starts."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     await install_barrier(db, "checkpoint_writes", "t")
     async with barrier(db) as held:
         writes = asyncio.create_task(
-            racing.aput_writes(config("t", "01"), [("m", "v")], "task-1")
+            ours.aput_writes(config("t", "01"), [("m", "v")], "task-1")
         )
         await held.reached()
-        deleting = asyncio.create_task(delete(racing, "t"))
+        deleting = asyncio.create_task(delete(ours, "t"))
         await held.reached(2)  # the delete waits on the head row the writes hold
         await held.release()
         await writes
@@ -489,53 +487,53 @@ async def test_writes_racing_the_delete_of_their_thread_are_deleted_too(
 
 
 async def test_a_subgraph_put_after_its_thread_was_swept_still_expires(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """Subgraph puts are not fenced (§2.4 item 4), so a run swept under goes on writing
     its subgraph's checkpoints; like its writes, they must leave a head row."""
-    await put_checkpoint(racing, config("t"), "01")
-    await racing.asweep_expired(timedelta(0))
-    await put_checkpoint(racing, config("t", checkpoint_ns="child:1"), "02")
+    await put_checkpoint(ours, config("t"), "01")
+    await ours.asweep_expired(timedelta(0))
+    await put_checkpoint(ours, config("t", checkpoint_ns="child:1"), "02")
 
-    await racing.asweep_expired(timedelta(0))
+    await ours.asweep_expired(timedelta(0))
 
     assert await fetch(db, "SELECT 1 FROM checkpoints") == []
 
 
 async def test_a_put_without_a_token_that_waited_on_the_sweep_still_expires(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """The put waits on the row the sweep holds; once the sweep deletes the thread, the put
     finds no row to move, so it must create one rather than leave its checkpoint unswept."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     async with await AsyncConnection.connect(db) as sweep:
         await sweep.execute(
             "SELECT 1 FROM opc_thread_head WHERE thread_id = 't' FOR UPDATE"
         )
-        put = asyncio.create_task(put_checkpoint(racing, config("t", "01"), "02"))
+        put = asyncio.create_task(put_checkpoint(ours, config("t", "01"), "02"))
         await wait_for_lock(db, marker="opc_head_seq")
         await sweep.execute("DELETE FROM opc_thread_head WHERE thread_id = 't'")
         await sweep.execute("DELETE FROM checkpoints WHERE thread_id = 't'")
         await sweep.commit()
         await put
 
-    await racing.asweep_expired(timedelta(0))
+    await ours.asweep_expired(timedelta(0))
 
     assert await root_ids(db, "t") == []
 
 
 async def test_writes_that_waited_on_the_sweep_still_expire(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """As for a put: the sweep deleted the head row the writes waited on, so the writes
     must give the thread a new one rather than leave themselves unswept."""
-    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(ours, config("t"), "01")
     async with await AsyncConnection.connect(db) as sweep:
         await sweep.execute(
             "SELECT 1 FROM opc_thread_head WHERE thread_id = 't' FOR UPDATE"
         )
         writes = asyncio.create_task(
-            racing.aput_writes(config("t", "01"), [("m", "v")], "task-1")
+            ours.aput_writes(config("t", "01"), [("m", "v")], "task-1")
         )
         # `checkpoint_writes` is only in a write's statement
         await wait_for_lock(db, marker="checkpoint_writes")
@@ -544,19 +542,19 @@ async def test_writes_that_waited_on_the_sweep_still_expire(
         await sweep.commit()
         await writes
 
-    await racing.asweep_expired(timedelta(0))
+    await ours.asweep_expired(timedelta(0))
 
     assert await fetch(db, "SELECT 1 FROM checkpoint_writes") == []
 
 
 async def test_a_sweep_takes_at_most_max_threads_and_says_more_are_waiting(
-    racing: Racing,
+    ours: AsyncOpenPostgresCheckpointer,
 ) -> None:
     for thread in ("t1", "t2", "t3"):
-        await put_checkpoint(racing, config(thread), "01")
+        await put_checkpoint(ours, config(thread), "01")
 
-    first = await racing.asweep_expired(timedelta(0), max_threads=2)
-    second = await racing.asweep_expired(timedelta(0), max_threads=2)
+    first = await ours.asweep_expired(timedelta(0), max_threads=2)
+    second = await ours.asweep_expired(timedelta(0), max_threads=2)
 
     assert first == SweepReport(swept=2, skipped=0, failed=0, more=True)
     assert second == SweepReport(swept=1, skipped=0, failed=0, more=False)
@@ -564,39 +562,39 @@ async def test_a_sweep_takes_at_most_max_threads_and_says_more_are_waiting(
 
 @pytest.mark.parametrize("n", [1, 2])
 async def test_a_sweep_taking_exactly_max_threads_says_none_are_waiting(
-    racing: Racing, n: int
+    ours: AsyncOpenPostgresCheckpointer, n: int
 ) -> None:
     for i in range(n):
-        await put_checkpoint(racing, config(f"t{i}"), "01")
+        await put_checkpoint(ours, config(f"t{i}"), "01")
 
-    report = await racing.asweep_expired(timedelta(0), max_threads=n)
+    report = await ours.asweep_expired(timedelta(0), max_threads=n)
 
     assert report == SweepReport(swept=n, skipped=0, failed=0, more=False)
 
 
 @pytest.mark.parametrize(("threads", "checkouts"), [(0, 1), (3, 2)])
 async def test_a_sweep_nobody_waits_on_checks_out_one_connection_for_all_its_threads(
-    racing: Racing, threads: int, checkouts: int
+    ours: AsyncOpenPostgresCheckpointer, threads: int, checkouts: int
 ) -> None:
     """One checkout picks the candidates and one more serves every thread's
     transaction, however many threads there are; none when there are none (#53)."""
     for i in range(threads):
-        await put_checkpoint(racing, config(f"t{i}"), "01")
-    before = racing.pool.get_stats().get("requests_num", 0)
+        await put_checkpoint(ours, config(f"t{i}"), "01")
+    before = ours.pool.get_stats().get("requests_num", 0)
 
-    report = await racing.asweep_expired(timedelta(0))
+    report = await ours.asweep_expired(timedelta(0))
 
     assert report == SweepReport(swept=threads, skipped=0, failed=0, more=False)
-    assert racing.pool.get_stats().get("requests_num", 0) - before == checkouts
+    assert ours.pool.get_stats().get("requests_num", 0) - before == checkouts
 
 
 async def test_a_sweep_hands_its_connection_to_a_waiting_client_between_threads(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """On a saturated pool a queued read waits for one thread's delete, never for the
     rest of the sweep: the fairness PR #64's version of #53 lost."""
     for i in range(3):
-        await put_checkpoint(racing, config(f"t{i}"), "01")
+        await put_checkpoint(ours, config(f"t{i}"), "01")
     sent: list[str] = []
     arrived, go = asyncio.Event(), asyncio.Event()
 
@@ -627,12 +625,12 @@ async def test_a_sweep_hands_its_connection_to_a_waiting_client_between_threads(
 
 
 async def test_a_saver_closed_during_a_sweep_stops_it_before_the_next_thread(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """Holding the connection does not outlive the saver: the sweep still checks that it
     is open before each thread, as its checkout per thread did."""
     for i in range(3):
-        await put_checkpoint(racing, config(f"t{i}"), "01")
+        await put_checkpoint(ours, config(f"t{i}"), "01")
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (saver, arrived, go):
         sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):
@@ -677,13 +675,13 @@ async def test_a_sweep_deletes_every_namespace_and_side_row_of_a_graph_thread(
 
 
 async def test_two_sweeps_at_once_sweep_each_thread_exactly_once(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """Both pick all ten threads before either locks one: each thread is locked by one
     sweep, and the other skips it."""
     threads = [f"t{i}" for i in range(10)]
     for thread in threads:
-        await put_checkpoint(racing, config(thread), "01")
+        await put_checkpoint(ours, config(thread), "01")
     async with (
         paused_before(db, _sql.SWEEP_LOCK_SQL) as (first, first_arrived, first_go),
         paused_before(db, _sql.SWEEP_LOCK_SQL) as (second, second_arrived, second_go),
@@ -729,13 +727,13 @@ async def _paused_at(
 
 
 async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_or_gone(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """Cancelled with the second thread's head row locked, before its delete: the first
     thread is gone with its head row, the others are whole with theirs, and the lock is
     gone with the cancelled transaction."""
     for thread in ("t0", "t1", "t2"):
-        await put_checkpoint(racing, config(thread), "01")
+        await put_checkpoint(ours, config(thread), "01")
     async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
@@ -752,20 +750,20 @@ async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_o
         (["01"], True),
         (["01"], True),
     ]
-    assert await racing.asweep_expired(timedelta(0)) == SweepReport(2, 0, 0, False)
+    assert await ours.asweep_expired(timedelta(0)) == SweepReport(2, 0, 0, False)
 
 
 @pytest.mark.parametrize(
     "sqlstate", ["23503", "40001"], ids=["foreign-key", "serialization"]
 )
 async def test_a_thread_whose_delete_fails_is_counted_and_the_pass_goes_on(
-    racing: Racing, db: str, sqlstate: str
+    ours: AsyncOpenPostgresCheckpointer, db: str, sqlstate: str
 ) -> None:
     await fail_checkpoint_deletes(db, "bad", sqlstate)
-    await put_checkpoint(racing, config("bad"), "01")
-    await put_checkpoint(racing, config("good"), "01")
+    await put_checkpoint(ours, config("bad"), "01")
+    await put_checkpoint(ours, config("good"), "01")
 
-    report = await racing.asweep_expired(timedelta(0))
+    report = await ours.asweep_expired(timedelta(0))
 
     assert report == SweepReport(swept=1, skipped=0, failed=1, more=False)
     assert await root_ids(db, "bad") == ["01"]
@@ -802,12 +800,12 @@ async def test_a_thread_whose_delete_deadlocks_is_counted_and_the_pass_goes_on(
 
 
 async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """dry_run=True reports the same swept/skipped/more breakdown without deleting rows
     or refreshing a skipped thread's head row."""
     for idx, thread in enumerate(("t1", "t2", "t3")):
-        await put_checkpoint(racing, config(thread), "01")
+        await put_checkpoint(ours, config(thread), "01")
         await execute(
             db,
             """UPDATE opc_thread_head
@@ -819,12 +817,10 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
         await upstream.aput(config("t2", "01"), id_versioned_checkpoint("02"), META, {})
     head_before = await head_row(db, "t2")
 
-    bounded = await racing.asweep_expired(timedelta(0), max_threads=2, dry_run=True)
+    bounded = await ours.asweep_expired(timedelta(0), max_threads=2, dry_run=True)
     assert bounded == SweepReport(swept=1, skipped=1, failed=0, more=True)
 
-    full_preview = await racing.asweep_expired(
-        timedelta(0), max_threads=10, dry_run=True
-    )
+    full_preview = await ours.asweep_expired(timedelta(0), max_threads=10, dry_run=True)
     assert full_preview == SweepReport(swept=2, skipped=1, failed=0, more=False)
     # Nothing was deleted or refreshed.
     assert await root_ids(db, "t1") == ["01"]
@@ -832,7 +828,7 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
     assert await root_ids(db, "t3") == ["01"]
     assert await head_row(db, "t2") == head_before
 
-    actual = await racing.asweep_expired(timedelta(0), max_threads=10)
+    actual = await ours.asweep_expired(timedelta(0), max_threads=10)
     assert actual == full_preview
     assert await root_ids(db, "t1") == []
     assert await root_ids(db, "t2") == ["01", "02"]
@@ -843,23 +839,23 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
 
 
 async def test_a_filtered_sweep_takes_only_threads_whose_latest_root_checkpoint_matches(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """One sweep per tenant, each with its own ``idle_for``: ``limit`` counts matching
     threads only, so another tenant's older threads cannot fill the call."""
-    await put_checkpoint(racing, tagged("b1", tenant="b"), "01")
-    await put_checkpoint(racing, tagged("was-a", tenant="a"), "01")
-    await put_checkpoint(racing, tagged("was-a", tenant="b"), "02")
-    await put_checkpoint(racing, tagged("a1", tenant="a", plan="free"), "01")
-    await put_checkpoint(racing, tagged("a2", tenant="a"), "01")
-    await racing.aput_writes(  # a head row, but no root checkpoint to match
+    await put_checkpoint(ours, tagged("b1", tenant="b"), "01")
+    await put_checkpoint(ours, tagged("was-a", tenant="a"), "01")
+    await put_checkpoint(ours, tagged("was-a", tenant="b"), "02")
+    await put_checkpoint(ours, tagged("a1", tenant="a", plan="free"), "01")
+    await put_checkpoint(ours, tagged("a2", tenant="a"), "01")
+    await ours.aput_writes(  # a head row, but no root checkpoint to match
         config("writes-only", "01"), [("m", "x")], "task"
     )
 
     tenant_a = {"tenant": "a"}
-    preview = await racing.asweep_expired(timedelta(0), filter=tenant_a, dry_run=True)
-    first = await racing.asweep_expired(timedelta(0), filter=tenant_a, max_threads=1)
-    second = await racing.asweep_expired(timedelta(0), filter=tenant_a, max_threads=1)
+    preview = await ours.asweep_expired(timedelta(0), filter=tenant_a, dry_run=True)
+    first = await ours.asweep_expired(timedelta(0), filter=tenant_a, max_threads=1)
+    second = await ours.asweep_expired(timedelta(0), filter=tenant_a, max_threads=1)
 
     assert preview.thread_ids == ("a1", "a2")
     assert (first.thread_ids, first.more) == (("a1",), True)
@@ -869,12 +865,12 @@ async def test_a_filtered_sweep_takes_only_threads_whose_latest_root_checkpoint_
 
 
 async def test_a_sweep_names_the_threads_it_deleted_and_not_the_ones_it_left(
-    racing: Racing, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """Oldest first, so an application can delete what it keeps beside each thread; a
     skipped thread is not named, by the sweep or by its dry run."""
     for hours, thread in ((3, "old"), (2, "upstream-wrote"), (1, "newer")):
-        await put_checkpoint(racing, config(thread), "01")
+        await put_checkpoint(ours, config(thread), "01")
         await execute(
             db,
             """UPDATE opc_thread_head SET touched_at = now() - make_interval(hours => %s)
@@ -886,8 +882,8 @@ async def test_a_sweep_names_the_threads_it_deleted_and_not_the_ones_it_left(
             config("upstream-wrote", "01"), id_versioned_checkpoint("02"), META, {}
         )
 
-    preview = await racing.asweep_expired(timedelta(0), dry_run=True)
-    report = await racing.asweep_expired(timedelta(0))
+    preview = await ours.asweep_expired(timedelta(0), dry_run=True)
+    report = await ours.asweep_expired(timedelta(0))
 
     assert preview.thread_ids == report.thread_ids == ("old", "newer")
     # the names do not take part in equality, so code comparing counts keeps working

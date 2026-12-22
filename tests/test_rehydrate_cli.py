@@ -162,8 +162,18 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
     assert scan_calls == 4
 
 
-def test_cli_conninfo_is_optional_and_defaults_to_empty_string(
+@pytest.mark.parametrize(
+    ("argv", "called_with"),
+    [
+        (["--dry-run"], ("", rehydrate_module.DEFAULT_BATCH_BYTES, True)),
+        (["--batch-bytes", "4096"], ("", 4096, False)),
+    ],
+    ids=["dry-run", "batch-bytes"],
+)
+def test_cli_passes_its_options_on_and_conninfo_defaults_to_empty(
     monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    called_with: tuple[str, int, bool],
 ) -> None:
     seen: list[tuple[str, int, bool]] = []
 
@@ -179,9 +189,9 @@ def test_cli_conninfo_is_optional_and_defaults_to_empty_string(
 
     monkeypatch.setattr(rehydrate_module, "rehydrate", fake_rehydrate)
 
-    rehydrate_module.main(["--dry-run"])
+    rehydrate_module.main(argv)
 
-    assert seen == [("", rehydrate_module.DEFAULT_BATCH_BYTES, True)]
+    assert seen == [called_with]
 
 
 def test_rehydrate_forwards_conn_kwargs_and_rejects_autocommit_false(

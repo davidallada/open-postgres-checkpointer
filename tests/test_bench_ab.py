@@ -21,6 +21,8 @@ _facts = importlib.import_module("_facts")
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+pytestmark = pytest.mark.usefixtures("isolated_git_config")
+
 
 def _conc(rep: int, arm: str, turns_per_s: float) -> str:
     return (

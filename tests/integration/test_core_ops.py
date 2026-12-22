@@ -161,18 +161,18 @@ async def test_empty_put_writes_sends_no_statements_and_creates_no_head_row(
 
 
 async def test_a_retried_put_and_put_writes_change_nothing(
-    fresh_db: str, ours_full: AsyncOpenPostgresCheckpointer
+    db: str, ours_full: AsyncOpenPostgresCheckpointer
 ) -> None:
     checkpoint = new_checkpoint("01", {"m": ["a"]}, {"m": "1"})
     writes = [("m", ["b"]), ("__interrupt__", "i")]
     written = await ours_full.aput(config("t"), checkpoint, META, {"m": "1"})
     await ours_full.aput_writes(written, writes, "task", "~0")
-    once = await _table_rows(fresh_db)
+    once = await _table_rows(db)
 
     await ours_full.aput(config("t"), checkpoint, META, {"m": "1"})
     await ours_full.aput_writes(written, writes, "task", "~0")
 
-    assert await _table_rows(fresh_db) == once
+    assert await _table_rows(db) == once
 
 
 # ── feature 3: list pages, and reads each stored value once per page ─────────
@@ -333,7 +333,7 @@ async def test_list_pages_without_a_namespace_match_one_unpaged_read(
 
 
 async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times(
-    fresh_db: str,
+    db: str,
     ours_full: AsyncOpenPostgresCheckpointer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -341,7 +341,7 @@ async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times
     with a keyset cursor re-reads every row below the cursor on every page."""
     page, per_ns = 10, 200
     table_rows = 6 * per_ns
-    async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
         for thread in ("t", "other"):
             for ns in ("", "child:1", "child:2"):
                 await conn.execute(
@@ -369,8 +369,8 @@ async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times
 
     monkeypatch.setattr(_LIST_PAGE_ATTR, page)
     async with (
-        saver_with_cursor(fresh_db, Recording) as saver,
-        await AsyncConnection.connect(fresh_db, autocommit=True) as plain,
+        saver_with_cursor(db, Recording) as saver,
+        await AsyncConnection.connect(db, autocommit=True) as plain,
     ):
         await saver.adelete_thread("warm-up")  # pays the one-time head check
         shapes: list[tuple[RunnableConfig | None, int]] = [

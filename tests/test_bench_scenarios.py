@@ -40,7 +40,7 @@ async def test_list_index_concurrent_bar_is_judged_on_the_median_of_repetition_p
     Pooled, the with-index puts have a p50 of 1.2 ms (100 of 120 puts) and fail the bar;
     the median of the three repetitions' p50s is 1.0 ms and meets it.
     """
-    # repetition-major, the arms interleaved: (without, with) per repetition
+    # repetition-major, the arms in gf.rotated order: repetition 1 runs `with` first
     put_ms = [[1.0] * 10, [1.2] * 100, [1.0] * 10, [1.0] * 10, [1.0] * 10, [1.0] * 10]
 
     class _Saver:

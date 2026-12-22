@@ -225,13 +225,14 @@ def test_contention_during_a_harness_marks_its_record(
 
 def test_timed_out_harness_output_is_text(tmp_path: Path) -> None:
     """On a timeout the captured output is bytes; it must be decoded, not repr()'d."""
+    # the timeout counts the interpreter's start: leave a slow host room to print first
     harness = tmp_path / "slow.py"
     harness.write_text(
-        "import time\nprint('line one\\nline two', flush=True)\ntime.sleep(30)\n",
+        "import time\nprint('line one\\nline two', flush=True)\ntime.sleep(60)\n",
         encoding="utf-8",
     )
     record = run_all._run_one(
-        harness, [], 1, tmp_path, _run_context(), run_all.load_schema()
+        harness, [], 5, tmp_path, _run_context(), run_all.load_schema()
     )
     assert record["verdict"] == "TIMEOUT"
     assert (tmp_path / "slow.py.out").read_text(encoding="utf-8") == (
@@ -514,6 +515,8 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
         harnesses.append(h)
     monkeypatch.setattr(run_all, "discover", lambda: harnesses)
     monkeypatch.setenv("STAMP_DIR", str(tmp_path))
+    # main() sets this for two jobs when unset, and it would outlive the test
+    monkeypatch.setenv("OPC_POSTGRES_MAX_CONNECTIONS", "200")
 
     assert run_all.main(["all", "--ledger", "--quiet", "--jobs", "2"]) == 0
 
@@ -526,13 +529,17 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
     assert a["start"] < b["end"]
     assert b["start"] < a["end"]
     assert {a["tag"], b["tag"]} == {"j0_", "j1_"}
+    durations: list[float] = []
     for n in ("a.py", "b.py"):
         record = json.loads((run_dir / f"{n}.json").read_text(encoding="utf-8"))
+        durations.append(record["duration_s"])
         # Two harnesses wrote to the server at once: neither owns its checkpoint count.
         assert record["checkpoints"] is None
     env = json.loads((run_dir / "_env.json").read_text(encoding="utf-8"))
     assert env["jobs"] == 2
-    assert env["wall_clock_s"] < 2 * 0.5 + 0.4  # elapsed, not the sum of durations
+    # elapsed, not the sum of durations: at least half a sleep under it, however slow
+    # the interpreters were to start
+    assert env["wall_clock_s"] < sum(durations) - 0.25
 
 
 def test_one_job_hands_no_database_tag(

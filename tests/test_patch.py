@@ -421,10 +421,15 @@ def test_zero_bound_cache_never_holds_bases_and_oversized_put_drops_prior() -> N
 
 def test_the_cache_holds_no_base_larger_than_its_bound() -> None:
     cache = BaseCache(bound=MIN_COMPRESS_BYTES, min_base_bytes=MIN_COMPRESS_BYTES)
+    other = Base.from_raw("1", b"b" * MIN_COMPRESS_BYTES, 10)
+    cache.put(("t", "", "b"), other)
 
     cache.put(("t", "", "a"), Base.from_raw("1", b"a" * (MIN_COMPRESS_BYTES + 1), 10))
 
-    assert (cache.get(("t", "", "a")), cache.held) == (None, 0)
+    assert cache.get(("t", "", "a")) is None
+    # refused outright: it evicts nothing to make room it could never have
+    assert cache.get(("t", "", "b")) is other
+    assert (cache.held, cache.evictions) == (MIN_COMPRESS_BYTES, 0)
 
 
 def test_the_cache_holds_no_base_too_small_to_patch_against() -> None:
@@ -690,7 +695,8 @@ def test_patch_config_defaults_and_validation() -> None:
     for bad_kwargs, pattern in (
         ({"min_compress_bytes": -1}, "min_compress_bytes"),
         ({"min_compress_bytes": True}, "min_compress_bytes"),
-        ({"min_patch_bytes": True}, "min_patch_bytes"),
+        # no floor above True's value of 1, so only its type can refuse it
+        ({"min_compress_bytes": 0, "min_patch_bytes": True}, "min_patch_bytes"),
         ({"min_compress_bytes": 2048, "min_patch_bytes": 1024}, "min_patch_bytes"),
         ({"patch_fraction": 0.0}, "patch_fraction"),
         ({"patch_fraction": -0.1}, "patch_fraction"),

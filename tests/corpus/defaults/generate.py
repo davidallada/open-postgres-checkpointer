@@ -16,6 +16,7 @@ The rows must come from the saver before the knob, never from the branch under t
 rows.jsonl was generated from origin/main at ce9fbfc (merge-base 3dfd351 has the same
 write path), from the repository root inside the dev container:
 
+    mkdir -p build/main-src
     git archive ce9fbfc src/open_postgres_checkpointer | tar -x -C build/main-src
     PYTHONPATH=build/main-src/src uv run python -m tests.corpus.defaults.generate ce9fbfc
 

@@ -383,14 +383,19 @@ async def test_listing_with_typed_filters_equals_upstreams_filter_on_each_latest
         await _put_root(ours, f"t{i}", "00", TYPED_METADATA[(i + 1) % n])
         await _put_root(ours, f"t{i}", "01", meta)
 
+    newest_first: list[tuple[str, str]] = []  # (thread, its latest checkpoint id)
+    for thread in sorted((f"t{i}" for i in range(n)), reverse=True):
+        latest = await ours.aget_tuple(_root(thread))
+        assert latest is not None
+        newest_first.append(
+            (thread, latest.config.get("configurable", {})["checkpoint_id"])
+        )
+
     partial = 0
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         for f in TYPED_FILTERS:
             want: list[tuple[str, str]] = []
-            for thread in sorted((f"t{i}" for i in range(n)), reverse=True):
-                latest = await ours.aget_tuple(_root(thread))
-                assert latest is not None
-                checkpoint_id = latest.config.get("configurable", {})["checkpoint_id"]
+            for thread, checkpoint_id in newest_first:
                 matching = [
                     t.config.get("configurable", {})["checkpoint_id"]
                     async for t in upstream.alist(_root(thread), filter=f)

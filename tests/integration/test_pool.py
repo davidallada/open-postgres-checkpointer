@@ -571,7 +571,8 @@ async def test_a_statement_timeout_fails_an_operation_atomically(
     event: LiteralString,
 ) -> None:
     """Held inside its statement past the session's statement_timeout, the operation
-    raises QueryCanceled and changes nothing; with the barrier gone it succeeds."""
+    raises QueryCanceled and changes nothing; with the barrier gone, and no timeout for a
+    slow host to run into, it succeeds."""
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await run_turns(big_graph(delta=False).compile(checkpointer=saver), "t", 3)
     before = {thread: await counts(db, thread) for thread in ("t", "dst")}
@@ -583,6 +584,7 @@ async def test_a_statement_timeout_fails_an_operation_atomically(
                 await operation(saver)
         assert {thread: await counts(db, thread) for thread in ("t", "dst")} == before
 
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await operation(saver)
 
     assert {thread: await counts(db, thread) for thread in ("t", "dst")} != before
