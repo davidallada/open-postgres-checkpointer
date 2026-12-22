@@ -1,4 +1,10 @@
-"""Portable thread export and import in plain upstream row format."""
+"""Portable thread export and import in plain upstream row format.
+
+Two bundle formats carry the same rows. Version 1 is a
+[`ThreadExport`][open_postgres_checkpointer.ext.ThreadExport]: the whole thread in memory,
+and gzipped JSON as bytes. Version 2 is a stream that neither side ever holds whole
+([ADR-0052](adr/0052-streamed-export-bundle.md)); the layout is above ``_StreamWriter``.
+"""
 
 from __future__ import annotations
 
@@ -7,9 +13,19 @@ import base64
 import binascii
 import gzip
 import json
+import struct
+import sys
 import zlib
+from collections.abc import AsyncIterable
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, cast
+from itertools import groupby
+from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, NoReturn, cast
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row, tuple_row
@@ -21,9 +37,18 @@ from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Callable,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
 
-    from psycopg.rows import DictRow
+    from psycopg import AsyncConnection, AsyncCursor
+    from psycopg.rows import DictRow, TupleRow
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
@@ -107,6 +132,82 @@ def _require_dict(value: Any, field: str) -> dict[str, Any]:
     return cast("dict[str, Any]", value)
 
 
+# Each row's fields in a bundle, both ways. A value's bytes are not among them: version 1
+# holds them as base64, version 2 beside the fields.
+
+
+def _checkpoint_fields(c: ExportedCheckpoint) -> dict[str, Any]:
+    return {
+        "checkpoint_ns": c.checkpoint_ns,
+        "checkpoint_id": c.checkpoint_id,
+        "parent_checkpoint_id": c.parent_checkpoint_id,
+        "type": c.type,
+        "checkpoint": c.checkpoint,
+        "metadata": c.metadata,
+    }
+
+
+def _blob_fields(b: ExportedBlob) -> dict[str, Any]:
+    return {
+        "checkpoint_ns": b.checkpoint_ns,
+        "channel": b.channel,
+        "version": b.version,
+        "type": b.type,
+    }
+
+
+def _write_fields(w: ExportedWrite) -> dict[str, Any]:
+    return {
+        "checkpoint_ns": w.checkpoint_ns,
+        "checkpoint_id": w.checkpoint_id,
+        "task_id": w.task_id,
+        "task_path": w.task_path,
+        "idx": w.idx,
+        "channel": w.channel,
+        "type": w.type,
+    }
+
+
+def _parse_checkpoint(d: Mapping[str, Any]) -> ExportedCheckpoint:
+    return ExportedCheckpoint(
+        checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
+        checkpoint_id=_require_str(d.get("checkpoint_id"), "checkpoint_id"),
+        parent_checkpoint_id=_require_opt_str(
+            d.get("parent_checkpoint_id"), "parent_checkpoint_id"
+        ),
+        type=_require_opt_str(d.get("type"), "type"),
+        checkpoint=_require_dict(d.get("checkpoint"), "checkpoint"),
+        metadata=_require_dict(d.get("metadata"), "metadata"),
+    )
+
+
+def _parse_blob(d: Mapping[str, Any], blob: bytes | None) -> ExportedBlob:
+    return ExportedBlob(
+        checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
+        channel=_require_str(d.get("channel"), "channel"),
+        version=_require_str(d.get("version"), "version"),
+        type=_require_str(d.get("type"), "type"),
+        blob=blob,
+    )
+
+
+def _parse_write(d: Mapping[str, Any], blob: bytes) -> ExportedWrite:
+    idx = d.get("idx")
+    if type(idx) is not int:
+        msg = "export bundle field 'writes[].idx' must be an int"
+        raise ValueError(msg)
+    return ExportedWrite(
+        checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
+        checkpoint_id=_require_str(d.get("checkpoint_id"), "checkpoint_id"),
+        task_id=_require_str(d.get("task_id"), "task_id"),
+        task_path=_require_str(d.get("task_path"), "task_path"),
+        idx=idx,
+        channel=_require_str(d.get("channel"), "channel"),
+        type=_require_opt_str(d.get("type"), "type"),
+        blob=blob,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ThreadExport:
     """A self-contained, plain-format snapshot of one thread's checkpoints, blobs, and writes.
@@ -133,39 +234,12 @@ class ThreadExport:
         payload = {
             "format_version": self.format_version,
             "thread_id": self.thread_id,
-            "checkpoints": [
-                {
-                    "checkpoint_ns": c.checkpoint_ns,
-                    "checkpoint_id": c.checkpoint_id,
-                    "parent_checkpoint_id": c.parent_checkpoint_id,
-                    "type": c.type,
-                    "checkpoint": c.checkpoint,
-                    "metadata": c.metadata,
-                }
-                for c in self.checkpoints
-            ],
+            "checkpoints": [_checkpoint_fields(c) for c in self.checkpoints],
             "blobs": [
-                {
-                    "checkpoint_ns": b.checkpoint_ns,
-                    "channel": b.channel,
-                    "version": b.version,
-                    "type": b.type,
-                    "blob": _b64_encode(b.blob),
-                }
-                for b in self.blobs
+                {**_blob_fields(b), "blob": _b64_encode(b.blob)} for b in self.blobs
             ],
             "writes": [
-                {
-                    "checkpoint_ns": w.checkpoint_ns,
-                    "checkpoint_id": w.checkpoint_id,
-                    "task_id": w.task_id,
-                    "task_path": w.task_path,
-                    "idx": w.idx,
-                    "channel": w.channel,
-                    "type": w.type,
-                    "blob": _b64_encode(w.blob),
-                }
-                for w in self.writes
+                {**_write_fields(w), "blob": _b64_encode(w.blob)} for w in self.writes
             ],
         }
         return gzip.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -205,57 +279,24 @@ class ThreadExport:
             msg = "export bundle checkpoints, blobs, and writes must be lists"
             raise ValueError(msg)
 
-        checkpoints: list[ExportedCheckpoint] = []
-        for item in cast("list[Any]", raw_cps):
-            d = _require_dict(item, "checkpoints[]")
-            checkpoints.append(
-                ExportedCheckpoint(
-                    checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
-                    checkpoint_id=_require_str(d.get("checkpoint_id"), "checkpoint_id"),
-                    parent_checkpoint_id=_require_opt_str(
-                        d.get("parent_checkpoint_id"), "parent_checkpoint_id"
-                    ),
-                    type=_require_opt_str(d.get("type"), "type"),
-                    checkpoint=_require_dict(d.get("checkpoint"), "checkpoint"),
-                    metadata=_require_dict(d.get("metadata"), "metadata"),
-                )
-            )
-
+        checkpoints = [
+            _parse_checkpoint(_require_dict(item, "checkpoints[]"))
+            for item in cast("list[Any]", raw_cps)
+        ]
         blobs: list[ExportedBlob] = []
         for item in cast("list[Any]", raw_blobs):
             d = _require_dict(item, "blobs[]")
             raw_blob = d.get("blob")
             blobs.append(
-                ExportedBlob(
-                    checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
-                    channel=_require_str(d.get("channel"), "channel"),
-                    version=_require_str(d.get("version"), "version"),
-                    type=_require_str(d.get("type"), "type"),
-                    blob=None
-                    if raw_blob is None
-                    else _b64_decode(raw_blob, "blobs[].blob"),
+                _parse_blob(
+                    d,
+                    None if raw_blob is None else _b64_decode(raw_blob, "blobs[].blob"),
                 )
             )
-
         writes: list[ExportedWrite] = []
         for item in cast("list[Any]", raw_writes):
             d = _require_dict(item, "writes[]")
-            idx = d.get("idx")
-            if type(idx) is not int:
-                msg = "export bundle field 'writes[].idx' must be an int"
-                raise ValueError(msg)
-            writes.append(
-                ExportedWrite(
-                    checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
-                    checkpoint_id=_require_str(d.get("checkpoint_id"), "checkpoint_id"),
-                    task_id=_require_str(d.get("task_id"), "task_id"),
-                    task_path=_require_str(d.get("task_path"), "task_path"),
-                    idx=idx,
-                    channel=_require_str(d.get("channel"), "channel"),
-                    type=_require_opt_str(d.get("type"), "type"),
-                    blob=_b64_decode(d.get("blob"), "writes[].blob"),
-                )
-            )
+            writes.append(_parse_write(d, _b64_decode(d.get("blob"), "writes[].blob")))
 
         return cls(
             format_version=version,
@@ -266,6 +307,66 @@ class ThreadExport:
         )
 
 
+def _checkpoint_row(row: DictRow) -> ExportedCheckpoint:
+    return ExportedCheckpoint(
+        checkpoint_ns=row["checkpoint_ns"],
+        checkpoint_id=row["checkpoint_id"],
+        parent_checkpoint_id=row["parent_checkpoint_id"],
+        type=row["type"],
+        checkpoint=row["checkpoint"],
+        metadata=row["metadata"],
+    )
+
+
+def _write_row(row: DictRow) -> ExportedWrite:
+    """One pending write, decompressed when this saver stored it compressed."""
+    typ: str | None = row["type"]
+    blob: bytes = row["blob"]
+    if typ is not None and typ.startswith(_patch.OUR_PREFIX):
+        typ, blob = _patch.decode(typ, blob, None, "pending write")
+    return ExportedWrite(
+        checkpoint_ns=row["checkpoint_ns"],
+        checkpoint_id=row["checkpoint_id"],
+        task_id=row["task_id"],
+        task_path=row["task_path"],
+        idx=row["idx"],
+        channel=row["channel"],
+        type=typ,
+        blob=blob,
+    )
+
+
+def _plain_blobs(
+    thread_id: str,
+    batch: Sequence[DictRow],
+    rows: Mapping[tuple[Any, ...], DictRow],
+) -> Iterator[ExportedBlob]:
+    """Decode a batch of stored values. Values that follow each other on one base share
+    its decoded bytes, which go before the next base's are built."""
+    for (ns, channel, base_version), group in groupby(
+        batch, key=lambda r: (r["checkpoint_ns"], r["channel"], r["base_version"])
+    ):
+        versions = [r["version"] for r in group]
+        encoded: dict[_patch.Key, _patch.Encoded] = {}
+        if (base := rows.get((ns, channel, base_version))) is not None:
+            encoded[thread_id, ns, channel, base_version] = _patch.Encoded(
+                base["type"], base["blob"] or b"", None
+            )
+        for version in versions:
+            row = rows[ns, channel, version]
+            encoded[thread_id, ns, channel, version] = _patch.Encoded(
+                row["type"], row["blob"] or b"", base_version
+            )
+        stored = _patch.Stored(encoded)
+        for version in versions:
+            row = rows[ns, channel, version]
+            if row["blob"] is None:
+                yield ExportedBlob(ns, channel, version, row["type"], None)
+                continue
+            typ, raw = stored.raw((thread_id, ns, channel, version))
+            yield ExportedBlob(ns, channel, version, typ, raw)
+
+
 def _build_export(
     thread_id: str,
     cp_rows: Sequence[DictRow],
@@ -273,82 +374,13 @@ def _build_export(
     write_rows: Sequence[DictRow],
 ) -> ThreadExport:
     """Decode all `opc:*` blobs and writes into plain upstream bytes, off the event loop."""
-    stored_map: dict[_patch.Key, _patch.Encoded] = {}
-    for row in blob_rows:
-        if row["blob"] is not None:
-            key: _patch.Key = (
-                thread_id,
-                row["checkpoint_ns"],
-                row["channel"],
-                row["version"],
-            )
-            stored_map[key] = _patch.Encoded(
-                row["type"], row["blob"], row["base_version"]
-            )
-    stored = _patch.Stored(stored_map)
-
-    checkpoints = tuple(
-        ExportedCheckpoint(
-            checkpoint_ns=row["checkpoint_ns"],
-            checkpoint_id=row["checkpoint_id"],
-            parent_checkpoint_id=row["parent_checkpoint_id"],
-            type=row["type"],
-            checkpoint=row["checkpoint"],
-            metadata=row["metadata"],
-        )
-        for row in cp_rows
-    )
-
-    blobs: list[ExportedBlob] = []
-    for row in blob_rows:
-        if row["blob"] is None:
-            blobs.append(
-                ExportedBlob(
-                    checkpoint_ns=row["checkpoint_ns"],
-                    channel=row["channel"],
-                    version=row["version"],
-                    type=row["type"],
-                    blob=None,
-                )
-            )
-            continue
-        key = (thread_id, row["checkpoint_ns"], row["channel"], row["version"])
-        plain_type, plain_blob = stored.raw(key)
-        blobs.append(
-            ExportedBlob(
-                checkpoint_ns=row["checkpoint_ns"],
-                channel=row["channel"],
-                version=row["version"],
-                type=plain_type,
-                blob=plain_blob,
-            )
-        )
-
-    writes: list[ExportedWrite] = []
-    for row in write_rows:
-        wtype: str | None = row["type"]
-        wblob: bytes = row["blob"]
-        if wtype is not None and wtype.startswith(_patch.OUR_PREFIX):
-            wtype, wblob = _patch.decode(wtype, wblob, None, "pending write")
-        writes.append(
-            ExportedWrite(
-                checkpoint_ns=row["checkpoint_ns"],
-                checkpoint_id=row["checkpoint_id"],
-                task_id=row["task_id"],
-                task_path=row["task_path"],
-                idx=row["idx"],
-                channel=row["channel"],
-                type=wtype,
-                blob=wblob,
-            )
-        )
-
+    stored = {(r["checkpoint_ns"], r["channel"], r["version"]): r for r in blob_rows}
     return ThreadExport(
         format_version=EXPORT_FORMAT_VERSION,
         thread_id=thread_id,
-        checkpoints=checkpoints,
-        blobs=tuple(blobs),
-        writes=tuple(writes),
+        checkpoints=tuple(map(_checkpoint_row, cp_rows)),
+        blobs=tuple(_plain_blobs(thread_id, blob_rows, stored)),
+        writes=tuple(map(_write_row, write_rows)),
     )
 
 
@@ -398,6 +430,128 @@ def export_thread(
     )
 
 
+def _check_checkpoint(c: ExportedCheckpoint) -> None:
+    # reads build the config from the row's id and return the checkpoint's own
+    if c.checkpoint.get("id") != c.checkpoint_id:
+        msg = (
+            f"export bundle checkpoint ({c.checkpoint_ns!r}, {c.checkpoint_id!r}) "
+            + f"holds a checkpoint with id {c.checkpoint.get('id')!r}"
+        )
+        raise ValueError(msg)
+
+
+def _check_blob(b: ExportedBlob) -> None:
+    if b.type.startswith(_patch.OUR_PREFIX):
+        msg = (
+            f"export bundle blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r}) "
+            + f"holds non-portable encoding {b.type!r}"
+        )
+        raise ValueError(msg)
+
+
+def _check_write(w: ExportedWrite) -> None:
+    if w.type is not None and w.type.startswith(_patch.OUR_PREFIX):
+        msg = (
+            f"export bundle write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, "
+            + f"{w.task_id!r}, {w.idx}) holds non-portable encoding {w.type!r}"
+        )
+        raise ValueError(msg)
+
+
+class _Import:
+    """The open transaction of one import: inserts rows under the target thread."""
+
+    def __init__(self, cur: AsyncCursor[TupleRow], target: str) -> None:
+        self._cur = cur
+        self._target = target
+        self.rows = 0
+
+    async def insert(
+        self,
+        checkpoints: Sequence[ExportedCheckpoint],
+        blobs: Sequence[ExportedBlob],
+        writes: Sequence[ExportedWrite],
+    ) -> None:
+        """Insert the rows, one statement per table that has any."""
+        self.rows += len(checkpoints) + len(blobs) + len(writes)
+        if checkpoints:
+            await self._cur.execute(
+                _ext_sql.IMPORT_CHECKPOINTS_SQL,
+                {
+                    "target": self._target,
+                    "nss": [c.checkpoint_ns for c in checkpoints],
+                    "ids": [c.checkpoint_id for c in checkpoints],
+                    "parents": [c.parent_checkpoint_id for c in checkpoints],
+                    "types": [c.type for c in checkpoints],
+                    "checkpoints": [Jsonb(c.checkpoint) for c in checkpoints],
+                    "metadatas": [Jsonb(c.metadata) for c in checkpoints],
+                },
+            )
+        if blobs:
+            await self._cur.execute(
+                _ext_sql.IMPORT_BLOBS_SQL,
+                {
+                    "target": self._target,
+                    "nss": [b.checkpoint_ns for b in blobs],
+                    "channels": [b.channel for b in blobs],
+                    "versions": [b.version for b in blobs],
+                    "types": [b.type for b in blobs],
+                    "blobs": [b.blob for b in blobs],
+                },
+            )
+        if writes:
+            await self._cur.execute(
+                _ext_sql.IMPORT_WRITES_SQL,
+                {
+                    "target": self._target,
+                    "nss": [w.checkpoint_ns for w in writes],
+                    "ids": [w.checkpoint_id for w in writes],
+                    "task_ids": [w.task_id for w in writes],
+                    "task_paths": [w.task_path for w in writes],
+                    "idxs": [Int4(w.idx) for w in writes],
+                    "channels": [w.channel for w in writes],
+                    "types": [w.type for w in writes],
+                    "blobs": [w.blob for w in writes],
+                },
+            )
+
+
+@asynccontextmanager
+async def _import_transaction(
+    saver: AsyncOpenPostgresCheckpointer, target: str, operation: str
+) -> AsyncGenerator[_Import]:
+    """One transaction that imports into ``target``, refused when it has rows.
+
+    Holds the lock `acopy_thread` takes on its target. After the block, it gives the
+    thread a fresh head row and counts its rows: a put that committed during the import
+    shows as a row too many. A block that inserted nothing leaves no head row.
+    """
+    raced_msg = (
+        f"thread {target!r} was written to during the import, or the bundle repeats a "
+        + f"row key; {operation} wrote nothing"
+    )
+    async with saver._connection() as conn:  # pyright: ignore[reportPrivateUsage]
+        try:
+            async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+                await cur.execute(_core_sql.COPY_LOCK_SQL, {"target": target})
+                await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, {"target": target})
+                (existing,) = cast("tuple[int]", await cur.fetchone())
+                if existing > 0:
+                    msg = f"thread {target!r} already exists; {operation} wrote nothing"
+                    raise ValueError(msg)
+                rows = _Import(cur, target)
+                yield rows
+                if rows.rows == 0:
+                    return  # before IMPORT_HEAD_SQL, which would add a head row
+                await cur.execute(_ext_sql.IMPORT_HEAD_SQL, {"target": target})
+                await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, {"target": target})
+                (total_rows,) = cast("tuple[int]", await cur.fetchone())
+                if total_rows != rows.rows:
+                    raise ValueError(raced_msg)
+        except UniqueViolation as e:
+            raise ValueError(raced_msg) from e
+
+
 async def aimport_thread(
     saver: AsyncOpenPostgresCheckpointer,
     bundle: ThreadExport,
@@ -436,100 +590,15 @@ async def aimport_thread(
         )
         raise ValueError(msg)
     for c in bundle.checkpoints:
-        # reads build the config from the row's id and return the checkpoint's own
-        if c.checkpoint.get("id") != c.checkpoint_id:
-            msg = (
-                f"export bundle checkpoint ({c.checkpoint_ns!r}, {c.checkpoint_id!r}) "
-                + f"holds a checkpoint with id {c.checkpoint.get('id')!r}"
-            )
-            raise ValueError(msg)
+        _check_checkpoint(c)
     for b in bundle.blobs:
-        if b.type.startswith(_patch.OUR_PREFIX):
-            msg = (
-                f"export bundle blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r}) "
-                + f"holds non-portable encoding {b.type!r}"
-            )
-            raise ValueError(msg)
+        _check_blob(b)
     for w in bundle.writes:
-        if w.type is not None and w.type.startswith(_patch.OUR_PREFIX):
-            msg = (
-                f"export bundle write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, "
-                + f"{w.task_id!r}, {w.idx}) holds non-portable encoding {w.type!r}"
-            )
-            raise ValueError(msg)
+        _check_write(w)
 
     dest = bundle.thread_id if target_thread_id is None else str(target_thread_id)
-    raced_msg = (
-        f"thread {dest!r} was written to during the import, or the bundle repeats a "
-        + "row key; import_thread wrote nothing"
-    )
-    expected_rows = len(bundle.checkpoints) + len(bundle.blobs) + len(bundle.writes)
-
-    async with saver._connection() as conn:  # pyright: ignore[reportPrivateUsage]
-        try:
-            async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
-                await cur.execute(_core_sql.COPY_LOCK_SQL, {"target": dest})
-                await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, {"target": dest})
-                (existing,) = cast("tuple[int]", await cur.fetchone())
-                if existing > 0:
-                    msg = f"thread {dest!r} already exists; import_thread wrote nothing"
-                    raise ValueError(msg)
-                if expected_rows == 0:
-                    return dest  # before IMPORT_HEAD_SQL, which would add a head row
-
-                if bundle.checkpoints:
-                    await cur.execute(
-                        _ext_sql.IMPORT_CHECKPOINTS_SQL,
-                        {
-                            "target": dest,
-                            "nss": [c.checkpoint_ns for c in bundle.checkpoints],
-                            "ids": [c.checkpoint_id for c in bundle.checkpoints],
-                            "parents": [
-                                c.parent_checkpoint_id for c in bundle.checkpoints
-                            ],
-                            "types": [c.type for c in bundle.checkpoints],
-                            "checkpoints": [
-                                Jsonb(c.checkpoint) for c in bundle.checkpoints
-                            ],
-                            "metadatas": [
-                                Jsonb(c.metadata) for c in bundle.checkpoints
-                            ],
-                        },
-                    )
-                if bundle.blobs:
-                    await cur.execute(
-                        _ext_sql.IMPORT_BLOBS_SQL,
-                        {
-                            "target": dest,
-                            "nss": [b.checkpoint_ns for b in bundle.blobs],
-                            "channels": [b.channel for b in bundle.blobs],
-                            "versions": [b.version for b in bundle.blobs],
-                            "types": [b.type for b in bundle.blobs],
-                            "blobs": [b.blob for b in bundle.blobs],
-                        },
-                    )
-                if bundle.writes:
-                    await cur.execute(
-                        _ext_sql.IMPORT_WRITES_SQL,
-                        {
-                            "target": dest,
-                            "nss": [w.checkpoint_ns for w in bundle.writes],
-                            "ids": [w.checkpoint_id for w in bundle.writes],
-                            "task_ids": [w.task_id for w in bundle.writes],
-                            "task_paths": [w.task_path for w in bundle.writes],
-                            "idxs": [Int4(w.idx) for w in bundle.writes],
-                            "channels": [w.channel for w in bundle.writes],
-                            "types": [w.type for w in bundle.writes],
-                            "blobs": [w.blob for w in bundle.writes],
-                        },
-                    )
-                await cur.execute(_ext_sql.IMPORT_HEAD_SQL, {"target": dest})
-                await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, {"target": dest})
-                (total_rows,) = cast("tuple[int]", await cur.fetchone())
-                if total_rows != expected_rows:
-                    raise ValueError(raced_msg)
-        except UniqueViolation as e:
-            raise ValueError(raced_msg) from e
+    async with _import_transaction(saver, dest, "import_thread") as target:
+        await target.insert(bundle.checkpoints, bundle.blobs, bundle.writes)
     return dest
 
 
@@ -544,6 +613,525 @@ def import_thread(
         aimport_thread(
             saver._saver,  # pyright: ignore[reportPrivateUsage]
             bundle,
+            target_thread_id=target_thread_id,
+        )
+    )
+
+
+# ── bundle version 2: a stream ──────────────────────────────────────────────────────────
+#
+# One zstd frame, with a content checksum, holding records. A record is a 4-byte
+# big-endian length, that many bytes of JSON (the header, an object with a "kind"), and,
+# when the header has a "size", that many bytes of value, as they are in upstream's
+# tables. In order:
+#
+#   thread       format_version (2) and thread_id
+#   checkpoint   a `checkpoints` row's fields
+#   blob         a `checkpoint_blobs` row's fields; "size" is null for a NULL value
+#   write        a `checkpoint_writes` row's fields
+#   end          the number of checkpoints, blobs and writes; nothing follows it
+#
+# Values are not base64, so a value that repeats most of an earlier one costs only what
+# changed, as long as the earlier one is still in the compressor's window.
+
+_STREAM_FORMAT_VERSION: Final = 2
+#: What an export reads and an import inserts at a time, in bytes of rows. One row larger
+#: than this still goes, alone.
+_STREAM_BATCH_BYTES: Final = 8 * 1024 * 1024
+#: The largest chunk an export yields.
+_STREAM_CHUNK_BYTES: Final = 64 * 1024
+#: Keys an export's cursors fetch at a time, and the most rows it reads at a time.
+_STREAM_KEYS: Final = 500
+#: The compressor's window, 64 MiB, which both sides hold in memory. A channel's versions
+#: collapse only while the window is larger than one version. Above 27, `zstd -d` needs an
+#: extra flag.
+_STREAM_WINDOW_LOG: Final = 26
+_STREAM_OPTIONS: Final[dict[int, int]] = {
+    zstd.CompressionParameter.compression_level: 3,
+    zstd.CompressionParameter.window_log: _STREAM_WINDOW_LOG,
+    zstd.CompressionParameter.enable_long_distance_matching: 1,
+    zstd.CompressionParameter.checksum_flag: 1,
+}
+_RECORD_LENGTH: Final = struct.Struct(">I")
+_GZIP_MAGIC: Final = 0x1F  # version 1 bundles start with it, zstd frames never do
+
+_ExportedRow = ExportedCheckpoint | ExportedBlob | ExportedWrite
+
+
+class _StreamWriter:
+    """Compresses rows into a version 2 bundle. Used by one thread at a time."""
+
+    def __init__(self, thread_id: str) -> None:
+        self._thread_id = thread_id
+        self._zstd = zstd.ZstdCompressor(options=_STREAM_OPTIONS)
+        self._counts = {"checkpoints": 0, "blobs": 0, "writes": 0}
+        self._fed = 0  # bytes compressed so far
+
+    def _record(self, header: dict[str, Any], value: bytes | None = None) -> bytes:
+        text = json.dumps(header, separators=(",", ":")).encode()
+        self._fed += len(text) + len(value or b"")
+        out = self._zstd.compress(_RECORD_LENGTH.pack(len(text)) + text)
+        return out + self._zstd.compress(value) if value else out
+
+    def _row(self, row: _ExportedRow) -> bytes:
+        if isinstance(row, ExportedCheckpoint):
+            self._counts["checkpoints"] += 1
+            return self._record({"kind": "checkpoint", **_checkpoint_fields(row)})
+        if isinstance(row, ExportedBlob):
+            self._counts["blobs"] += 1
+            fields = {"kind": "blob", **_blob_fields(row)}
+        else:
+            self._counts["writes"] += 1
+            fields = {"kind": "write", **_write_fields(row)}
+        size = None if row.blob is None else len(row.blob)
+        return self._record({**fields, "size": size}, row.blob)
+
+    def feed(self, rows: Iterator[_ExportedRow]) -> tuple[bytes, bool]:
+        """The next batch of ``rows``, compressed, and whether ``rows`` may hold more. A
+        few stored bytes can decode to many, so the bytes that count are the decoded ones:
+        they bound the output and how long one call runs."""
+        out: list[bytes] = []
+        if not any(self._counts.values()):
+            out.append(
+                self._record(
+                    {
+                        "kind": "thread",
+                        "format_version": _STREAM_FORMAT_VERSION,
+                        "thread_id": self._thread_id,
+                    }
+                )
+            )
+        stop = self._fed + _STREAM_BATCH_BYTES
+        for row in rows:
+            out.append(self._row(row))
+            if self._fed >= stop:
+                return b"".join(out), True
+        return b"".join(out), False
+
+    def finish(self) -> bytes:
+        """The end record and the frame's last block; nothing when no row was fed."""
+        if not any(self._counts.values()):
+            return b""
+        return self._record({"kind": "end", **self._counts}) + self._zstd.flush()
+
+
+class _StreamTable(NamedTuple):
+    """How the export reads one table."""
+
+    keys_sql: LiteralString
+    """Every row's ``key`` columns and ``stored`` size, in the bundle's order."""
+    rows_sql: LiteralString
+    """The rows at the keys given as one array per ``key`` column."""
+    key: tuple[str, ...]
+    decode: Callable[
+        [str, Sequence[DictRow], Mapping[tuple[Any, ...], DictRow]],
+        Iterator[_ExportedRow],
+    ]
+    """A batch's rows as plain ones, one at a time: the thread, the batch's key rows, and
+    each fetched row by key, in the batch's order."""
+
+
+def _plain_checkpoints(
+    _thread_id: str,
+    _batch: Sequence[DictRow],
+    rows: Mapping[tuple[Any, ...], DictRow],
+) -> Iterator[ExportedCheckpoint]:
+    return map(_checkpoint_row, rows.values())
+
+
+def _plain_writes(
+    _thread_id: str,
+    _batch: Sequence[DictRow],
+    rows: Mapping[tuple[Any, ...], DictRow],
+) -> Iterator[ExportedWrite]:
+    return map(_write_row, rows.values())
+
+
+_STREAM_TABLES: Final = (
+    _StreamTable(
+        _ext_sql.STREAM_CHECKPOINT_KEYS_SQL,
+        _ext_sql.STREAM_CHECKPOINTS_SQL,
+        ("checkpoint_ns", "checkpoint_id"),
+        _plain_checkpoints,
+    ),
+    _StreamTable(
+        _ext_sql.STREAM_BLOB_KEYS_SQL,
+        _ext_sql.STREAM_BLOBS_SQL,
+        ("checkpoint_ns", "channel", "version"),
+        _plain_blobs,
+    ),
+    _StreamTable(
+        _ext_sql.STREAM_WRITE_KEYS_SQL,
+        _ext_sql.STREAM_WRITES_SQL,
+        ("checkpoint_ns", "checkpoint_id", "task_id", "idx"),
+        _plain_writes,
+    ),
+)
+
+
+def _base_key(row: DictRow) -> tuple[str, str, str] | None:
+    """The key of the full copy a key row's patch needs; ``None`` when it is no patch."""
+    base_version = row.get("base_version")
+    if base_version is None:
+        return None
+    return row["checkpoint_ns"], row["channel"], base_version
+
+
+async def _key_batches(
+    conn: AsyncConnection[Any], table: _StreamTable, thread_id: str
+) -> AsyncGenerator[list[DictRow]]:
+    """The table's key rows, in batches of at most ``_STREAM_KEYS`` whose rows, with each
+    base their patches name counted once, fit ``_STREAM_BATCH_BYTES`` as stored."""
+    async with conn.cursor(name="opc_export_keys", row_factory=dict_row) as keys:
+        keys.itersize = _STREAM_KEYS
+        await keys.execute(table.keys_sql, {"thread_id": thread_id})
+        batch: list[DictRow] = []
+        bases: set[tuple[str, str, str] | None] = set()
+        held = 0
+        async for row in keys:
+            base = _base_key(row)
+            alone: int = row["stored"] + row.get("base_stored", 0)
+            cost: int = row["stored"] if base in bases else alone
+            if batch and (
+                len(batch) == _STREAM_KEYS or held + cost > _STREAM_BATCH_BYTES
+            ):
+                yield batch
+                batch, held, cost = [], 0, alone
+                bases.clear()
+            batch.append(row)
+            held += cost
+            bases.add(base)
+        if batch:
+            yield batch
+
+
+async def _fetch_batch(
+    cur: AsyncCursor[DictRow],
+    table: _StreamTable,
+    thread_id: str,
+    batch: Sequence[DictRow],
+) -> dict[tuple[Any, ...], DictRow]:
+    """The batch's rows, and after them the bases its patches name, by key."""
+    wanted = dict.fromkeys(tuple(r[c] for c in table.key) for r in batch)
+    wanted |= dict.fromkeys(base for r in batch if (base := _base_key(r)) is not None)
+    columns = zip(*wanted, strict=True)
+    await cur.execute(
+        table.rows_sql,
+        {
+            "thread_id": thread_id,
+            **{c: list(v) for c, v in zip(table.key, columns, strict=True)},
+        },
+    )
+    found = {tuple(r[c] for c in table.key): r for r in await cur.fetchall()}
+    return {key: found[key] for key in wanted if key in found}
+
+
+async def aexport_thread_stream(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread_id: str,
+) -> AsyncGenerator[bytes]:
+    """Export one thread as a version 2 bundle: chunks of bytes, in bounded memory.
+
+    The bundle holds what [`aexport_thread`][open_postgres_checkpointer.ext.aexport_thread]
+    exports, plain serde bytes with every `opc:*` encoding resolved, compressed as one
+    stream, so the versions of a growing channel cost about what each one added. Write the
+    chunks to a file or a socket, or pass them straight to
+    [`aimport_thread_stream`][open_postgres_checkpointer.ext.aimport_thread_stream] on
+    another saver. Yields nothing when `thread_id` has no rows.
+
+    Memory does not grow with the thread's length, as `ThreadExport`'s does: it is the
+    compressor's 64 MiB window, about 8 MiB of rows, and the thread's largest value with
+    its patch base.
+
+    One pooled connection and its `REPEATABLE READ` snapshot stay open until the last
+    chunk is taken, so a slow consumer keeps both, and vacuum cannot remove rows deleted
+    meanwhile. An iterator you stop early gives them back when it is closed: wrap it in
+    `contextlib.aclosing`, or the event loop closes it only once it is garbage-collected.
+
+    An error part way leaves the chunks taken so far without an end record, which import
+    refuses.
+
+    Args:
+        saver: Checkpointer whose database to export from.
+        thread_id: Thread ID to export.
+    """
+    tid = str(thread_id)
+    writer = _StreamWriter(tid)
+    async with (
+        saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
+        conn.transaction(),
+        conn.cursor(binary=True, row_factory=dict_row) as cur,
+    ):
+        await cur.execute(_core_sql.SNAPSHOT_SQL)
+        for table in _STREAM_TABLES:
+            # closed here, not by the garbage collector: its cursor must be gone before
+            # the connection is back in the pool
+            async with aclosing(_key_batches(conn, table, tid)) as batches:
+                async for batch in batches:
+                    fetched = await _fetch_batch(cur, table, tid, batch)
+                    rows = table.decode(tid, batch, fetched)
+                    more = True
+                    while more:
+                        # a worker thread, as in aexport_thread
+                        out, more = await asyncio.to_thread(writer.feed, rows)
+                        for i in range(0, len(out), _STREAM_CHUNK_BYTES):
+                            yield out[i : i + _STREAM_CHUNK_BYTES]
+    if last := await asyncio.to_thread(writer.finish):
+        yield last
+
+
+def export_thread_stream(
+    saver: OpenPostgresCheckpointer,
+    thread_id: str,
+) -> Iterator[bytes]:
+    """[`aexport_thread_stream`][open_postgres_checkpointer.ext.aexport_thread_stream] for the sync saver.
+
+    Closing the iterator, or leaving a `for` loop over it early, gives the connection back.
+    """
+    return saver._iterate(  # pyright: ignore[reportPrivateUsage]
+        aexport_thread_stream(saver._saver, thread_id)  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+class _StreamReader:
+    """Reads a version 2 bundle back into checked rows. Used by one thread at a time.
+
+    Every way the bytes can be wrong raises ``ValueError``.
+    """
+
+    def __init__(self) -> None:
+        self._zstd = zstd.ZstdDecompressor(
+            options={zstd.DecompressionParameter.window_log_max: _STREAM_WINDOW_LOG}
+        )
+        self._data = bytearray()  # decompressed, not yet a whole record
+        self._header: dict[str, Any] | None = None  # read, its value not whole yet
+        self._thread_id: str | None = None
+        self._counts = {"checkpoints": 0, "blobs": 0, "writes": 0}
+        self._ended = False
+        self._rows: list[_ExportedRow] = []
+        self._held = 0  # bytes of records behind self._rows
+
+    @property
+    def thread_id(self) -> str:
+        """The exported thread's ID, once the first batch of rows is out."""
+        assert self._thread_id is not None  # noqa: S101 -- finish() refuses a stream without it
+        return self._thread_id
+
+    def read(self, chunk: bytes) -> tuple[list[_ExportedRow], bool]:
+        """Take ``chunk`` in; returns the rows read once they make a batch, else none, and
+        whether to call again with no bytes: a small chunk can decompress to many."""
+        if self._zstd.eof and chunk:
+            self._refuse("bytes follow it after its end")
+        more = not self._zstd.eof
+        while more and self._held < _STREAM_BATCH_BYTES:
+            try:
+                self._data += self._zstd.decompress(chunk, _STREAM_CHUNK_BYTES)
+            except zstd.ZstdError as e:
+                self._refuse(str(e), e)
+            chunk = b""
+            if self._zstd.unused_data:
+                self._refuse("bytes follow it after its end")
+            while (record := self._next_record()) is not None:
+                self._take(*record)
+            more = not (self._zstd.eof or self._zstd.needs_input)
+        return (self._batch() if self._held >= _STREAM_BATCH_BYTES else []), more
+
+    def finish(self) -> list[_ExportedRow]:
+        """The rows left once the last chunk is in, if the stream was whole."""
+        if not self._zstd.eof:
+            self._refuse("it is truncated")
+        if not self._ended:
+            self._refuse("it has no end record")
+        return self._batch()
+
+    def _batch(self) -> list[_ExportedRow]:
+        rows, self._rows, self._held = self._rows, [], 0
+        return rows
+
+    def _next_record(self) -> tuple[dict[str, Any], bytes | None] | None:
+        """The next whole record in ``self._data``, removed from it."""
+        if self._header is None:
+            if len(self._data) < _RECORD_LENGTH.size:
+                return None
+            (length,) = _RECORD_LENGTH.unpack_from(self._data)
+            if len(self._data) < _RECORD_LENGTH.size + length:
+                return None
+            del self._data[: _RECORD_LENGTH.size]
+            try:
+                parsed = json.loads(self._cut(length))
+            except ValueError as e:  # UnicodeDecodeError and JSONDecodeError are ones
+                self._refuse(f"a record's header is not JSON: {e}", e)
+            self._header = _require_dict(parsed, "record")
+        size = self._header.get("size")
+        if size is None:
+            value = None
+        elif type(size) is not int or size < 0:
+            msg = "export bundle field 'size' must be a non-negative int or null"
+            raise ValueError(msg)
+        elif len(self._data) < size:
+            return None
+        else:
+            value = self._cut(size)
+        header, self._header = self._header, None
+        return header, value
+
+    def _cut(self, length: int) -> bytes:
+        """The first ``length`` bytes of ``self._data``, removed from it."""
+        with memoryview(self._data) as view, view[:length] as head:
+            out = bytes(head)
+        del self._data[:length]
+        self._held += length
+        return out
+
+    def _take(self, header: dict[str, Any], value: bytes | None) -> None:
+        """Check one record and keep its row."""
+        if self._ended:
+            self._refuse("records follow it after its end")
+        kind = header.get("kind")
+        if self._thread_id is None:
+            if kind != "thread":
+                self._refuse("it does not start with a thread record")
+            version = header.get("format_version")
+            if type(version) is not int or version != _STREAM_FORMAT_VERSION:
+                msg = (
+                    f"unsupported export bundle format_version {version!r}; "
+                    + f"expected {_STREAM_FORMAT_VERSION}"
+                )
+                raise ValueError(msg)
+            self._thread_id = _require_str(header.get("thread_id"), "thread_id")
+        elif kind == "checkpoint":
+            checkpoint = _parse_checkpoint(header)
+            _check_checkpoint(checkpoint)
+            self._keep("checkpoints", checkpoint)
+        elif kind == "blob":
+            blob = _parse_blob(header, value)
+            _check_blob(blob)
+            self._keep("blobs", blob)
+        elif kind == "write":
+            if value is None:
+                msg = "export bundle field 'size' of a write must be an int"
+                raise ValueError(msg)
+            write = _parse_write(header, value)
+            _check_write(write)
+            self._keep("writes", write)
+        elif kind == "end":
+            told = {name: header.get(name) for name in self._counts}
+            if told != self._counts:
+                self._refuse(f"its end record counts {told}, it holds {self._counts}")
+            self._ended = True
+        else:
+            self._refuse(f"unknown record {kind!r}")
+
+    def _keep(self, table: str, row: _ExportedRow) -> None:
+        self._counts[table] += 1
+        self._rows.append(row)
+
+    @staticmethod
+    def _refuse(why: str, cause: Exception | None = None) -> NoReturn:
+        msg = f"invalid export bundle: {why}"
+        raise ValueError(msg) from cause
+
+
+async def _read_rows(
+    reader: _StreamReader, chunks: AsyncIterable[bytes] | Iterable[bytes]
+) -> AsyncGenerator[list[_ExportedRow]]:
+    """The bundle's rows in batches; the last one only once the whole stream checked out."""
+
+    async def pull() -> AsyncIterator[bytes]:
+        if isinstance(chunks, AsyncIterable):
+            async for chunk in chunks:
+                yield chunk
+            return
+        source = iter(chunks)  # a file or a generator: it may block, so not on the loop
+        while (chunk := await asyncio.to_thread(next, source, None)) is not None:
+            yield chunk
+
+    first = True
+    async for chunk in pull():
+        if first and chunk:
+            first = False
+            if chunk[0] == _GZIP_MAGIC:
+                msg = (
+                    "this is a version 1 bundle; read it with ThreadExport.from_bytes "
+                    + "and import it with import_thread"
+                )
+                raise ValueError(msg)
+        rest, more = chunk, True
+        while more:
+            # a worker thread: decompressing must not hold up the event loop
+            rows, more = await asyncio.to_thread(reader.read, rest)
+            rest = b""
+            if rows:
+                yield rows
+    if rows := reader.finish():
+        yield rows
+
+
+async def aimport_thread_stream(
+    saver: AsyncOpenPostgresCheckpointer,
+    chunks: AsyncIterable[bytes] | Iterable[bytes],
+    *,
+    target_thread_id: str | None = None,
+) -> str:
+    """Import a version 2 bundle into an unoccupied thread, in bounded memory.
+
+    `chunks` is the bundle's bytes in order, split anywhere: the chunks of
+    [`aexport_thread_stream`][open_postgres_checkpointer.ext.aexport_thread_stream], or a
+    file read in blocks. A plain iterable is read on a worker thread, since it may block.
+    Returns the imported thread ID.
+
+    Does what [`aimport_thread`][open_postgres_checkpointer.ext.aimport_thread] does, in one
+    transaction: plain `langgraph-checkpoint-postgres` rows, `acopy_thread`'s lock on the
+    target, a fresh head row at the newest root checkpoint. The same trust applies: import
+    only from a trusted source, because the values reach the application's serde on the
+    next read. Rows go in as they arrive and commit only after the bundle's end record and
+    checksum are read, so a truncated or damaged one writes nothing. A bundle smaller than
+    one batch (8 MiB) is checked whole before a connection is taken; a larger one holds a
+    connection, the transaction and the target's lock while `chunks` is read.
+
+    Args:
+        saver: Destination checkpointer.
+        chunks: The bundle's bytes, as an async or plain iterable of `bytes`.
+        target_thread_id: Destination thread ID (defaults to the exported thread's).
+
+    Raises:
+        TypeError: `chunks` is one bytes value, not an iterable of them.
+        ValueError: the bundle is truncated, damaged, followed by more bytes, a version 1
+            bundle or an unsupported version, holds an `opc:*` encoding, a checkpoint
+            whose `id` differs from its row's or a repeated row key; or the destination
+            thread already has rows or is written to during the import. Nothing is
+            written.
+    """
+    if isinstance(chunks, (bytes, bytearray, memoryview, str)):
+        msg = f"chunks must be an iterable of bytes chunks, not {type(chunks).__name__}"
+        raise TypeError(msg)
+    reader = _StreamReader()
+    async with aclosing(_read_rows(reader, chunks)) as batches:
+        # before the transaction: the first batch names the thread
+        rows = await anext(batches, None)
+        dest = reader.thread_id if target_thread_id is None else str(target_thread_id)
+        async with _import_transaction(saver, dest, "import_thread_stream") as target:
+            while rows is not None:
+                await target.insert(
+                    [r for r in rows if isinstance(r, ExportedCheckpoint)],
+                    [r for r in rows if isinstance(r, ExportedBlob)],
+                    [r for r in rows if isinstance(r, ExportedWrite)],
+                )
+                rows = await anext(batches, None)
+    return dest
+
+
+def import_thread_stream(
+    saver: OpenPostgresCheckpointer,
+    chunks: Iterable[bytes],
+    *,
+    target_thread_id: str | None = None,
+) -> str:
+    """[`aimport_thread_stream`][open_postgres_checkpointer.ext.aimport_thread_stream] for the sync saver."""
+    return saver._run(  # pyright: ignore[reportPrivateUsage]
+        aimport_thread_stream(
+            saver._saver,  # pyright: ignore[reportPrivateUsage]
+            chunks,
             target_thread_id=target_thread_id,
         )
     )

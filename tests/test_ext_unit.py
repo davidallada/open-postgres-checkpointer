@@ -44,17 +44,21 @@ def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
         "ExportedWrite",
         "ThreadExport",
         "aexport_thread",
+        "aexport_thread_stream",
         "afork_thread",
         "aget_channel_history",
         "aget_channel_values",
         "aget_latest_tuples",
         "aimport_thread",
+        "aimport_thread_stream",
         "export_thread",
+        "export_thread_stream",
         "fork_thread",
         "get_channel_history",
         "get_channel_values",
         "get_latest_tuples",
         "import_thread",
+        "import_thread_stream",
     }
     assert set(ext.__all__) == expected
     assert expected <= set(dir(ext))
