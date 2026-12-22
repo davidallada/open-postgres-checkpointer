@@ -105,7 +105,9 @@ updates:
     labels:
       - "deps"
       - "needs-review"
-  # Devcontainer base image + features.
+
+  # Dev container features and their lock file. The base image tag in devcontainer.json is
+  # not covered: bump it by hand.
   - package-ecosystem: "devcontainers"
     directory: "/"
     schedule:
