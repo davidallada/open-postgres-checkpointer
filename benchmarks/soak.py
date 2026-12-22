@@ -362,14 +362,14 @@ async def main_async(args: argparse.Namespace) -> None:
     run = Run(deadline=t0 + args.minutes * 60, live=[""] * args.threads)
     async with gf.open_saver(uri, gf.ARMS[ARM]) as saver:
         graph = graph_builder.compile(checkpointer=saver)
-        workers = [
-            asyncio.create_task(worker(w, graph, run)) for w in range(args.threads)
-        ]
-        # Every worker names its first thread before a sample reads it.
-        await asyncio.sleep(0)
-        samples = await sampler(t0, saver, uri, run, args.sample_s)
-        await asyncio.gather(*workers)
-        await sample(samples, t0, saver, uri, run)
+        # A worker or the sampler that fails cancels the rest: the soak ends with its error.
+        async with asyncio.TaskGroup() as tasks:
+            for w in range(args.threads):
+                tasks.create_task(worker(w, graph, run))
+            # Every worker names its first thread before a sample reads it.
+            await asyncio.sleep(0)
+            sampling = tasks.create_task(sampler(t0, saver, uri, run, args.sample_s))
+        await sample(sampling.result(), t0, saver, uri, run)
         gf.emit(
             f"\nfinal stats: {json.dumps(dataclasses.asdict(saver.stats()), sort_keys=True)}"
         )
