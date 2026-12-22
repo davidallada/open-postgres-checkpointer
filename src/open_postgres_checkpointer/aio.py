@@ -1145,6 +1145,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         One transaction: it first waits for any put or write holding the thread's head row,
         so the delete includes what they commit.
+
+        Raises:
+            psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
+                ``adelete_for_runs``) ran at the same moment. Nothing was deleted, and
+                retrying is safe.
         """
         await self.aprune([thread_id], strategy="delete")
 
@@ -1193,6 +1198,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         - It fails with ``psycopg.errors.ForeignKeyViolation`` when a writer committed a
           patch against a full copy this one deletes (the foreign key's check reads the
           latest snapshot).
+        - It, or a delete of the same thread running meanwhile, fails with
+          ``psycopg.errors.DeadlockDetected`` when each waits for rows the other locked.
 
         Raises:
             TypeError: ``thread_ids`` is a single string.
