@@ -118,6 +118,14 @@ async def _import(chunks: Iterable[bytes] | AsyncIterator[bytes]) -> str:
             frame(GOOD + BLOB), "after its end", id="record-after-the-end-record"
         ),
         pytest.param(
+            frame(GOOD + b"x"), "after its end", id="byte-after-the-end-record"
+        ),
+        pytest.param(
+            frame(GOOD + BLOB[:-1]),
+            "after its end",
+            id="cut-record-after-the-end-record",
+        ),
+        pytest.param(
             frame(THREAD + CHECKPOINT + BLOB + WRITE), "no end record", id="no-end"
         ),
         pytest.param(

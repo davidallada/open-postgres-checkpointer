@@ -942,6 +942,8 @@ class _StreamReader:
             self._refuse("it is truncated")
         if not self._ended:
             self._refuse("it has no end record")
+        if self._data or self._header is not None:
+            self._refuse("a cut record follows it after its end")
         return self._batch()
 
     def _batch(self) -> list[_ExportedRow]:
