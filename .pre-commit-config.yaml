@@ -57,7 +57,7 @@ repos:
     rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8  # frozen: v1.33.1
     hooks:
       - id: zizmor
-        args: [--config, zizmor.yml, --no-progress, --min-severity=medium]
+        args: [--no-progress, --min-severity=medium]
 
   # Fails when a hook applies to no file in the repo.
   - repo: meta
