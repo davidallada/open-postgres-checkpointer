@@ -1,5 +1,9 @@
-"""``from_conn_string`` raises a bad conninfo's own connection error at once, as upstream's
-does, instead of the pool's timeout that hides it."""
+"""How a saver is built, checked and closed, without a server: ``from_conn_string`` raises
+a bad conninfo's own connection error at once, as upstream's does, instead of the pool's
+timeout that hides it, and refuses bad pool arguments; the pool's checkout check, probe and
+connection defaults; what the constructor refuses; ``aclose``, allowlist clones and the
+unclosed-saver warning. Also ``aprune``'s thread-id deduplication and which full copies a
+page load keeps for the base cache."""
 
 from __future__ import annotations
 
@@ -442,6 +446,13 @@ async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
         right.close()
         await _connection.check_connection_fast(conn)
         assert calls == 3
+
+        conn_no_socket = _FakeConn()
+        conn_no_socket.fileno = lambda: -1
+        await _connection.check_connection_fast(
+            cast("AsyncConnection[Any]", conn_no_socket)
+        )
+        assert calls == 4
     finally:
         left.close()
         right.close()
