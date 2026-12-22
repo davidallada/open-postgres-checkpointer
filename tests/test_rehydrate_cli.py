@@ -131,10 +131,17 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
         async def __aexit__(self, *_a: Any) -> None:
             return None
 
-        async def execute(self, *_a: Any) -> Any:
+        async def execute(self, *_a: Any) -> None:
+            return None
+
+        def cursor(self, **_kwargs: Any) -> Any:
             cur = MagicMock()
+            cur.execute = AsyncMock()
             cur.fetchone = AsyncMock(return_value=(0, 0))
-            return cur
+            context = MagicMock()
+            context.__aenter__ = AsyncMock(return_value=cur)
+            context.__aexit__ = AsyncMock(return_value=None)
+            return context
 
     monkeypatch.setattr(rehydrate_module, "_scan", fake_scan)
     monkeypatch.setattr(rehydrate_module, "_rewrite", AsyncMock())
