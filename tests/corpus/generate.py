@@ -269,8 +269,9 @@ async def scenario_toast(saver: AsyncPostgresSaver) -> None:
     """A value large enough to be TOASTed: bytea crosses the 2 KiB threshold."""
 
     def big(state: ChatState) -> dict[str, list[HumanMessage]]:
-        # ~8 KiB body: far beyond Postgres' 2 KiB toast threshold, so the bytea
-        # lands out of line in pg_toast (the corpus test asserts octet > 2 KiB).
+        # ~8 KiB body: far beyond Postgres' 2 KiB toast threshold, so the bytea is
+        # compressed. One letter compresses to ~300 B, which stays in the row, not in
+        # pg_toast (the corpus test asserts octet > 2 KiB).
         return {"messages": [HumanMessage(content="L" * (8 * 1024))]}
 
     g: Any = StateGraph(ChatState)
