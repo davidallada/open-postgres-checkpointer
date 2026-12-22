@@ -246,11 +246,6 @@ async def grow(
 async def memory_bound(
     base_uri: str, k: int, mb: float, selected: frozenset[str]
 ) -> None:
-    gf.emit(
-        f"\n## Memory bound — {k} threads of ~{mb:g} MB in interleaved rounds, one saver"
-    )
-    convs = [conversation(1000 + t, int(mb * MB)) for t in range(k)]
-    rounds = max(len(starts) for _, starts in convs)
     arms = [
         arm
         for arm in (
@@ -263,6 +258,13 @@ async def memory_bound(
         )
         if gf.in_arms(selected, arm.name, delta=False)
     ]
+    if not arms:  # every arm here is on the plain graph
+        return
+    gf.emit(
+        f"\n## Memory bound — {k} threads of ~{mb:g} MB in interleaved rounds, one saver"
+    )
+    convs = [conversation(1000 + t, int(mb * MB)) for t in range(k)]
+    rounds = max(len(starts) for _, starts in convs)
     wl = f"memory-bound-{mb:g}MB"
     for arm in arms:
         uri = await gf.new_db(base_uri, f"s1_mem_{k}_{arm.name}")

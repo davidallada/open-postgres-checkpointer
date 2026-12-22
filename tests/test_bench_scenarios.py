@@ -201,3 +201,18 @@ def test_large_threads_refuses_a_memory_bound_of_no_threads(
     with pytest.raises(SystemExit) as exited:
         large.main()
     assert exited.value.code == 2
+
+
+def test_a_memory_bound_with_no_arm_selected_builds_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conversations for ``--k`` threads are megabytes each."""
+    large = importlib.import_module("large_threads")
+
+    def conversation(*_: object) -> None:
+        pytest.fail("built a conversation")
+
+    monkeypatch.setattr(large, "conversation", conversation)
+    selected = frozenset({"upstream-delta", "ours-delta"})
+
+    asyncio.run(large.memory_bound("postgresql://x", 2, 1.0, selected))
