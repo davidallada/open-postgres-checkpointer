@@ -20,7 +20,16 @@ from collections.abc import AsyncIterable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, NoReturn, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    LiteralString,
+    NamedTuple,
+    NoReturn,
+    TypeVar,
+    cast,
+)
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -440,22 +449,55 @@ def _check_checkpoint(c: ExportedCheckpoint) -> None:
         raise ValueError(msg)
 
 
-def _check_blob(b: ExportedBlob) -> None:
-    if b.type.startswith(_patch.OUR_PREFIX):
+#: The largest value an import sends: Postgres closes the connection on a message of 1 GiB
+#: or more, and 4 KiB leaves room for the row's other columns.
+_VALUE_LIMIT: Final = (1 << 30) - 4096
+
+
+def _check_value(row: str, typ: str | None, value: bytes | None) -> None:
+    if typ is not None and typ.startswith(_patch.OUR_PREFIX):
+        msg = f"export bundle {row} holds non-portable encoding {typ!r}"
+        raise ValueError(msg)
+    if value is not None and len(value) > _VALUE_LIMIT:
         msg = (
-            f"export bundle blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r}) "
-            + f"holds non-portable encoding {b.type!r}"
+            f"export bundle {row} holds a value of {len(value)} bytes; Postgres takes "
+            + f"less than 1 GiB in one statement, so at most {_VALUE_LIMIT} here"
         )
         raise ValueError(msg)
+
+
+def _check_blob(b: ExportedBlob) -> None:
+    row = f"blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r})"
+    _check_value(row, b.type, b.blob)
 
 
 def _check_write(w: ExportedWrite) -> None:
-    if w.type is not None and w.type.startswith(_patch.OUR_PREFIX):
-        msg = (
-            f"export bundle write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, "
-            + f"{w.task_id!r}, {w.idx}) holds non-portable encoding {w.type!r}"
-        )
-        raise ValueError(msg)
+    row = f"write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, {w.task_id!r}, {w.idx})"
+    _check_value(row, w.type, w.blob)
+
+
+_Row = TypeVar("_Row", ExportedCheckpoint, ExportedBlob, ExportedWrite)
+
+
+def _statements(rows: Sequence[_Row]) -> Iterator[list[_Row]]:
+    """``rows`` in order, as many at a time as one statement carries: ``_STREAM_BATCH_BYTES``
+    of values and JSON, which one larger row exceeds alone, and ``_STREAM_KEYS`` rows,
+    which bounds the keys."""
+    batch: list[_Row] = []
+    held = 0
+    for row in rows:
+        if isinstance(row, ExportedCheckpoint):
+            # default: the connection's own JSON adapters may take more types than json's
+            size = len(json.dumps((row.checkpoint, row.metadata), default=str))
+        else:
+            size = len(row.blob or b"")
+        if batch and (len(batch) == _STREAM_KEYS or held + size > _STREAM_BATCH_BYTES):
+            yield batch
+            batch, held = [], 0
+        batch.append(row)
+        held += size
+    if batch:
+        yield batch
 
 
 class _Import:
@@ -472,46 +514,46 @@ class _Import:
         blobs: Sequence[ExportedBlob],
         writes: Sequence[ExportedWrite],
     ) -> None:
-        """Insert the rows, one statement per table that has any."""
+        """Insert the rows, table by table, in the statements ``_statements`` cuts."""
         self.rows += len(checkpoints) + len(blobs) + len(writes)
-        if checkpoints:
+        for cps in _statements(checkpoints):
             await self._cur.execute(
                 _ext_sql.IMPORT_CHECKPOINTS_SQL,
                 {
                     "target": self._target,
-                    "nss": [c.checkpoint_ns for c in checkpoints],
-                    "ids": [c.checkpoint_id for c in checkpoints],
-                    "parents": [c.parent_checkpoint_id for c in checkpoints],
-                    "types": [c.type for c in checkpoints],
-                    "checkpoints": [Jsonb(c.checkpoint) for c in checkpoints],
-                    "metadatas": [Jsonb(c.metadata) for c in checkpoints],
+                    "nss": [c.checkpoint_ns for c in cps],
+                    "ids": [c.checkpoint_id for c in cps],
+                    "parents": [c.parent_checkpoint_id for c in cps],
+                    "types": [c.type for c in cps],
+                    "checkpoints": [Jsonb(c.checkpoint) for c in cps],
+                    "metadatas": [Jsonb(c.metadata) for c in cps],
                 },
             )
-        if blobs:
+        for values in _statements(blobs):
             await self._cur.execute(
                 _ext_sql.IMPORT_BLOBS_SQL,
                 {
                     "target": self._target,
-                    "nss": [b.checkpoint_ns for b in blobs],
-                    "channels": [b.channel for b in blobs],
-                    "versions": [b.version for b in blobs],
-                    "types": [b.type for b in blobs],
-                    "blobs": [b.blob for b in blobs],
+                    "nss": [b.checkpoint_ns for b in values],
+                    "channels": [b.channel for b in values],
+                    "versions": [b.version for b in values],
+                    "types": [b.type for b in values],
+                    "blobs": [b.blob for b in values],
                 },
             )
-        if writes:
+        for pending in _statements(writes):
             await self._cur.execute(
                 _ext_sql.IMPORT_WRITES_SQL,
                 {
                     "target": self._target,
-                    "nss": [w.checkpoint_ns for w in writes],
-                    "ids": [w.checkpoint_id for w in writes],
-                    "task_ids": [w.task_id for w in writes],
-                    "task_paths": [w.task_path for w in writes],
-                    "idxs": [Int4(w.idx) for w in writes],
-                    "channels": [w.channel for w in writes],
-                    "types": [w.type for w in writes],
-                    "blobs": [w.blob for w in writes],
+                    "nss": [w.checkpoint_ns for w in pending],
+                    "ids": [w.checkpoint_id for w in pending],
+                    "task_ids": [w.task_id for w in pending],
+                    "task_paths": [w.task_path for w in pending],
+                    "idxs": [Int4(w.idx) for w in pending],
+                    "channels": [w.channel for w in pending],
+                    "types": [w.type for w in pending],
+                    "blobs": [w.blob for w in pending],
                 },
             )
 
@@ -563,7 +605,8 @@ async def aimport_thread(
     Inserts plain `langgraph-checkpoint-postgres` rows (works even after `rehydrate` has
     turned patching off) in one transaction under the same target lock `acopy_thread`
     uses, and creates a fresh `opc_thread_head` row at the newest root checkpoint under a
-    new generation. Returns the imported thread ID.
+    new generation. The rows go in about 8 MiB at a time, so the thread may be larger than
+    the 1 GiB Postgres takes in one statement. Returns the imported thread ID.
 
     Import the bundle only from a trusted source. Each checkpoint's own `id` is checked
     against its row, and nothing else about the bundle's content is: the blob and write
@@ -579,7 +622,8 @@ async def aimport_thread(
 
     Raises:
         ValueError: `bundle.format_version` is unsupported, `bundle` contains `opc:*`
-            encodings, a checkpoint's `id` differs from its row's `checkpoint_id`, a row
+            encodings or a value that alone fills the 1 GiB Postgres takes in one
+            statement, a checkpoint's `id` differs from its row's `checkpoint_id`, a row
             key repeats, or the destination thread already has rows or is written to
             during the import. Nothing is written.
     """
@@ -640,7 +684,8 @@ _STREAM_FORMAT_VERSION: Final = 2
 _STREAM_BATCH_BYTES: Final = 8 * 1024 * 1024
 #: The largest chunk an export yields.
 _STREAM_CHUNK_BYTES: Final = 64 * 1024
-#: Keys an export's cursors fetch at a time, and the most rows it reads at a time.
+#: Keys an export's cursors fetch at a time, and the most rows it reads, or an import
+#: inserts, at a time.
 _STREAM_KEYS: Final = 500
 #: The compressor's window, 64 MiB, which both sides hold in memory. A channel's versions
 #: collapse only while the window is larger than one version. Above 27, `zstd -d` needs an
@@ -1100,8 +1145,9 @@ async def aimport_thread_stream(
     Raises:
         TypeError: `chunks` is one bytes value, not an iterable of them.
         ValueError: the bundle is truncated, damaged, followed by more bytes, a version 1
-            bundle or an unsupported version, holds an `opc:*` encoding, a checkpoint
-            whose `id` differs from its row's or a repeated row key; or the destination
+            bundle or an unsupported version, holds an `opc:*` encoding, a value that
+            alone fills the 1 GiB Postgres takes in one statement, a checkpoint whose
+            `id` differs from its row's or a repeated row key; or the destination
             thread already has rows or is written to during the import. Nothing is
             written.
     """

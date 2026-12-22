@@ -61,6 +61,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
+- `ext.aimport_thread` and `ext.import_thread` sent each table's rows in one statement, so a thread
+  with 1 GiB or more in one table could be exported but not imported: Postgres closed the
+  connection. Rows now go in about 8 MiB at a time, still in one transaction. One value that alone
+  is too large for a statement (more than 1 GiB less 4 KiB) is refused with a `ValueError` that
+  names its row.
 
 ## [1.4.0] - 2026-12-16
 
