@@ -59,6 +59,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `opc sweep --older-than` refuses an uppercase `M`. It read `6M` as six minutes, so a sweep meant
+  for threads idle for six months deleted nearly every idle thread. Minutes are a lowercase `m`;
+  give months in days (`180d`).
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
 
