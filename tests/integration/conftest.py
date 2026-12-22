@@ -313,12 +313,24 @@ async def fresh_db(postgres_uri: str) -> AsyncIterator[str]:
         yield uri
 
 
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def migrated_template(postgres_uri: str) -> AsyncIterator[str]:
+    """The name of a database our ``setup()`` migrated once per session. Only ever cloned
+    (:func:`db`): Postgres refuses to copy a database that has a session open."""
+    async with _new_database(postgres_uri, "migrated_template") as uri:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+            await saver.setup()
+        name = conninfo_to_dict(uri)["dbname"]
+        assert isinstance(name, str)
+        yield name
+
+
 @pytest.fixture
-async def db(fresh_db: str) -> str:
-    """The URI of a fresh database our ``setup()`` has migrated."""
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        await saver.setup()
-    return fresh_db
+async def db(postgres_uri: str, migrated_template: str) -> AsyncIterator[str]:
+    """The URI of a test's own migrated database, a copy of :func:`migrated_template`,
+    dropped after the test. Not :func:`fresh_db`."""
+    async with _new_database(postgres_uri, "db", migrated_template) as uri:
+        yield uri
 
 
 @pytest.fixture(params=[False, True], ids=["patches", "full-copies"])

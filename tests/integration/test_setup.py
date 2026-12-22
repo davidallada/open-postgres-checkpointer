@@ -56,6 +56,14 @@ def _upstreams(
 _OURS = {"opc_blob_patch", "opc_migrations", "opc_patching_off", "opc_thread_head"}
 
 
+@pytest.fixture
+async def db(fresh_db: str) -> str:
+    """These tests are about setup(), so theirs runs it, not the session's copy."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        await saver.setup()
+    return fresh_db
+
+
 async def test_setup_builds_upstreams_schema_plus_our_own_tables(
     fresh_db: str, upstream_written_db: UpstreamWrittenDb
 ) -> None:
