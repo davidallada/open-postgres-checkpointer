@@ -274,7 +274,8 @@ async def test_a_put_cancelled_between_dump_and_execute_leaves_the_next_put_work
 
     monkeypatch.setattr(ours, "_fetch", stall_the_put)
     task = asyncio.create_task(put_step(ours, last, 4, step_value(4)))
-    await stalled.wait()
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        await stalled.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
