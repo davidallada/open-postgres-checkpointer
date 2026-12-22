@@ -406,6 +406,19 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
             id="FORK_THREAD_SQL",
         ),
         pytest.param(
+            ext_sql.CHANNEL_VALUES_LATEST_OF_THREADS_SQL,
+            {
+                "thread_ids": ["t", *(f"o{k}" for k in range(1, 101))],
+                "checkpoint_ns": "",
+                "channels": ["m"],
+                "held_threads": ["t"],
+                "held_channels": ["m"],
+                "held_versions": ["000001"],
+            },
+            "checkpoint_blobs",
+            id="CHANNEL_VALUES_LATEST_OF_THREADS_SQL",
+        ),
+        pytest.param(
             _sql.REHYDRATE_PATCHES_SQL.format(after="TRUE").replace("%s", "%(limit)s"),
             {"limit": 500},
             "checkpoint_blobs",

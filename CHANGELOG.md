@@ -6,6 +6,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
+  latest checkpoints, in one round trip.
+
 ### Changed
 
 - `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`

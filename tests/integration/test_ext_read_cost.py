@@ -15,6 +15,7 @@ from open_postgres_checkpointer.ext import (
     ChannelVersion,
     aget_channel_history,
     aget_channel_values,
+    aget_latest_channel_values,
 )
 
 from ._lifecycle import config, grow, put_step, run_value, step_value
@@ -180,6 +181,32 @@ async def test_channel_values_do_not_transfer_a_base_the_saver_holds(
     }
 
 
+async def test_latest_channel_values_skip_the_held_base_of_its_own_thread_only(
+    db: str, ours: AsyncOpenPostgresCheckpointer, sent: list[DictRow]
+) -> None:
+    """Threads can share version strings, so a base is held for one thread alone."""
+    await grow(ours, "held", 3)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        last = config("cold")
+        for step in range(1, 4):
+            last = await put_step(other, last, step, run_value("x", step))
+    sent.clear()
+
+    got = await aget_latest_channel_values(ours, ["held", "cold"], ["m"])
+
+    assert got == {"held": {"m": step_value(3)}, "cold": {"m": run_value("x", 3)}}
+    assert {
+        (r["thread_id"], r["version"]): r["blob"] is None
+        for r in sent
+        if r["kind"] == "b"
+    } == {
+        ("held", "01"): True,
+        ("held", "03"): False,
+        ("cold", "01"): False,
+        ("cold", "03"): False,
+    }
+
+
 async def test_channel_history_does_not_transfer_a_base_the_saver_holds(
     ours: AsyncOpenPostgresCheckpointer, sent: list[DictRow]
 ) -> None:
@@ -217,6 +244,7 @@ async def test_ext_reads_leave_the_base_cache_and_its_counters_alone(
     before = (list(ours._base_cache._bases.items()), ours.stats())
 
     await aget_channel_values(ours, config("t"), ["m"])
+    await aget_latest_channel_values(ours, ["t"], ["m"])
     _ = [e async for e in aget_channel_history(ours, config("t"), "m", limit=1)]
 
     assert (list(ours._base_cache._bases.items()), ours.stats()) == before
@@ -239,6 +267,19 @@ async def test_channel_values_read_the_database_when_the_held_base_is_stale(
 
     assert await aget_channel_values(ours, config("t"), ["m"]) == {
         "m": run_value("x", 3)
+    }
+
+
+async def test_latest_channel_values_read_the_database_when_a_held_base_is_stale(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    for thread in ("t", "fresh"):
+        await grow(ours, thread, 3)
+    await _recreate_with_coinciding_versions(db)
+
+    assert await aget_latest_channel_values(ours, ["t", "fresh"], ["m"]) == {
+        "t": {"m": run_value("x", 3)},
+        "fresh": {"m": step_value(3)},
     }
 
 

@@ -32,8 +32,10 @@ if TYPE_CHECKING:
     )
     from open_postgres_checkpointer.ext.reads import (
         aget_channel_values,
+        aget_latest_channel_values,
         aget_latest_tuples,
         get_channel_values,
+        get_latest_channel_values,
         get_latest_tuples,
     )
 
@@ -60,6 +62,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_channel_values",
     ),
+    "aget_latest_channel_values": (
+        "open_postgres_checkpointer.ext.reads",
+        "aget_latest_channel_values",
+    ),
     "aget_latest_tuples": (
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_tuples",
@@ -74,6 +80,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "get_channel_values": (
         "open_postgres_checkpointer.ext.reads",
         "get_channel_values",
+    ),
+    "get_latest_channel_values": (
+        "open_postgres_checkpointer.ext.reads",
+        "get_latest_channel_values",
     ),
     "get_latest_tuples": (
         "open_postgres_checkpointer.ext.reads",
@@ -93,12 +103,14 @@ __all__ = [
     "afork_thread",
     "aget_channel_history",
     "aget_channel_values",
+    "aget_latest_channel_values",
     "aget_latest_tuples",
     "aimport_thread",
     "export_thread",
     "fork_thread",
     "get_channel_history",
     "get_channel_values",
+    "get_latest_channel_values",
     "get_latest_tuples",
     "import_thread",
 ]

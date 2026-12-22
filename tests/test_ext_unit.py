@@ -17,6 +17,7 @@ from open_postgres_checkpointer.ext import (
     ThreadExport,
     aget_channel_history,
     aget_channel_values,
+    aget_latest_channel_values,
     aget_latest_tuples,
     aimport_thread,
 )
@@ -47,12 +48,14 @@ def test_ext_exports_are_lazy_and_isolated_from_top_level() -> None:
         "afork_thread",
         "aget_channel_history",
         "aget_channel_values",
+        "aget_latest_channel_values",
         "aget_latest_tuples",
         "aimport_thread",
         "export_thread",
         "fork_thread",
         "get_channel_history",
         "get_channel_values",
+        "get_latest_channel_values",
         "get_latest_tuples",
         "import_thread",
     }
@@ -83,6 +86,17 @@ async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
             await aget_channel_values(saver, {"configurable": {"thread_id": "t"}}, [])
             == {}
         )
+
+
+async def test_aget_latest_channel_values_validates_and_short_circuits_empty() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(TypeError, match=r"thread_ids must be .* not a str"):
+            await aget_latest_channel_values(saver, "t", ["messages"])
+        with pytest.raises(TypeError, match=r"channels must be .* not a str"):
+            await aget_latest_channel_values(saver, ["t"], "messages")
+        assert await aget_latest_channel_values(saver, [], ["messages"]) == {}
+        assert await aget_latest_channel_values(saver, ["t"], []) == {}
 
 
 async def test_aget_channel_history_validates_limit() -> None:

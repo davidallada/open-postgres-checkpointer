@@ -303,7 +303,7 @@ async def aget_channel_history(
         )
 
     for entry in await read_with_held_bases(
-        saver, thread_id, checkpoint_ns, [channel], read
+        saver, [thread_id], checkpoint_ns, [channel], read
     ):
         yield entry
 

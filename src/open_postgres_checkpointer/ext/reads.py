@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, LiteralString, TypeVar
 
 from langgraph.checkpoint.base import get_checkpoint_id
 from langgraph.checkpoint.serde.types import (
@@ -29,23 +29,25 @@ _T = TypeVar("_T")
 
 async def read_with_held_bases(
     saver: AsyncOpenPostgresCheckpointer,
-    thread_id: str,
+    thread_ids: Iterable[str],
     checkpoint_ns: str,
     channels: Iterable[str],
     read: Callable[[Mapping[_patch.Key, _patch.Base]], Awaitable[_T]],
 ) -> _T:
-    """``read``, given the bases ``saver`` holds for ``channels`` so that the database need
-    not send them; given none, once more, when a held one turns out not to be the stored one.
+    """``read``, given the bases ``saver`` holds for ``channels`` of ``thread_ids`` so that
+    the database need not send them; given none, once more, when a held one turns out not to
+    be the stored one.
 
     It leaves the base cache's order and counters, which serve the saver's own puts and
     reads, as they are."""
-    bases = saver._base_cache.scope_bases(  # pyright: ignore[reportPrivateUsage]
-        thread_id, checkpoint_ns
-    )
+    wanted = set(channels)
     held = {
-        (thread_id, checkpoint_ns, channel, bases[channel].version): bases[channel]
-        for channel in channels
-        if channel in bases
+        (thread_id, checkpoint_ns, channel, base.version): base
+        for thread_id in thread_ids
+        for channel, base in saver._base_cache.scope_bases(  # pyright: ignore[reportPrivateUsage]
+            thread_id, checkpoint_ns
+        ).items()
+        if channel in wanted
     }
     try:
         return await read(held)
@@ -71,6 +73,14 @@ def stored_values(
     return _patch.Stored(encoded, cached_bases=held, skipped_bases=skipped)
 
 
+def _unique(names: Sequence[str], argument: str, items: str) -> list[str]:
+    """``names`` once each, in order; a bare string is refused."""
+    if isinstance(names, str):
+        msg = f"{argument} must be a sequence of {items}, not a str"
+        raise TypeError(msg)
+    return list(dict.fromkeys(map(str, names)))
+
+
 async def aget_latest_tuples(
     saver: AsyncOpenPostgresCheckpointer,
     thread_ids: Sequence[str],
@@ -92,10 +102,7 @@ async def aget_latest_tuples(
     Raises:
         TypeError: `thread_ids` is a bare string.
     """
-    if isinstance(thread_ids, str):
-        msg = "thread_ids must be a sequence of thread IDs, not a str"
-        raise TypeError(msg)
-    unique = list(dict.fromkeys(str(t) for t in thread_ids))
+    unique = _unique(thread_ids, "thread_ids", "thread IDs")
     if not unique:
         return {}
     rows = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
@@ -129,10 +136,10 @@ def get_latest_tuples(
     )
 
 
-def _delta_channel_error(channel: str) -> ValueError:
+def _delta_channel_error(thread_id: str, channel: str) -> ValueError:
     msg = (
-        f"channel {channel!r} is a DeltaChannel; aget_channel_values reads "
-        + "committed blobs only and cannot replay pending writes (use "
+        f"channel {channel!r} of thread {thread_id!r} is a DeltaChannel; a channel-value "
+        + "read returns committed values only and cannot replay pending writes (use "
         + "graph.aget_state or aget_delta_channel_history instead)"
     )
     return ValueError(msg)
@@ -140,27 +147,28 @@ def _delta_channel_error(channel: str) -> ValueError:
 
 def _decode_channel_values(
     saver: AsyncOpenPostgresCheckpointer,
-    thread_id: str,
     checkpoint_ns: str,
     rows: Sequence[DictRow],
     held: Mapping[_patch.Key, _patch.Base],
-) -> dict[str, Any]:
-    """Decode requested channels from `_ext_sql.CHANNEL_VALUES_*_SQL` rows."""
+) -> dict[str, dict[str, Any]]:
+    """Decode each thread's requested channels from `_ext_sql.CHANNEL_VALUES_*_SQL` rows."""
     stored = stored_values(
         (
-            ((thread_id, checkpoint_ns, row["channel"], row["version"]), row)
+            ((row["thread_id"], checkpoint_ns, row["channel"], row["version"]), row)
             for row in rows
             if row["kind"] == "b"
         ),
         held,
     )
-    values: dict[str, Any] = {}
+    by_thread: dict[str, dict[str, Any]] = {}
     for row in rows:
         if row["kind"] != "c":
             continue
+        thread_id: str = row["thread_id"]
         channel: str = row["channel"]
+        values = by_thread.setdefault(thread_id, {})
         if row["is_delta"]:
-            raise _delta_channel_error(channel)
+            raise _delta_channel_error(thread_id, channel)
         version: str | None = row["version"]
         if version is not None:
             key = (thread_id, checkpoint_ns, channel, version)
@@ -168,12 +176,50 @@ def _decode_channel_values(
             if vrow is not None and vrow.typ != "empty":
                 decoded = saver.serde.loads_typed(stored.raw(key))
                 if isinstance(decoded, _DeltaSnapshot):
-                    raise _delta_channel_error(channel)
+                    raise _delta_channel_error(thread_id, channel)
                 values[channel] = decoded
                 continue
         if row["has_inline"]:
             values[channel] = row["inline"]
-    return values
+    return by_thread
+
+
+async def _read_channel_values(
+    saver: AsyncOpenPostgresCheckpointer,
+    statement: LiteralString,
+    params: Mapping[str, object],
+    thread_ids: Sequence[str],
+    checkpoint_ns: str,
+    channels: Sequence[str],
+    on_thread: Callable[
+        [Callable[[], dict[str, dict[str, Any]]]],
+        Awaitable[dict[str, dict[str, Any]]],
+    ],
+) -> dict[str, dict[str, Any]]:
+    """Run ``statement``, one of `_ext_sql.CHANNEL_VALUES_*_SQL`, and decode its rows
+    through ``on_thread``. ``params`` are its parameters that pick the checkpoints."""
+
+    async def read(
+        held: Mapping[_patch.Key, _patch.Base],
+    ) -> dict[str, dict[str, Any]]:
+        rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+            statement,
+            {
+                **params,
+                "checkpoint_ns": checkpoint_ns,
+                "channels": channels,
+                "held_threads": [key[0] for key in held],
+                "held_channels": [key[2] for key in held],
+                "held_versions": [key[3] for key in held],
+            },
+        )
+        if not rows:
+            return {}
+        return await on_thread(
+            lambda: _decode_channel_values(saver, checkpoint_ns, rows, held)
+        )
+
+    return await read_with_held_bases(saver, thread_ids, checkpoint_ns, channels, read)
 
 
 async def aget_channel_values(
@@ -201,38 +247,24 @@ async def aget_channel_values(
         ValueError: A requested channel is a `DeltaChannel`, whose state requires
             replaying pending writes through its reducer.
     """
-    if isinstance(channels, str):
-        msg = "channels must be a sequence of channel names, not a str"
-        raise TypeError(msg)
-    unique = list(dict.fromkeys(channels))
+    unique = _unique(channels, "channels", "channel names")
     if not unique:
         return {}
     configurable = config.get("configurable", {})
     thread_id: str = configurable["thread_id"]
-    checkpoint_ns: str = configurable.get("checkpoint_ns", "")
     checkpoint_id = get_checkpoint_id(config)
-
-    async def read(held: Mapping[_patch.Key, _patch.Base]) -> dict[str, Any]:
-        rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-            _ext_sql.CHANNEL_VALUES_BY_ID_SQL
-            if checkpoint_id
-            else _ext_sql.CHANNEL_VALUES_LATEST_SQL,
-            {
-                "thread_id": thread_id,
-                "checkpoint_ns": checkpoint_ns,
-                "checkpoint_id": checkpoint_id,
-                "channels": unique,
-                "held_channels": [key[2] for key in held],
-                "held_versions": [key[3] for key in held],
-            },
-        )
-        if not rows:
-            return {}
-        return await saver._on_codec_thread(  # pyright: ignore[reportPrivateUsage]
-            lambda: _decode_channel_values(saver, thread_id, checkpoint_ns, rows, held)
-        )
-
-    return await read_with_held_bases(saver, thread_id, checkpoint_ns, unique, read)
+    by_thread = await _read_channel_values(
+        saver,
+        _ext_sql.CHANNEL_VALUES_BY_ID_SQL
+        if checkpoint_id
+        else _ext_sql.CHANNEL_VALUES_LATEST_SQL,
+        {"thread_id": thread_id, "checkpoint_id": checkpoint_id},
+        [thread_id],
+        configurable.get("checkpoint_ns", ""),
+        unique,
+        saver._on_codec_thread,  # pyright: ignore[reportPrivateUsage]
+    )
+    return by_thread.get(thread_id, {})
 
 
 def get_channel_values(
@@ -246,5 +278,69 @@ def get_channel_values(
             saver._saver,  # pyright: ignore[reportPrivateUsage]
             config,
             channels,
+        )
+    )
+
+
+async def aget_latest_channel_values(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread_ids: Sequence[str],
+    channels: Sequence[str],
+    *,
+    checkpoint_ns: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Read only the requested committed channels of each thread's latest checkpoint, in one
+    round trip.
+
+    Each thread's values are what
+    [`aget_channel_values`][open_postgres_checkpointer.ext.aget_channel_values] returns for
+    it: requested channels absent from its checkpoint are omitted, and pending writes are
+    not read or overlaid. Threads with no checkpoint in `checkpoint_ns` are omitted, so a
+    thread that holds none of `channels` maps to `{}`. Returns `{}` when `thread_ids` or
+    `channels` is empty.
+
+    Args:
+        saver: Checkpointer whose database to query.
+        thread_ids: Thread IDs to read.
+        channels: Channel names to load.
+        checkpoint_ns: Checkpoint namespace to read (default `""`, the root namespace).
+
+    Raises:
+        TypeError: `thread_ids` or `channels` is a bare string.
+        ValueError: A requested channel is a `DeltaChannel` in one of the threads, whose
+            state requires replaying pending writes through its reducer.
+    """
+    unique_threads = _unique(thread_ids, "thread_ids", "thread IDs")
+    unique_channels = _unique(channels, "channels", "channel names")
+    if not unique_threads or not unique_channels:
+        return {}
+    by_thread = await _read_channel_values(
+        saver,
+        _ext_sql.CHANNEL_VALUES_LATEST_OF_THREADS_SQL,
+        {"thread_ids": unique_threads},
+        unique_threads,
+        checkpoint_ns,
+        unique_channels,
+        # Not the codec thread, as in `aget_latest_tuples`.
+        asyncio.to_thread,
+    )
+    return {tid: by_thread[tid] for tid in unique_threads if tid in by_thread}
+
+
+def get_latest_channel_values(
+    saver: OpenPostgresCheckpointer,
+    thread_ids: Sequence[str],
+    channels: Sequence[str],
+    *,
+    checkpoint_ns: str = "",
+) -> dict[str, dict[str, Any]]:
+    """[`aget_latest_channel_values`][open_postgres_checkpointer.ext.aget_latest_channel_values]
+    for the sync saver."""
+    return saver._run(  # pyright: ignore[reportPrivateUsage]
+        aget_latest_channel_values(
+            saver._saver,  # pyright: ignore[reportPrivateUsage]
+            thread_ids,
+            channels,
+            checkpoint_ns=checkpoint_ns,
         )
     )

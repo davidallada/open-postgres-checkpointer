@@ -8,9 +8,8 @@ from open_postgres_checkpointer import _sql as _core_sql
 
 # ── aget_latest_tuples ──────────────────────────────────────────────────────────────────
 
-# Latest checkpoint per requested thread in one namespace, decoded through core `_load_page`.
-LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[reportPrivateUsage]
-    """
+# Latest checkpoint per requested thread in one namespace.
+_LATEST_OF_THREADS: LiteralString = """
     SELECT c.thread_id, c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id,
            c.checkpoint, c.metadata
     FROM unnest(%(thread_ids)s::text[]) AS t(thread_id)
@@ -22,24 +21,27 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
         ORDER BY x.checkpoint_id DESC
         LIMIT 1
     ) c"""
+
+# Decoded through core `_load_page`.
+LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[reportPrivateUsage]
+    _LATEST_OF_THREADS
 )
 
 
-# ── aget_channel_values ─────────────────────────────────────────────────────────────────
+# ── aget_channel_values / aget_latest_channel_values ────────────────────────────────────
 
 
-def _channel_values_sql(target: LiteralString) -> LiteralString:
+def _channel_values_sql(page: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
-    (plus any patch bases) for one checkpoint.
+    (plus any patch bases) for the checkpoints ``page`` selects, at most one per thread.
 
-    A base that ``%(held_channels)s``/``%(held_versions)s`` name comes back with a NULL
-    ``blob``, as in core's ``_read_sql``: the caller holds it in the base cache."""
+    Each thread has a ``c`` row per requested channel, and none when it has no checkpoint.
+    A base that ``%(held_threads)s``/``%(held_channels)s``/``%(held_versions)s`` name comes
+    back with a NULL ``blob``, as in core's ``_read_sql``: the caller holds it in the base
+    cache."""
     bases = _core_sql._with_bases(skip=True)  # pyright: ignore[reportPrivateUsage]
     return f"""
-WITH cp AS MATERIALIZED (
-    SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata
-    FROM checkpoints
-    WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s{target}
+WITH cp AS MATERIALIZED ({page}
 ),
 wanted_ch AS (
     SELECT ch FROM unnest(%(channels)s::text[]) AS u(ch)
@@ -61,16 +63,18 @@ keys AS (
     SELECT thread_id, checkpoint_ns, channel, version FROM vers WHERE version IS NOT NULL
 ),
 {bases}
-SELECT 'c'::text AS kind, v.channel, v.version, v.inline, v.has_inline, v.is_delta,
+SELECT 'c'::text AS kind, v.thread_id, v.channel, v.version, v.inline, v.has_inline, v.is_delta,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version
 FROM vers v
 UNION ALL
-SELECT 'b'::text AS kind, k.channel, bl.version, NULL::jsonb, FALSE, FALSE,
+SELECT 'b'::text AS kind, k.thread_id, k.channel, bl.version, NULL::jsonb, FALSE, FALSE,
        bl.type,
        CASE WHEN k.is_base_only AND EXISTS (
-           SELECT 1 FROM unnest(%(held_channels)s::text[], %(held_versions)s::text[])
-               AS h(channel, version)
-           WHERE h.channel = k.channel AND h.version = k.version
+           SELECT 1 FROM unnest(%(held_threads)s::text[], %(held_channels)s::text[],
+                                %(held_versions)s::text[])
+               AS h(thread_id, channel, version)
+           WHERE h.thread_id = k.thread_id AND h.channel = k.channel
+             AND h.version = k.version
        ) THEN NULL::bytea ELSE bl.blob END,
        k.base_version
 FROM wanted k
@@ -83,11 +87,18 @@ CROSS JOIN LATERAL (
 """  # noqa: S608 -- interpolates only fixed predicates
 
 
+_ONE_THREAD: LiteralString = """
+    SELECT thread_id, checkpoint_ns, checkpoint, metadata
+    FROM checkpoints
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"""
 CHANNEL_VALUES_BY_ID_SQL: LiteralString = _channel_values_sql(
-    " AND checkpoint_id = %(checkpoint_id)s"
+    _ONE_THREAD + " AND checkpoint_id = %(checkpoint_id)s"
 )
 CHANNEL_VALUES_LATEST_SQL: LiteralString = _channel_values_sql(
-    " ORDER BY checkpoint_id DESC LIMIT 1"
+    _ONE_THREAD + " ORDER BY checkpoint_id DESC LIMIT 1"
+)
+CHANNEL_VALUES_LATEST_OF_THREADS_SQL: LiteralString = _channel_values_sql(
+    _LATEST_OF_THREADS
 )
 
 

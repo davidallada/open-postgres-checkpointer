@@ -623,8 +623,8 @@ Each saver maintains a byte-bounded LRU `BaseCache` (default **64 MiB**, configu
   the full blobs from Postgres. Measured on Postgres 16 (485 KiB compressed / 1.1 MiB raw base):
   `2.784 ms` → **`0.916 ms` (−67.1%, 3.04× faster)**, with zero overhead on cold reads (which stay
   on plain `GET_LATEST_SQL`).
-- **`ext/` reads use held bases, never fill the cache:** `aget_channel_values` and
-  `aget_channel_history` skip a base `BaseCache` holds the same way, and re-fetch on a stale one,
+- **`ext/` reads use held bases, never fill the cache:** `aget_channel_values`,
+  `aget_latest_channel_values` and `aget_channel_history` skip a base `BaseCache` holds the same way, and re-fetch on a stale one,
   but they add no entry and leave the LRU order alone, so a one-off read cannot push out a base a
   live run patches against. `aget_latest_tuples` reads every base from Postgres.
 - **Fast cold-cache base lookup (`BASES_SQL`):** On a cold direct `aput`, `BASES_SQL` extracts
@@ -664,8 +664,8 @@ query plans:
   saver's CPU-bound serialization, deserialization, and zstd compression off the asyncio event loop
   so network I/O and concurrent coroutines stay responsive, while confining zstd's short-lived large
   buffers to a **single glibc malloc arena** rather than fragmenting RSS across a multi-thread pool.
-- **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aget_latest_tuples` and
-  `aget_channel_history` decode with `asyncio.to_thread` instead, so a long decode does not hold up
+- **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aget_latest_tuples`,
+  `aget_latest_channel_values` and `aget_channel_history` decode with `asyncio.to_thread` instead, so a long decode does not hold up
   live puts and reads. `aget_channel_values` and `aget_delta_channel_history` stay on the codec
   thread.
 - **Pending writes serialize on the event loop:** `aput_writes` serializes on the event loop and
