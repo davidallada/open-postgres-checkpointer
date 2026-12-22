@@ -37,7 +37,7 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _new_database, _subgraph_graph
+from .conftest import _Chat, _chat_graph, _new_database, _subgraph_graph
 
 pytestmark = pytest.mark.integration
 
@@ -52,7 +52,10 @@ async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
     saver: AsyncOpenPostgresCheckpointer, postgres_uri: str
 ) -> None:
     # Build a rich thread with patches, DeltaChannel history, pending writes, and subgraphs.
-    app = big_graph().compile(checkpointer=saver)
+    builder = big_graph()
+    builder.add_node("child", _chat_graph(_Chat).compile())
+    builder.add_edge("model", "child")
+    app = builder.compile(checkpointer=saver)
     await run_turns(app, "src", 5)
     head = await saver.aget_tuple(config("src"))
     assert head is not None
@@ -62,6 +65,7 @@ async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
 
     bundle = await aexport_thread(saver, "src")
     assert bundle is not None
+    assert any(c.checkpoint_ns.startswith("child:") for c in bundle.checkpoints)
     # Every exported blob and write must be plain upstream format (no opc:* tags).
     assert all(not b.type.startswith("opc:") for b in bundle.blobs)
     assert all(w.type is None or not w.type.startswith("opc:") for w in bundle.writes)
@@ -86,7 +90,7 @@ async def test_export_and_import_round_trip_with_patches_delta_and_subgraphs(
             assert up_head.checkpoint["id"] == head.checkpoint["id"]
 
         # Continuing execution on the imported thread works cleanly.
-        dst_app = big_graph().compile(checkpointer=dst_saver)
+        dst_app = builder.compile(checkpointer=dst_saver)
         await dst_app.ainvoke(
             {"messages": [{"role": "user", "content": "after-import"}]},
             config("dst"),
