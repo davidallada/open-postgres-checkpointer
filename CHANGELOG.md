@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
+  instead of checking one out per thread, and give it back between two threads whenever another
+  client waits for a connection, so a live put or read still waits for one thread's delete at
+  most (#53).
+
 ### Fixed
 
 - `setup()` also clears an inherited `lock_timeout` and, on Postgres 17 and later,
