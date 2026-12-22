@@ -21,6 +21,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `ext.aget_channel_history(limit=N)` fetches only the stored values and pending writes its `N`
+  entries are built from: a plain channel's `N` versions, or a `DeltaChannel`'s writes back to the
+  nearest snapshot. It fetched the channel's whole history before. The entries are the same.
+- `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
+  the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
+  cache.
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at

@@ -30,8 +30,11 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
 
 def _channel_values_sql(target: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
-    (plus any patch bases) for one checkpoint."""
-    bases = _core_sql._with_bases(skip=False)  # pyright: ignore[reportPrivateUsage]
+    (plus any patch bases) for one checkpoint.
+
+    A base that ``%(held_channels)s``/``%(held_versions)s`` name comes back with a NULL
+    ``blob``, as in core's ``_read_sql``: the caller holds it in the base cache."""
+    bases = _core_sql._with_bases(skip=True)  # pyright: ignore[reportPrivateUsage]
     return f"""
 WITH cp AS MATERIALIZED (
     SELECT thread_id, checkpoint_ns, checkpoint_id, checkpoint, metadata
@@ -63,7 +66,13 @@ SELECT 'c'::text AS kind, v.channel, v.version, v.inline, v.has_inline, v.is_del
 FROM vers v
 UNION ALL
 SELECT 'b'::text AS kind, k.channel, bl.version, NULL::jsonb, FALSE, FALSE,
-       bl.type, bl.blob, k.base_version
+       bl.type,
+       CASE WHEN k.is_base_only AND EXISTS (
+           SELECT 1 FROM unnest(%(held_channels)s::text[], %(held_versions)s::text[])
+               AS h(channel, version)
+           WHERE h.channel = k.channel AND h.version = k.version
+       ) THEN NULL::bytea ELSE bl.blob END,
+       k.base_version
 FROM wanted k
 CROSS JOIN LATERAL (
     SELECT version, type, blob FROM checkpoint_blobs
@@ -242,12 +251,20 @@ FROM refusal r
 def _channel_history_sql(target: LiteralString) -> LiteralString:
     """Walk the parent chain from one checkpoint to root for a single channel.
 
-    Returns three row kinds in one snapshot:
-    - ``c``: each checkpoint hop on the chain (``depth`` 0 at target, increasing toward root);
-    - ``b``: each distinct stored blob version for ``%(channel)s`` on the chain (plus its
-      ``opc_blob_patch`` base);
-    - ``w``: pending writes for ``%(channel)s`` on those hops (populated only when at least
-      one hop records ``counters_since_delta_snapshot`` for ``%(channel)s``).
+    Returns three row kinds in one snapshot, all from the ``needed`` hops only:
+    - ``c``: each checkpoint hop (``depth`` 0 at target, increasing toward root);
+      ``is_delta`` is the whole chain's: whether any hop records
+      ``counters_since_delta_snapshot`` for ``%(channel)s``;
+    - ``b``: each distinct stored blob version for ``%(channel)s`` (plus its
+      ``opc_blob_patch`` base, with a NULL ``blob`` when it is only a base and
+      ``%(held_version)s`` names it: the caller holds it in the base cache);
+    - ``w``: pending writes for ``%(channel)s`` (only on an ``is_delta`` chain), but not
+      the target's own, which come after its value.
+
+    ``needed`` holds what the newest ``%(limit)s`` changes of the channel's version are
+    read from: the hops back to the oldest of those changes, then on to the nearest hop
+    that holds a value to replay from. It is the whole chain when ``%(limit)s`` is NULL,
+    the chain has fewer changes, or no such value exists.
     """
     return f"""
 WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
@@ -307,8 +324,42 @@ chain AS MATERIALIZED (
         LIMIT 1
     ) c
 ),
+-- where the version differs from the parent's, newest first; numeric takes any int limit
+changes AS (
+    SELECT depth, row_number() OVER (ORDER BY depth) AS nth
+    FROM (
+        SELECT depth, version, lag(version) OVER (ORDER BY depth DESC) AS parent_version
+        FROM chain
+    ) v
+    WHERE version IS NOT NULL AND version IS DISTINCT FROM parent_version
+),
+needed AS MATERIALIZED (
+    SELECT * FROM chain
+    WHERE depth <= coalesce((
+        SELECT s.depth
+        -- OFFSET 0 keeps the sort inside, so LIMIT 1 stops probing at the first match
+        FROM (
+            SELECT depth, version, inline FROM chain
+            WHERE depth >= (SELECT depth FROM changes WHERE nth = %(limit)s::numeric)
+            ORDER BY depth
+            OFFSET 0
+        ) s
+        WHERE s.version IS NOT NULL
+          AND (
+              coalesce(s.inline, 'null') <> 'null'
+              -- OFFSET 0: a primary-key probe per hop, never a hash of the channel's blobs
+              OR EXISTS (
+                  SELECT 1 FROM checkpoint_blobs
+                  WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+                    AND channel = %(channel)s AND version = s.version AND type <> 'empty'
+                  OFFSET 0
+              )
+          )
+        LIMIT 1
+    ), (SELECT max(depth) FROM chain))
+),
 vers AS MATERIALIZED (
-    SELECT DISTINCT version FROM chain WHERE version IS NOT NULL
+    SELECT DISTINCT version FROM needed WHERE version IS NOT NULL
 ),
 blob_keys AS MATERIALIZED (
     SELECT v.version, p.base_version
@@ -329,14 +380,19 @@ has_delta AS (
     SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
 )
 SELECT 'c'::text AS kind, c.depth, c.checkpoint_id, c.parent_checkpoint_id,
-       c.version, c.inline, c.has_inline, c.is_delta, c.metadata, c.created_at,
+       c.version, c.inline, c.has_inline, (SELECT need_writes FROM has_delta) AS is_delta,
+       c.metadata, c.created_at,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version,
        NULL::text AS task_id, NULL::text AS task_path, NULL::int AS idx
-FROM chain c
+FROM needed c
 UNION ALL
 SELECT 'b'::text, NULL::int, NULL::text, NULL::text,
        bl.version, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
-       bl.type, bl.blob, k.base_version, NULL::text, NULL::text, NULL::int
+       bl.type,
+       CASE WHEN bl.version = %(held_version)s::text
+                 AND NOT EXISTS (SELECT 1 FROM vers v WHERE v.version = bl.version)
+            THEN NULL::bytea ELSE bl.blob END,
+       k.base_version, NULL::text, NULL::text, NULL::int
 FROM fetch_keys k
 CROSS JOIN LATERAL (
     SELECT version, type, blob FROM checkpoint_blobs
@@ -348,7 +404,7 @@ UNION ALL
 SELECT 'w'::text, c.depth, c.checkpoint_id, NULL::text,
        NULL::text, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
        cw.type, cw.blob, NULL::text, cw.task_id, cw.task_path, cw.idx
-FROM chain c
+FROM needed c
 CROSS JOIN LATERAL (
     SELECT type, blob, task_id, task_path, idx FROM checkpoint_writes
     WHERE (SELECT need_writes FROM has_delta)
@@ -356,6 +412,7 @@ CROSS JOIN LATERAL (
       AND checkpoint_id = c.checkpoint_id AND channel = %(channel)s
     OFFSET 0
 ) cw
+WHERE c.depth > 0
 """  # noqa: S608 -- interpolates only fixed predicates
 
 

@@ -44,7 +44,7 @@ def _numbered(text: LiteralString) -> LiteralString:
 
 def _positional(text: LiteralString, names: Iterable[LiteralString]) -> LiteralString:
     """``text`` for ``PREPARE``: its parameters, in the order of ``names``, as ``$1``..."""
-    dollars: tuple[LiteralString, ...] = ("$1", "$2", "$3", "$4", "$5")
+    dollars: tuple[LiteralString, ...] = ("$1", "$2", "$3", "$4", "$5", "$6", "$7")
     for dollar, name in zip(dollars, names, strict=False):
         text = text.replace("%(" + name + ")s", dollar)
     return text
@@ -363,9 +363,27 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
     [
         pytest.param(
             ext_sql.CHANNEL_HISTORY_LATEST_SQL,
-            {"thread_id": "t", "checkpoint_ns": "", "channel": "m"},
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channel": "m",
+                "limit": None,
+                "held_version": None,
+            },
             "checkpoints",
             id="CHANNEL_HISTORY_LATEST_SQL",
+        ),
+        pytest.param(
+            ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channel": "m",
+                "limit": 10,
+                "held_version": "000001",
+            },
+            "checkpoints",
+            id="CHANNEL_HISTORY_LATEST_SQL-limited",
         ),
         pytest.param(
             ext_sql.CHANNEL_HISTORY_BY_ID_SQL,
@@ -374,6 +392,8 @@ async def _long_thread_among_many(conn: AsyncConnection[Any]) -> None:
                 "checkpoint_ns": "",
                 "checkpoint_id": f"{_CHAIN:06d}",
                 "channel": "m",
+                "limit": None,
+                "held_version": None,
             },
             "checkpoints",
             id="CHANNEL_HISTORY_BY_ID_SQL",
