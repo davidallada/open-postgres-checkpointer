@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `PatchConfig(compression_level=N)`: the zstd level, 1 to 22, of the full copies a put stores
+  ([ADR-0053](docs/adr/0053-full-copy-compression-level.md), #56). The default, 3, writes the same
+  bytes as before. Patches and pending writes stay at level 3. `CalibrationReport.to_dict()` and
+  `opc-calibrate --json` now include the field in each configuration.
 - `ext.aexport_thread_stream` and `ext.aimport_thread_stream` (sync: `export_thread_stream`,
   `import_thread_stream`): a thread as a stream of bytes, bundle format version 2, exported and
   imported in memory that does not grow with the thread's length. Values stay plain upstream bytes;

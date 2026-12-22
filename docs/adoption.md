@@ -275,6 +275,12 @@ refuses calls in child processes with `CheckpointerError`.
   (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
   every reader decodes stored values from their type tags regardless of the writer's thresholds
   ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)).
+- **Compression level.** `PatchConfig(compression_level=N)` sets the zstd level, 1 to 22 (default
+  3), of the full copies a put stores. A higher level trades client CPU for disk: `aput` waits for
+  the compression, and so does every other put and read of that saver, since they share one codec
+  thread. The cost grows with the value, and the highest levels can hold a put of a large value
+  for seconds. Patches and pending writes stay at level 3, so a workload stored mostly as those
+  gains little ([ADR-0053](adr/0053-full-copy-compression-level.md)).
 
 ## Command-line operations
 
@@ -415,7 +421,9 @@ The report also breaks the sampled bytes down by table (blobs or pending writes)
 (`root` for the empty `checkpoint_ns`, `subgraph` for any other) and channel. Each row shows its
 decoded bytes, which are what upstream stores, and its projected stored bytes under the
 recommended configuration. The text output gives root and subgraph totals and the ten channels
-with the most stored bytes; `--json` and `CorpusStats.channel_bytes` list every channel. The
+with the most stored bytes; `--json` and `CorpusStats.channel_bytes` list every channel. Both the
+projection and the recommended configuration use zstd level 3, whatever level your savers write
+with; keep another one with `dataclasses.replace(report.recommended_config, compression_level=N)`. The
 breakdown describes the sample: when `--max-bytes` cut a thread, it covers the shared early
 checkpoint prefix of each cut thread, not the whole database.
 

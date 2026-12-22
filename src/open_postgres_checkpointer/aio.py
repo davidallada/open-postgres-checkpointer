@@ -86,7 +86,7 @@ import warnings
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
 
@@ -403,7 +403,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             both base caching and patching: writes store zstd-compressed full copies
             (unlike ``full_copies_only=True``, which writes plain upstream-readable rows),
             while reads still decode existing patches without building cached bases.
-        patch_config: Write-side compression and patching thresholds
+        patch_config: Write-side compression and patching thresholds and zstd level
             ([`PatchConfig`][open_postgres_checkpointer.PatchConfig]; defaults to
             `DEFAULT_PATCH_CONFIG`).
     """
@@ -432,6 +432,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self.full_copies_only = full_copies_only
         self.patch_config = (
             _patch.DEFAULT_PATCH_CONFIG if patch_config is None else patch_config
+        )
+        # Small pending writes compress on the event loop, whose lag budget (ADR-0049) was
+        # measured at the default level, so no writes take a higher one (ADR-0053).
+        self._writes_config = replace(
+            self.patch_config, compression_level=_patch.COMPRESSION_LEVEL
         )
 
         # The latest full copy per channel, to patch new values against; LRU, byte-bounded.
@@ -1045,7 +1050,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             if upsert or idx not in by_idx:
                 by_idx[idx] = (channel, value)
         full_copies = self._full_copies
-        patch_config = self.patch_config
+        writes_config = self._writes_config
 
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
@@ -1060,7 +1065,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # A write has no base, so it is never a patch: compressed as a full copy when
             # that is smaller. The version only matters against a base.
             return [
-                _patch.encode(t, raw, None, version="", config=patch_config)
+                _patch.encode(t, raw, None, version="", config=writes_config)
                 for t, raw in dumped
             ]
 
