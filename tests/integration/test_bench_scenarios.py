@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.integration
 
+#: An empty-schema baseline of nothing, for a test that reads no disk figure.
+_NO_SCHEMA = gf.Measurement("empty", 0, 0, 0, 0, 0, 0, 0, "", (), ())
+
 
 def _recorder(into: list[tuple[Any, ...]]) -> Callable[..., None]:
     """A stand-in for a harness's ``_cell`` / ``_lat`` that keeps (arm, workload, metric, value)."""
@@ -211,7 +214,7 @@ async def test_core_set_racing_pruner_stops_once_upstream_refuses(
     monkeypatch.setattr(core_set, "asyncio", _CountingAsyncio())
     monkeypatch.setattr(core_set, "RETAIN_VARIANTS", ("racing",))
     monkeypatch.setattr(core_set, "_SELECTED", frozenset({"upstream-delta"}))
-    await core_set.retention(postgres_uri, 20, {"upstream": 0})
+    await core_set.retention(postgres_uri, 20, {"upstream": _NO_SCHEMA})
     assert refused[0], "upstream's aprune never refused the DeltaChannel thread"
     assert after_refusal[0] == 1
 
@@ -238,7 +241,7 @@ async def test_core_set_fleet_rss_growth_leaves_out_the_value_checks(
     monkeypatch.setattr(core_set, "_cell", _recorder(cells))
     monkeypatch.setattr(core_set, "FLEET_VARIANTS", ("one-saver",))
     monkeypatch.setattr(core_set, "_SELECTED", frozenset({"ours"}))
-    await core_set.fleet(postgres_uri, 2, [0.01], 2, {"ours": 0})
+    await core_set.fleet(postgres_uri, 2, [0.01], 2, {"ours": _NO_SCHEMA})
     assert [v for _, _, m, v in cells if m == "peak_rss_growth_kb"] == [0]
 
 
@@ -427,8 +430,8 @@ async def test_s6_listing_drops_its_database(
     assert not await _database_exists(postgres_uri, gf.bench_db_name("s6_list_50"))
 
 
-async def test_empty_schema_bytes_drops_its_database(postgres_uri: str) -> None:
-    await gf.empty_schema_bytes(postgres_uri, gf.ARMS["upstream"])
+async def test_empty_schema_drops_its_database(postgres_uri: str) -> None:
+    await gf.empty_schema(postgres_uri, gf.ARMS["upstream"])
     assert not await _database_exists(postgres_uri, gf.bench_db_name("empty_upstream"))
 
 
@@ -442,7 +445,9 @@ async def test_core_set_xns_estimate_never_patches_what_encode_refuses(
     )
     monkeypatch.setattr(core_set, "_SELECTED", frozenset({"ours"}))
     monkeypatch.setattr(core_set, "_cell", _recorder(cells))
-    await core_set.supervisor(postgres_uri, 3, 3, 10, {"ours": 0, "upstream": 0})
+    await core_set.supervisor(
+        postgres_uri, 3, 3, 10, dict.fromkeys(("ours", "upstream"), _NO_SCHEMA)
+    )
     would_patch = [v for _, _, m, v in cells if m == "xns_would_patch"]
     full_copies = [v for _, _, m, v in cells if m == "xns_full_copies"]
     assert would_patch

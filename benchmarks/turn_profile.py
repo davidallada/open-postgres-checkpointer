@@ -394,12 +394,12 @@ async def _disk(base_uri: str, n: int) -> None:
     gf.emit(f"\n## Disk — one W-delta thread of N={n} turns, bytes after VACUUM")
     totals: dict[str, int] = {}
     for arm in DISK_ARMS:
-        empty = await gf.empty_schema_bytes(base_uri, arm)
+        empty = await gf.empty_schema(base_uri, arm)
         with _plain_writes(arm):
             r = await gf.run_cell(base_uri, WORKLOAD, arm, n, 0)
         gf.report_cell(r)
         gf.emit_disk_cells(HARNESS, arm.name, WORKLOAD, n, r.m, empty, r.peak_rss_kb)
-        totals[arm.name] = r.m.total_bytes - empty
+        totals[arm.name] = r.m.total_bytes - empty.total_bytes
         writes = dict(r.m.per_table).get("checkpoint_writes", 0)
         gf.emit(
             f"DISK {arm.name:<18} above-empty={totals[arm.name]:,} checkpoint_writes={writes:,}"

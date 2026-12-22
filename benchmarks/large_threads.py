@@ -177,7 +177,7 @@ async def grow(
     delta: bool,
     mb: float,
     conv: Any,
-    empty: int,
+    empty: gf.Measurement,
     *,
     warm: bool,
 ) -> None:
@@ -226,7 +226,7 @@ async def grow(
     await gf.drop_db(base_uri, gf.bench_db_name(f"s1_large_{wl}_{name}"))
     gf.emit(
         f"LARGE {wl:<20} {name:<9} runs={len(starts)} total={m.total_bytes:>14,} "
-        f"above-empty={m.total_bytes - empty:>14,} "
+        f"above-empty={m.total_bytes - empty.total_bytes:>14,} "
         f"per-table={dict(m.per_table)} "
         f"aput p50/p95={_p(puts)} get p50/p95={_p(get_ms)} "
         f"client cpu/run p50/p95={_p(run_cpu)} rss growth={peak_kb / 1024:.1f}MB "
@@ -306,11 +306,13 @@ async def run(args: Any) -> None:
     t0 = time.perf_counter()
     sizes = [float(x) for x in args.sizes.split(",")]
     arms = [(name, d) for name, d in ARMS if gf.in_arms(args.arms, name, delta=d)]
-    empty: dict[str, int] = {}
+    empty: dict[str, gf.Measurement] = {}
     for name in dict.fromkeys(name for name, _ in arms):
-        empty[name] = await gf.empty_schema_bytes(base_uri, gf.ARMS[name])
-        gf.emit(f"EMPTY {name:<9} schema bytes after setup + VACUUM={empty[name]:,}")
-        _cell(name, "empty-schema", 0, "total_bytes", empty[name], "bytes")
+        empty[name] = await gf.empty_schema(base_uri, gf.ARMS[name])
+        gf.emit(
+            f"EMPTY {name:<9} schema bytes after setup + VACUUM={empty[name].total_bytes:,}"
+        )
+        _cell(name, "empty-schema", 0, "total_bytes", empty[name].total_bytes, "bytes")
     for mb in sizes:
         per_run = "one saver for every run" if args.warm else "a fresh saver per run"
         gf.emit(f"\n## Growth to ~{mb:g} MB, {per_run}")

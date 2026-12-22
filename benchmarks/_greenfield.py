@@ -405,10 +405,10 @@ def emit_disk_cells(
     workload: str,
     n: int,
     m: Measurement,
-    empty: int,
+    empty: Measurement,
     peak_rss_kb: int,
 ) -> None:
-    """The disk and memory cells of one measured cell: *empty* is the arm's empty-schema bytes."""
+    """The disk and memory cells of one measured cell: *empty* is the arm's empty schema."""
     cell(harness, arm, workload, n, "total_bytes", m.total_bytes, "bytes")
     cell(
         harness,
@@ -416,7 +416,7 @@ def emit_disk_cells(
         workload,
         n,
         "bytes_above_empty_schema",
-        m.total_bytes - empty,
+        m.total_bytes - empty.total_bytes,
         "bytes",
     )
     cell(
@@ -425,7 +425,7 @@ def emit_disk_cells(
         workload,
         n,
         "used_bytes_above_empty_schema",
-        m.used_bytes - empty,
+        m.used_bytes - empty.used_bytes,
         "bytes",
     )
     cell(harness, arm, workload, n, "index_bytes", m.index_bytes, "bytes")
@@ -532,8 +532,8 @@ async def new_db(base_uri: str, name: str) -> str:
     return db_uri(base_uri, slug)
 
 
-async def empty_schema_bytes(base_uri: str, arm: Arm) -> int:
-    """Bytes of every table and index *arm* creates, after its setup and VACUUM, before a write.
+async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
+    """Every table and index *arm* creates, after its setup and VACUUM, before a write.
 
     Disk bars are judged on an arm's bytes above this, so a fixed schema cost, ours or
     upstream's, is not charged to the thread.
@@ -543,7 +543,7 @@ async def empty_schema_bytes(base_uri: str, arm: Arm) -> int:
         pass
     m = await measure(uri, arm.name, 0, PAYLOAD_SQL_UPSTREAM, COMPRESSION_SQL_UPSTREAM)
     await drop_db(base_uri, bench_db_name(f"empty_{arm.name}"))
-    return m.total_bytes
+    return m
 
 
 async def server_line(base_uri: str) -> str:

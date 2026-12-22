@@ -127,9 +127,9 @@ def test_core_set_measures_the_empty_schema_of_selected_arms_only(
     async def server_line(_uri: str) -> str:
         return "server"
 
-    async def empty_schema_bytes(_uri: str, arm: Any) -> int:
+    async def empty_schema(_uri: str, arm: Any) -> Any:
         measured.append(arm.name)
-        return 0
+        return SimpleNamespace(total_bytes=0)
 
     def cell(*_args: Any) -> None:
         return None
@@ -137,7 +137,7 @@ def test_core_set_measures_the_empty_schema_of_selected_arms_only(
     monkeypatch.setattr(core_set, "_SELECTED", core_set._SELECTED)  # run() resets it
     monkeypatch.setattr(core_set._server, "database_uri", lambda: "postgresql://x")
     monkeypatch.setattr(gf, "server_line", server_line)
-    monkeypatch.setattr(gf, "empty_schema_bytes", empty_schema_bytes)
+    monkeypatch.setattr(gf, "empty_schema", empty_schema)
     monkeypatch.setattr(core_set, "_cell", cell)
 
     args = SimpleNamespace(arms=frozenset({"ours"}), cache_mb=None, benches="0")
