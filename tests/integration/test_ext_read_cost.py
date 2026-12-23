@@ -233,6 +233,23 @@ async def test_a_run_going_on_between_two_pages_moves_no_entry(
     assert first + rest == whole
 
 
+async def test_a_run_from_an_older_checkpoint_between_two_pages_loses_no_entry(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """A run may also go on from an older checkpoint, which makes a new branch the latest
+    one; the next page still goes on from the last entry."""
+    app = _mixed_app(ours)
+    for _ in range(5):
+        await app.ainvoke({}, config("t"))
+    whole = await _history(app, "notes")
+    first = await _history(app, "notes", limit=2)
+
+    await app.ainvoke({}, whole[-1].config)
+
+    rest = await _history(app, "notes", before=first[-1].config)
+    assert [e.version for e in first + rest] == [e.version for e in whole]
+
+
 async def test_history_before_a_config_with_no_checkpoint_id_is_empty_as_alists_is(
     ours: AsyncOpenPostgresCheckpointer,
 ) -> None:
