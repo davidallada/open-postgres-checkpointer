@@ -14,7 +14,7 @@ import asyncio
 import logging
 import re
 import time
-from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString
+from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 
 from psycopg import sql
 from psycopg.errors import (
@@ -31,6 +31,8 @@ from psycopg.rows import tuple_row
 from open_postgres_checkpointer._errors import MigrationError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
     from psycopg import AsyncConnection
 
 # Copied from `langgraph/checkpoint/postgres/base.py:46-94` in
@@ -195,6 +197,19 @@ _OPC_INDEX_REQUIRED_DEF: Final[dict[int, str]] = {
     8: _ROOT_LATEST_V8_DEF_SUBSTR,
 }
 
+
+def _tables(migrations: Iterable[str]) -> tuple[str, ...]:
+    """The tables a migration list creates."""
+    return tuple(
+        match[1]
+        for statement in migrations
+        if (match := re.search(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", statement))
+    )
+
+
+_UPSTREAM_TABLES: Final = _tables(MIGRATIONS)
+_OPC_TABLES: Final = _tables(OPC_MIGRATIONS)
+
 # Serialises our own concurrent setup() calls (replicas booting together would otherwise
 # race on CREATE TABLE IF NOT EXISTS and on the ledger's primary key). Upstream's setup()
 # does not take it. ASCII "opgc".
@@ -223,6 +238,10 @@ _RACE_ERRORS: Final = (
 # lets the queue drain (ADR-0043). SET LOCAL, in the statement's own transaction: nothing
 # to reset on a pooled connection.
 _SET_DDL_LOCK_TIMEOUT: Final[LiteralString] = "SET LOCAL lock_timeout = '1s'"
+# Also for the statement's own transaction only: the one schema it reads and creates in.
+_SET_DDL_SCHEMA: Final[LiteralString] = (
+    "SELECT set_config('search_path', quote_ident(%s), true)"
+)
 _LOCK_BUSY_PAUSE_S: Final = 2.0
 #: The settings migrate() clears for its pass: inherited from a role or a pool, each would
 #: cancel a backfill or a CREATE INDEX CONCURRENTLY that has to outwait older writers.
@@ -236,17 +255,107 @@ async def _apply(
     statement: LiteralString,
     params: tuple[int] | None = None,
     *,
+    schema: str | None,
     concurrent: bool = False,
 ) -> None:
-    """Run one migration or ledger statement, waiting only briefly for a table lock."""
+    """Run one migration or ledger statement, waiting only briefly for a table lock, in
+    ``schema`` when :func:`_schema_to_name` gave one."""
     if concurrent:
         # CREATE INDEX CONCURRENTLY cannot run in a transaction, blocks no writer, and
         # must outwait the transactions older than it: a limit would only fail the build.
+        # It needs no schema: Postgres puts an index in its table's.
         await conn.execute(statement)
         return
     async with conn.transaction():
         await conn.execute(_SET_DDL_LOCK_TIMEOUT)
+        if schema is not None:
+            await conn.execute(_SET_DDL_SCHEMA, (schema,))
         await conn.execute(statement, params)
+
+
+class _Found(NamedTuple):
+    """Where the ``search_path`` finds one table or index of the migrations."""
+
+    schema: str
+    created_here: bool
+    """An unqualified ``CREATE`` goes to this schema too: it is the path's first."""
+    has_blobs: bool
+    """The schema holds a ``checkpoint_blobs`` of its own, found by the path or not."""
+
+
+_FIND_SQL: Final[LiteralString] = """
+SELECT r.name, n.nspname, n.nspname = current_schema(),
+       to_regclass(format('%%I.checkpoint_blobs', n.nspname)) IS NOT NULL
+FROM unnest(%s::text[]) AS r(name)
+JOIN pg_class c ON c.oid = to_regclass(r.name)
+JOIN pg_namespace n ON n.oid = c.relnamespace
+"""
+
+
+async def _find(conn: AsyncConnection[Any]) -> dict[str, _Found]:
+    """Where the ``search_path`` finds each table the migrations create, and each index
+    ``_drop_if_invalid`` may drop.
+
+    Reads take the first schema that has a table, while ``CREATE`` goes to the path's first
+    schema and its ``IF NOT EXISTS`` looks nowhere else. On a path of several schemas the
+    two can differ, and tables made in the first one hide those the threads are in.
+    """
+    names = [
+        *_UPSTREAM_TABLES,
+        *_OPC_TABLES,
+        *_CONCURRENT_INDEXES.values(),
+        *_OPC_CONCURRENT_INDEXES.values(),
+    ]
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(_FIND_SQL, (names,))
+        return {name: _Found(*where) for name, *where in await cur.fetchall()}
+
+
+def _homes(found: Mapping[str, _Found]) -> set[str]:
+    """The schemas holding upstream's tables as the path finds them: one, unless split."""
+    return {found[table].schema for table in _UPSTREAM_TABLES if table in found}
+
+
+def _is_neighbours(where: _Found, homes: set[str]) -> bool:
+    """Whether a table of ours belongs to another database of ours further down the path,
+    next to that one's own ``checkpoint_blobs``, and not to the tables in ``homes``."""
+    return where.schema not in homes and where.has_blobs
+
+
+def _schema_to_name(found: Mapping[str, _Found]) -> str | None:
+    """The schema the migrations must run in, None when that is where they go anyway.
+
+    Raises ``MigrationError`` when the tables of one database are in several schemas:
+    whichever one the migrations ran in, the rest would be missing from it.
+    """
+    homes = _homes(found)
+    if not homes:
+        # no thread is stored yet: a new database, in the path's first schema
+        return None
+    strays = {
+        found[table].schema
+        for table in _OPC_TABLES
+        if table in found and not _is_neighbours(found[table], homes)
+    }
+    if len(homes | strays) > 1:
+        tables = [t for t in (*_UPSTREAM_TABLES, *_OPC_TABLES) if t in found]
+        where = "; ".join(
+            f"{', '.join(t for t in tables if found[t].schema == schema)} in schema {schema!r}"
+            for schema in sorted({found[t].schema for t in tables})
+        )
+        msg = (
+            "setup() has migrations to apply, but the search_path finds the checkpoint "
+            f"tables in more than one schema: {where}. It cannot tell which one to apply "
+            "them to, so it stopped. Set the search_path to the one schema that holds your "
+            "threads, or, if the tables really are spread over these schemas, move them "
+            "into one (ALTER TABLE ... SET SCHEMA), then call setup() again. If "
+            "langgraph-checkpoint-postgres's setup() is running now, let it finish first."
+        )
+        raise MigrationError(msg)
+    (home,) = homes
+    if all(where.schema == home and where.created_here for where in found.values()):
+        return None
+    return home
 
 
 async def _recorded_head(
@@ -306,21 +415,23 @@ async def _drop_if_invalid(
     conn: AsyncConnection[Any],
     index: str,
     *,
+    schema: str | None,
     required_def_substr: str | None = None,
 ) -> None:
-    """Drop ``index`` if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
+    """Drop ``index``, the one in ``schema`` when given, if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
     if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it.
 
     The migration that follows then builds the expected index, instead of keeping an
     invalid or outdated index because of ``IF NOT EXISTS``.
     """
+    name = sql.Identifier(index) if schema is None else sql.Identifier(schema, index)
     # tuple_row: on a pool built with dict_row the row would never unpack positionally
     async with conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(
             """SELECT NOT indisvalid, pg_get_indexdef(indexrelid)
                FROM pg_index
                WHERE indexrelid = to_regclass(%s)""",
-            (index,),
+            (index if schema is None else name.as_string(conn),),
         )
         # no row when the index does not exist
         row = await cur.fetchone()
@@ -331,11 +442,7 @@ async def _drop_if_invalid(
         required_def_substr is not None and required_def_substr not in indexdef
     )
     if is_invalid or stale_shape:
-        await conn.execute(
-            sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(
-                sql.Identifier(index)
-            )
-        )
+        await conn.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(name))
 
 
 async def migrate(conn: AsyncConnection[Any]) -> None:
@@ -343,17 +450,26 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
 
     The saver's ``setup()`` calls it. It holds an advisory lock while it applies, so
     concurrent ``setup()`` calls of this saver run one at a time, and it retries a pass
-    that collides with upstream's ``setup()`` or finds a table locked. It raises
-    ``MigrationError`` when a ledger is ahead of this saver, or when the lock wait or the
-    retries pass ``_LOCK_WAIT_S``.
+    that collides with upstream's ``setup()`` or finds a table locked. It applies them in
+    the schema that holds the tables the ``search_path`` finds, its first schema when it
+    finds none. It raises ``MigrationError`` when a ledger is ahead of this saver, when the
+    tables a migration needs are in several schemas, or when the lock wait or the retries
+    pass ``_LOCK_WAIT_S``.
 
     ``conn`` must be in autocommit: ``CREATE INDEX CONCURRENTLY`` cannot run in a
     transaction block.
     """
     # 1. Current already: return before any DDL or lock, so a role without CREATE on the
-    #    schema can call setup() at boot. A missing ledger falls through to create it.
+    #    schema can call setup() at boot. A missing ledger falls through to create it, and
+    #    another database's ledger is a missing one.
+    found = await _find(conn)
     upstream_head = await _recorded_head(conn, "checkpoint_migrations")
-    opc_head = await _recorded_head(conn, "opc_migrations")
+    ledger = found.get("opc_migrations")
+    opc_head = (
+        None
+        if ledger is not None and _is_neighbours(ledger, _homes(found))
+        else await _recorded_head(conn, "opc_migrations")
+    )
     _refuse_newer(
         -1 if upstream_head is None else upstream_head,
         -1 if opc_head is None else opc_head,
@@ -409,9 +525,12 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
         #    re-reads the heads before applying.
         while True:
             try:
-                # 3a. Create both ledgers if missing, then read their heads.
-                await _apply(conn, MIGRATIONS[0])
-                await _apply(conn, OPC_MIGRATIONS[0])
+                # 3a. Create both ledgers if missing, then read their heads. The schema is
+                #     looked up under the lock, as a setup() we waited for may have made
+                #     the tables; once a table is in it, the path finds that one first.
+                schema = _schema_to_name(await _find(conn))
+                await _apply(conn, MIGRATIONS[0], schema=schema)
+                await _apply(conn, OPC_MIGRATIONS[0], schema=schema)
                 upstream_head = _require_ledger(
                     await _recorded_head(conn, "checkpoint_migrations"),
                     "checkpoint_migrations",
@@ -424,14 +543,18 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                 for version in range(upstream_head + 1, len(MIGRATIONS)):
                     index = _CONCURRENT_INDEXES.get(version)
                     if index is not None:
-                        await _drop_if_invalid(conn, index)
+                        await _drop_if_invalid(conn, index, schema=schema)
                     await _apply(
-                        conn, MIGRATIONS[version], concurrent=index is not None
+                        conn,
+                        MIGRATIONS[version],
+                        schema=schema,
+                        concurrent=index is not None,
                     )
                     await _apply(
                         conn,
                         "INSERT INTO checkpoint_migrations (v) VALUES (%s)",
                         (version,),
+                        schema=schema,
                     )
                 # 3c. Ours, after upstream's: the side table's keys reference
                 #     checkpoint_blobs.
@@ -441,13 +564,20 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                         await _drop_if_invalid(
                             conn,
                             index,
+                            schema=schema,
                             required_def_substr=_OPC_INDEX_REQUIRED_DEF.get(version),
                         )
                     await _apply(
-                        conn, OPC_MIGRATIONS[version], concurrent=index is not None
+                        conn,
+                        OPC_MIGRATIONS[version],
+                        schema=schema,
+                        concurrent=index is not None,
                     )
                     await _apply(
-                        conn, "INSERT INTO opc_migrations (v) VALUES (%s)", (version,)
+                        conn,
+                        "INSERT INTO opc_migrations (v) VALUES (%s)",
+                        (version,),
+                        schema=schema,
                     )
                 break
             except LockNotAvailable as exc:

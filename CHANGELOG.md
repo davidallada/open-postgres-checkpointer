@@ -157,6 +157,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `setup()` raises `MigrationError` at its deadline when another open transaction blocks writes to
   a migration ledger, or is still creating it. It used to wait for as long as that transaction
   lasted.
+- `setup()` no longer hides existing threads when the `search_path` names several schemas and the
+  tables are not in the first one, as on the default path once the role gets a schema of its own. It
+  created a second, empty set of tables in the first schema, which upstream's saver then read too;
+  it now migrates the tables the path finds. The hidden threads are still in the later schema
+  (`docs/adoption.md`, "Which schema `setup()` uses"). When the path finds one database's tables in several
+  schemas and there are migrations to apply, it raises `MigrationError` before it creates anything.
+- `setup()` on a schema that holds upstream's tables, with a database of ours in a later schema of
+  the `search_path`, adds our tables to it. It took the other database's for its own, so the two
+  shared head rows (deleting a thread in one removed the other's) and no patch was stored.
 - The sync saver could hang for good when Python's garbage collector closed one of its iterators,
   such as `list()`'s, before it was read to its end, at the moment the same thread was making
   another call.

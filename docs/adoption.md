@@ -96,6 +96,24 @@ with OpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     graph.invoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
 
+### Which schema `setup()` uses
+
+The saver finds its tables through the connection's `search_path`, as upstream's does. `setup()`
+adds what is missing to the schema where the path finds upstream's tables, also when that is not
+the path's first schema, and the role needs `CREATE` on that schema. Only when the path finds none
+of them does it create all tables, in the path's first schema.
+
+- **A schema per tenant.** With a path such as `tenant_a, public`, a tenant without tables of its
+  own uses the ones in `public`, if there are any, and shares their threads. To give it its own, run
+  `setup()` once with `tenant_a` alone in the path.
+- **Tables in several schemas.** When there are migrations to apply and the path finds one
+  database's tables in more than one schema, `setup()` changes nothing and raises
+  `MigrationError`, naming the tables in each. It never moves or drops a table.
+- **Upstream's `setup()`** always creates its tables in the path's first schema. On a path that
+  finds them in a later one, calling it hides the threads behind new, empty tables. Up to version
+  1.4.0 ours did the same. The threads are still in the later schema: point the `search_path` at
+  that schema to read them.
+
 ## In a web service
 
 Keep **one checkpointer pool and one saver per process**, opened at startup and closed on
@@ -136,7 +154,7 @@ async def turn(thread_id: str, request: Request, inputs: dict):
 
 Calling `await saver.setup()` at startup is safe across rolling replicas: concurrent boots are
 serialized by the migration lock, and on an already-current database `setup()` only reads the two
-migration ledgers.
+migration ledgers and which schema the tables are in.
 
 ### Close a sync stream you stop reading
 
@@ -1014,8 +1032,8 @@ The saver takes two Postgres advisory locks:
   concurrent `setup()` calls of ours run one at a time. It polls for up to 120 seconds, then
   raises `MigrationError` naming the key; `pg_locks` shows the holder (`locktype` advisory,
   `objid` 1869637475). It releases the lock when it finishes. Upstream's `setup()` does not take
-  it. On a database already at its head `setup()` only reads the two ledgers: no lock and no
-  DDL, so a role without `CREATE` on the schema can call it.
+  it. On a database already at its head `setup()` only reads the two ledgers and which schema the
+  tables are in: no lock and no DDL, so a role without `CREATE` on the schema can call it.
 - **Copies.** `acopy_thread` / `copy_thread` takes the transaction lock on the key pair
   `(1869636468, hashtext(target_thread_id))` (`1869636468` is ASCII `opct`), so copies to one
   target run one at a time. Postgres keeps one-key and two-key advisory locks apart, so the two
