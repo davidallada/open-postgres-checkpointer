@@ -728,8 +728,7 @@ async def test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row(
                 )
                 cur = await conn.execute(
                     sql.SQL(
-                        "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON)"
-                        " EXECUTE probe ({})"
+                        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE probe ({})"
                     ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
                 )
                 row = await cur.fetchone()
@@ -745,8 +744,7 @@ async def test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row(
                 # three index levels, the row, and a leaf's neighbour
                 if rows > lookups or blocks > 5 * lookups:
                     wrong.append(
-                        f"{name}, {mode}: {rows} rows and {blocks} blocks for"
-                        f" {lookups} lookups"
+                        f"{name}, {mode}: {rows} rows, {blocks} blocks, {lookups} lookups"
                     )
             await conn.execute("DEALLOCATE probe")
     assert not wrong, "\n".join(wrong)

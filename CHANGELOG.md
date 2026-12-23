@@ -105,8 +105,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
   `ext.sweep_thin` count a deadlocked prune the same way.
 - `aget_tuple`, `alist`, `ext.aget_channel_values`, `ext.aget_latest_channel_values` and
-  `ext.aget_channel_history` read one patch row for each stored value they look up. While
-  `opc_blob_patch` had no planner statistics, as in a new database, each lookup read every patch
+  `ext.aget_channel_history` find a value's patch row with one primary-key probe, whatever the
+  planner statistics. Without statistics, as in a new database, each lookup could read every patch
   row of the channel (#151).
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
