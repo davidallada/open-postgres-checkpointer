@@ -9,6 +9,7 @@ Subcommands:
   to a bundle, then delete it.
 - ``opc thin [CONNINFO] --older-than DURATION --keep-last N`` — prune idle threads' history.
 - ``opc delete [CONNINFO] --thread-id ID --yes`` — delete the named threads.
+- ``opc threads [CONNINFO]`` — list threads, newest first.
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
 - ``opc usage [CONNINFO] {--thread-id ID | --top N}`` — rows and stored bytes per thread and channel.
 - ``opc rehydrate [...]`` — forward to ``opc-rehydrate``.
@@ -62,6 +63,8 @@ if TYPE_CHECKING:
         Sequence,
     )
     from types import FrameType
+
+    from langchain_core.runnables import RunnableConfig
 
     from open_postgres_checkpointer.ext import DatabaseStatus
 
@@ -657,6 +660,45 @@ async def _archive(
                 }
 
 
+async def _threads(
+    conn_string: str,
+    *,
+    metadata_filter: dict[str, Any] | None,
+    before: tuple[str, str] | None,
+    limit: int,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.listing import alist_threads
+
+    cursor: RunnableConfig | None = None
+    if before is not None:
+        cursor = {"configurable": {"checkpoint_id": before[0], "thread_id": before[1]}}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        threads = [
+            {
+                "thread_id": latest["thread_id"],
+                "checkpoint_id": latest["checkpoint_id"],
+                "created_at": info.created_at,
+                "metadata": info.metadata,
+            }
+            # one more than asked for tells whether others remain
+            async for info in alist_threads(
+                saver, filter=metadata_filter, before=cursor, limit=limit + 1
+            )
+            for latest in [info.config.get("configurable", {})]
+        ]
+    more = len(threads) > limit
+    threads = threads[:limit]
+    last = threads[-1] if more else None
+    return {
+        "threads": threads,
+        "next_before": last and json.dumps([last["checkpoint_id"], last["thread_id"]]),
+    }
+
+
 _BUNDLE_BLOCK: Final = 64 * 1024
 """Bytes read from a bundle file at a time."""
 
@@ -1046,6 +1088,7 @@ def _build_parser() -> tuple[
     _add_delete_parser(subparsers)
     _add_status_parser(subparsers)
     _add_seed_heads_parser(subparsers)
+    _add_threads_parser(subparsers)
     return parser, setup_parser, sweep_parser
 
 
@@ -1381,6 +1424,41 @@ def _interrupt_blocking_io() -> Generator[None]:
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
+def _add_threads_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    threads_parser = subparsers.add_parser(
+        "threads",
+        help="list threads, newest first",
+        description=(
+            "List threads by their latest root checkpoint, newest first: when it was "
+            + "created, its ID, the thread ID and its metadata. Changes nothing."
+        ),
+    )
+    _add_common_args(threads_parser, json_help="emit the threads as JSON")
+    threads_parser.add_argument(
+        "--filter",
+        action="append",
+        metavar="JSON",
+        help="only threads whose latest root checkpoint's metadata contains this "
+        + """non-empty JSON object, e.g. '{"tenant": "a"}' (default: every thread)""",
+    )
+    threads_parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        metavar="N",
+        help="maximum threads to list (default: %(default)s)",
+    )
+    threads_parser.add_argument(
+        "--before",
+        default=None,
+        metavar="CURSOR",
+        help="go on after an earlier page: the value it printed (next_before with --json)",
+    )
+    threads_parser.set_defaults(run=_run_threads, parser=threads_parser)
+
+
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
     try:
         with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
@@ -1707,6 +1785,48 @@ def _run_status(args: argparse.Namespace) -> None:
     sys.stdout.write(f"{text}\n")
     if not status.ok:
         sys.exit(1)
+
+
+def _run_threads(args: argparse.Namespace) -> None:
+    parser: argparse.ArgumentParser = args.parser
+    if args.limit < 1:
+        parser.error("--limit must be at least 1")
+    before: tuple[str, str] | None = None
+    if args.before is not None:
+        try:
+            match json.loads(args.before):
+                case [str(checkpoint_id), str(thread_id)] if checkpoint_id:
+                    before = (checkpoint_id, thread_id)
+                case _:
+                    raise ValueError
+        except ValueError:
+            parser.error(
+                f"--before must be the value an earlier page printed; got {args.before!r}"
+            )
+    page = _run_async(
+        "threads",
+        _threads(
+            args.conninfo,
+            metadata_filter=_filter_from_args(args, parser),
+            before=before,
+            limit=args.limit,
+            conn_kwargs=_conn_kwargs_from_args(args, parser),
+        ),
+    )
+    if args.as_json:
+        sys.stdout.write(f"{json.dumps(page, indent=2)}\n")
+        return
+    # quoted, so no thread ID or metadata reaches the terminal as a control sequence
+    for t in page["threads"]:
+        sys.stdout.write(
+            f"{t['created_at']}  {t['checkpoint_id']}  {t['thread_id']!r}  "
+            + f"{json.dumps(t['metadata'])}\n"
+        )
+    if page["next_before"] is not None:
+        sys.stdout.write(
+            "More threads remain; repeat the command with "
+            + f"--before={shlex.quote(page['next_before'])} to continue.\n"
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
