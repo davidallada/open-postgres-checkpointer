@@ -3,6 +3,7 @@ its block still open, an interrupt while it opens, and iterators that fail part 
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import logging
 import os
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
@@ -21,6 +22,9 @@ from open_postgres_checkpointer import OpenPostgresCheckpointer
 from open_postgres_checkpointer.ext import get_channel_history
 
 from ._lifecycle import META, config
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 pytestmark = pytest.mark.integration
 
@@ -289,6 +293,29 @@ def test_leaving_the_block_in_a_signal_handler_waits_for_running_calls(
         check=False,
     )
     assert (child.returncode, child.stdout) == (0, "['answered'] True\n"), child.stderr
+
+
+def test_closing_a_generator_that_holds_the_block_waits_for_running_calls(
+    db: str,
+) -> None:
+    """As a web framework's dependency or a fixture does. Its ``GeneratorExit`` alone does
+    not mean that garbage collection closes the block."""
+
+    def dependency() -> Generator[OpenPostgresCheckpointer]:
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            yield saver
+
+    async def call() -> None:
+        await asyncio.sleep(0.5)
+
+    held = dependency()
+    saver = next(held)
+    caller = threading.Thread(target=lambda: saver._run(call()), daemon=True)
+    caller.start()
+    while not saver._gate.calls:
+        time.sleep(0.01)
+    held.close()
+    assert saver._loop.is_closed()
 
 
 def test_a_sync_history_hands_out_the_entries_before_a_value_it_cannot_read(
