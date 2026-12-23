@@ -23,7 +23,7 @@ else:
     from backports import zstd
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable
+    from collections.abc import AsyncIterator, Iterable, Iterator
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
@@ -225,3 +225,30 @@ async def test_a_version_1_bundle_is_named_as_one() -> None:
 async def test_one_bytes_value_is_refused_as_the_chunks(data: Any) -> None:
     with pytest.raises(TypeError, match="iterable of bytes chunks"):
         await _import(data)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        pytest.param(record({**BLOB_FIELDS, "size": 1 << 40}), id="value"),
+        pytest.param(struct.pack(">I", 0xFFFF_FFFF), id="header"),
+    ],
+)
+async def test_a_record_larger_than_an_import_takes_is_refused_at_its_length(
+    start: bytes,
+) -> None:
+    """Zeros compress to almost nothing, so a small file that announces a huge record would
+    otherwise be held in memory for as long as it goes on."""
+    taken = 0
+
+    def chunks() -> Iterator[bytes]:
+        nonlocal taken
+        packer = zstd.ZstdCompressor()
+        yield packer.compress(THREAD + start) + packer.flush(packer.FLUSH_BLOCK)
+        for _ in range(4):
+            taken += 1
+            yield packer.compress(bytes(1 << 24)) + packer.flush(packer.FLUSH_BLOCK)
+
+    with pytest.raises(ValueError, match="export bundle"):
+        await _import(chunks())
+    assert taken == 0, f"{taken * 16} MiB of one record were read before it was refused"
