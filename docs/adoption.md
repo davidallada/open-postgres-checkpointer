@@ -327,7 +327,19 @@ refuses calls in child processes with `CheckpointerError`.
 - **Closing an account.** `ext.adelete_threads_matching(saver, {"user_id": "u1"})` deletes every thread
   of which any checkpoint's metadata contains the filter, in any namespace. Do not loop over
   `alist_threads(filter=...)` for this: it matches only the latest root checkpoint, so it misses a
-  thread whose last run left `user_id` out. Do a dry run first:
+  thread whose last run left `user_id` out.
+
+  **It finds only what the stored checkpoints still say.** If a thread's first run passed `user_id` and
+  its last did not, pruning can delete the checkpoint that names the user. The thread is then not found,
+  the dry run does not name it, and the user's messages stay readable in it. `aprune`, with or without
+  `keep_last`, `ext.asweep_thin`, `ext.aprune_older_than` and a fork with `include_history=False` can
+  all do this. So:
+
+  - pass the key in the config `metadata` of **every** run, and start before the first prune;
+  - or keep your own list of each user's thread IDs and delete those with `adelete_thread`. If history
+    was ever pruned while some runs left the key out, that list is the only complete one.
+
+  Do a dry run first:
 
   ```python
   from open_postgres_checkpointer.ext import adelete_threads_matching
@@ -347,14 +359,20 @@ refuses calls in child processes with `CheckpointerError`.
   ```
 
   - `acopy_thread`, `afork_thread` and an import keep the source's metadata, so a thread copied from
-    user A to user B matches A as well and is deleted with A's threads. The dry run shows it.
-  - Stop the user's runs first, and end with a dry run that names no thread. A thread that starts to
+    user A to user B matches A as well and is deleted with A's threads. The dry run prints thread
+    IDs only: it cannot show that a thread is shared with another user, so check the IDs against your
+    own records.
+  - Values match by type: `{"user_id": 42}` does not match a stored `"42"`.
+  - Stop the user's runs first, and end with a dry run that names no thread. That shows that no stored
+    checkpoint matches, not that nothing of the user's is left. A thread that starts to
     match only after a call picked its threads can be missed, and a run still going can write to a
     thread after its delete.
-  - A thread none of whose checkpoints carries the key, or that holds only pending writes, is not
-    found. Copies outside the database, such as bundles from `opc archive` and backups, are yours to
-    delete.
+  - A thread none of whose checkpoints carries the key, because no run passed it or pruning removed the
+    ones that did, is not found. Nor is one that holds only pending writes. Copies outside the
+    database, such as bundles from `opc archive` and backups, are yours to delete.
   - `report.failed` names threads whose delete collided with another transaction. Run it again.
+  - Any other error, a `lock_timeout` say, ends the call without a report of the threads it had already
+    deleted. It is safe to run again: those no longer match.
   - Each call reads the `checkpoints` table, at most once, since no index serves the match. On a large
     table raise `max_threads` (100 by default) to make fewer calls.
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or

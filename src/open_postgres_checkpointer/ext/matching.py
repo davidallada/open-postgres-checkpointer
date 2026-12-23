@@ -45,7 +45,7 @@ async def adelete_threads_matching(
     after_thread: str | None = None,
 ) -> DeleteReport:
     """Delete every thread of which any checkpoint's metadata contains `filter` (`@>`), in
-    any namespace: all of a user's threads when an account is closed, say.
+    any namespace: when an account is closed, say.
 
     `alist_threads(filter=...)` matches only a thread's latest root checkpoint, so it misses
     a thread whose last run left the key out. **Run with `dry_run=True` first** and look at
@@ -54,12 +54,21 @@ async def adelete_threads_matching(
     - One matching checkpoint is enough, so a thread two users wrote to matches both.
     - A copy keeps its source's metadata, whether `acopy_thread`, `afork_thread` or an
       import made it. A thread copied from user A to user B matches A too, and is deleted
-      with A's.
+      with A's. The report names threads only, so a dry run does not show that a thread
+      is shared: check the ids against your own records.
     - An empty object or list inside `filter` matches any object or list there, and `None`
       matches a stored null.
 
-    A thread with no matching metadata is not found: one whose runs never passed the key,
-    or one that holds only pending writes.
+    **It finds only what the stored checkpoints still say.** When a thread's first run
+    passed the key and its last did not, pruning (`aprune`, `asweep_thin`,
+    `aprune_older_than`) or a fork with `include_history=False` can leave no checkpoint
+    that names the user. The thread is then not found, by a dry run either, and stays readable.
+    Pass the key in the config `metadata` of every run, from before the first prune, or
+    keep your own list of each user's thread ids: if history was ever pruned while some
+    runs left the key out, only that list is complete.
+
+    Nor is a thread found whose runs never passed the key, or that holds only pending
+    writes. Values match by type: `{"user_id": 42}` does not match a stored `"42"`.
 
     Each thread goes as `saver.adelete_thread` deletes it, in its own transaction, idle or
     not. One call deletes at most `max_threads` threads, in `thread_id` order. To cover them
@@ -77,6 +86,10 @@ async def adelete_threads_matching(
     that may be missed, and one that stops matching is deleted all the same. A run that is
     still going can also write to a thread after its delete. So stop the runs that write
     this metadata first, and end with a dry run that names no thread.
+
+    An error other than those `failed` lists, a `lock_timeout` say, ends the call without a
+    report of the threads it had already deleted. It is safe to call again: those no longer
+    match.
 
     No index serves the match: each call reads the `checkpoints` table, at most once. On a
     large table, raise `max_threads` to make fewer calls.
