@@ -20,8 +20,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   read, so a truncated or damaged bundle writes nothing. `ThreadExport` and version 1 bundles are
   unchanged ([ADR-0052](docs/adr/0052-streamed-export-bundle.md), #56).
 - `ext.aarchive_expired` / `archive_expired` and `opc archive`: write each idle thread to a version 2
-  bundle, then delete it, only once the bundle is stored and only if no row of the thread changed
-  since the export began. `opc archive` writes one file per thread and never replaces one
+  bundle, then delete it, only once the whole bundle was stored, only if an import would take it, and
+  only if no row of the thread changed since the export began. `opc archive` writes one file per thread and never replaces one
   ([ADR-0065](docs/adr/0065-archive-then-delete.md)).
 - `opc export`, `opc import` and `opc inspect`: one thread to a version 2 bundle file or stdout, a
   bundle of either version into an unoccupied thread, and what a bundle holds, read without a

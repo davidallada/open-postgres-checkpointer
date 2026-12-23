@@ -578,6 +578,7 @@ class _BundleDir:
             delete=False,
         )
         partial = Path(part.name)
+        written = partial
         try:
             with part:
                 async for chunk in chunks:
@@ -588,17 +589,17 @@ class _BundleDir:
             if final.exists():
                 msg = f"{final} already exists"
                 raise FileExistsError(msg)
-            partial.rename(final)
+            written = partial.rename(final)
+            if os.name == "posix":  # Windows cannot open a directory to sync it
+                directory = os.open(self._path, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         except BaseException:
-            partial.unlink(missing_ok=True)
+            written.unlink(missing_ok=True)
             raise
         self.files[thread_id] = final.name
-        if os.name == "posix":  # Windows cannot open a directory to sync it
-            directory = os.open(self._path, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
 
     async def discard(self, thread_id: str, /) -> None:
         """Remove the bundle of a thread that was kept."""
@@ -1580,7 +1581,8 @@ async def _seed_heads(
             )
             seeded += len(report.thread_ids)
             more = report.more
-            after_thread = report.last_thread_id or after_thread
+            if report.last_thread_id is not None:
+                after_thread = report.last_thread_id
             if max_threads is not None:
                 max_threads -= _SEED_BATCH
     return {
