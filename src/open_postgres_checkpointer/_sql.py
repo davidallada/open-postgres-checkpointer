@@ -873,16 +873,10 @@ DELTA_HISTORY_LATEST_SQL = delta_history_sql(" ORDER BY checkpoint_id DESC LIMIT
 # One READ COMMITTED transaction: lock the threads' head rows, then delete.
 
 # Waits out every writer holding a head row (a put's head move, a write's FOR KEY SHARE),
-# taking the rows in one order so two deletes never deadlock. A thread that only upstream
-# wrote has no head row until our first put or write to it commits one, which a SELECT does
-# not see: inserting the row waits for that commit. Setting the key column, to the same
-# value, is what locks an existing row FOR UPDATE; any other column would not wait for
-# FOR KEY SHARE. Returns a row per thread.
+# taking the rows in one order so two deletes never deadlock.
 DELETE_LOCK_SQL: LiteralString = """
-INSERT INTO opc_thread_head (thread_id, head_id, seq)
-SELECT t, NULL, 0 FROM unnest(%(thread_ids)s::text[]) t ORDER BY t
-ON CONFLICT (thread_id) DO UPDATE SET thread_id = EXCLUDED.thread_id
-RETURNING 1
+SELECT 1 FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s)
+ORDER BY thread_id FOR UPDATE
 """
 
 # One statement, so a thread is never left half-deleted. Its snapshot, taken after the
@@ -890,9 +884,7 @@ RETURNING 1
 # miss their rows and leave them with no head row, where no sweep finds them. A writer
 # arriving later finds the row gone: a fenced put is refused, and a write or a tokenless
 # put creates a new row, which expires. The head row goes too, so a run still holding a
-# token is refused at its next put. Not refused: a put that arrives during the delete with a
-# token of generation 0, for a thread that had no head row. Its snapshot still shows its
-# parent, so PUT_SQL's token-0 arm admits it once the delete has committed.
+# token is refused at its next put.
 DELETE_THREADS_SQL: LiteralString = """
 WITH c AS (DELETE FROM checkpoints WHERE thread_id = ANY (%(thread_ids)s)),
      b AS (DELETE FROM checkpoint_blobs WHERE thread_id = ANY (%(thread_ids)s)),
