@@ -731,7 +731,9 @@ def _add_verify_parser(
         description=(
             "Decompress every compressed value, patch and pending write and check the "
             + "patches' side rows, without changing anything. Exits 1 when it finds a "
-            + "problem. Upstream's plain rows carry no checksum and are not checked."
+            + "problem. Not checked: upstream's plain rows, which carry no checksum. Not "
+            + "reported: a value whose row is missing altogether, though a run then goes on "
+            + "silently with that channel missing."
         ),
     )
     _add_common_args(parser, json_help="emit the report as JSON")

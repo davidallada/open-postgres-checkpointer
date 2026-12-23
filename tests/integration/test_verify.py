@@ -30,6 +30,7 @@ from open_postgres_checkpointer.ext import (
     VerifyReport,
     afork_thread,
     averify,
+    integrity,
     portability,
     verify,
 )
@@ -281,6 +282,54 @@ async def test_a_database_only_upstream_wrote_needs_no_setup(
 
         await saver.setup()
         assert (await averify(saver)).problems == (problem,)
+
+
+@pytest.mark.parametrize(
+    "lost", ["DROP TABLE opc_migrations", "TRUNCATE opc_migrations"]
+)
+async def test_a_lost_ledger_of_ours_is_no_damage(
+    ours: AsyncOpenPostgresCheckpointer, db: str, lost: LiteralString
+) -> None:
+    await grow(ours, "t", 3)
+    await execute(db, lost)
+
+    assert (await _assert_clean(ours, db)).values == 3
+
+
+async def test_a_lost_side_table_is_reported_though_the_ledger_records_it(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await grow(ours, "t", 3)
+    await execute(db, "DROP TABLE opc_blob_patch")
+
+    for thread_ids in (None, ["t"]):
+        report = await averify(ours, thread_ids=thread_ids)
+        assert report.problems == tuple(_value("no-side-row", v) for v in ("02", "03"))
+
+
+async def test_a_setup_during_the_call_makes_no_false_problem(
+    upstream_written_db: UpstreamWrittenDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The threads are listed before our tables exist and checked after a patch is put."""
+    uri = upstream_written_db.uri
+    patches_source = integrity._patches_source
+    calls = 0
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+
+        async def after_setup(conn: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # the first thread's, before its snapshot is taken
+                await saver.setup()
+                await grow(saver, "seed-plain", 3)
+            return await patches_source(conn)
+
+        monkeypatch.setattr(integrity, "_patches_source", after_setup)
+        report = await averify(saver)
+
+    assert calls == 1 + report.threads
+    assert (report.values, report.problems) == (3, ())
 
 
 async def test_compacted_forked_pruned_copied_and_rehydrated_threads_are_clean(

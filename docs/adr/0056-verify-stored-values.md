@@ -19,7 +19,7 @@ We will ship `ext.averify` / `ext.verify` and `opc verify`. They decompress ever
 - **One snapshot per thread.** Each thread is read in its own `REPEATABLE READ, READ ONLY` transaction, on a connection given back before the next one, so live writers, prunes and deletes cause no false problem and a hot standby can run it.
 - **Bounded memory.** Rows are read as the streamed export reads them ([ADR-0052](0052-streamed-export-bundle.md)): keys and sizes from a server-side cursor, then the values, about 8 MiB as stored at a time. Decoded values are dropped one by one.
 - **Paged by thread.** `max_threads`, `after_thread`, `more` and `last_thread_id` work as in `asweep_thin`. Threads are found by one primary-key probe each in `checkpoint_blobs`, `checkpoint_writes` and `opc_blob_patch`.
-- **No `setup()` needed.** On a database without `opc_blob_patch` every patch counts as having no side row, which is what a restore of upstream's tables alone leaves.
+- **No `setup()` needed.** Whether `opc_blob_patch` exists is asked of the table, in each thread's snapshot, not of our ledger: a restore can lose either alone. Without the table every patch counts as having no side row, which is what a restore of upstream's tables alone leaves.
 
 ## Alternatives considered
 
@@ -32,7 +32,7 @@ We will ship `ext.averify` / `ext.verify` and `opc verify`. They decompress ever
 
 - An operator can check a restore, a standby or a suspect thread before a run meets the damage.
 - A full check reads and decompresses everything this saver stored. No timing was taken.
-- A clean report says nothing about upstream's plain rows, nor about a value that is missing whole.
+- A clean report says nothing about upstream's plain rows, nor about a value whose row is missing altogether: a run goes on silently with that channel missing.
 - `ext.verify` is the function, so its module is named `ext/integrity.py`.
 
 ## References

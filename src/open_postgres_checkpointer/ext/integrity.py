@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _migrations, _patch
 from open_postgres_checkpointer._errors import PatchError
@@ -201,6 +201,17 @@ _WRITES: Final = _Table(
 )
 
 
+async def _patches_source(conn: AsyncConnection[Any]) -> LiteralString:
+    """What the statements read side rows from: the table, or no rows if it is missing."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(_ext_sql.VERIFY_HAS_PATCHES_SQL)
+        return (
+            "opc_blob_patch"
+            if await cur.fetchone() == (True,)
+            else _ext_sql.VERIFY_NO_PATCHES
+        )
+
+
 async def _check_table(
     conn: AsyncConnection[Any], table: _Table, thread_id: str
 ) -> tuple[int, list[VerifyProblem]]:
@@ -238,9 +249,14 @@ async def averify(
     shows only as a [`PatchError`][open_postgres_checkpointer.PatchError] when a run reads
     the value. Each compressed value is decompressed, which checks the checksum stored with
     it, each patch against its base, and each `opc_blob_patch` row against the values it
-    names. Upstream's plain rows carry no checksum and are not checked, nor is anything
-    passed to the serializer. A version a checkpoint names that has no stored value is not
-    reported: LangGraph writes such checkpoints itself.
+    names. Not checked:
+
+    - Upstream's plain rows, which carry no checksum.
+    - The serializer's side: nothing is passed to it, so a type tag it does not know
+      passes here and fails the read.
+    - A value whose row is missing altogether. LangGraph itself writes checkpoints that
+      name a version with no stored value, so this cannot be told from a lost row; a run
+      then goes on silently with that channel missing.
 
     It only reads, so it also runs on a hot standby, and beside live savers: each thread is
     read in one `REPEATABLE READ, READ ONLY` snapshot of its own. It needs no `setup()` of
@@ -287,15 +303,12 @@ async def averify(
         conn.cursor(row_factory=dict_row) as cur,
     ):
         _connection.require_autocommit(conn)
-        patches: LiteralString = (
-            "opc_blob_patch"
-            if await _migrations.check_calibrate_schema(conn)
-            else _ext_sql.VERIFY_NO_PATCHES
-        )
+        await _migrations.check_calibrate_schema(conn)
         more = False
         if thread_ids is not None:
             picked = list(dict.fromkeys(str(t) for t in thread_ids))
         else:
+            patches = await _patches_source(conn)
             # one extra tells whether more wait
             await cur.execute(
                 _ext_sql.VERIFY_THREADS_SQL.replace("{patches}", patches).replace(
@@ -307,17 +320,19 @@ async def averify(
             found = [row["thread_id"] for row in await cur.fetchall()]
             picked, more = found[:max_threads], len(found) > max_threads
     # 2. Each thread in its own transaction, on a connection given back between two.
-    values_table = _Table(
-        _ext_sql.VERIFY_BLOB_KEYS_SQL.replace("{patches}", patches),
-        _ext_sql.STREAM_BLOBS_SQL,
-        ("checkpoint_ns", "channel", "version"),
-        _check_values,
-    )
     values = writes = 0
     problems: list[VerifyProblem] = []
     for thread_id in picked:
         async with saver.pool.connection() as conn, conn.transaction():
             await conn.execute(_ext_sql.VERIFY_SNAPSHOT_SQL)
+            # asked again in each snapshot: setup() may make the table during the call
+            patches = await _patches_source(conn)
+            values_table = _Table(
+                _ext_sql.VERIFY_BLOB_KEYS_SQL.replace("{patches}", patches),
+                _ext_sql.STREAM_BLOBS_SQL,
+                ("checkpoint_ns", "channel", "version"),
+                _check_values,
+            )
             checked, bad = await _check_table(conn, values_table, thread_id)
             values += checked
             problems += bad

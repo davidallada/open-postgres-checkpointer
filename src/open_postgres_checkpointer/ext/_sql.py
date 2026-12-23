@@ -755,7 +755,7 @@ def _threads_walk(name: LiteralString, table: LiteralString) -> LiteralString:
 # The next threads with a stored value, a pending write or a side row: `{after}` is TRUE at
 # first (a thread id may be empty), then `VERIFY_THREADS_AFTER`. `{patches}`, here
 # and in VERIFY_BLOB_KEYS_SQL, is `opc_blob_patch`, or `VERIFY_NO_PATCHES` in a database
-# our setup() has not run on.
+# without that table.
 VERIFY_THREADS_SQL: LiteralString = f"""
 WITH RECURSIVE {_threads_walk("b", "checkpoint_blobs")},
 {_threads_walk("w", "checkpoint_writes")},
@@ -767,6 +767,10 @@ SELECT thread_id FROM (
 ) t
 ORDER BY thread_id LIMIT %(limit)s
 """  # noqa: S608 -- interpolates only the fixed walks above
+# Asked of the table, not of our ledger: a restore can lose either one alone.
+VERIFY_HAS_PATCHES_SQL: LiteralString = (
+    "SELECT to_regclass('opc_blob_patch') IS NOT NULL"
+)
 VERIFY_THREADS_AFTER: LiteralString = "thread_id > %(after_thread)s"
 VERIFY_NO_PATCHES: LiteralString = """(
     SELECT NULL::text AS thread_id, NULL::text AS checkpoint_ns, NULL::text AS channel,

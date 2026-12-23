@@ -417,10 +417,16 @@ or pending write, and a kind:
 | `side-row-not-patch` | An `opc_blob_patch` row for a value that is not a patch |
 | `side-row-no-value` | An `opc_blob_patch` row for a value that has no row |
 
-- **Not checked:** upstream's plain rows, which carry no checksum, and a value that is missing whole:
-  a checkpoint may name a version that never had a stored value.
+- **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
+  nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
+  checkpoints that name a version with no stored value, so the two cannot be told apart. A clean report
+  therefore does not prove that a restore brought every row back.
+- **Not checked:** upstream's plain rows, which carry no checksum, and the serializer's own type tag:
+  nothing is deserialized, so a tag the serializer does not know passes here and fails the read.
 - **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
-  threads and prints the `--after-thread` option that continues.
+  threads and prints the `--after-thread` option that continues. Prefer such batches on a large
+  database: a run that is interrupted or fails, as a standby can cancel a long query, prints none of the
+  problems it had found.
 - **Exit code 1** also means that the check itself failed, for example to connect; then the reason is on
   stderr and no report is printed.
 - **Repair.** There is none: restore the thread from a backup or a bundle, or delete it.
