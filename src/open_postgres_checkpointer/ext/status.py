@@ -1,0 +1,387 @@
+"""Whether a database is ready for this version, read without changing it."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
+
+from psycopg.rows import dict_row
+
+from open_postgres_checkpointer import _connection, _migrations
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping, Sequence
+    from datetime import datetime
+
+    from psycopg.rows import DictRow
+
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
+
+_Ledger = Literal["checkpoint_migrations", "opc_migrations"]
+
+
+class _Expected(NamedTuple):
+    """What one migration version creates."""
+
+    ledger: _Ledger
+    version: int
+    kind: str  # "TABLE", "SEQUENCE" or "INDEX"
+    name: str
+    table: str | None  # an index's
+    statement: str  # on one line
+
+
+def _expected() -> Iterator[_Expected]:
+    created = re.compile(
+        r"CREATE (TABLE|SEQUENCE|INDEX) (?:CONCURRENTLY )?IF NOT EXISTS\s+(\w+)(?:\s+ON\s+(\w+))?"
+    )
+    ledgers: tuple[tuple[_Ledger, tuple[LiteralString, ...]], ...] = (
+        ("checkpoint_migrations", _migrations.MIGRATIONS),
+        ("opc_migrations", _migrations.OPC_MIGRATIONS),
+    )
+    for ledger, migrations in ledgers:
+        for version, statement in enumerate(migrations):
+            if match := created.search(statement):
+                one_line = " ".join(statement.split()).rstrip(";")
+                yield _Expected(ledger, version, match[1], match[2], match[3], one_line)
+
+
+_EXPECTED: Final = tuple(_expected())
+_TABLES: Final = [e.name for e in _EXPECTED if e.kind == "TABLE"]
+# The tables whose size grows with the threads. The others hold a handful of rows, too few
+# for autovacuum ever to analyze them.
+_THREAD_TABLES: Final = frozenset(
+    {
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "opc_blob_patch",
+        "opc_thread_head",
+    }
+)
+
+# to_regclass resolves a name through the connection's search_path, as the saver's own
+# statements do. pg_stats shows a role only the tables it can SELECT from, and none whose
+# row security applies to it, so for those "no row" is no answer: NULL.
+_RELATIONS_SQL: Final[LiteralString] = """
+SELECT r.name, n.nspname AS schema, format('%%I.%%I', n.nspname, c.relname) AS qualified,
+       CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint END AS estimated_rows,
+       CASE WHEN NOT pg_is_in_recovery() THEN pg_stat_get_dead_tuples(c.oid) END AS dead_rows,
+       pg_relation_size(c.oid) > 0 AS has_pages,
+       pg_table_size(c.oid) - t.bytes AS table_bytes,
+       pg_indexes_size(c.oid) AS index_bytes,
+       t.bytes AS toast_bytes,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_stats s
+                         WHERE s.schemaname = n.nspname AND s.tablename = c.relname)
+            THEN true
+            WHEN has_table_privilege(c.oid, 'SELECT') AND NOT row_security_active(c.oid)
+            THEN false END AS has_statistics
+FROM unnest(%(names)s::text[]) AS r(name)
+JOIN pg_class c ON c.oid = to_regclass(r.name)
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN c.reltoastrelid = 0 THEN 0
+                ELSE pg_total_relation_size(c.reltoastrelid) END AS bytes
+) t
+"""
+
+_INDEXES_SQL: Final[LiteralString] = """
+SELECT r.name AS table_name, c.relname AS name, x.indisprimary AS is_primary,
+       x.indisvalid AS valid, format('%%I.%%I', n.nspname, c.relname) AS qualified
+FROM unnest(%(names)s::text[]) AS r(name)
+JOIN pg_index x ON x.indrelid = to_regclass(r.name)
+JOIN pg_class c ON c.oid = x.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+ORDER BY r.name, c.relname
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class StatusFinding:
+    """One thing [`aget_status`][open_postgres_checkpointer.ext.aget_status] found."""
+
+    code: Literal[
+        "ledger_missing",
+        "ledger_behind",
+        "ledger_ahead",
+        "relation_missing",
+        "index_missing",
+        "index_invalid",
+        "patching_off",
+        "no_statistics",
+    ]
+    """What was found; stable, for programs to match on."""
+    name: str
+    """The ledger, table, sequence or index it is about."""
+    message: str
+    """What it means and what to do, for people; its wording may change."""
+
+
+@dataclass(frozen=True, slots=True)
+class TableStatus:
+    """One table's size and upkeep, from Postgres's catalogs."""
+
+    name: str
+    schema: str
+    """The schema the connection's `search_path` finds it in."""
+    estimated_rows: int | None
+    """The planner's estimate, `None` until the first `VACUUM` or `ANALYZE`."""
+    dead_rows: int | None
+    """Rows waiting for `VACUUM`, as this server counts them; `None` on a standby, which
+    does not know the primary's count."""
+    table_bytes: int
+    """The rows, without what is in TOAST."""
+    index_bytes: int
+    toast_bytes: int
+    """Values Postgres moved out of the rows, with TOAST's own index."""
+    has_statistics: bool | None
+    """Whether the planner has column statistics; `None` when the role may not see them.
+    An empty table has none."""
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseStatus:
+    """What [`aget_status`][open_postgres_checkpointer.ext.aget_status] read."""
+
+    checkpoint_migrations: int | None
+    """The version upstream's ledger records: `-1` when it is empty, `None` when there is
+    no ledger."""
+    checkpoint_migrations_head: int
+    """The version this release needs there."""
+    opc_migrations: int | None
+    """The version this package's ledger records, in the same way."""
+    opc_migrations_head: int
+    """The version this release needs there."""
+    in_recovery: bool
+    """Whether the server is a standby."""
+    patching_off_since: datetime | None
+    """When `rehydrate` turned patching off; `None` when it is on."""
+    tables: tuple[TableStatus, ...]
+    """The upstream and `opc_*` tables that exist."""
+    failures: tuple[StatusFinding, ...]
+    """What keeps the database from being ready for this release."""
+    notes: tuple[StatusFinding, ...]
+    """What an operator may want to act on; the saver works all the same."""
+
+    @property
+    def ok(self) -> bool:
+        """Whether there are no `failures`."""
+        return not self.failures
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-friendly dictionary, with `ok` first."""
+        since = self.patching_off_since
+        return {
+            "ok": self.ok,
+            **asdict(self),
+            "patching_off_since": None if since is None else since.isoformat(),
+        }
+
+
+def _ledger_finding(ledger: str, version: int | None, head: int) -> StatusFinding:
+    if version is None:
+        return StatusFinding(
+            "ledger_missing", ledger, f"{ledger} does not exist: run setup()"
+        )
+    if version > head:
+        return StatusFinding(
+            "ledger_ahead",
+            ledger,
+            f"{ledger} records version {version}, but this release knows versions only "
+            + f"up to {head}: upgrade open-postgres-checkpointer",
+        )
+    recorded = "no version" if version < 0 else f"version {version}"
+    return StatusFinding(
+        "ledger_behind",
+        ledger,
+        f"{ledger} records {recorded}, but this release needs {head}: run setup()",
+    )
+
+
+def _object_findings(
+    recorded: Mapping[_Ledger, int],
+    existing: set[str],
+    indexes: Sequence[DictRow],
+) -> Iterator[tuple[bool, StatusFinding]]:
+    """What is missing or invalid, and whether that is a failure.
+
+    Only what a recorded version made can be missing: ``setup()`` makes the rest.
+    """
+    by_name = {(i["table_name"], i["name"]): i for i in indexes}
+    with_primary_key = {i["table_name"] for i in indexes if i["is_primary"]}
+    for e in _EXPECTED:
+        if e.version > recorded[e.ledger]:
+            continue
+        not_rebuilt = f"but {e.ledger} records it as made, so setup() will not make it"
+        if e.kind != "INDEX":
+            if e.name not in existing:
+                yield (
+                    True,
+                    StatusFinding(
+                        "relation_missing",
+                        e.name,
+                        f"{e.kind.lower()} {e.name} is missing, {not_rebuilt}: restore "
+                        + "it from a backup",
+                    ),
+                )
+            elif e.kind == "TABLE" and e.name not in with_primary_key:
+                yield (
+                    True,
+                    StatusFinding(
+                        "index_missing", e.name, f"table {e.name} has no primary key"
+                    ),
+                )
+        elif e.table in existing and (e.table, e.name) not in by_name:
+            create = re.sub(
+                "INDEX (?:CONCURRENTLY )?", "INDEX CONCURRENTLY ", e.statement
+            )
+            yield (
+                _is_needed(e),
+                StatusFinding(
+                    "index_missing",
+                    e.name,
+                    f"index {e.name} is missing, {not_rebuilt}: run {create}",
+                ),
+            )
+
+    expected = {(e.table, e.name): e for e in _EXPECTED if e.kind == "INDEX"}
+    for key, index in by_name.items():
+        if index["valid"]:
+            continue
+        e = expected.get(key)
+        if e is None:
+            advice = (
+                "nothing reads it and every write maintains it. Unless a build is still "
+                + f"running, run DROP INDEX CONCURRENTLY {index['qualified']}"
+            )
+        elif e.version > recorded[e.ledger]:
+            continue  # setup() rebuilds it, and the ledger finding says to run that
+        else:
+            advice = f"run REINDEX INDEX CONCURRENTLY {index['qualified']}"
+        yield (
+            e is not None and _is_needed(e),
+            StatusFinding(
+                "index_invalid",
+                index["name"],
+                f"index {index['name']} on {key[0]} is invalid: {advice}",
+            ),
+        )
+
+
+def _is_needed(index: _Expected) -> bool:
+    # upstream's three are on thread_id alone, which each table's primary key starts with
+    return index.ledger == "opc_migrations"
+
+
+async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
+    """Read whether the saver's database is ready for this release, and what it holds.
+
+    It changes nothing and scans no table that holds threads: it reads the two migration
+    ledgers, the row `rehydrate` leaves when it turns patching off, and Postgres's
+    catalogs. It answers where the saver itself refuses to run: on an empty database, on
+    one only `langgraph-checkpoint-postgres` set up, and on one that is behind or ahead.
+    It also answers on a hot standby
+    ([ADR-0057](adr/0057-database-status.md)).
+
+    The role needs `SELECT` on `checkpoint_migrations`, `opc_migrations` and
+    `opc_patching_off` where they exist. Without it on the other tables, their
+    `has_statistics` is `None`.
+
+    Args:
+        saver: Checkpointer whose database to read.
+
+    Raises:
+        PoolConfigError: The pool's connections are not in autocommit mode.
+    """
+    saver._check_open()  # pyright: ignore[reportPrivateUsage]
+    names = [e.name for e in _EXPECTED if e.kind != "INDEX"]
+    # Not saver._connection: it refuses a database that is behind.
+    async with saver.pool.connection() as conn:
+        _connection.require_autocommit(conn)
+        # The ledgers first: a setup() running meanwhile records a version only after it
+        # made the version's objects, so none of them then looks missing.
+        upstream = await _migrations._recorded_head(conn, "checkpoint_migrations")  # pyright: ignore[reportPrivateUsage]
+        opc = await _migrations._recorded_head(conn, "opc_migrations")  # pyright: ignore[reportPrivateUsage]
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute("SELECT pg_is_in_recovery() AS in_recovery")
+            in_recovery = (await cur.fetchall())[0]["in_recovery"]
+            await cur.execute(_RELATIONS_SQL, {"names": names})
+            relations = {row["name"]: row for row in await cur.fetchall()}
+            await cur.execute(_INDEXES_SQL, {"names": _TABLES})
+            indexes = await cur.fetchall()
+            switch: list[DictRow] = []
+            if "opc_patching_off" in relations:
+                await cur.execute("SELECT since FROM opc_patching_off")
+                switch = await cur.fetchall()
+
+    failures: list[StatusFinding] = []
+    notes: list[StatusFinding] = []
+    recorded: dict[_Ledger, int] = {}
+    ledgers: tuple[tuple[_Ledger, int | None, int], ...] = (
+        ("checkpoint_migrations", upstream, _migrations.HEAD),
+        ("opc_migrations", opc, _migrations.OPC_HEAD),
+    )
+    for ledger, version, head in ledgers:
+        if version != head:
+            failures.append(_ledger_finding(ledger, version, head))
+        # a newer release may have dropped what this one expects
+        recorded[ledger] = -1 if version is None or version > head else version
+    for failed, finding in _object_findings(recorded, set(relations), indexes):
+        (failures if failed else notes).append(finding)
+
+    since = switch[0]["since"] if switch else None
+    if since is not None:
+        notes.append(
+            StatusFinding(
+                "patching_off",
+                "opc_patching_off",
+                f"rehydrate turned patching off at {since.isoformat()}: savers write only "
+                + "plain upstream rows",
+            )
+        )
+    notes += [
+        StatusFinding(
+            "no_statistics",
+            name,
+            f"{name} has no planner statistics, so a read may pick a slow plan until "
+            + f"autovacuum analyzes it: run ANALYZE {row['qualified']}"
+            + (" on the primary" if in_recovery else ""),
+        )
+        for name, row in relations.items()
+        if name in _THREAD_TABLES
+        and row["has_pages"]
+        and row["has_statistics"] is False
+    ]
+    return DatabaseStatus(
+        checkpoint_migrations=upstream,
+        checkpoint_migrations_head=_migrations.HEAD,
+        opc_migrations=opc,
+        opc_migrations_head=_migrations.OPC_HEAD,
+        in_recovery=in_recovery,
+        patching_off_since=since,
+        tables=tuple(
+            TableStatus(
+                name=name,
+                schema=row["schema"],
+                estimated_rows=row["estimated_rows"],
+                dead_rows=row["dead_rows"],
+                table_bytes=row["table_bytes"],
+                index_bytes=row["index_bytes"],
+                toast_bytes=row["toast_bytes"],
+                has_statistics=row["has_statistics"],
+            )
+            for name in _TABLES
+            if (row := relations.get(name)) is not None
+        ),
+        failures=tuple(failures),
+        notes=tuple(notes),
+    )
+
+
+def get_status(saver: OpenPostgresCheckpointer) -> DatabaseStatus:
+    """[`aget_status`][open_postgres_checkpointer.ext.aget_status] for the sync saver."""
+    return saver._run(  # pyright: ignore[reportPrivateUsage]
+        aget_status(saver._saver)  # pyright: ignore[reportPrivateUsage]
+    )

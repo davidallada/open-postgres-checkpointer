@@ -26,6 +26,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.
+- `opc status` and `ext.aget_status` / `get_status`: whether a database is ready for the installed
+  release, without changing it. It checks both migration ledgers and the tables and indexes they
+  record, and reports the patching switch, missing planner statistics, and each table's size and dead
+  rows. `opc status` exits with 1 when a check fails
+  ([ADR-0057](docs/adr/0057-database-status.md)).
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
