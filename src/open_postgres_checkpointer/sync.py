@@ -167,6 +167,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             daemon=True,
         )
         thread.start()
+        collected = False
         try:
             async_block = AsyncOpenPostgresCheckpointer.from_conn_string(
                 conn_string,
@@ -181,11 +182,16 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             )
             saver = _run_on(loop, stack.enter_async_context(async_block), gate)
             yield cls(saver, loop, gate)
+        except GeneratorExit:
+            # The block was never left, or is inside a generator that was not. A signal
+            # handler that leaves it during a collection does not come here.
+            collected = _collecting == threading.get_ident()
+            raise
         finally:
             # A forked child has neither the loop's thread nor the parent's pool to tear
             # down. In an exiting interpreter that thread no longer runs.
             if os.getpid() == creator_pid and not sys.is_finalizing():
-                _leave(loop, gate, stack, thread)
+                _leave(loop, gate, stack, thread, collected=collected)
 
     def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Run ``coro`` on the saver's loop and wait for its result; refuse in a forked child."""
@@ -451,10 +457,13 @@ def _leave(
     gate: _LoopGate,
     stack: AsyncExitStack,
     thread: threading.Thread,
+    *,
+    collected: bool,
 ) -> None:
-    """End the calls still running, exit the async block and end the loop's ``thread``."""
-    if _must_not_wait(loop, gate):
-        # Garbage collection closes a block that was never left: _run_loop does the rest.
+    """End the calls still running, exit the async block and end the loop's ``thread``.
+    A block that garbage collection ``collected`` is closed without waiting, since this
+    thread may hold a lock the loop needs: ``_run_loop`` does the rest."""
+    if collected or threading.current_thread() is thread:
         loop.call_soon_threadsafe(loop.stop)
         return
     closer = _LoopGate()  # the saver's own refuses calls from here on

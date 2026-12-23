@@ -231,6 +231,63 @@ def test_an_open_block_collected_with_a_lock_held_does_not_wait_for_the_loop(
     assert (child.returncode, out, err) == (0, "answered\n", "")
 
 
+#: A signal handler leaves the block while another thread is in a call. ``INTERRUPTED`` is
+#: what the handler interrupts: a call of its own thread's, or the end of a garbage
+#: collection, where Python runs a handler whose signal came during the collection.
+_LEAVE_IN_A_SIGNAL_HANDLER = """
+import asyncio, gc, os, signal, sys, threading, time
+from contextlib import ExitStack
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+stack = ExitStack()
+saver = stack.enter_context(OpenPostgresCheckpointer.from_conn_string(os.environ["OPC_TEST_URI"]))
+(thread,) = (t for t in threading.enumerate() if t.name == "opc-sync-loop")
+answers = []
+
+async def call(seconds):
+    await asyncio.sleep(seconds)
+    return "answered"
+
+def leave(*_):
+    stack.close()
+    print(answers, thread.is_alive(), flush=True)
+    sys.exit(0)
+
+signals = [signal.SIGTERM]
+
+def signal_at_the_end(phase, _info):
+    if phase == "stop" and signals:
+        signal.raise_signal(signals.pop())
+
+signal.signal(signal.SIGTERM, leave)
+threading.Thread(target=lambda: answers.append(saver._run(call(1.5))), daemon=True).start()
+while not saver._gate.calls:
+    time.sleep(0.01)
+if os.environ["INTERRUPTED"] == "call":
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    saver._run(call(1))
+else:
+    gc.callbacks.insert(0, signal_at_the_end)
+    gc.collect()
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals required")
+@pytest.mark.parametrize("interrupted", ["call", "collection"])
+def test_leaving_the_block_in_a_signal_handler_waits_for_running_calls(
+    db: str, interrupted: str
+) -> None:
+    child = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", _LEAVE_IN_A_SIGNAL_HANDLER],
+        env={**os.environ, "OPC_TEST_URI": db, "INTERRUPTED": interrupted},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (child.returncode, child.stdout) == (0, "['answered'] False\n"), child.stderr
+
+
 def test_a_sync_history_hands_out_the_entries_before_a_value_it_cannot_read(
     db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
