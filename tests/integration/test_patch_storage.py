@@ -12,6 +12,7 @@ import hashlib
 import operator
 import os
 import random
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -29,6 +30,7 @@ from langgraph.types import Command, Send, interrupt
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     PatchConfig,
+    PatchError,
     _patch,
     _sql,
 )
@@ -188,6 +190,94 @@ async def test_delta_history_reads_a_compressed_pending_write(
     last = await grow(ours, "t", 1, delta=True)
     await ours.aput_writes(last, [("m", messages(10))], "task")
     child = await put_step(ours, last, 2, None)
+
+    history = await fresh_reader.aget_delta_channel_history(
+        config=child, channels=["m"]
+    )
+
+    assert [v for _, _, v in history["m"]["writes"]] == [messages(10)]
+
+
+async def test_a_delta_history_decompresses_small_writes_on_the_loop_and_large_ones_off_it(
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-0075: many small values cost the codec thread more in lock hand-overs than in
+    work. Deserializing stays off the event loop."""
+    small, large = messages(10), "x" * (_INLINE_WRITES_BYTES + 1)
+    last = await grow(ours, "t", 1, delta=True)
+    for task, value in (("1", small), ("2", large), ("3", small)):
+        await ours.aput_writes(last, [("m", value)], task)
+    child = await put_step(ours, last, 2, None)
+    on_the_loop: dict[str, list[bool]] = {"decompress": [], "deserialize": []}
+
+    def recorded(step: str, real: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            here = threading.current_thread() is threading.main_thread()
+            on_the_loop[step].append(here)
+            return real(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(
+        _patch.zstd, "decompress", recorded("decompress", _patch.zstd.decompress)
+    )
+    monkeypatch.setattr(
+        fresh_reader.serde,
+        "loads_typed",
+        recorded("deserialize", fresh_reader.serde.loads_typed),
+    )
+
+    history = await fresh_reader.aget_delta_channel_history(
+        config=child, channels=["m"]
+    )
+
+    assert [v for _, _, v in history["m"]["writes"]] == [small, large, small]
+    assert on_the_loop["decompress"][:3] == [True, True, False]
+    assert not any(on_the_loop["deserialize"])
+
+
+async def _delta_step_with_write_stored_as(
+    db: str,
+    saver: AsyncOpenPostgresCheckpointer,
+    change: Callable[[bytes], bytes],
+) -> RunnableConfig:
+    """A delta thread whose one compressed pending write had its stored bytes changed;
+    returns the config of the checkpoint after it."""
+    last = await grow(saver, "t", 1, delta=True)
+    await saver.aput_writes(last, [("m", messages(10))], "task")
+    child = await put_step(saver, last, 2, None)
+    ((stored,),) = await fetch(db, "SELECT blob FROM checkpoint_writes")
+    await execute(db, "UPDATE checkpoint_writes SET blob = %s", (change(stored),))
+    return child
+
+
+async def test_a_delta_history_names_a_pending_write_with_a_damaged_header(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    child = await _delta_step_with_write_stored_as(db, ours, lambda frame: frame[:5])
+
+    with pytest.raises(PatchError, match=r"pending write: .* does not decompress"):
+        await fresh_reader.aget_delta_channel_history(config=child, channels=["m"])
+
+
+async def test_a_delta_history_reads_a_pending_write_whose_frame_records_no_size(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    zstd = _patch.zstd
+    child = await _delta_step_with_write_stored_as(
+        db,
+        ours,
+        lambda frame: zstd.compress(
+            zstd.decompress(frame),
+            options={zstd.CompressionParameter.content_size_flag: 0},
+        ),
+    )
 
     history = await fresh_reader.aget_delta_channel_history(
         config=child, channels=["m"]
