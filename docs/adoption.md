@@ -310,6 +310,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 
 - `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently (`--json`,
   `--prepare-threshold {N|none}`).
+- `opc status [CONNINFO]` — says whether the database is ready for the installed release, without
+  changing it (`--json`, `--prepare-threshold {N|none}`; see
+  [below](#checking-a-database-opc-status)).
 - `opc sweep --older-than DURATION [CONNINFO]` — loops `asweep_expired` across batches until
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
@@ -333,6 +336,32 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.
+
+### Checking a database (`opc status`)
+
+`opc status` reads the two migration ledgers and Postgres's catalogs, scans no table that holds
+threads, and exits with 1 when a check fails:
+
+| Reported as | What | Exit status |
+|---|---|---|
+| `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; a foreign key of `opc_blob_patch` gone or changed; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid | 1 |
+| `note` | patching switched off by `rehydrate`; a table with rows and no planner statistics; one of upstream's `*_thread_id_idx` indexes missing or invalid, or another invalid index | 0 |
+
+Where one statement repairs a finding, its message gives it. Adding a foreign key back blocks writes
+while Postgres checks the rows, and is refused while a patch names a value that is gone. Restoring
+`checkpoint_blobs` after a `DROP TABLE ... CASCADE` does not bring these keys back, so run
+`opc status` again after a restore.
+
+`opc status` does not check that the role has the privileges the saver needs. The rest of the output is each table's
+estimated and dead rows, and the bytes in its rows, indexes and TOAST. A `?` is a number the server
+does not have: an estimate before the first `ANALYZE`, or dead rows on a standby, which keeps its own
+counters.
+
+It also runs on an empty database, on one only upstream's saver set up, and on a hot standby. The role
+needs `SELECT` on `checkpoint_migrations`, `opc_migrations` and `opc_patching_off`; missing
+statistics are only reported for the tables it can read. From code, `ext.aget_status(saver)` (sync:
+`get_status`) returns the same as a `DatabaseStatus`
+([ADR-0057](adr/0057-database-status.md)).
 
 ### Kubernetes `initContainer` (`opc setup`)
 

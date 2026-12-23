@@ -113,3 +113,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0055](0055-migration-inherited-timeouts.md) | Migrations clear every inherited timeout, and bound the ledger statements too | Proposed |
 | [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Proposed |
 | [0063](0063-namespaces-and-branches.md) | Reads for a thread's namespaces and branches | Proposed |
+| [0057](0057-database-status.md) | A read-only database status, and what makes it fail | Proposed |
