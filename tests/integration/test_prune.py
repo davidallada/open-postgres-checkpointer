@@ -43,6 +43,7 @@ from ._lifecycle import (
     install_barrier,
     messages,
     namespaces,
+    new_checkpoint,
     paused_before,
     pre_v4_head,
     read_back,
@@ -70,6 +71,21 @@ async def _values(saver: AsyncOpenPostgresCheckpointer, thread: str) -> dict[Any
     return {
         k: v[0]["channel_values"] for k, v in (await read_back(saver, thread)).items()
     }
+
+
+_KEYS = "SELECT checkpoint_ns, checkpoint_id FROM checkpoints ORDER BY 1, 2"
+
+
+async def _put_call(
+    saver: AsyncOpenPostgresCheckpointer, ns: str, checkpoint_id: str, *, root: str
+) -> None:
+    """A subgraph checkpoint in ``ns`` whose call started from root checkpoint ``root``."""
+    await saver.aput(
+        config("t", checkpoint_ns=ns),
+        new_checkpoint(checkpoint_id, {}, {}),
+        {"source": "loop", "step": 0, "parents": {"": root}},
+        {},
+    )
 
 
 # ── keep_latest ─────────────────────────────────────────────────────────────────────
@@ -346,6 +362,73 @@ async def test_thinning_keeps_a_subgraph_call_only_with_the_root_checkpoint_it_s
 
     assert await read_back(saver, "t") == {k: before[k] for k in kept}
     assert await namespaces(db, "t") == {ns for ns, _ in kept}
+
+
+async def test_keep_latest_keeps_a_subgraph_history_its_latest_turn_did_not_touch(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A subgraph with one history per thread (``checkpointer=True``) has no task id in its
+    namespace: it outlives the root checkpoint its last call started from."""
+    t = HandBuiltThread(saver, "t")
+    root = await t.put(1, checkpoint_id="01")
+    await _put_call(saver, "child", "02", root=root)
+    await _put_call(saver, "called:1", "02", root=root)
+    await t.put(2, checkpoint_id="03", parent=root)
+
+    await saver.aprune(["t"])
+
+    assert await fetch(db, _KEYS) == [("", "03"), ("child", "02")]
+
+
+async def test_keep_latest_keeps_a_call_resumed_from_the_root_checkpoint_it_keeps(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Resuming after a state update continues the same call from the update's checkpoint:
+    the call's newest checkpoint, not its first, says which root checkpoint it needs."""
+    t = HandBuiltThread(saver, "t")
+    root = await t.put(1, checkpoint_id="01")
+    await _put_call(saver, "called:1", "02", root=root)
+    updated = await t.put(2, checkpoint_id="03", parent=root)
+    await _put_call(saver, "called:1", "04", root=updated)
+
+    await saver.aprune(["t"])
+
+    assert await fetch(db, _KEYS) == [("", "03"), ("called:1", "04")]
+
+
+async def test_keep_latest_keeps_a_running_calls_checkpoints_and_drops_a_finished_ones_writes(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A call whose root checkpoint is not saved yet belongs to a run still going. One whose
+    root checkpoint goes loses all its writes, those of a step it never saved included."""
+    t = HandBuiltThread(saver, "t")
+    root = await t.put(1, checkpoint_id="01")
+    await _put_call(saver, "done:1", "02", root=root)
+    await saver.aput_writes(
+        config("t", "unsaved", checkpoint_ns="done:1"), [("m", "v")], "task"
+    )
+    await t.put(2, checkpoint_id="03", parent=root)
+    await _put_call(saver, "running:1", "05", root="04")
+
+    await saver.aprune(["t"])
+
+    assert await fetch(db, _KEYS) == [("", "03"), ("running:1", "05")]
+    assert await fetch(db, "SELECT 1 FROM checkpoint_writes") == []
+
+
+async def test_only_a_kept_pre_v4_checkpoint_keeps_the_parent_of_its_pending_sends(
+    ours_full: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    last = config("t")
+    for checkpoint_id in ("01", "02", "03", "04"):
+        old = new_checkpoint(checkpoint_id, {}, {})
+        old["v"] = 3
+        last = await ours_full.aput(last, old, {}, {})
+        await ours_full.aput_writes(last, [(TASKS, "send")], "task")
+
+    await ours_full.aprune(["t"])
+
+    assert await fetch(db, _KEYS) == [("", "03"), ("", "04")]
 
 
 # ── races ───────────────────────────────────────────────────────────────────────────

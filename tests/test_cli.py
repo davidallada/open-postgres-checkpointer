@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import subprocess
 import sys
@@ -478,9 +479,15 @@ def test_cli_refuses_a_second_filter(
         ["thin", "--older-than", "1d", "--keep-last", "1", "--dry-run"],
         ["delete"],
         ["delete", "--yes"],
+        ["threads", "--limit", "0"],
+        ["threads", "--filter", "{}"],
+        ["threads", "--before", "t1"],
+        ["threads", "--before", '["01"]'],
+        ["threads", "--before", '["", "t1"]'],
+        ["threads", "--before", '["01", 1]'],
     ],
 )
-def test_cli_thin_and_delete_validate_arguments(bad_args: list[str]) -> None:
+def test_cli_thin_delete_and_threads_validate_arguments(bad_args: list[str]) -> None:
     with pytest.raises(SystemExit) as exited:
         cli_module.main(bad_args)
     assert exited.value.code == 2
@@ -664,3 +671,81 @@ def test_cli_seed_heads_refuses_max_threads_below_one(arguments: list[str]) -> N
     with pytest.raises(SystemExit) as exited:
         cli_module.main(["seed-heads", *arguments])
     assert exited.value.code == 2
+
+
+#: Every command that takes a connection string, with the arguments it needs beside one.
+_DATABASE_COMMANDS = {
+    "setup": [],
+    "status": [],
+    "sweep": ["--older-than=1d"],
+    "archive": ["--older-than=1d", "--output-dir=."],
+    "seed-heads": [],
+    "threads": [],
+    "thin": ["--older-than=1d", "--keep-last=1"],
+    "delete": ["--thread-id=t"],
+    "usage": ["--top=1"],
+    "verify": [],
+    "export": ["--thread-id=t", "--output=-"],
+    "import": ["--input=-"],
+    "calibrate": [],
+    "compact": [],
+    "rehydrate": [],
+}
+
+
+@pytest.mark.parametrize("command", _DATABASE_COMMANDS)
+@pytest.mark.parametrize(
+    "conninfo",
+    [
+        "postgresql://u:not-a-real-pw@[::1/db",
+        "postgresql://u:not-a-real-pw@[::1]x/db",
+        "host=h password=two not-a-real-pw",
+    ],
+    ids=["open-bracket", "after-bracket", "unquoted-space"],
+)
+def test_a_malformed_conninfo_is_refused_without_its_password(
+    capsys: pytest.CaptureFixture[str], command: str, conninfo: str
+) -> None:
+    """libpq quotes the text it could not parse, and a job's log keeps stderr."""
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([command, conninfo, *_DATABASE_COMMANDS[command]])
+    assert exited.value.code == 1
+    err = capsys.readouterr().err
+    assert "the connection string is malformed" in err
+    leaked = "not-a-real-pw" in err
+    assert not leaked, "stderr holds the password"
+
+
+@pytest.mark.parametrize("command", _DATABASE_COMMANDS)
+def test_an_argument_that_is_not_utf8_is_an_error_not_a_traceback(
+    capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        # how Python passes on a byte 0xff
+        cli_module.main([command, "dbname=\udcff", *_DATABASE_COMMANDS[command]])
+    assert exited.value.code == 1
+    assert "surrogates not allowed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["delete", "compact"])
+def test_a_thread_id_the_console_cannot_encode_does_not_fail_finished_work(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    async def delete(_conninfo: str, **_kwargs: Any) -> dict[str, Any]:
+        return {"deleted": True, "threads": [{"thread_id": "\u65e5", "rows": 1}]}
+
+    def compact(_conninfo: str, **_kwargs: Any) -> compact_module.CompactReport:
+        return compact_module.CompactReport(has_more=True, last_thread_id="\u65e5")
+
+    monkeypatch.setattr(cli_module, "_delete", delete)
+    monkeypatch.setattr(compact_module, "compact_sync", compact)
+    printed = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(printed, encoding="latin-1"))
+
+    if command == "delete":
+        cli_module.main(["delete", "--thread-id=\u65e5", "--yes"])
+    else:
+        compact_module.main([])  # as ``opc-compact`` does
+
+    sys.stdout.flush()
+    assert b"\\u65e5" in printed.getvalue()

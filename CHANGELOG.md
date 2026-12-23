@@ -48,6 +48,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   thread holds, per channel and split into plain values, compressed full copies and patches.
   `opc usage --top N` finds the largest threads by reading every row of the checkpoint tables
   ([ADR-0058](docs/adr/0058-thread-usage.md)).
+- `ext.alist_interrupted_threads` / `list_interrupted_threads`: the threads waiting on an
+  `interrupt()`, newest first, with their interrupts, filtered and paged as `alist_threads` is.
+  `ext.aget_thread_statuses` / `get_thread_statuses`: whether each of the given threads waits on
+  an interrupt or recorded an error, in one round trip
+  ([ADR-0060](docs/adr/0060-interrupt-inbox.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
 - `TranscriptChannel`, the beta message channel of `langgraph` 1.3.3, works with both savers: each
@@ -60,12 +65,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
   from it (ADR-0054). The default still copies the whole lineage.
+- `ext.arewind_thread` / `ext.rewind_thread`: undo turns in place. An earlier root checkpoint becomes
+  the thread's latest again, and everything saved after it is deleted: newer checkpoints on any
+  branch, their subgraphs' checkpoints, stored values and pending writes. A run that read the thread
+  before is refused at its next root put. `dry_run=True` reports what would go
+  ([ADR-0062](docs/adr/0062-rewind-thread.md)).
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
 - `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
   call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
   the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
   Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)).
+- `opc threads` lists threads newest first, with the time and ID of each one's latest root checkpoint
+  and its metadata, so an operator can find the thread IDs `opc export` and `opc delete` need. It
+  lists 50 by default, takes `--filter`, and prints the `--before` argument for the next page.
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
   thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
@@ -99,6 +112,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saver-wide lock on a pool, and say which ratios were measured against 3.2.0, which did. They also
   no longer say that upstream's `aput` is not atomic or takes several round trips: it is one
   pipeline, on both versions.
+- The docs give speed ratios against upstream 3.3.0 under concurrency. On a pool our async saver no
+  longer leads: 0.92×–1.02× its turns/s on a plain graph and 0.78× on a `DeltaChannel` graph, at 8
+  and 32 threads (`docs/design/upstream-3-3-0.md`).
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at
@@ -116,6 +132,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Leaving `OpenPostgresCheckpointer.from_conn_string`'s block while another thread is in a call no
   longer leaves that thread waiting forever. The call has five seconds to finish; after that, or
   on Ctrl-C, it is cancelled and raises `CheckpointerError`.
+- A process that ends with that block still open, such as a worker that exits before its shutdown
+  hook ran, now exits. It used to hang for good. The block can also be left from an `atexit` hook,
+  which raised "cannot schedule new futures after shutdown".
+- The sync saver hung when Python's garbage collector found a block that was never left while the
+  saver's own thread was running. That thread now closes the block.
+- Ctrl-C while the sync saver's block opens, for example on a server that does not answer, waits
+  until the half-open connection is closed instead of abandoning it.
+- Leaving the sync saver's block also waits for an iterator that the garbage collector closed on
+  the saver's own thread.
+- The sync saver's iterators, such as `list()`'s, hand out every entry read before one that cannot
+  be read, and then raise, as the async saver's do. They raised at once and lost up to a page of
+  entries.
 - `opc sweep --older-than` refuses an uppercase `M`. It read `6M` as six minutes, so a sweep meant
   for threads idle for six months deleted nearly every idle thread. Minutes are a lowercase `m`;
   give months in days (`180d`).
@@ -162,6 +190,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
   quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
   empty or starts with `-`.
+- The `opc` commands and `opc-compact` print a character the console cannot encode as an escape.
+  Before, `opc import`, `opc delete` or `opc compact` could commit and then exit with code 1 over a
+  thread id they could not print.
+- The commands no longer print a malformed connection string's text, which can hold its password.
+- One Ctrl-C stops `opc export`, `opc import` and `opc inspect` also while they wait for a pipe.
+- `opc compact` and `opc rehydrate` report an argument that is not valid UTF-8 as an error, not with
+  a traceback.
 - `asweep_expired`, `sweep_expired` and `opc sweep` count a thread whose delete deadlocks, for
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
@@ -181,6 +216,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
   time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. The
   server now sends no value past the cap.
+- `alist_threads` and `list_threads` no longer compare every root checkpoint with every other on a
+  `checkpoints` table that Postgres has not analysed yet. With 40,000 root checkpoints, a page of
+  20 threads made about 8.8 million row reads and comparisons; it now makes 762. The entries are the
+  same.
 - `aprune`, `asweep_thin` and `adelete_for_runs` walk history that kept `DeltaChannel` checkpoints
   share once, not once per kept checkpoint, so the rows visited grow with the thread instead of
   with its square. What they keep is unchanged.

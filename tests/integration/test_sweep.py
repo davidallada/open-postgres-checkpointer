@@ -281,6 +281,51 @@ async def test_a_thread_of_writes_only_gets_a_head_row_that_writes_never_refresh
     assert await fetch(db, "SELECT 1 FROM checkpoint_writes") == []
 
 
+async def test_a_runs_pending_writes_keep_its_thread_from_expiring(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A run's writes are activity, the first one and each later one, as its puts are."""
+    await put_checkpoint(ours, config("t"), "01")
+    read = await read_config(ours, "t")
+    for task in ("first", "later"):
+        await backdate(db, "t")
+        await ours.aput_writes(read, [("m", "v")], task)
+
+        report = await ours.asweep_expired(timedelta(hours=1))
+
+        assert report == SweepReport(swept=0, skipped=0, failed=0, more=False), task
+
+
+async def test_a_thread_whose_head_row_a_runs_writes_made_expires_after_one_idle_period(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Upstream wrote the thread, so it has no head row; a run that reads it and stops at
+    its first writes gives it one, at the checkpoint it read. With no head there, the sweep
+    would take that checkpoint for a newer one and leave the thread for another period."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
+    await ours.aput_writes(await read_config(ours, "t"), [("m", "v")], "task")
+
+    assert await _idle_pass(ours, db, "t") == SweepReport(1, 0, 0, False)
+    assert await root_ids(db, "t") == []
+
+
+async def test_a_checkpoint_upstream_put_after_unfenced_writes_made_the_head_row_counts(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Writes with no token give the thread a head row with no head. A root checkpoint
+    there is then one this saver never saw, so the first idle pass leaves the thread."""
+    await ours.aput_writes(config("t", "01"), [("m", "v")], "task")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
+    await backdate(db, "t")
+
+    preview = await ours.asweep_expired(timedelta(hours=1), dry_run=True)
+    assert preview == SweepReport(0, 1, 0, False)
+    assert await _idle_pass(ours, db, "t") == SweepReport(0, 1, 0, False)
+    assert await root_ids(db, "t") == ["01"]
+
+
 async def test_a_thread_written_only_in_full_copies_mode_has_a_head_row_and_expires(
     db: str,
 ) -> None:
@@ -833,6 +878,20 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
     assert await root_ids(db, "t1") == []
     assert await root_ids(db, "t2") == ["01", "02"]
     assert await root_ids(db, "t3") == []
+
+
+async def test_a_dry_run_counts_a_thread_whose_newest_checkpoint_is_a_subgraphs(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A run stopped inside a subgraph leaves its newest checkpoint there. Only a newer root
+    checkpoint makes a sweep skip the thread, so the preview must not skip it either."""
+    await put_checkpoint(ours, config("t"), "01")
+    await put_checkpoint(ours, config("t", checkpoint_ns="child:1"), "02")
+
+    preview = await ours.asweep_expired(timedelta(0), dry_run=True)
+
+    assert (preview.swept, preview.skipped) == (1, 0)
+    assert await ours.asweep_expired(timedelta(0)) == preview
 
 
 # ── which threads, and which were swept (ADR-0051) ──────────────────────────────────────

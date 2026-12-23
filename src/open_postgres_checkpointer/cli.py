@@ -9,6 +9,7 @@ Subcommands:
   to a bundle, then delete it.
 - ``opc thin [CONNINFO] --older-than DURATION --keep-last N`` — prune idle threads' history.
 - ``opc delete [CONNINFO] --thread-id ID --yes`` — delete the named threads.
+- ``opc threads [CONNINFO]`` — list threads, newest first.
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
 - ``opc usage [CONNINFO] {--thread-id ID | --top N}`` — rows and stored bytes per thread and channel.
 - ``opc rehydrate [...]`` — forward to ``opc-rehydrate``.
@@ -32,8 +33,10 @@ import logging
 import os
 import re
 import shlex
+import signal
 import sys
 import tempfile
+import threading
 from collections import defaultdict
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
@@ -44,12 +47,13 @@ from typing import IO, TYPE_CHECKING, Any, Final, TypeVar, cast
 
 import psycopg
 
-from open_postgres_checkpointer import _connection, _migrations
+from open_postgres_checkpointer import _connection, _console, _migrations
 from open_postgres_checkpointer.__version__ import __version__
 from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
     from collections.abc import (
+        AsyncGenerator,
         AsyncIterator,
         Callable,
         Coroutine,
@@ -58,6 +62,9 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+    from types import FrameType
+
+    from langchain_core.runnables import RunnableConfig
 
     from open_postgres_checkpointer.ext import DatabaseStatus
 
@@ -653,6 +660,45 @@ async def _archive(
                 }
 
 
+async def _threads(
+    conn_string: str,
+    *,
+    metadata_filter: dict[str, Any] | None,
+    before: tuple[str, str] | None,
+    limit: int,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.listing import alist_threads
+
+    cursor: RunnableConfig | None = None
+    if before is not None:
+        cursor = {"configurable": {"checkpoint_id": before[0], "thread_id": before[1]}}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        threads = [
+            {
+                "thread_id": latest["thread_id"],
+                "checkpoint_id": latest["checkpoint_id"],
+                "created_at": info.created_at,
+                "metadata": info.metadata,
+            }
+            # one more than asked for tells whether others remain
+            async for info in alist_threads(
+                saver, filter=metadata_filter, before=cursor, limit=limit + 1
+            )
+            for latest in [info.config.get("configurable", {})]
+        ]
+    more = len(threads) > limit
+    threads = threads[:limit]
+    last = threads[-1] if more else None
+    return {
+        "threads": threads,
+        "next_before": last and json.dumps([last["checkpoint_id"], last["thread_id"]]),
+    }
+
+
 _BUNDLE_BLOCK: Final = 64 * 1024
 """Bytes read from a bundle file at a time."""
 
@@ -664,7 +710,11 @@ def _bundle_output(name: str, *, force: bool) -> Generator[IO[bytes]]:
     if name == "-":
         # its own buffer: a closed pipe is then reported here, not again at exit
         with open(sys.stdout.fileno(), "wb", closefd=False) as out:
-            yield out
+            try:
+                yield out
+            except BaseException:
+                out.raw.close()  # drops what is buffered: the reader may take no more
+                raise
         return
     path = Path(name).resolve()  # through a symlink, not in place of it
 
@@ -703,6 +753,13 @@ def _bundle_input(name: str) -> Generator[tuple[int, Iterator[bytes]]]:
         blocks = chain([first], iter(lambda: f.read(_BUNDLE_BLOCK), b""))
         gzipped = first[:1] == bytes([portability._GZIP_MAGIC])  # pyright: ignore[reportPrivateUsage]
         yield (1 if gzipped else 2), blocks
+
+
+async def _each(blocks: Iterator[bytes]) -> AsyncGenerator[bytes]:
+    """``blocks`` read on the main thread, not on a worker as a plain iterable is: Ctrl-C
+    interrupts no other thread. Nothing else runs on a command's loop meanwhile."""
+    for block in blocks:
+        yield block
 
 
 async def _export(
@@ -759,7 +816,7 @@ async def _import(
                 )
             else:
                 thread_id = await portability.aimport_thread_stream(
-                    saver, blocks, target_thread_id=target_thread_id
+                    saver, _each(blocks), target_thread_id=target_thread_id
                 )
     return {"thread_id": thread_id, "format_version": version}
 
@@ -794,7 +851,7 @@ async def _inspect(source: str) -> dict[str, Any]:
             count([*bundle.checkpoints, *bundle.blobs, *bundle.writes])
         else:
             reader = p._StreamReader()  # pyright: ignore[reportPrivateUsage]
-            async for rows in p._read_rows(reader, blocks):  # pyright: ignore[reportPrivateUsage]
+            async for rows in p._read_rows(reader, _each(blocks)):  # pyright: ignore[reportPrivateUsage]
                 count(rows)
             thread_id = reader.thread_id
     return {
@@ -1031,6 +1088,7 @@ def _build_parser() -> tuple[
     _add_delete_parser(subparsers)
     _add_status_parser(subparsers)
     _add_seed_heads_parser(subparsers)
+    _add_threads_parser(subparsers)
     return parser, setup_parser, sweep_parser
 
 
@@ -1344,6 +1402,63 @@ def _add_seed_heads_parser(
     parser.set_defaults(run=_run_seed_heads, parser=parser)
 
 
+@contextmanager
+def _interrupt_blocking_io() -> Generator[None]:
+    """Let Ctrl-C stop a command that waits for a pipe. asyncio's own handler only cancels
+    the task, which a blocked read or write never sees."""
+    if (
+        threading.current_thread() is not threading.main_thread()  # can set no handler
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield
+        return
+
+    def interrupt(signum: int, frame: FrameType | None) -> None:
+        # not default_int_handler itself, which asyncio replaces
+        signal.default_int_handler(signum, frame)
+
+    signal.signal(signal.SIGINT, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def _add_threads_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    threads_parser = subparsers.add_parser(
+        "threads",
+        help="list threads, newest first",
+        description=(
+            "List threads by their latest root checkpoint, newest first: when it was "
+            + "created, its ID, the thread ID and its metadata. Changes nothing."
+        ),
+    )
+    _add_common_args(threads_parser, json_help="emit the threads as JSON")
+    threads_parser.add_argument(
+        "--filter",
+        action="append",
+        metavar="JSON",
+        help="only threads whose latest root checkpoint's metadata contains this "
+        + """non-empty JSON object, e.g. '{"tenant": "a"}' (default: every thread)""",
+    )
+    threads_parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        metavar="N",
+        help="maximum threads to list (default: %(default)s)",
+    )
+    threads_parser.add_argument(
+        "--before",
+        default=None,
+        metavar="CURSOR",
+        help="go on after an earlier page: the value it printed (next_before with --json)",
+    )
+    threads_parser.set_defaults(run=_run_threads, parser=threads_parser)
+
+
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
     try:
         with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
@@ -1502,16 +1617,17 @@ def _run_seed_heads(args: argparse.Namespace) -> None:
 
 
 def _run_export(args: argparse.Namespace) -> None:
-    summary = _run_async(
-        "export",
-        _export(
-            args.conninfo,
-            thread_id=args.thread_id,
-            output=args.output,
-            force=args.force,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
-        ),
-    )
+    with _interrupt_blocking_io():
+        summary = _run_async(
+            "export",
+            _export(
+                args.conninfo,
+                thread_id=args.thread_id,
+                output=args.output,
+                force=args.force,
+                conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            ),
+        )
     text = (
         json.dumps(summary, indent=2)
         if args.as_json
@@ -1522,21 +1638,23 @@ def _run_export(args: argparse.Namespace) -> None:
 
 
 def _run_import(args: argparse.Namespace) -> None:
-    summary = _run_async(
-        "import",
-        _import(
-            args.conninfo,
-            source=args.input,
-            target_thread_id=args.target_thread_id,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
-        ),
-    )
+    with _interrupt_blocking_io():
+        summary = _run_async(
+            "import",
+            _import(
+                args.conninfo,
+                source=args.input,
+                target_thread_id=args.target_thread_id,
+                conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            ),
+        )
     text = json.dumps(summary, indent=2) if args.as_json else summary["thread_id"]
     sys.stdout.write(f"{text}\n")
 
 
 def _run_inspect(args: argparse.Namespace) -> None:
-    report = _run_async("inspect", _inspect(args.file))
+    with _interrupt_blocking_io():
+        report = _run_async("inspect", _inspect(args.file))
     text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
     sys.stdout.write(f"{text}\n")
 
@@ -1669,8 +1787,51 @@ def _run_status(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _run_threads(args: argparse.Namespace) -> None:
+    parser: argparse.ArgumentParser = args.parser
+    if args.limit < 1:
+        parser.error("--limit must be at least 1")
+    before: tuple[str, str] | None = None
+    if args.before is not None:
+        try:
+            match json.loads(args.before):
+                case [str(checkpoint_id), str(thread_id)] if checkpoint_id:
+                    before = (checkpoint_id, thread_id)
+                case _:
+                    raise ValueError
+        except ValueError:
+            parser.error(
+                f"--before must be the value an earlier page printed; got {args.before!r}"
+            )
+    page = _run_async(
+        "threads",
+        _threads(
+            args.conninfo,
+            metadata_filter=_filter_from_args(args, parser),
+            before=before,
+            limit=args.limit,
+            conn_kwargs=_conn_kwargs_from_args(args, parser),
+        ),
+    )
+    if args.as_json:
+        sys.stdout.write(f"{json.dumps(page, indent=2)}\n")
+        return
+    # quoted, so no thread ID or metadata reaches the terminal as a control sequence
+    for t in page["threads"]:
+        sys.stdout.write(
+            f"{t['created_at']}  {t['checkpoint_id']}  {t['thread_id']!r}  "
+            + f"{json.dumps(t['metadata'])}\n"
+        )
+    if page["next_before"] is not None:
+        sys.stdout.write(
+            "More threads remain; repeat the command with "
+            + f"--before={shlex.quote(page['next_before'])} to continue.\n"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``opc`` and ``python -m open_postgres_checkpointer``."""
+    _console.escape_stdout()
     argv_list = list(sys.argv[1:] if argv is None else argv)
     fwd = argv_list[1:] if argv_list[:1] == ["--"] else argv_list
     if fwd:
@@ -1693,6 +1854,12 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     parser, setup_parser, sweep_parser = _build_parser()
     args = parser.parse_args(argv_list)
+    if "conninfo" in args:
+        try:
+            _console.check_conninfo(args.conninfo)
+        except (psycopg.Error, ValueError) as e:
+            sys.stderr.write(f"opc {args.command}: {e}\n")
+            sys.exit(1)
     if args.command == "setup":
         _run_setup(args, setup_parser)
     elif args.command == "sweep":
