@@ -111,4 +111,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
 | [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Proposed |
 | [0055](0055-migration-inherited-timeouts.md) | Migrations clear every inherited timeout, and bound the ledger statements too | Proposed |
+| [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Proposed |
 | [0062](0062-rewind-thread.md) | Rewind a thread in place by deleting what came after | Proposed |
