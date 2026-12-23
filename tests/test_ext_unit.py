@@ -24,6 +24,7 @@ from open_postgres_checkpointer.ext import (
     aget_checkpoint_at,
     aget_latest_channel_values,
     aget_latest_tuples,
+    aget_thread_usage,
     aimport_thread,
     asweep_thin,
     portability,
@@ -65,6 +66,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
     expected = {
         "EXPORT_FORMAT_VERSION",
         "Branch",
+        "ChannelUsage",
         "ChannelVersion",
         "DatabaseStatus",
         "CheckpointInfo",
@@ -74,10 +76,13 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "NamespaceInfo",
         "StatusFinding",
         "TableStatus",
+        "StoredSize",
         "ThinReport",
         "ThreadExport",
         "VerifyProblem",
         "VerifyReport",
+        "ThreadUsage",
+        "ValueUsage",
         "aexport_thread",
         "aexport_thread_stream",
         "afork_thread",
@@ -88,6 +93,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aget_latest_channel_values",
         "aget_latest_tuples",
         "aget_status",
+        "aget_thread_usage",
         "aimport_thread",
         "aimport_thread_stream",
         "alist_namespaces",
@@ -104,6 +110,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "get_latest_channel_values",
         "get_latest_tuples",
         "get_status",
+        "get_thread_usage",
         "import_thread",
         "import_thread_stream",
         "list_namespaces",
@@ -125,6 +132,14 @@ async def test_aget_latest_tuples_validates_and_short_circuits_empty() -> None:
         with pytest.raises(TypeError, match="not a str"):
             await aget_latest_tuples(saver, "thread-1")
         assert await aget_latest_tuples(saver, []) == {}
+
+
+async def test_aget_thread_usage_validates_and_short_circuits_empty() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(TypeError, match="not a str"):
+            await aget_thread_usage(saver, "thread-1")
+        assert await aget_thread_usage(saver, []) == []
 
 
 async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:

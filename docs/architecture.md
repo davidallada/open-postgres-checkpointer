@@ -50,6 +50,7 @@ upstream on disk by construction.
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
 | Export and import of a thread as a stream, in memory that does not grow with it (`open_postgres_checkpointer.ext`: `aexport_thread_stream`, `aimport_thread_stream`) | Ships ([ADR-0052](adr/0052-streamed-export-bundle.md)) |
 | A read-only check that every stored value decodes (`open_postgres_checkpointer.ext.averify`, `opc verify`) | Ships ([ADR-0056](adr/0056-verify-stored-values.md)) |
+| Rows and stored bytes per thread and channel (`open_postgres_checkpointer.ext.aget_thread_usage`, `opc usage`) | Ships ([ADR-0058](adr/0058-thread-usage.md)) |
 | Extended reads, thread forking, and portable export/import (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `aget_latest_channel_values`, `afork_thread`, `aexport_thread`, `aimport_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md), [ADR-0054](adr/0054-fork-without-history.md)) |
 | Checkpoint namespaces of a thread, and its branches (`open_postgres_checkpointer.ext`: `alist_namespaces`, `aget_branches`) | Ships ([ADR-0063](adr/0063-namespaces-and-branches.md)) |
 | Database status, read-only (`open_postgres_checkpointer.ext.aget_status`, `opc status`) | Ships ([ADR-0057](adr/0057-database-status.md)) |

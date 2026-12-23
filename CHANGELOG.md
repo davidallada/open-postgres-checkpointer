@@ -37,6 +37,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0057](docs/adr/0057-database-status.md)).
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
+- `ext.aget_thread_usage` / `get_thread_usage` and `opc usage`: how many rows and stored bytes a
+  thread holds, per channel and split into plain values, compressed full copies and patches.
+  `opc usage --top N` finds the largest threads by reading every row of the checkpoint tables
+  ([ADR-0058](docs/adr/0058-thread-usage.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
