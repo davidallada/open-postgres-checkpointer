@@ -546,6 +546,11 @@ to application-level hope.
   checkpoints in some namespace, in `thread_id` order from a cursor, and runs
   `aprune(keep_last=N)` on each. The cursor is needed because a thinned thread stays idle; its
   head row is left alone so that `asweep_expired` still deletes it on time.
+- **Archiving (`ext.aarchive_expired`):** Picks threads as `asweep_expired` does, reads the `xmin`
+  of each of a thread's rows, exports it, and once the bundle is stored deletes it in one
+  transaction under the sweep's lock. The delete returns the `xmin` of every row it removed; unless
+  they are the ones read before the export, it rolls back
+  ([ADR-0065](adr/0065-archive-then-delete.md)).
 - **Thread cloning (`acopy_thread`):** Acquires a per-target transaction advisory lock
   `(1869636468, hashtext(target))`, refuses occupied targets or mid-rehydrate copies of `opc:` rows,
   and copies checkpoints, blobs, writes, and `opc_blob_patch` rows in **one SQL statement** (patches

@@ -732,3 +732,63 @@ WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
 ORDER BY h.thread_id
 LIMIT %(limit)s
 """
+
+
+# ── aarchive_expired ────────────────────────────────────────────────────────────────────
+# `xmin` is the transaction that wrote a row version: an insert or update gives the row a
+# transaction no earlier read could see, whoever wrote it. So when the rows deleted carry
+# the `xmin`s read before the export, each is a row version the export read.
+
+# The `xmin` of each row of the thread, in a fixed order; NULL when it has none.
+ARCHIVE_ROWS_SQL: LiteralString = """
+SELECT string_agg(r.x, ',' ORDER BY r.x) FROM (
+    SELECT xmin::text AS x FROM checkpoints WHERE thread_id = %(thread_id)s
+    UNION ALL
+    SELECT xmin::text FROM checkpoint_blobs WHERE thread_id = %(thread_id)s
+    UNION ALL
+    SELECT xmin::text FROM checkpoint_writes WHERE thread_id = %(thread_id)s
+) r
+"""
+
+# The core's `SWEEP_DELETE_SQL`, after the same lock and with the same rule for a newer root
+# checkpoint, that also returns what it deleted as `ARCHIVE_ROWS_SQL` does, for the caller
+# to compare and roll back. A check before the delete would not do: upstream's saver does
+# not take the head row's lock, so it can commit between the two, and a delete that waited
+# on its update deletes the updated row. RETURNING reports the version really deleted.
+ARCHIVE_DELETE_SQL: LiteralString = """
+WITH candidate AS (
+    SELECT h.thread_id,
+           (SELECT max(k.checkpoint_id) FROM checkpoints k
+            WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
+              AND k.checkpoint_id > coalesce(h.head_id, '')) AS newer_root
+    FROM opc_thread_head h
+    WHERE h.thread_id = %(thread_id)s
+),
+refreshed AS (
+    UPDATE opc_thread_head h
+    SET touched_at = now(), head_id = c.newer_root, claim_id = NULL, claim_seq = NULL
+    FROM candidate c WHERE h.thread_id = c.thread_id AND c.newer_root IS NOT NULL
+),
+gone AS (
+    DELETE FROM opc_thread_head h USING candidate c
+    WHERE h.thread_id = c.thread_id AND c.newer_root IS NULL
+    RETURNING h.thread_id
+),
+del_checkpoints AS (
+    DELETE FROM checkpoints WHERE thread_id IN (SELECT thread_id FROM gone)
+    RETURNING xmin::text AS x
+),
+del_blobs AS (
+    DELETE FROM checkpoint_blobs WHERE thread_id IN (SELECT thread_id FROM gone)
+    RETURNING xmin::text AS x
+),
+del_writes AS (
+    DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM gone)
+    RETURNING xmin::text AS x
+)
+SELECT EXISTS (SELECT 1 FROM gone),
+       (SELECT string_agg(r.x, ',' ORDER BY r.x) FROM (
+            SELECT x FROM del_checkpoints
+            UNION ALL SELECT x FROM del_blobs
+            UNION ALL SELECT x FROM del_writes) r)
+"""

@@ -4,6 +4,8 @@ Subcommands:
 
 - ``opc setup [CONNINFO]`` — apply upstream and OPC schema migrations (idempotent).
 - ``opc sweep [CONNINFO] --older-than DURATION`` — delete idle threads in batches.
+- ``opc archive [CONNINFO] --older-than DURATION --output-dir DIR`` — write each idle thread
+  to a bundle, then delete it.
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
 - ``opc rehydrate [...]`` — forward to ``opc-rehydrate``.
 - ``opc compact [...]`` — forward to ``opc-compact``.
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -27,10 +30,10 @@ import tempfile
 from collections import defaultdict
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Final, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Final, TypeVar, cast
 
 import psycopg
 
@@ -40,6 +43,7 @@ from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
     from collections.abc import (
+        AsyncIterator,
         Callable,
         Coroutine,
         Generator,
@@ -71,6 +75,11 @@ _PREPARE_THRESHOLD_HELP: Final = (
     "prepared-statement threshold passed to psycopg: a non-negative integer or "
     + "'none' to disable prepared statements (e.g. behind older PgBouncer in "
     + "transaction mode; default: psycopg/saver default 0)"
+)
+
+_FILTER_HELP: Final = (
+    "only threads whose latest root checkpoint's metadata contains this non-empty JSON "
+    + """object, e.g. '{"tenant": "a"}' (default: every idle thread)"""
 )
 
 
@@ -184,6 +193,33 @@ def _conn_kwargs_from_args(
     return {"prepare_threshold": threshold}
 
 
+def _filter_from_args(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> dict[str, Any] | None:
+    """``--filter``, or None without it. Refused, since each would match more threads than
+    the user meant: ``{}``, a second ``--filter``, and a key given twice."""
+    if args.filter is None:
+        return None
+    if len(args.filter) > 1:
+        parser.error("--filter can be given only once; put every key in one object")
+    (raw,) = args.filter
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value = dict(pairs)
+        if len(value) < len(pairs):
+            msg = "a key is given twice in one object"
+            raise ValueError(msg)
+        return value
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_keys)
+    except ValueError as e:
+        parser.error(f"--filter is not usable JSON: {e}")
+    if not isinstance(value, dict) or not value:
+        parser.error(f"--filter must be a non-empty JSON object; got {raw!r}")
+    return cast("dict[str, Any]", value)
+
+
 async def _setup(
     conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -272,6 +308,111 @@ async def _sweep(
             batches=batches,
             dry_run=False,
         )
+
+
+class _BundleDir:
+    """``opc archive``'s output directory: one file per bundle, none ever replaced."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self.files: dict[str, str] = {}
+        """Each written thread's file name."""
+
+    async def write(self, thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        """Store the bundle; on return its content and its name are on disk."""
+        # Lowercase, so names that differ do so on a case-insensitive file system too. The
+        # hash tells apart ids with the same readable part; the temporary file's random
+        # part, two bundles of one id.
+        readable = re.sub(r"[^a-z0-9]+", "-", thread_id.lower())[:64].strip("-")
+        digest = hashlib.sha256(thread_id.encode()).hexdigest()[:32]
+        now = datetime.now(UTC).strftime("%Y%m%dt%H%M%Sz")
+        part = tempfile.NamedTemporaryFile(  # noqa: SIM115 -- closed below, before the rename
+            dir=self._path,
+            prefix=f"{readable or 'thread'}-{digest}-{now}-",
+            suffix=".bundle.partial",
+            delete=False,
+        )
+        partial = Path(part.name)
+        try:
+            with part:
+                async for chunk in chunks:
+                    part.write(chunk)
+                part.flush()
+                os.fsync(part.fileno())
+            final = partial.with_suffix("")
+            if final.exists():
+                msg = f"{final} already exists"
+                raise FileExistsError(msg)
+            partial.rename(final)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        self.files[thread_id] = final.name
+        if os.name == "posix":  # Windows cannot open a directory to sync it
+            directory = os.open(self._path, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+    async def discard(self, thread_id: str, /) -> None:
+        """Remove the bundle of a thread that was kept."""
+        (self._path / self.files.pop(thread_id)).unlink()
+
+
+async def _archive(
+    conn_string: str,
+    *,
+    older_than: timedelta,
+    output_dir: str,
+    metadata_filter: dict[str, Any] | None,
+    max_threads: int | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import archive
+
+    path = Path(output_dir)
+    if not path.is_dir():
+        msg = f"--output-dir {output_dir} is not an existing directory"
+        raise ValueError(msg)
+    bundles = _BundleDir(path)
+    archived: list[dict[str, str]] = []
+    kept: list[str] = []
+    failed: list[str] = []
+    batches = 0
+    left_alone: set[str] = set()  # as in _sweep: each thread is tried once
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while True:
+            tried = len(archived) + len(kept) + len(failed)
+            report = await archive._archive_expired(  # pyright: ignore[reportPrivateUsage]
+                saver,
+                older_than,
+                bundles.write,
+                discard=bundles.discard,
+                filter=metadata_filter,
+                max_threads=DEFAULT_SWEEP_BATCH_SIZE
+                if max_threads is None
+                else min(DEFAULT_SWEEP_BATCH_SIZE, max_threads - tried),
+                left_alone=left_alone,
+            )
+            archived += [
+                {"thread_id": t, "file": bundles.files[t]} for t in report.thread_ids
+            ]
+            kept += report.kept
+            failed += report.failed
+            batches += 1
+            tried = len(archived) + len(kept) + len(failed)
+            if not report.more or tried == max_threads:
+                return {
+                    "archived": archived,
+                    "kept": kept,
+                    "failed": failed,
+                    "more": report.more,
+                    "batches": batches,
+                }
 
 
 _BUNDLE_BLOCK: Final = 64 * 1024
@@ -571,6 +712,7 @@ def _build_parser() -> tuple[
         help="compress existing upstream rows in place",
     )
     _add_bundle_parsers(subparsers)
+    _add_archive_parser(subparsers)
     return parser, setup_parser, sweep_parser
 
 
@@ -646,6 +788,48 @@ def _add_bundle_parsers(
         "--json", action="store_true", dest="as_json", help="emit the report as JSON"
     )
     inspect_parser.set_defaults(run=_run_inspect)
+
+
+def _add_archive_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    archive_parser = subparsers.add_parser(
+        "archive",
+        help="write each idle thread to a bundle file, then delete it",
+        description=(
+            "Write every thread untouched for at least --older-than on the database's "
+            + "clock to its own bundle (format version 2) in --output-dir, then delete the "
+            + "thread, once the file is on disk and only if nothing was written to the "
+            + "thread since. 'opc sweep --dry-run' counts the idle threads first."
+        ),
+    )
+    _add_common_args(archive_parser, json_help="emit the archive summary as JSON")
+    archive_parser.add_argument(
+        "--older-than",
+        required=True,
+        metavar="DURATION",
+        help="minimum idle duration before a thread is archived, as for 'opc sweep'",
+    )
+    archive_parser.add_argument(
+        "--output-dir",
+        required=True,
+        metavar="DIR",
+        help=(
+            "existing directory for the bundles, readable by their owner only; it is not "
+            + "created, so an unmounted volume is an error"
+        ),
+    )
+    archive_parser.add_argument(
+        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
+    )
+    archive_parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="maximum idle threads to process in this invocation (default: unlimited)",
+    )
+    archive_parser.set_defaults(run=_run_archive, parser=archive_parser)
 
 
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
@@ -763,6 +947,39 @@ def _run_import(args: argparse.Namespace) -> None:
 def _run_inspect(args: argparse.Namespace) -> None:
     report = _run_async("inspect", _inspect(args.file))
     text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
+    sys.stdout.write(f"{text}\n")
+
+
+def _run_archive(args: argparse.Namespace) -> None:
+    parser: argparse.ArgumentParser = args.parser
+    try:
+        older_than = parse_duration(args.older_than)
+    except ValueError as e:
+        parser.error(str(e))
+    if args.max_threads is not None and args.max_threads < 1:
+        parser.error("--max-threads must be at least 1")
+    summary = _run_async(
+        "archive",
+        _archive(
+            args.conninfo,
+            older_than=older_than,
+            output_dir=args.output_dir,
+            metadata_filter=_filter_from_args(args, parser),
+            max_threads=args.max_threads,
+            conn_kwargs=_conn_kwargs_from_args(args, parser),
+        ),
+    )
+    if args.as_json:
+        text = json.dumps(summary, indent=2)
+    else:
+        text = "\n".join(
+            [
+                f"Archived {len(summary['archived'])} thread(s) to {args.output_dir} "
+                + f"(kept={len(summary['kept'])}, failed={len(summary['failed'])}, "
+                + f"more={str(summary['more']).lower()}).",
+                *(f"Failed, not deleted: {t!r}" for t in summary["failed"]),
+            ]
+        )
     sys.stdout.write(f"{text}\n")
 
 

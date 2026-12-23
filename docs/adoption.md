@@ -263,6 +263,28 @@ refuses calls in child processes with `CheckpointerError`.
           saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
       )
   ```
+- **Archiving idle threads.** `ext.aarchive_expired(saver, idle_for, write, discard=...)` passes each
+  idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
+  the export began. `write` must return only once the bundle is durable. `discard` removes the
+  bundle of a thread that was kept because it did change. `opc archive` does this with one file per
+  thread (see [Command-line operations](#command-line-operations)). To write to an object store:
+
+  ```python
+  import uuid
+  from open_postgres_checkpointer.ext import aarchive_expired
+
+  keys: dict[str, str] = {}
+
+  async def write(thread_id, chunks):
+      keys[thread_id] = f"threads/{uuid.uuid4()}.bundle"  # never replaces an earlier one
+      await upload(keys[thread_id], chunks)  # yours: returns once stored, or raises
+
+  async def discard(thread_id):
+      await delete(keys.pop(thread_id))
+
+  report = await aarchive_expired(saver, timedelta(days=90), write, discard=discard)
+  # keys now names the bundle of each thread in report.thread_ids
+  ```
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
@@ -295,6 +317,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
   `M` is refused: write six months as `180d`.
+- `opc archive --older-than DURATION --output-dir DIR [CONNINFO]` — writes each idle thread to its own
+  bundle file, then deletes the thread (`--filter`, `--max-threads`, `--json`,
+  `--prepare-threshold {N|none}`).
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
 - `opc export --thread-id ID --output FILE [CONNINFO]` — writes one thread to a bundle file
@@ -362,6 +387,35 @@ Preview what a schedule would delete without mutating anything using
 `opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` runs a single
 preview pass capped at `--max-threads` (or `--batch-size`, default `100`, when `--max-threads`
 is omitted); `more=true` means additional eligible threads remain beyond that count.
+
+### Archiving before deletion (`opc archive`)
+
+To keep a copy of what a schedule deletes, use the `CronJob` above with this command and a volume
+mounted at the output directory:
+
+```yaml
+command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "--json"]
+```
+
+- **The directory** must exist. It is not created, so a volume that is not mounted is an error and not
+  a copy on the container's own disk.
+- **Each thread** is written to a temporary file, synced to disk, and renamed; the directory is synced
+  too (not on Windows). Only then is the thread deleted, in one transaction, and only if its rows are
+  the ones present before the export began. Otherwise it is kept and its file removed (`kept`).
+- **File names** are lowercase: up to 64 letters, digits and hyphens made from the thread ID, a hash
+  of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
+  thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
+  they hold the messages in the clear.
+- **Failures.** A thread with a value that cannot be read, or whose delete collided with another
+  transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
+  run with exit code 1; the threads archived before it stay archived.
+- **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
+  whose thread still exists. The next run writes that thread another file.
+- `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root
+  checkpoint. `{}`, a second `--filter` and a key given twice are refused.
+
+`opc import --input FILE` restores a thread. An idle period should exceed the longest run, as for
+`opc sweep`; `opc sweep --dry-run` with the same `--older-than` counts the idle threads first.
 
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 

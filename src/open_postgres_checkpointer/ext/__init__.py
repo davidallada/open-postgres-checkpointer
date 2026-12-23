@@ -13,6 +13,11 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.archive import (
+        ArchiveReport,
+        aarchive_expired,
+        archive_expired,
+    )
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
     from open_postgres_checkpointer.ext.history import (
         ChannelVersion,
@@ -53,6 +58,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "EXPORT_FORMAT_VERSION",
     ),
+    "ArchiveReport": ("open_postgres_checkpointer.ext.archive", "ArchiveReport"),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
     "ExportedBlob": ("open_postgres_checkpointer.ext.portability", "ExportedBlob"),
     "ExportedCheckpoint": (
@@ -62,6 +68,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
+    "aarchive_expired": ("open_postgres_checkpointer.ext.archive", "aarchive_expired"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -90,6 +97,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "aimport_thread_stream",
     ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
+    "archive_expired": ("open_postgres_checkpointer.ext.archive", "archive_expired"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -122,12 +130,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
+    "ArchiveReport",
     "ChannelVersion",
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
     "ThinReport",
     "ThreadExport",
+    "aarchive_expired",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -137,6 +147,7 @@ __all__ = [
     "aget_latest_tuples",
     "aimport_thread",
     "aimport_thread_stream",
+    "archive_expired",
     "asweep_thin",
     "export_thread",
     "export_thread_stream",
