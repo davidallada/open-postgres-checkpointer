@@ -877,12 +877,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "versions": [v.version for v in values],
             "checkpoint_id": checkpoint["id"],
             "parent_checkpoint_id": parent_id,
-            # Without a token, only a parent that is gone can tell a run that its thread was
-            # deleted under it. It matters when the put relies on values stored before; a
-            # caller copying checkpoints one by one stores all of each one's.
-            "needs_parent": token is None
-            and parent_id is not None
-            and not checkpoint["channel_versions"].keys() <= new_versions.keys(),
+            # Admitted whatever the thread holds: no token, and every value it names comes
+            # with it, as from a caller copying checkpoints one by one. A run's put relies
+            # on values stored before, so it needs its parent to still be there.
+            "unfenced": token is None
+            and (
+                parent_id is None
+                or checkpoint["channel_versions"].keys() <= new_versions.keys()
+            ),
             "checkpoint": Jsonb(row_checkpoint),
             "metadata": Jsonb(get_serializable_checkpoint_metadata(config, metadata)),
         }
@@ -1038,27 +1040,29 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # nothing was written; the retry writes upstream's rows, which hold no tag
             # of ours, so the switch does not refuse it
             self._turn_patching_off()
-        if refusal == "fenced" and params["token_seq"] is None:
-            self._codec_state.thread_conflicts += 1
-            msg = (
-                f"thread {params['thread_id']!r}: the thread was deleted or expired while "
-                f"this run was going on; the put from {params['parent_checkpoint_id']!r}, "
-                "which no longer exists, was refused and wrote nothing. Run the turn again "
-                "from its input. If a sweep deleted the thread, its idle period is shorter "
-                "than the run's longest node."
-            )
-            raise ThreadConflictError(msg)
         if refusal == "fenced":
-            head = await self._fetch(_sql.HEAD_SQL, {"thread_id": params["thread_id"]})
-            msg = (
-                f"thread {params['thread_id']!r}: another writer moved the head since this "
-                f"run read it; the put from {params['parent_checkpoint_id']!r} was refused "
-                f"and wrote nothing (the head is now "
-                f"{head[0]['head_id'] if head else None!r}). Under the default "
-                'durability="async" the run\'s nodes have already run and their side '
-                'effects are lost from the thread; durability="sync" stops a run at its '
-                "refused put. Read the thread again to run on top of the winner."
-            )
+            if params["token_seq"] is None:
+                msg = (
+                    f"thread {params['thread_id']!r}: the thread was deleted or expired "
+                    "while this run was going on; the put from "
+                    f"{params['parent_checkpoint_id']!r}, which no longer exists, was "
+                    "refused and wrote nothing. Run the turn again from its input. If a "
+                    "sweep deleted the thread, its idle period is shorter than the run's "
+                    "longest node."
+                )
+            else:
+                head = await self._fetch(
+                    _sql.HEAD_SQL, {"thread_id": params["thread_id"]}
+                )
+                msg = (
+                    f"thread {params['thread_id']!r}: another writer moved the head since "
+                    f"this run read it; the put from {params['parent_checkpoint_id']!r} was "
+                    f"refused and wrote nothing (the head is now "
+                    f"{head[0]['head_id'] if head else None!r}). Under the default "
+                    'durability="async" the run\'s nodes have already run and their side '
+                    'effects are lost from the thread; durability="sync" stops a run at its '
+                    "refused put. Read the thread again to run on top of the winner."
+                )
             self._codec_state.thread_conflicts += 1
             raise ThreadConflictError(msg)
         inserted = {(r["channel"], r["version"]) for r in rows}

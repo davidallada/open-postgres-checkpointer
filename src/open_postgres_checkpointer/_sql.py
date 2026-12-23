@@ -49,6 +49,13 @@ head AS (
 # The run that sent this statement holds the active claim on head row `h` (ADR-0047).
 _OWN: LiteralString = "(h.claim_id = %(read_id)s::text AND abs(h.claim_seq) = h.seq)"
 
+# The sign of the claim a write leaves: the run's own is kept, a new one is negative.
+_CLAIM_SIGN: LiteralString = f"CASE WHEN {_OWN} AND h.claim_seq > 0 THEN 1 ELSE -1 END"
+
+# The checkpoint a put goes on from: its parent, or for a `__copy__` of a checkpoint without
+# one, the checkpoint its token names.
+_FROM: LiteralString = "coalesce(%(parent_checkpoint_id)s, %(token_at)s)"
+
 
 # One put. Upstream's two statements (blobs, then the checkpoint) as one, plus each patch's
 # side row and the thread's head row. One statement is one round trip and one transaction,
@@ -79,9 +86,9 @@ _OWN: LiteralString = "(h.claim_id = %(read_id)s::text AND abs(h.claim_seq) = h.
 # - token-0: the thread has no head row (`created`), the token's generation is 0, and the
 #   put's parent is `token_at`, or it has none.
 # All but retry also need the checkpoint the put goes on from to exist (`parent`). A put
-# without a token is admitted, unless it relies on a parent that is gone (`needs_parent`: it
-# names values it does not store): the thread was deleted or swept under its first run, and
-# the checkpoint would read back without those values (ADR-0074).
+# without a token is admitted (`unfenced`), unless it names values it does not store and its
+# parent is gone: the thread was deleted or swept under its first run, and the checkpoint
+# would read back without those values (ADR-0074).
 # Admitting moves the head to this checkpoint under a new generation and
 # records `(claim_id = read_id, claim_seq = +new_seq)` (or NULLs when `read_id` is NULL;
 # positive `claim_seq` marks a head moved by `aput`, negative marks a pre-`aput` claim by
@@ -109,8 +116,7 @@ next_seq AS MATERIALIZED (
 parent AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints
                    WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
-                     AND checkpoint_id = coalesce(%(parent_checkpoint_id)s, %(token_at)s)
-                  ) AS parent_exists
+                     AND checkpoint_id = {_FROM}) AS parent_exists
 ),
 moved AS (
     UPDATE opc_thread_head h
@@ -126,7 +132,7 @@ moved AS (
         touched_at = now()
     WHERE h.thread_id = %(thread_id)s AND %(checkpoint_ns)s = ''
       AND NOT (SELECT refused FROM refused)
-      AND ((%(token_seq)s::bigint IS NULL AND NOT %(needs_parent)s)
+      AND (%(unfenced)s
            OR h.head_id = %(checkpoint_id)s
            OR ((%(token_seq)s::bigint IS NULL
                 OR (h.head_id = %(parent_checkpoint_id)s
@@ -135,7 +141,7 @@ moved AS (
                              AND (h.claim_id IS NULL OR abs(h.claim_seq) <> h.seq))))
                 OR ((h.seq = %(token_seq)s
                      OR (h.claim_id = %(read_id)s::text AND h.claim_seq = -h.seq))
-                    AND coalesce(%(parent_checkpoint_id)s, %(token_at)s) = %(token_at)s))
+                    AND {_FROM} = %(token_at)s))
                AND (SELECT parent_exists FROM parent)))
     RETURNING 1
 ),
@@ -145,17 +151,16 @@ created AS (
            %(read_id)s::text,
            CASE WHEN %(read_id)s::text IS NULL THEN NULL ELSE (SELECT v FROM next_seq) END
     WHERE %(checkpoint_ns)s = '' AND NOT (SELECT refused FROM refused)
-      AND ((%(token_seq)s::bigint IS NULL AND NOT %(needs_parent)s)
+      AND (%(unfenced)s
            OR ((%(token_seq)s::bigint IS NULL
                 OR (%(token_seq)s = 0
-                    AND coalesce(%(parent_checkpoint_id)s, %(token_at)s) = %(token_at)s))
+                    AND {_FROM} = %(token_at)s))
                AND (SELECT parent_exists FROM parent)))
       AND (NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)
-           -- moved admits every tokenless put whose parent it does not need, so moving
-           -- nothing means the row this snapshot shows was deleted under it (a sweep): the
-           -- thread needs a new one. One that needs its parent lost it there: refused
-           OR (%(token_seq)s::bigint IS NULL AND NOT %(needs_parent)s
-               AND NOT EXISTS (SELECT 1 FROM moved)))
+           -- moved admits every unfenced put, so moving nothing means the row this
+           -- snapshot shows was deleted under it (a sweep): the thread needs a new one. A
+           -- tokenless put that needs its parent lost it there, and is refused
+           OR (%(unfenced)s AND NOT EXISTS (SELECT 1 FROM moved)))
     -- A row committed after this statement's snapshot (`moved` cannot see it): the run's
     -- own writes made it, or a racing put. `moved`'s rule, on its newest version
     -- under its row lock; the WHERE above already holds the token-0 arm's other terms.
@@ -179,7 +184,7 @@ created AS (
 gate AS (
     SELECT refused,
            NOT refused AND (%(checkpoint_ns)s <> ''
-                            OR (%(token_seq)s IS NULL AND NOT %(needs_parent)s)
+                            OR %(unfenced)s
                             OR EXISTS (SELECT 1 FROM moved)
                             OR EXISTS (SELECT 1 FROM created)) AS go
     FROM refused
@@ -406,8 +411,7 @@ claimed AS (
     UPDATE opc_thread_head h
     SET seq = (SELECT v FROM next_seq),
         claim_id = %(read_id)s::text,
-        claim_seq = (SELECT v FROM next_seq)
-                    * CASE WHEN {_OWN} THEN sign(h.claim_seq)::int ELSE -1 END,
+        claim_seq = (SELECT v FROM next_seq) * {_CLAIM_SIGN},
         touched_at = now()
     WHERE h.thread_id = %(thread_id)s
       AND %(checkpoint_ns)s = ''
@@ -433,8 +437,7 @@ created AS (
     SET head_id = COALESCE(h.head_id, EXCLUDED.head_id),
         seq = EXCLUDED.seq,
         claim_id = EXCLUDED.claim_id,
-        claim_seq = EXCLUDED.seq
-                    * CASE WHEN {_OWN} THEN sign(h.claim_seq)::int ELSE -1 END,
+        claim_seq = EXCLUDED.seq * {_CLAIM_SIGN},
         touched_at = now()
     WHERE h.seq = 0 OR {_OWN}
     RETURNING 1
