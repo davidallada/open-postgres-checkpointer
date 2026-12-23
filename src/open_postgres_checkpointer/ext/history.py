@@ -261,6 +261,20 @@ def _decode_channel_history(
     return reversed(replayed)
 
 
+def _next_batch(
+    entries: Iterator[ChannelVersion], size: int
+) -> tuple[list[ChannelVersion], Exception | None]:
+    """Up to ``size`` entries, and the error that ended them early: the entries read
+    before it still go to the caller first."""
+    batch: list[ChannelVersion] = []
+    try:
+        for entry in islice(entries, size):
+            batch.append(entry)
+    except Exception as e:
+        return batch, e
+    return batch, None
+
+
 async def aget_channel_history(
     saver: AsyncOpenPostgresCheckpointer,
     config: RunnableConfig,
@@ -361,9 +375,14 @@ async def aget_channel_history(
     # Off the event loop too, in batches that double: a caller that stops early has paid for
     # less than twice what it took, and one that reads on does not change threads per entry.
     size = 1
-    while batch := await asyncio.to_thread(list, islice(entries, size)):
+    while True:
+        batch, error = await asyncio.to_thread(_next_batch, entries, size)
         for entry in batch:
             yield entry
+        if error is not None:
+            raise error
+        if not batch:
+            return
         size *= 2
 
 
