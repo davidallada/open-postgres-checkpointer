@@ -2,8 +2,9 @@ name: pg-version-matrix
 
 on:
   schedule:
-    # Weekly sweep of the supported majors. ci.yml runs the suite on postgres:16 on each
-    # push and pull request; this is the slow probe. Sundays 03:00, plus manual dispatch.
+    # Weekly sweep of the supported majors. ci.yml runs the suite on postgres:16, and on
+    # postgres:15 with the lowest dependencies, on each push and pull request; this is the
+    # slow probe. Sundays 03:00, plus manual dispatch.
     - cron: "0 3 * * 0"
   workflow_dispatch:
   workflow_call:  # release.yml runs this on the tagged commit before publishing
