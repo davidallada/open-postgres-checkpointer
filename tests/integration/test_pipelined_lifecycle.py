@@ -1,5 +1,5 @@
 # pyright: reportPrivateUsage=false
-"""Deletes, prunes, copies and forks send the two statements that open their transaction
+"""Deletes, prunes, copies, forks and rewinds send the two statements that open their transaction
 together, one round trip fewer, and stay one ordinary transaction: refused, failed or
 cancelled, they leave the thread as it was and the connection usable."""
 
@@ -14,7 +14,7 @@ from psycopg.pq import PipelineStatus
 
 from open_postgres_checkpointer import _sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext import afork_thread
+from open_postgres_checkpointer.ext import afork_thread, arewind_thread
 
 from ._lifecycle import (
     all_read_back,
@@ -56,6 +56,10 @@ async def _fork(saver: AsyncOpenPostgresCheckpointer) -> None:
     await afork_thread(saver, "t", "dst", checkpoint_id=tip.checkpoint["id"])
 
 
+async def _rewind(saver: AsyncOpenPostgresCheckpointer) -> None:
+    await arewind_thread(saver, config("t", "c03"))
+
+
 #: Each operation, the statements it sends together, and the checkpoints of a five-step
 #: thread left in ("t", "dst").
 OPERATIONS = [
@@ -68,6 +72,12 @@ OPERATIONS = [
     pytest.param(_copy, (_sql.COPY_LOCK_SQL, _sql.COPY_THREAD_SQL), (5, 5), id="copy"),
     pytest.param(
         _fork, (_sql.COPY_LOCK_SQL, _ext_sql.FORK_THREAD_SQL), (5, 5), id="fork"
+    ),
+    pytest.param(
+        _rewind,
+        (_ext_sql.REWIND_HEAD_SQL, _sql.DELETE_LOCK_SQL),
+        (3, 0),
+        id="rewind",
     ),
 ]
 

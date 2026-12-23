@@ -74,6 +74,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "ExportedCheckpoint",
         "ExportedWrite",
         "NamespaceInfo",
+        "RewindReport",
         "StatusFinding",
         "TableStatus",
         "StoredSize",
@@ -103,6 +104,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "alist_checkpoints",
         "aseed_thread_heads",
         "archive_expired",
+        "arewind_thread",
         "asweep_thin",
         "averify",
         "export_thread",
@@ -121,6 +123,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "list_namespaces",
         "list_checkpoints",
         "seed_thread_heads",
+        "rewind_thread",
         "sweep_thin",
         "verify",
     }

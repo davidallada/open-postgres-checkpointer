@@ -114,8 +114,9 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
   import in `portability.py`, thinning idle threads in `retention.py`, archiving them before
   deletion in `archive.py`, database status in `status.py`, checking stored values in
   `integrity.py`, the checkpoint at a given time in `as_of.py`, bytes per thread in `usage.py`, head
-  rows for threads upstream created after `setup()` in `heads.py`; their SQL in `ext/_sql.py`,
-  except `lineage.py`, `status.py`, `usage.py` and `heads.py`, which hold their own;
+  rows for threads upstream created after `setup()` in `heads.py`, rewinding a thread in
+  `rewind.py`; their SQL in `ext/_sql.py`, except `lineage.py`, `status.py`, `usage.py` and
+  `heads.py`, which hold their own;
   [ADR-0044](docs/adr/0044-ext-module.md)).
 - `docs/architecture.md` — the design. `docs/compatibility.md` — the promise to adopters.
   `docs/adr/` — one record per decision. `docs/design/` — the approach comparison and benchmark write-ups.

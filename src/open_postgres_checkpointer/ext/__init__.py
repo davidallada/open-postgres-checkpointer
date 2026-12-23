@@ -75,6 +75,11 @@ if TYPE_CHECKING:
         asweep_thin,
         sweep_thin,
     )
+    from open_postgres_checkpointer.ext.rewind import (
+        RewindReport,
+        arewind_thread,
+        rewind_thread,
+    )
     from open_postgres_checkpointer.ext.status import (
         DatabaseStatus,
         StatusFinding,
@@ -114,6 +119,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
     "NamespaceInfo": ("open_postgres_checkpointer.ext.lineage", "NamespaceInfo"),
+    "RewindReport": ("open_postgres_checkpointer.ext.rewind", "RewindReport"),
     "StatusFinding": ("open_postgres_checkpointer.ext.status", "StatusFinding"),
     "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
     "StoredSize": ("open_postgres_checkpointer.ext.usage", "StoredSize"),
@@ -168,6 +174,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.heads",
         "aseed_thread_heads",
     ),
+    "arewind_thread": ("open_postgres_checkpointer.ext.rewind", "arewind_thread"),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "archive_expired": ("open_postgres_checkpointer.ext.archive", "archive_expired"),
@@ -208,6 +215,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "list_checkpoints",
     ),
     "seed_thread_heads": ("open_postgres_checkpointer.ext.heads", "seed_thread_heads"),
+    "rewind_thread": ("open_postgres_checkpointer.ext.rewind", "rewind_thread"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
     "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
@@ -224,6 +232,7 @@ __all__ = [
     "ExportedCheckpoint",
     "ExportedWrite",
     "NamespaceInfo",
+    "RewindReport",
     "SeedReport",
     "StatusFinding",
     "StoredSize",
@@ -251,6 +260,7 @@ __all__ = [
     "alist_checkpoints",
     "alist_namespaces",
     "archive_expired",
+    "arewind_thread",
     "aseed_thread_heads",
     "asweep_thin",
     "averify",
@@ -269,6 +279,7 @@ __all__ = [
     "import_thread_stream",
     "list_checkpoints",
     "list_namespaces",
+    "rewind_thread",
     "seed_thread_heads",
     "sweep_thin",
     "verify",

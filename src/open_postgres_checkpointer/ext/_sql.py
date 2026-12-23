@@ -362,6 +362,137 @@ FORK_THREAD_SHALLOW_SQL: LiteralString = _fork_sql(
 )
 
 
+# ── arewind_thread ──────────────────────────────────────────────────────────────────────
+# One READ COMMITTED transaction: give the thread a head row if it has none, lock it with
+# core's DELETE_LOCK_SQL, then REWIND_HOLD_SQL, REWIND_DELETE_SQL and core's
+# RETAIN_DELETE_SQL.
+
+# So a thread only upstream wrote has a row to lock, and to refuse stale runs with.
+REWIND_HEAD_SQL: LiteralString = """
+INSERT INTO opc_thread_head (thread_id, head_id, seq) VALUES (%(thread_id)s, NULL, 0)
+ON CONFLICT (thread_id) DO NOTHING
+"""
+
+# Whether checkpoint `c` was saved after the target. By id, as LangGraph's replay picks the
+# subgraph checkpoint to go back to (`_internal/_replay.py`). A subgraph's also when its task
+# ran from the target or a newer root checkpoint: ids are ordered only within one process.
+_SAVED_AFTER: LiteralString = """(c.checkpoint_id > %(checkpoint_id)s
+        OR (c.checkpoint_ns <> ''
+            AND coalesce(c.metadata -> 'parents' ->> '' >= %(checkpoint_id)s, FALSE)))"""
+
+# The checkpoints the next run goes on from: the target, and the latest one left of each
+# subgraph with a history of its own. A call's namespace has its task's id after a ":", and
+# no later run enters it again.
+_REWIND_TIPS: LiteralString = f"""
+    SELECT DISTINCT ON (c.checkpoint_ns) c.checkpoint_ns, c.checkpoint_id,
+           c.parent_checkpoint_id, c.checkpoint, c.metadata
+    FROM checkpoints c
+    WHERE c.thread_id = %(thread_id)s AND strpos(c.checkpoint_ns, ':') = 0
+      AND NOT {_SAVED_AFTER}
+    ORDER BY c.checkpoint_ns, c.checkpoint_id DESC"""  # noqa: S608 -- this module's fixed fragments
+
+# The DeltaChannels a checkpoint's state is replayed for, as a prune picks them.
+_REPLAYED_CHANNELS: LiteralString = _core_sql._RETAIN_CHANNELS  # pyright: ignore[reportPrivateUsage]
+
+# Rewrites the tips and the ancestors their DeltaChannel history walks through with what
+# they hold. A prune takes no head lock, and one whose snapshot is older than this
+# transaction keeps the newest checkpoints, which the rewind deletes, and deletes these; now
+# it fails with a serialization error instead. A prune that got there first is waited for.
+# Returns:
+# - `found`: the target exists;
+# - `changed`: such a prune deleted some of them, so fewer were rewritten than read;
+# - `incomplete`: an earlier prune may have deleted what the next run would go on from.
+#   Either a walk ends, with no value found, at a checkpoint that has a version of the
+#   channel; or a checkpoint to delete, of a subgraph with a history of its own, has no
+#   parent though it is not of that subgraph's first run. In a first run `__start__` gets
+#   version 1 with the input and 2 when it is read; every later run gives it a higher one.
+REWIND_HOLD_SQL: LiteralString = (
+    _core_sql.walk_sql(f"""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{{}}'::text[],
+           {_REPLAYED_CHANNELS},
+           c.checkpoint_id
+    FROM ({_REWIND_TIPS}
+    ) c""")  # noqa: S608 -- core's and this module's fixed fragments
+    + f""", needed AS MATERIALIZED (
+    SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk
+),
+held AS (
+    UPDATE checkpoints c SET metadata = c.metadata
+    FROM needed n
+    WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = n.checkpoint_ns
+      AND c.checkpoint_id = n.checkpoint_id
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM needed
+               WHERE checkpoint_ns = '' AND checkpoint_id = %(checkpoint_id)s) AS found,
+       (SELECT count(*) FROM held) < (SELECT count(*) FROM needed) AS changed,
+       EXISTS (
+           SELECT 1
+           FROM (SELECT DISTINCT ON (checkpoint_ns) checkpoint_ns, checkpoint_id, remaining
+                 FROM walk ORDER BY checkpoint_ns, depth DESC) w
+           JOIN checkpoints c
+             ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = w.checkpoint_ns
+            AND c.checkpoint_id = w.checkpoint_id
+           WHERE EXISTS (SELECT 1 FROM unnest(w.remaining) ch
+                         WHERE c.checkpoint -> 'channel_versions' ? ch)
+       ) OR EXISTS (
+           SELECT 1 FROM checkpoints c
+           WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns <> ''
+             AND strpos(c.checkpoint_ns, ':') = 0 AND {_SAVED_AFTER}
+             AND c.parent_checkpoint_id IS NULL
+             AND ltrim(split_part(c.checkpoint -> 'channel_versions' ->> '__start__', '.', 1),
+                       '0') NOT IN ('1', '2')
+       ) AS incomplete
+"""  # noqa: S608 -- this module's fixed fragments
+)
+
+# Deletes the checkpoints saved after the target, and the writes that came after it: those of
+# the deleted checkpoints, of ones never stored, of the target, and of another tip that a
+# deleted checkpoint went on from. A tip's own children are all deleted, so none left reads
+# its writes. Moves the head to the target under a new generation, claimed by an id no read
+# is ever given: PUT_SQL's forward arm would otherwise admit a stale run whose parent is the
+# target. A read from here on carries the new generation, which the other arms admit. The
+# head moves with `touched_at`, as with a put. Returns every checkpoint the thread had, newest
+# first per namespace, and whether it was deleted.
+REWIND_DELETE_SQL: LiteralString = f"""
+WITH tips AS MATERIALIZED ({_REWIND_TIPS}
+),
+gone AS (
+    DELETE FROM checkpoints c
+    WHERE c.thread_id = %(thread_id)s AND {_SAVED_AFTER}
+    RETURNING c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id
+),
+writes AS (
+    DELETE FROM checkpoint_writes w
+    WHERE w.thread_id = %(thread_id)s
+      AND (w.checkpoint_id > %(checkpoint_id)s
+           OR EXISTS (SELECT 1 FROM gone g WHERE g.checkpoint_ns = w.checkpoint_ns
+                                             AND g.checkpoint_id = w.checkpoint_id)
+           OR EXISTS (SELECT 1 FROM tips t
+                      WHERE t.checkpoint_ns = w.checkpoint_ns
+                        AND t.checkpoint_id = w.checkpoint_id
+                        AND (t.checkpoint_ns = ''
+                             OR EXISTS (SELECT 1 FROM gone g
+                                        WHERE g.checkpoint_ns = t.checkpoint_ns
+                                          AND g.parent_checkpoint_id = t.checkpoint_id))))
+),
+next_seq AS MATERIALIZED (
+    SELECT nextval('opc_head_seq') AS v
+),
+head AS (
+    UPDATE opc_thread_head h
+    SET head_id = %(checkpoint_id)s, seq = n.v, claim_id = 'rewind', claim_seq = n.v,
+        touched_at = now()
+    FROM next_seq n
+    WHERE h.thread_id = %(thread_id)s
+)
+SELECT c.checkpoint_ns, c.checkpoint_id, {_SAVED_AFTER} AS deleted
+FROM checkpoints c
+WHERE c.thread_id = %(thread_id)s
+ORDER BY c.checkpoint_ns, c.checkpoint_id DESC
+"""  # noqa: S608 -- this module's fixed fragments
+
+
 # ── aget_channel_history ────────────────────────────────────────────────────────────────
 
 

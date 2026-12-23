@@ -57,6 +57,7 @@ upstream on disk by construction.
 | Checkpoint namespaces of a thread, and its branches (`open_postgres_checkpointer.ext`: `alist_namespaces`, `aget_branches`) | Ships ([ADR-0063](adr/0063-namespaces-and-branches.md)) |
 | Database status, read-only (`open_postgres_checkpointer.ext.aget_status`, `opc status`) | Ships ([ADR-0057](adr/0057-database-status.md)) |
 | The checkpoint a thread had at a given time (`open_postgres_checkpointer.ext.aget_checkpoint_at`) | Ships ([ADR-0064](adr/0064-checkpoint-at-a-time.md)) |
+| Rewinding a thread to an earlier checkpoint, in place (`open_postgres_checkpointer.ext.arewind_thread`) | Ships ([ADR-0062](adr/0062-rewind-thread.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`
@@ -171,6 +172,11 @@ checkpoint metadata. That key is present only when the caller put it in config m
 callers who thin or delete by run must pass it there. `delete_for_runs` logs how many checkpoints
 matched and how many it deleted. It is not an erasure guarantee
 ([ADR-0012](adr/0012-delete-for-runs-not-erasure.md)).
+
+`ext.arewind_thread` goes the other way: it keeps the older checkpoints and deletes what was saved
+after one of them, with that checkpoint's own pending writes, which came after it too. Unlike a
+prune it takes the head row's lock and moves the head, so a run that read the thread before is
+refused ([ADR-0062](adr/0062-rewind-thread.md)).
 
 ## 8. Fence and expiry
 
