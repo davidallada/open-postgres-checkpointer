@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, closing
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -13,13 +13,23 @@ from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationF
 from psycopg.rows import DictRow, tuple_row
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
-from open_postgres_checkpointer._errors import PatchError
+from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.portability import aexport_thread_stream
+from open_postgres_checkpointer.ext.portability import (
+    _StreamReader,  # pyright: ignore[reportPrivateUsage]
+    aexport_thread_stream,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Callable,
+        Generator,
+        Iterator,
+    )
     from typing import Protocol
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
@@ -34,6 +44,16 @@ if TYPE_CHECKING:
         async def __call__(self, thread_id: str, /) -> None: ...
 
 
+class _UnimportableError(CheckpointerError):
+    """An import would refuse the bundle, so it must not become the thread's only copy."""
+
+
+class _ExitError(Exception):
+    """Carries a `SystemExit` or `KeyboardInterrupt` that the sync saver's `write` or
+    `discard` raised, its only argument, to the caller. Raised on the saver's loop, either
+    would end the loop's thread, and the caller would wait forever."""
+
+
 @dataclass(frozen=True, slots=True)
 class ArchiveReport:
     """What one [`aarchive_expired`][open_postgres_checkpointer.ext.aarchive_expired] call did."""
@@ -41,13 +61,15 @@ class ArchiveReport:
     thread_ids: tuple[str, ...]
     """Threads whose bundle was written and which were then deleted, longest idle first."""
     kept: tuple[str, ...]
-    """Threads left whole: a write was running, something changed since the export began,
-    or a root checkpoint is newer than the head (`langgraph-checkpoint-postgres` wrote it)."""
+    """Threads not archived: a write was running, something changed since the export began
+    (the thread was deleted, for example), or a root checkpoint is newer than the head
+    (`langgraph-checkpoint-postgres` wrote it)."""
     failed: tuple[str, ...]
-    """Threads left whole because a stored value could not be read (`PatchError`) or the
-    delete failed with `ForeignKeyViolation`, `SerializationFailure` or `DeadlockDetected`."""
+    """Threads left whole because a stored value could not be read (`PatchError`), an import
+    would refuse the bundle (a value of 1 GiB), or the delete failed with
+    `ForeignKeyViolation`, `SerializationFailure` or `DeadlockDetected`."""
     more: bool
-    """Whether more idle threads were found than the call's `max_threads`."""
+    """Whether idle threads are left that this call did not try."""
 
 
 async def aarchive_expired(
@@ -67,7 +89,9 @@ async def aarchive_expired(
     [`aexport_thread_stream`][open_postgres_checkpointer.ext.aexport_thread_stream] yields
     it. **`write` must return only once the bundle is durable**, since the thread is
     deleted next. It must read `chunks` to the end, and must raise if it could not store
-    them all.
+    them all. `chunks` raises when the bundle cannot be finished; let that error through.
+    The bundle is read back as an import reads it on its way to `write`, so one that an
+    import would refuse is not archived.
 
     The delete is one transaction that compares every row it deleted with the rows present
     before the export began. On any difference (a put, a subgraph's put, a pending write, a
@@ -95,21 +119,34 @@ async def aarchive_expired(
         discard: Removes the bundle `write` stored for a thread that was then kept.
         filter: Only threads whose latest root checkpoint's metadata contains it (`@>`),
             as `asweep_expired` matches.
-        max_threads: Most threads to try in this call.
+        max_threads: Most threads to archive or keep in this call. One that fails does not
+            count: it stays the longest idle, so it would take the place of another thread in
+            every call.
 
     Raises:
         ValueError: `idle_for` is negative, `max_threads` is below 1, or `write` returned
             before it had read the whole bundle (that thread is not deleted).
     """
-    return await _archive_expired(
-        saver,
-        idle_for,
-        write,
-        discard=discard,
-        filter=filter,
-        max_threads=max_threads,
-        left_alone=set(),
-    )
+    archived: tuple[str, ...] = ()
+    kept: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    left_alone: set[str] = set()
+    while True:
+        report = await _archive_expired(
+            saver,
+            idle_for,
+            write,
+            discard=discard,
+            filter=filter,
+            max_threads=max_threads - len(archived) - len(kept),
+            left_alone=left_alone,
+        )
+        archived += report.thread_ids
+        kept += report.kept
+        failed += report.failed
+        # without a failure the pass used up what was left of max_threads
+        if not (report.failed and report.more):
+            return ArchiveReport(archived, kept, failed, report.more)
 
 
 async def _archive_expired(
@@ -136,7 +173,7 @@ async def _archive_expired(
         else _core_sql.SWEEP_CANDIDATES_SQL,
         {
             "idle_for": idle_for,
-            "limit": max_threads + 1,
+            "limit": _core_sql.one_more(max_threads),
             "dry_run": True,  # only for `has_newer_root`, which saves a useless export
             "filter": Jsonb(filter),
             "left_alone": list(left_alone),
@@ -157,8 +194,9 @@ async def _archive_expired(
         # 2. The bundle.
         if rows:
             try:
-                await _write_bundle(saver, thread_id, write)
-            except PatchError:
+                if not await _write_bundle(saver, thread_id, write):
+                    rows = None  # deleted since: at most its head row is left
+            except (PatchError, _UnimportableError):
                 failed.append(thread_id)
                 continue
         # 3. The delete. Only these errors say it surely did not commit; after any other
@@ -186,25 +224,55 @@ async def _archive_expired(
 
 async def _write_bundle(
     saver: AsyncOpenPostgresCheckpointer, thread_id: str, write: _Write
-) -> None:
-    """Pass the thread's bundle to ``write``; raise unless it read all of it."""
+) -> bool:
+    """Pass the thread's bundle to ``write``; raise unless it read all of it. ``False``, and
+    no call to ``write``, when the thread has no rows."""
     whole = False
+    source = aexport_thread_stream(saver, thread_id)
 
-    async def bundle() -> AsyncGenerator[bytes]:
+    async def bundle(first: bytes) -> AsyncGenerator[bytes]:
         nonlocal whole
-        async with aclosing(aexport_thread_stream(saver, thread_id)) as chunks:
-            async for chunk in chunks:
+        reader = _StreamReader()
+        async with aclosing(source):
+            chunk: bytes | None = first
+            while chunk is not None:
+                await _read_back(reader, chunk)
                 yield chunk
+                chunk = await anext(source, None)
+        await _read_back(reader, None)
         whole = True
 
-    async with aclosing(bundle()) as chunks:
-        await write(thread_id, chunks)
+    async with aclosing(source):
+        first = await anext(source, None)
+        if first is None:
+            return False
+        async with aclosing(bundle(first)) as chunks:
+            await write(thread_id, chunks)
     if not whole:
-        msg = (
-            f"write returned before it read the whole bundle of thread {thread_id!r}; "
-            + "the thread was not deleted"
-        )
-        raise ValueError(msg)
+        raise _not_whole(thread_id)
+    return True
+
+
+async def _read_back(reader: _StreamReader, chunk: bytes | None) -> None:
+    """Read ``chunk``, or with None the bundle's end, as an import does, and drop the rows."""
+    try:
+        if chunk is None:
+            reader.finish()
+            return
+        rest, more = chunk, True
+        while more:
+            _, more = await asyncio.to_thread(reader.read, rest)
+            rest = b""
+    except ValueError as e:
+        raise _UnimportableError(str(e)) from e
+
+
+def _not_whole(thread_id: str) -> ValueError:
+    msg = (
+        f"write returned before it read the whole bundle of thread {thread_id!r}; "
+        + "the thread was not deleted"
+    )
+    return ValueError(msg)
 
 
 async def _delete_unchanged(
@@ -223,7 +291,7 @@ async def _delete_unchanged(
     deleted = False
     async with (
         saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
-        conn.transaction(),
+        _connection.read_committed(conn),
         conn.cursor(row_factory=tuple_row) as cur,
     ):
         await cur.execute(_core_sql.SWEEP_LOCK_SQL, params)
@@ -251,21 +319,65 @@ def archive_expired(
     """[`aarchive_expired`][open_postgres_checkpointer.ext.aarchive_expired] for the sync saver.
 
     `write` and `discard` are plain functions, called from a worker thread, one at a time.
+    After Ctrl-C a running `write` goes on in its thread, and its `chunks` then raises.
     """
 
     async def awrite(thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
-        await asyncio.to_thread(write, thread_id, saver._iterate(chunks))  # pyright: ignore[reportPrivateUsage]
+        # The saver's iterator reads ahead, so the bundle's own end says nothing about what
+        # `write` took: only `read` coming to its end does.
+        whole = over = False
+
+        def read() -> Generator[bytes]:
+            nonlocal whole
+            for chunk in saver._iterate(chunks):  # pyright: ignore[reportPrivateUsage]
+                if over:
+                    break
+                yield chunk
+            if over:  # the call was interrupted, which can look like the bundle's end
+                msg = f"the bundle of thread {thread_id!r} was cut: its call has ended"
+                raise CheckpointerError(msg)
+            whole = True
+
+        def call() -> None:
+            with closing(read()) as taken:
+                write(thread_id, taken)
+
+        try:
+            await _in_thread(call)
+        finally:
+            over = True
+        if not whole:
+            raise _not_whole(thread_id)
 
     async def adiscard(thread_id: str, /) -> None:
-        await asyncio.to_thread(discard, thread_id)
+        await _in_thread(lambda: discard(thread_id))
 
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aarchive_expired(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            idle_for,
-            awrite,
-            discard=adiscard,
-            filter=filter,
-            max_threads=max_threads,
+    try:
+        return saver._run(  # pyright: ignore[reportPrivateUsage]
+            aarchive_expired(
+                saver._saver,  # pyright: ignore[reportPrivateUsage]
+                idle_for,
+                awrite,
+                discard=adiscard,
+                filter=filter,
+                max_threads=max_threads,
+            )
         )
-    )
+    except _ExitError as e:
+        raise e.args[0] from None
+
+
+async def _in_thread(callback: Callable[[], None]) -> None:
+    """Run ``callback`` on a worker thread, and raise what it raises in a form the way back
+    to the caller can carry."""
+
+    def call() -> None:
+        try:
+            callback()
+        except StopIteration as e:  # a future refuses it, and on Python 3.11 never ends
+            msg = "write or discard raised StopIteration"
+            raise RuntimeError(msg) from e
+        except (SystemExit, KeyboardInterrupt) as e:
+            raise _ExitError(e) from None
+
+    await asyncio.to_thread(call)

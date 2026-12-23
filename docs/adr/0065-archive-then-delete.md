@@ -21,7 +21,9 @@ touches the head row, so it can commit a row between any check and the delete th
 
 1. Read the `xmin` of every row the thread has in the three tables. An insert or an update gives a row
    the id of its own transaction, whichever saver sent it.
-2. Export the thread to the caller's `write`, which returns once the bundle is durable.
+2. Export the thread to the caller's `write`, which returns once the bundle is durable. The bundle
+   goes through the import's own reader on the way: this saver can store a value an import refuses,
+   and then the bundle must not become the only copy. `write` must have come to the bundle's end.
 3. In one transaction, take the sweep's lock and delete the thread with a statement that returns the
    `xmin` of each row it deleted. Unless those are the ones step 1 read, roll back, keep the thread
    and call the caller's `discard`.
@@ -58,6 +60,9 @@ the delete. Names carry a hash of the thread id and a random part, and are lower
 - A crash or a lost connection can leave a bundle whose thread still exists. The next call writes another.
 - A row upstream commits while the delete runs is not deleted. It is left without a head row, as after
   `asweep_expired`.
+- Each bundle is decompressed once more while it is written, with the memory an import needs for that.
+- A thread that fails stays the longest idle. So it does not count towards the call's `max_threads`, or
+  enough of them would keep every later call from reaching another thread. Each call tries them again.
 - One call holds the `xmin`s of one thread at a time, about 10 bytes a row.
 
 ## References

@@ -498,6 +498,18 @@ async def _long_thread_among_many(
             "checkpoints",
             id="FORK_THREAD_SHALLOW_SQL",
         ),
+        *(
+            pytest.param(
+                statement,
+                {"thread_id": "t", "checkpoint_id": f"{_CHAIN - 1:06d}"},
+                "checkpoints",
+                id=name,
+            )
+            for name, statement in {
+                "REWIND_HOLD_SQL": ext_sql.REWIND_HOLD_SQL,
+                "REWIND_DELETE_SQL": ext_sql.REWIND_DELETE_SQL,
+            }.items()
+        ),
         pytest.param(
             ext_sql.CHANNEL_VALUES_LATEST_OF_THREADS_SQL,
             {
@@ -1196,6 +1208,35 @@ _IDLE, _HISTORY = 200, 50
             1,
             _IDLE + _HISTORY,  # the same, and the match's own checkpoints
             id="thin-rare",
+        ),
+        pytest.param(
+            ext_sql.THIN_CANDIDATES_FIRST_SQL,
+            "interval, jsonb, bigint, bigint",
+            {
+                "idle_for": "0",
+                "filter": '{"k": "rare"}',
+                "keep_last": 1,
+                "limit": 11,
+            },
+            1,
+            _IDLE + _HISTORY,
+            id="thin-rare-first",
+        ),
+        pytest.param(
+            ext_sql.AGE_SWEEP_THREADS_SQL,
+            "text, jsonb, bigint",
+            {"after_thread": "", "filter": '{"k": "rare"}', "limit": 11},
+            1,
+            _IDLE,
+            id="age-rare",
+        ),
+        pytest.param(
+            ext_sql.AGE_SWEEP_THREADS_SQL,
+            "text, jsonb, bigint",
+            {"after_thread": "t5", "filter": "{}", "limit": 11},
+            11,
+            11,
+            id="age-page",
         ),
     ],
 )

@@ -42,6 +42,7 @@ from ._lifecycle import (
     counts,
     execute,
     install_barrier,
+    long_chain,
     namespaces,
     put_values,
     read_back,
@@ -723,6 +724,32 @@ async def test_afork_thread_refuses_mid_rehydrate_then_succeeds_after(
             saver, "src", "dst", checkpoint_id="02", include_history=include_history
         )
         assert await saver.aget_tuple(config("dst")) is not None
+
+
+async def test_afork_thread_refuses_compressed_pending_writes_mid_rehydrate(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The pending writes alone are in this saver's format: copied behind ``rehydrate``'s
+    back, they would stay so in the fork."""
+    at = await put_values(ours, "src", "01", {})
+    await ours.aput_writes(at, [("m", "x" * 2000)], "task")
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+
+    with pytest.raises(CheckpointerError, match="compressed pending writes"):
+        await afork_thread(ours, "src", "dst", checkpoint_id="01")
+
+    assert set((await counts(db, "dst")).values()) == {0}
+
+
+async def test_afork_thread_copies_a_history_of_hundreds_of_checkpoints_whole(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Past 256 hops the walk checks for a loop; a long chain is none, so it goes on."""
+    await long_chain(db, "src", 300)
+
+    await afork_thread(ours, "src", "dst", checkpoint_id="0299")
+
+    assert (await counts(db, "dst"))["checkpoints"] == 299
 
 
 # ── sync wrappers ───────────────────────────────────────────────────────────────────────

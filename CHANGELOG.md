@@ -20,8 +20,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   read, so a truncated or damaged bundle writes nothing. `ThreadExport` and version 1 bundles are
   unchanged ([ADR-0052](docs/adr/0052-streamed-export-bundle.md), #56).
 - `ext.aarchive_expired` / `archive_expired` and `opc archive`: write each idle thread to a version 2
-  bundle, then delete it, only once the bundle is stored and only if no row of the thread changed
-  since the export began. `opc archive` writes one file per thread and never replaces one
+  bundle, then delete it, only once the whole bundle was stored, only if an import would take it, and
+  only if no row of the thread changed since the export began. `opc archive` writes one file per thread and never replaces one
   ([ADR-0065](docs/adr/0065-archive-then-delete.md)).
 - `opc export`, `opc import` and `opc inspect`: one thread to a version 2 bundle file or stdout, a
   bundle of either version into an unoccupied thread, and what a bundle holds, read without a
@@ -31,6 +31,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every value and pending write this saver stored still decodes and that `opc_blob_patch` agrees with
   the values it names. Each problem is reported with its row's key and a kind; the command exits 1
   when there is one ([ADR-0056](docs/adr/0056-verify-stored-values.md)).
+- `ext.athread_digest` / `thread_digest` and `opc digest`: a hash of everything a thread stores, one
+  line per thread for `diff`, to show that a restore, a move, a failover, `compact` or `rehydrate`
+  lost nothing. It is the same however a value is stored and on any server, and changes when a
+  checkpoint, value, pending write or metadata is missing or different
+  ([ADR-0071](docs/adr/0071-thread-digest.md)).
 - `ext.aseed_thread_heads` / `seed_thread_heads` and `opc seed-heads`: give a head row to threads
   `langgraph-checkpoint-postgres` created after `setup()`, for example during a rolling deploy, so
   `asweep_expired` finds and expires them ([ADR-0066](docs/adr/0066-seed-thread-heads.md)).
@@ -48,19 +53,42 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   thread holds, per channel and split into plain values, compressed full copies and patches.
   `opc usage --top N` finds the largest threads by reading every row of the checkpoint tables
   ([ADR-0058](docs/adr/0058-thread-usage.md)).
+- `ext.alist_interrupted_threads` / `list_interrupted_threads`: the threads waiting on an
+  `interrupt()`, newest first, with their interrupts, filtered and paged as `alist_threads` is.
+  `ext.aget_thread_statuses` / `get_thread_statuses`: whether each of the given threads waits on
+  an interrupt or recorded an error, in one round trip
+  ([ADR-0060](docs/adr/0060-interrupt-inbox.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
   metadata and times, without loading their values, for a history panel or an undo menu
   ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).
+- `ext.alist_steps` / `list_steps`: the same list, each checkpoint with the tasks that ran from it:
+  node, writes, error and interrupts, as `aget_state_history` has them, without loading the state
+  ([ADR-0072](docs/adr/0072-steps-without-state.md)).
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
   from it (ADR-0054). The default still copies the whole lineage.
+- `ext.arewind_thread` / `ext.rewind_thread`: undo turns in place. An earlier root checkpoint becomes
+  the thread's latest again, and everything saved after it is deleted: newer checkpoints on any
+  branch, their subgraphs' checkpoints, stored values and pending writes. A run that read the thread
+  before is refused at its next root put. `dry_run=True` reports what would go
+  ([ADR-0062](docs/adr/0062-rewind-thread.md)).
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
+- `ext.adelete_threads_matching` / `delete_threads_matching` and `opc delete --filter JSON`: delete
+  every thread of which any checkpoint's metadata contains a filter, for closing an account or
+  offboarding a tenant. `alist_threads(filter=...)` matches only the latest root checkpoint and so
+  misses threads whose last run left the key out. `dry_run=True`, or `opc delete --dry-run`, names the
+  threads first ([ADR-0073](docs/adr/0073-delete-threads-by-metadata.md)).
 - `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
   call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
   the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
-  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)).
+  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)). A run started
+  from a config of either whose root checkpoint was deleted meanwhile is refused
+  ([ADR-0069](docs/adr/0069-branch-configs-carry-the-token.md)).
+- `opc threads` lists threads newest first, with the time and ID of each one's latest root checkpoint
+  and its metadata, so an operator can find the thread IDs `opc export` and `opc delete` need. It
+  lists 50 by default, takes `--filter`, and prints the `--before` argument for the next page.
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
   thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
@@ -72,9 +100,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
   `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
   `last_thread_id` resumes the pass.
+- `ext.aprune_older_than` / `ext.prune_older_than` delete the checkpoints of given threads older than
+  an age, also in threads in daily use, always keeping the latest `keep_last` per namespace and what
+  the kept ones need ([ADR-0068](docs/adr/0068-prune-by-age.md)).
+- `ext.asweep_older_than` / `ext.sweep_older_than` and `opc prune --older-than 30d` do that for every
+  thread, or those a metadata filter matches, so a scheduled job can keep 30 days of history also in
+  threads in daily use ([ADR-0070](docs/adr/0070-sweep-by-age.md)).
 - `opc sweep --filter JSON`, `opc thin` and `opc delete`: expiry by metadata, thinning idle threads
   and deleting named threads from the command line, so a scheduled job can run them. `--filter`
-  refuses `{}`, and `opc delete` without `--yes` only prints row counts and exits with code 2
+  refuses `{}`, `NaN`, `Infinity` and more than 100 levels of nesting, and `opc delete` without
+  `--yes` only prints row counts and exits with code 2
   ([ADR-0059](docs/adr/0059-destructive-commands.md)).
 
 ### Changed
@@ -94,6 +129,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saver-wide lock on a pool, and say which ratios were measured against 3.2.0, which did. They also
   no longer say that upstream's `aput` is not atomic or takes several round trips: it is one
   pipeline, on both versions.
+- The docs give speed ratios against upstream 3.3.0 under concurrency. On a pool our async saver no
+  longer leads: 0.92×–1.02× its turns/s on a plain graph and 0.78× on a `DeltaChannel` graph, at 8
+  and 32 threads (`docs/design/upstream-3-3-0.md`).
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at
@@ -144,6 +182,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `setup()` raises `MigrationError` at its deadline when another open transaction blocks writes to
   a migration ledger, or is still creating it. It used to wait for as long as that transaction
   lasted.
+- `setup()` no longer hides existing threads when the `search_path` names several schemas and the
+  tables are not in the first one, as on the default path once the role gets a schema of its own. It
+  created our tables, and on the next start a second set of upstream's, in the first schema; it now
+  migrates the tables the path finds. When the path finds one database's tables in several schemas
+  and there are migrations to apply, it raises `MigrationError` before it creates anything. A
+  database already split needs the steps in `docs/adoption.md`, "Repairing tables split over two
+  schemas". Do not drop the tables in the first schema: reading the patched threads needs them. A
+  tenant on `tenant_x, public` that has no tables of its own now shares upstream's in `public`,
+  where `setup()` used to make it a set of its own.
+- `setup()` on a schema that holds upstream's tables, with a database of ours in a later schema of
+  the `search_path`, adds our tables to it. It took the other database's for its own, so the two
+  shared head rows (deleting a thread in one removed the other's) and no patch was stored.
 - The sync saver could hang for good when Python's garbage collector closed one of its iterators,
   such as `list()`'s, before it was read to its end, at the moment the same thread was making
   another call.
@@ -169,6 +219,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
   quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
   empty or starts with `-`.
+- The `opc` commands and `opc-compact` print a character the console cannot encode as an escape.
+  Before, `opc import`, `opc delete` or `opc compact` could commit and then exit with code 1 over a
+  thread id they could not print.
+- The commands no longer print a malformed connection string's text, which can hold its password.
+- One Ctrl-C stops `opc export`, `opc import` and `opc inspect` also while they wait for a pipe.
+- `opc compact` and `opc rehydrate` report an argument that is not valid UTF-8 as an error, not with
+  a traceback.
 - `asweep_expired`, `sweep_expired` and `opc sweep` count a thread whose delete deadlocks, for
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
@@ -177,6 +234,30 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ext.aget_channel_history` find a value's patch row with one primary-key probe, whatever the
   planner statistics. Without statistics, as in a new database, each lookup could read every patch
   row of the channel (#151).
+- A put that holds a `TranscriptChannel` (beta in `langgraph` 1.3.3) raises `CheckpointerError`,
+  which names the channel, and stores nothing. This saver does not support that channel. With a
+  custom serde that accepts any value, the first turn used to succeed and store a value that no
+  later turn could read.
+- `asweep_expired`, `ext.asweep_thin`, `ext.aarchive_expired`, their sync twins and `opc sweep`,
+  `opc thin` and `opc archive` measure idle time as elapsed time. They counted a day as a calendar
+  day in the session's time zone, so after its clocks moved forward they deleted or thinned threads
+  up to an hour too early. A period too long for the calendar, such as `timedelta.max`, now matches
+  no thread instead of raising `DatetimeFieldOverflow`.
+- The same functions, `compact` and `calibrate` accept any `max_threads`. `sys.maxsize`, for "no
+  limit", raised `NumericValueOutOfRange`.
+- `asweep_expired` and `sweep_expired` name the threads they deleted also when a database error, such
+  as a lost connection or a pool timeout, stops them: they return the report, with `more` true, and
+  log the error. They raised it, and no later call could name those threads. An error before the
+  first delete is still raised.
+- `asweep_expired`, `ext.aarchive_expired`, `adelete_thread` and `aprune(strategy="delete")` (and
+  their sync twins) are safe beside a running write in a database whose
+  `default_transaction_isolation` is `repeatable read`. They could miss what the write had just
+  committed and leave its rows with no head row, where no sweep finds them.
+- A thread imported by `ext.aimport_thread_stream`, `ext.aimport_thread`, their sync twins or
+  `opc import` is idle from the end of the import. It counted from the start, so after an import that
+  took longer than a sweep's period the next sweep could delete the new thread.
+- `ext.asweep_thin`, `ext.sweep_thin` and `opc thin` thin a thread whose id is the empty string.
+  They passed over it.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.
@@ -189,6 +270,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A saver's `with_allowlist` clone keeps the saver alive. With `LANGGRAPH_STRICT_MSGPACK` on,
   `compile()` keeps only the clone, so a graph returned by a function that built the saver
   failed with "cannot schedule new futures after shutdown".
+- A `bytearray` channel value that a node changed in place while the put before it was still being
+  stored could make the thread's later checkpoints unreadable by any other saver, or raise
+  `BufferError` in the node. The put, and `aput_writes`, now store the value as it was when they
+  serialized it.
+- `PatchConfig` with a `patch_fraction` near zero, such as `1e-306`, made a put raise
+  `OverflowError`. Such a saver stores full copies.
 - `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
   time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. The
   server now sends no value past the cap.

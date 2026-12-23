@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -23,6 +24,7 @@ from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 from open_postgres_checkpointer._errors import CheckpointerError
 
 from ._lifecycle import (
+    backdate,
     barrier,
     big_graph,
     blobs,
@@ -32,8 +34,11 @@ from ._lifecycle import (
     fetch,
     head_row,
     install_barrier,
+    messages,
     pre_v4_head,
+    put_checkpoint,
     read_back,
+    root_ids,
     run_turns,
 )
 from .conftest import _subgraph_graph
@@ -153,6 +158,35 @@ async def test_copy_of_a_missing_source_leaves_a_stale_destination_head_row_as_i
 
     assert before is not None
     assert await head_row(db, "dst") == before
+
+
+async def test_a_copy_over_a_stale_head_row_is_not_swept_as_idle(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Upstream's delete leaves the target's head row, last touched long ago: the copy is a
+    new thread, so it expires a whole idle period from now."""
+    await put_checkpoint(saver, config("dst"), "01")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.adelete_thread("dst")
+    await backdate(db, "dst")
+    await put_checkpoint(saver, config("src"), "02")
+
+    await saver.acopy_thread("src", "dst")
+    await saver.asweep_expired(timedelta(hours=1))
+
+    assert await root_ids(db, "dst") == ["02"]
+
+
+async def test_a_copys_head_is_the_newest_root_checkpoint_not_a_subgraphs(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A run stopped inside a subgraph leaves its newest checkpoint there."""
+    await put_checkpoint(saver, config("src"), "01")
+    await put_checkpoint(saver, config("src", checkpoint_ns="child:1"), "02")
+
+    await saver.acopy_thread("src", "dst")
+
+    assert (await head_row(db, "dst") or (None,))[0] == "01"
 
 
 async def _a_checkpoint(saver: AsyncOpenPostgresCheckpointer, db: str) -> str:
@@ -415,6 +449,20 @@ async def test_copy_refuses_a_source_with_compressed_writes_while_rehydrate_has_
     await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         with pytest.raises(CheckpointerError, match="compressed pending writes"):
+            await saver.acopy_thread("src", "dst")
+
+    assert set((await counts(db, "dst")).values()) == {0}
+
+
+async def test_copy_refuses_a_source_with_only_compressed_values_while_rehydrate_has_patching_off(
+    db: str,
+) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await put_checkpoint(saver, config("src"), "01", messages(20))
+    assert (await counts(db, "src"))["checkpoint_writes"] == 0
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        with pytest.raises(CheckpointerError, match="compressed values"):
             await saver.acopy_thread("src", "dst")
 
     assert set((await counts(db, "dst")).values()) == {0}

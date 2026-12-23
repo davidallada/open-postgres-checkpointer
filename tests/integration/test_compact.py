@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -21,9 +22,12 @@ from open_postgres_checkpointer.compact import compact
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    META,
     config,
     execute,
     fetch,
+    head_row,
+    id_versioned_checkpoint,
     messages,
     put_step,
     rows_read,
@@ -449,6 +453,21 @@ async def test_compact_seeds_missing_head_row_without_breaking_fence_or_listing(
         assert threads == ["t-late"]
 
 
+async def test_compact_seeds_the_head_at_a_root_checkpoint_though_a_subgraphs_is_newer(
+    fresh_db: str,
+) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
+        await ours.setup()
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await _seed_upstream_steps(upstream, "t-sub", 6, with_writes=False)
+        child = id_versioned_checkpoint("c99")
+        await upstream.aput(config("t-sub", checkpoint_ns="child:1"), child, META, {})
+
+    await compact(fresh_db)
+
+    assert await head_row(fresh_db, "t-sub") == ("c06", 0)
+
+
 async def test_compact_keeps_a_live_patch_and_its_base_readable(
     fresh_db: str,
 ) -> None:
@@ -688,6 +707,8 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
 
     assert len(visited) == 4
     assert set(visited) == {"a", "B", "c", "D"}
+    whole = await compact(fresh_db, max_threads=sys.maxsize, dry_run=True)
+    assert whole.has_more is False
 
     # explicit thread_ids truncated by max_threads leaves last_thread_id=None.
     trunc = await compact(fresh_db, thread_ids=["a", "B"], max_threads=1, dry_run=True)

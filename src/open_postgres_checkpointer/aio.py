@@ -98,11 +98,12 @@ from langgraph.checkpoint.base import (
     get_serializable_checkpoint_metadata,
     writes_sort_key,
 )
+from langgraph.checkpoint.serde import types as _serde_types
 from langgraph.checkpoint.serde.types import (
     TASKS,
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
 )
-from psycopg import AsyncConnection, Connection
+from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
     DeadlockDetected,
     ForeignKeyViolation,
@@ -144,6 +145,14 @@ if TYPE_CHECKING:
     )
     from langgraph.checkpoint.serde.base import SerializerProtocol
     from psycopg.rows import DictRow
+
+# What a `TranscriptChannel` puts in a checkpoint. Looked up by name: langgraph-checkpoint
+# has them from 4.4.0 on, and this package also runs on 4.3.
+_TRANSCRIPT_TYPES: Final[tuple[type[Any], ...]] = tuple(
+    getattr(_serde_types, name)
+    for name in ("_TranscriptWrite", "_TranscriptRef")
+    if hasattr(_serde_types, name)
+)
 
 _T = TypeVar("_T")
 _Row = TypeVar("_Row")
@@ -242,7 +251,8 @@ class SweepReport:
     ``DeadlockDetected`` (a prune of the same thread); the next call tries them
     again."""
     more: bool
-    """Whether more idle threads were found than the call's ``max_threads``."""
+    """Whether more idle threads were found than the call's ``max_threads``, or an error
+    ended the call after it had deleted some."""
     thread_ids: tuple[str, ...] = field(default=(), compare=False)
     """The threads counted in ``swept``, longest idle first, so an application can delete
     what it keeps beside each thread. Two reports are equal when their counts are."""
@@ -619,6 +629,17 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         """Whether this saver may insert bases into ``_base_cache``."""
         return not self._full_copies and not self._codec_state.closed
 
+    def _dump(self, value: Any) -> tuple[str, bytes]:
+        """The serde's ``(type, bytes)`` for ``value``, in bytes nothing else can change.
+
+        LangGraph's serde returns a ``bytearray`` value itself, and a node may grow it while
+        the put waits for the database. The stored full copy would then differ from the base
+        held for it, and no other saver could read the patches made against that base.
+        """
+        typ, raw = self.serde.dumps_typed(value)
+        _patch.refuse_reserved_type(typ)
+        return typ, bytes(raw)  # no copy when it is `bytes` already
+
     async def _on_codec_thread(self, fn: Callable[[], _T]) -> _T:
         """Run ``fn`` on the saver's codec thread and return its result."""
         # After from_conn_string exits, the pool and codec thread are shut down: raise
@@ -713,6 +734,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         Raises:
             ThreadConflictError: the fence refused the put; nothing was written and the
                 saver does not retry it.
+            CheckpointerError: a channel is a `TranscriptChannel`, which this saver does not
+                support; nothing was written.
         """
         configurable = config.get("configurable", {})
         thread_id = configurable["thread_id"]
@@ -730,6 +753,15 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     blob_values[k] = v
             elif v is None or isinstance(v, (str, int, float, bool)):
                 inline_values[k] = v
+            elif isinstance(v, _TRANSCRIPT_TYPES):
+                # It carries only the entries this checkpoint adds, so stored as a value
+                # it could never be read back. Upstream's serde refuses it; others may not.
+                msg = (
+                    f"channel {k!r} is a TranscriptChannel, which this saver does not "
+                    "support: nothing of this checkpoint was stored. Use `add_messages` or "
+                    "a DeltaChannel for it"
+                )
+                raise CheckpointerError(msg)
             elif k in new_versions:
                 blob_values[k] = v
         row_checkpoint = checkpoint.copy()
@@ -772,8 +804,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 missing_limits: dict[str, int] = {}
                 built_bases: dict[str, _patch.Base] = {}
                 for k in changed:
-                    typ, raw = self.serde.dumps_typed(blob_values[k])
-                    _patch.refuse_reserved_type(typ)
+                    typ, raw = self._dump(blob_values[k])
                     v = _Value(k, str(new_versions[k]), typ, raw)
                     vals.append(v)
                     if full_copies:
@@ -1063,9 +1094,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
-        dumped = [self.serde.dumps_typed(v) for _, v in by_idx.values()]
-        for typ, _ in dumped:
-            _patch.refuse_reserved_type(typ)
+        dumped = [self._dump(v) for _, v in by_idx.values()]
 
         def encode() -> list[_patch.Encoded]:
             """Each write in the form to write now."""
@@ -1147,7 +1176,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
         between their two commits does not wait for the second. What that one stored stays,
         and `asweep_expired` does not find it until something writes to the thread again.
-        Deleting the thread once more removes it.
+        And when only `langgraph-checkpoint-postgres` had written the thread, this saver's
+        first put to it can stay if it ran at the same time as the delete, without the
+        values it had not changed. Deleting the thread once more removes either.
 
         Raises:
             psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
@@ -1229,7 +1260,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             params = {"thread_ids": threads}
             async with (
                 self._connection() as conn,
-                conn.transaction(),
+                _connection.read_committed(conn),
                 _connection.one_round_trip(conn),
             ):
                 await conn.execute(_sql.DELETE_LOCK_SQL, params)
@@ -1531,6 +1562,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         also skips a candidate a put is writing or that changed since it was picked. A
         dry run never clears `more`, so do not call it in a loop.
 
+        A database error, such as a lost connection or a pool with none to give back, is
+        raised only while no thread is deleted yet. Later it ends the call, which returns its
+        report with `more` true and logs the error, as no other call can name the threads that
+        are gone; an error that lasts is raised by the next call. When a connection is lost
+        while a delete commits, that thread may be gone and not named.
+
         Cancelling a call leaves every thread swept or untouched. A thread swept under a
         running run is gone; that run's next put raises
         [`ThreadConflictError`][open_postgres_checkpointer.ThreadConflictError], so
@@ -1574,7 +1611,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             _sql.SWEEP_CANDIDATES_MATCHING_SQL if filter else _sql.SWEEP_CANDIDATES_SQL,
             {
                 "idle_for": idle_for,
-                "limit": max_threads + 1,
+                "limit": _sql.one_more(max_threads),
                 "dry_run": dry_run,
                 "filter": Jsonb(filter),  # only the matching statement names it
                 "left_alone": list(left_alone),
@@ -1596,30 +1633,45 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         skipped = failed = 0
         swept: list[str] = []
         remaining = deque(candidates)
-        while remaining:
-            async with self._connection() as conn:
-                while remaining:
-                    # a held connection outlives neither the saver nor its pool
-                    self._check_open(check_pool=True)
-                    candidate = remaining.popleft()
-                    try:
-                        deleted = await self._sweep_thread(conn, candidate, idle_for)
-                    except (
-                        ForeignKeyViolation,
-                        SerializationFailure,
-                        DeadlockDetected,
-                    ):
-                        failed += 1
-                        left_alone.add(candidate["thread_id"])
-                    else:
-                        if deleted:
-                            swept.append(candidate["thread_id"])
-                        else:
-                            skipped += 1
+        try:
+            while remaining:
+                async with self._connection() as conn:
+                    while remaining:
+                        # a held connection outlives neither the saver nor its pool
+                        self._check_open(check_pool=True)
+                        candidate = remaining.popleft()
+                        try:
+                            deleted = await self._sweep_thread(
+                                conn, candidate, idle_for
+                            )
+                        except (
+                            ForeignKeyViolation,
+                            SerializationFailure,
+                            DeadlockDetected,
+                        ):
+                            failed += 1
                             left_alone.add(candidate["thread_id"])
-                    # returned now, the pool gives it to whoever has waited longest
-                    if self.pool.get_stats()["requests_waiting"]:
-                        break
+                        else:
+                            if deleted:
+                                swept.append(candidate["thread_id"])
+                            else:
+                                skipped += 1
+                                left_alone.add(candidate["thread_id"])
+                        # returned now, the pool gives it to whoever has waited longest
+                        if self.pool.get_stats()["requests_waiting"]:
+                            break
+        except PoolClosed:
+            raise  # the application closed it, as when the saver is closed
+        except Error:
+            # the report is the only thing that ever names the threads already deleted
+            if not swept:
+                raise
+            _log.warning(
+                "asweep_expired stopped after it deleted %d threads",
+                len(swept),
+                exc_info=True,
+            )
+            more = True
         # 3. Drop the swept threads' cached bases, in one scan of the cache. A base of
         # a swept thread held meanwhile is safe, as aput retries a patch whose base is
         # gone.
@@ -1644,7 +1696,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "touched_at": candidate["touched_at"],
             "idle_for": idle_for,
         }
-        async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+        async with (
+            _connection.read_committed(conn),
+            conn.cursor(row_factory=tuple_row) as cur,
+        ):
             await cur.execute(_sql.SWEEP_LOCK_SQL, params)
             # no row: a put holds the head row, or the thread changed since it was picked
             if await cur.fetchone() is None:

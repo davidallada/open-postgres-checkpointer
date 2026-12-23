@@ -96,6 +96,98 @@ with OpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     graph.invoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
 
+### Which schema `setup()` uses
+
+The saver finds its tables through the connection's `search_path`, as upstream's does. `setup()`
+adds what is missing to the schema where the path finds upstream's tables, also when that is not
+the path's first schema, and the role needs `CREATE` on that schema. Only when the path finds none
+of them does it create all tables, in the path's first schema.
+
+- **A schema per tenant.** With a path such as `tenant_a, public`, a tenant without tables of its
+  own uses the ones in `public`, if there are any, and shares their threads. To give it its own, run
+  `setup()` once with `tenant_a` alone in the path.
+- **Upstream's tables in one schema, ours in a later one.** With `tenant_a, public`, upstream's
+  tables in `tenant_a` and a database of ours in `public`, `setup()` adds our tables to `tenant_a`.
+  Savers of this package that already run on that path have used `public`'s until then, and their
+  runs fail while `setup()` works. Here, stop them before `setup()` and start them after it.
+- **Tables in several schemas.** When there are migrations to apply and the path finds one
+  database's tables in more than one schema, `setup()` changes nothing and raises
+  `MigrationError`, naming the tables in each. It never moves or drops a table. See
+  [Repairing tables split over two schemas](#repairing-tables-split-over-two-schemas).
+- **Upstream's `setup()`** always creates its tables in the path's first schema. On a path that
+  finds them in a later one, calling it hides the threads behind new, empty tables. Do not call it
+  on such a path.
+
+### Repairing tables split over two schemas
+
+Up to version 1.4.0, our `setup()` split a database when the path found upstream's tables in a later
+schema. Each start did a part of it. After one start, `setup()` now raises `MigrationError`. After a
+second one it raises nothing, but `opc status` reports the foreign keys of `opc_blob_patch` and the
+index `opc_checkpoints_root_latest` as missing. Below, `app` is the path's first schema and `public` the one
+with the threads; put your own names in their place. Do not drop the tables in `app` or take `app`
+out of the path instead: `app.opc_blob_patch` is the only record of which full copy each patch needs.
+
+First see which state you have:
+
+```sql
+SELECT schemaname, tablename FROM pg_tables
+WHERE schemaname IN ('app', 'public') AND tablename ~ '^(checkpoint|opc_)' ORDER BY 1, 2;
+SELECT count(*) FROM app.checkpoint_migrations;
+SELECT DISTINCT n.nspname FROM pg_constraint k
+JOIN pg_class c ON c.oid = k.confrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE k.conrelid = 'app.opc_blob_patch'::regclass AND k.contype = 'f';
+```
+
+| | After one start | After a second start |
+| --- | --- | --- |
+| In `app` | `checkpoint_migrations`, `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head` | those, and `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` |
+| In `public` | `checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` | the same |
+| Rows in `app.checkpoint_migrations` | 0: this is the empty ledger | 10 |
+| Schema the last query names | `public` | `public` |
+| Threads | all in `public` | those written since the second start are in `app` |
+
+If yours differs in any row, these steps are not for it: change nothing and
+[open an issue](https://github.com/davidallada/open-postgres-checkpointer/issues). Otherwise take a
+backup, stop every saver on this database, upstream's too, and run the steps for your state as the
+owner of the tables. They are one transaction: when a statement fails, nothing has changed. Do not run
+the steps for one start after a second one: they succeed there and leave the threads divided.
+
+After one start:
+
+```sql
+BEGIN;
+DROP TABLE app.checkpoint_migrations;
+ALTER TABLE app.opc_migrations SET SCHEMA public;
+ALTER TABLE app.opc_blob_patch SET SCHEMA public;
+ALTER TABLE app.opc_patching_off SET SCHEMA public;
+ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
+COMMIT;
+```
+
+After a second start, the threads in `app` are added to those in `public` first. A thread that went
+on after its history disappeared gets it back, and its newest checkpoint stays the newest. A thread
+you deleted since the second start comes back too, because its rows in `public` were never deleted:
+delete it again after the repair.
+
+```sql
+BEGIN;
+INSERT INTO public.checkpoints SELECT * FROM app.checkpoints;
+INSERT INTO public.checkpoint_blobs SELECT * FROM app.checkpoint_blobs;
+INSERT INTO public.checkpoint_writes SELECT * FROM app.checkpoint_writes;
+DROP TABLE app.checkpoints, app.checkpoint_blobs, app.checkpoint_writes;
+DROP TABLE app.checkpoint_migrations;
+ALTER TABLE app.opc_migrations SET SCHEMA public;
+ALTER TABLE app.opc_blob_patch SET SCHEMA public;
+ALTER TABLE app.opc_patching_off SET SCHEMA public;
+ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
+COMMIT;
+```
+
+Then call `setup()` and start the savers, all of a version after 1.4.0: that one and older ones would
+split the tables again. The `search_path` can stay as it is.
+
 ## In a web service
 
 Keep **one checkpointer pool and one saver per process**, opened at startup and closed on
@@ -136,7 +228,9 @@ async def turn(thread_id: str, request: Request, inputs: dict):
 
 Calling `await saver.setup()` at startup is safe across rolling replicas: concurrent boots are
 serialized by the migration lock, and on an already-current database `setup()` only reads the two
-migration ledgers.
+migration ledgers and which schema the tables are in. The exception is a `search_path` with
+upstream's tables in one schema and ours in a later one
+([Which schema `setup()` uses](#which-schema-setup-uses)).
 
 ### Close a sync stream you stop reading
 
@@ -237,7 +331,8 @@ refuses calls in child processes with `CheckpointerError`.
   count.
 
   `report.thread_ids` names the threads the call deleted, so you can delete what you keep beside
-  them.
+  them. A call that loses its connection after it deleted some threads returns the report for them,
+  with `more` true, and logs the error instead of raising it.
 
   **A period per tenant.** Pass `filter` to sweep only threads whose latest root checkpoint's
   metadata contains it, as `alist_threads` matches. The key must be in config `metadata` on every
@@ -253,6 +348,31 @@ refuses calls in child processes with `CheckpointerError`.
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
+- **Retention by age.** `ext.aprune_older_than(saver, thread_ids, age)` (or `prune_older_than` for
+  the sync saver) deletes the checkpoints older than `age`, also in a thread in daily use, and keeps
+  the latest `keep_last` (1 by default) of each namespace. `ext.asweep_older_than` does it for every
+  thread, or those whose latest root checkpoint's metadata contains `filter`. To keep 30 days of
+  history:
+
+  ```python
+  from open_postgres_checkpointer.ext import asweep_older_than
+
+  month = timedelta(days=30)
+  report = await asweep_older_than(saver, month)
+  while report.more:
+      report = await asweep_older_than(saver, month, after_thread=report.last_thread_id)
+  ```
+
+  A thread `langgraph-checkpoint-postgres` created after `setup()` is not visited until
+  `opc seed-heads` runs. A thread that could not be pruned is counted in `report.failed`; one that ran
+  into a server timeout, or has a `ts` that is not a time, is also logged ([ADR-0070](adr/0070-sweep-by-age.md)).
+
+  The age is counted from the time the client stored in the checkpoint: one whose client clock ran
+  behind is deleted early by as much, and a copied thread keeps the original times.
+
+  `aprune_older_than` raises the same retryable errors as `aprune` when a writer changes the thread
+  meanwhile. Some older checkpoints stay because a kept one needs them, so this is not erasure
+  ([ADR-0068](adr/0068-prune-by-age.md)).
 - **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
   holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
@@ -269,8 +389,10 @@ refuses calls in child processes with `CheckpointerError`.
   ```
 - **Archiving idle threads.** `ext.aarchive_expired(saver, idle_for, write, discard=...)` passes each
   idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
-  the export began. `write` must return only once the bundle is durable. `discard` removes the
-  bundle of a thread that was kept because it did change. `opc archive` does this with one file per
+  the export began. `write` must return only once the bundle is durable, and must not swallow an
+  error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
+  change. A thread that cannot be read, or whose bundle an import would refuse, is kept and listed
+  in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
   thread (see [Command-line operations](#command-line-operations)). To write to an object store:
 
   ```python
@@ -289,6 +411,73 @@ refuses calls in child processes with `CheckpointerError`.
   report = await aarchive_expired(saver, timedelta(days=90), write, discard=discard)
   # keys now names the bundle of each thread in report.thread_ids
   ```
+- **Undoing turns.** `ext.arewind_thread(saver, config)` makes the root checkpoint `config` names
+  the thread's latest again and deletes everything saved after it, on the same `thread_id`. Pass a
+  config from the thread's history, such as the one a turn ended on. Stop the thread's run first: a
+  run still going is refused at its next root put, but its subgraphs can still store rows. A second
+  rewind deletes them; do it before the next run, or a `checkpointer=True` subgraph goes on from the
+  undone state. There is no redo, so fork the thread first to keep the undone turns. A thread's
+  first turn has no checkpoint before it: undo that one with `adelete_thread`.
+
+  ```python
+  from open_postgres_checkpointer.ext import arewind_thread
+
+  before = (await graph.aget_state(config)).config
+  await graph.ainvoke({"messages": [("user", "a question")]}, config)
+  await arewind_thread(saver, before)  # the turn is gone
+  await graph.ainvoke({"messages": [("user", "a better one")]}, config)
+  ```
+- **Closing an account.** `ext.adelete_threads_matching(saver, {"user_id": "u1"})` deletes every thread
+  of which any checkpoint's metadata contains the filter, in any namespace. Do not loop over
+  `alist_threads(filter=...)` for this: it matches only the latest root checkpoint, so it misses a
+  thread whose last run left `user_id` out.
+
+  **It finds only what the stored checkpoints still say.** If a thread's first run passed `user_id` and
+  its last did not, pruning can delete the checkpoint that names the user. The thread is then not found,
+  the dry run does not name it, and the user's messages stay readable in it. `aprune`, with or without
+  `keep_last`, `ext.asweep_thin`, `ext.aprune_older_than` and a fork with `include_history=False` can
+  all do this. So:
+
+  - pass the key in the config `metadata` of **every** run, and start before the first prune;
+  - or keep your own list of each user's thread IDs and delete those with `adelete_thread`. If history
+    was ever pruned while some runs left the key out, that list is the only complete one.
+
+  Do a dry run first:
+
+  ```python
+  from open_postgres_checkpointer.ext import adelete_threads_matching
+
+  async def threads_of(user_id, *, dry_run):
+      found, after, more = [], None, True
+      while more:
+          report = await adelete_threads_matching(
+              saver, {"user_id": user_id}, dry_run=dry_run, after_thread=after
+          )
+          found += report.thread_ids
+          after, more = report.last_thread_id, report.more
+      return found
+
+  print(await threads_of("u1", dry_run=True))  # look at these, then
+  await threads_of("u1", dry_run=False)
+  ```
+
+  - `acopy_thread`, `afork_thread` and an import keep the source's metadata, so a thread copied from
+    user A to user B matches A as well and is deleted with A's threads. The dry run prints thread
+    IDs only: it cannot show that a thread is shared with another user, so check the IDs against your
+    own records.
+  - Values match by type: `{"user_id": 42}` does not match a stored `"42"`.
+  - Stop the user's runs first, and end with a dry run that names no thread. That shows that no stored
+    checkpoint matches, not that nothing of the user's is left. A thread that starts to
+    match only after a call picked its threads can be missed, and a run still going can write to a
+    thread after its delete.
+  - A thread none of whose checkpoints carries the key, because no run passed it or pruning removed the
+    ones that did, is not found. Nor is one that holds only pending writes. Copies outside the
+    database, such as bundles from `opc archive` and backups, are yours to delete.
+  - `report.failed` names threads whose delete collided with another transaction. Run it again.
+  - Any other error, a `lock_timeout` say, ends the call without a report of the threads it had already
+    deleted. It is safe to run again: those no longer match.
+  - Each call reads the `checkpoints` table, at most once, since no index serves the match. On a large
+    table raise `max_threads` (100 by default) to make fewer calls.
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
@@ -308,6 +497,9 @@ refuses calls in child processes with `CheckpointerError`.
 
   await app.ainvoke(new_input, branches[picked].config)
   ```
+
+  If the picked tip was deleted meanwhile, by `aprune` for example, the run raises
+  `ThreadConflictError`: read the branches again.
 - **Subgraph calls.** `ext.alist_namespaces(saver, thread_id)` (or `list_namespaces`) lists the
   thread's checkpoint namespaces, one per subgraph call, each with its latest checkpoint, also
   for calls that have finished. `prefix="node"` lists the calls that node made and what they
@@ -335,6 +527,29 @@ refuses calls in child processes with `CheckpointerError`.
   `durability="exit"` store no `input` checkpoint. If the checkpoint was pruned after it was listed,
   the run raises `ThreadConflictError`
   ([ADR-0061](adr/0061-checkpoint-timeline.md)).
+- **What the agent did.** `ext.alist_steps` (or `list_steps` for the sync saver) lists the same
+  checkpoints with the tasks that ran from each: node, what it wrote, its error, its interrupts. It
+  shows a run's progress after a page reload without loading the state at every step:
+
+  ```python
+  from open_postgres_checkpointer.ext import alist_steps
+
+  thread = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+  latest = [s async for s in alist_steps(saver, thread, limit=20)]
+  for step in reversed(latest):
+      for task in step.tasks:
+          print(task.node, task.writes, task.error, task.interrupts)
+  ```
+
+  Show the writes first: a task keeps its error and its interrupts after it was continued and
+  succeeded. Whether the thread still waits is what `ext.aget_thread_statuses` tells. After a run from
+  an earlier checkpoint the list holds both branches; follow `parent_config`, as above, to show one.
+  With a filter on `run_id`, a node that waited is under the run that asked, not the one that answered.
+
+  A task a `Send` started has `node=None`, because the tables do not hold its name. A `@task` is not
+  listed, its caller is. An edit by `update_state` or `Command(update=...)` is no task's write. Runs with `durability="exit"` store no steps, so there is nothing to show for
+  them but a failure or an open interrupt
+  ([ADR-0072](adr/0072-steps-without-state.md)).
 - **A thread as it was at a time.** `ext.aget_checkpoint_at` (or `get_checkpoint_at` for the sync
   saver) returns the config of the newest checkpoint created at or before a time, or None:
 
@@ -352,6 +567,40 @@ refuses calls in child processes with `CheckpointerError`.
   The time is the checkpoint's `ts`, from the clock of the process that ran the graph. A pruned
   checkpoint cannot be found, so on a pruned or thinned thread the answer can be older than what
   the thread held then ([ADR-0064](adr/0064-checkpoint-at-a-time.md)).
+- **An inbox of threads waiting on a human.** `ext.alist_interrupted_threads` pages through the
+  threads waiting on an `interrupt()`, newest first, with the interrupts to answer. It filters and
+  pages as `alist_threads` does:
+
+  ```python
+  from langgraph.types import Command
+  from open_postgres_checkpointer.ext import alist_interrupted_threads
+
+  async for thread in alist_interrupted_threads(saver, filter={"user_id": "u1"}, limit=20):
+      for question in thread.interrupts:
+          print(thread.config["configurable"]["thread_id"], question.id, question.value)
+
+  # answer one of them; name the thread alone, not the checkpoint
+  await app.ainvoke(
+      Command(resume={question_id: answer}), {"configurable": {"thread_id": thread_id}}
+  )
+  ```
+
+  When few threads wait, a call reads every older root checkpoint to find them. To bound the work,
+  mark the waiting ones on a page of threads instead, whether from `alist_threads` or your own table:
+
+  ```python
+  from open_postgres_checkpointer import alist_threads
+  from open_postgres_checkpointer.ext import aget_thread_statuses
+
+  page = [t.config["configurable"]["thread_id"] async for t in alist_threads(saver, limit=50)]
+  statuses = await aget_thread_statuses(saver, page)
+  waiting = [t for t in page if t in statuses and statuses[t].interrupted]
+  ```
+
+  A status also says whether the latest step recorded an error (`errored`). Neither function can
+  tell whether a run is active, so an answered thread still counts as waiting until the node that
+  asked finishes. A thread stopped by `interrupt_before` or `interrupt_after` stores no interrupt and
+  does not count ([ADR-0060](adr/0060-interrupt-inbox.md)).
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
   on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
@@ -385,16 +634,25 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
   `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
   whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
-  and a key given twice are refused: put every key in one object.
+  and a key given twice are refused: put every key in one object. So are `NaN`, `Infinity` and more
+  than 100 levels of nesting, for every command that takes `--filter`.
 - `opc archive --older-than DURATION --output-dir DIR [CONNINFO]` — writes each idle thread to its own
   bundle file, then deletes the thread (`--filter`, `--max-threads`, `--json`,
   `--prepare-threshold {N|none}`).
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
   `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
+- `opc prune --older-than DURATION [CONNINFO]` — loops `ext.asweep_older_than` over every thread, idle
+  or in use, deleting the checkpoints older than that (`--keep-last`, `--filter` or `--thread-id`,
+  `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
-  prints how many rows each thread has, deletes nothing and exits with code 2.
+  prints how many rows each thread has, deletes nothing and exits with code 2; with `--dry-run`
+  it does the same and exits with code 0.
+- `opc delete --filter JSON --yes [CONNINFO]` — deletes every thread of which any checkpoint's metadata
+  contains the object, through `ext.adelete_threads_matching`. `--yes` and `--dry-run` work as above.
+- `opc threads [CONNINFO]` — lists threads, newest first, for the commands that need a thread ID
+  (`--filter`, `--limit`, `--before`, `--json`, `--prepare-threshold {N|none}`). It changes nothing.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
 - `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
@@ -407,6 +665,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
 - `opc verify [CONNINFO]` — checks that every value this saver stored still decodes (`--thread-id`,
   `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`).
+- `opc digest [CONNINFO]` — prints a hash of each thread's content, to compare two databases
+  (`--thread-id`, `--max-threads`, `--after-thread`, `--prepare-threshold {N|none}`; see
+  [below](#comparing-two-databases-opc-digest)).
 - `opc seed-heads [CONNINFO]` — gives a head row to each thread that has checkpoints and none, so
   `opc sweep` finds it (`--dry-run`, `--max-threads`, `--after-thread ID`, `--json`,
   `--prepare-threshold {N|none}`). Needed once, after [rolling out](#rolling-out). It is safe while
@@ -506,6 +767,32 @@ without it takes every idle thread.
 command: ["opc", "sweep", "--older-than", "30d", "--filter", '{"plan": "free"}', "--json"]
 ```
 
+### Keeping a period of history (`opc prune`)
+
+`opc sweep`, `opc thin` and `opc archive` only touch idle threads. To also bound the history of
+threads in daily use, run this from the `CronJob` above:
+
+```yaml
+command: ["opc", "prune", "--older-than", "30d", "--json"]
+```
+
+It deletes as soon as it runs. No thread is deleted whole: each keeps its latest `--keep-last`
+checkpoints (1 by default) and what the kept ones need. `--older-than` needs a unit: a plain number,
+which the other commands read as seconds, is refused. `--thread-id` prunes only the threads you name.
+
+Threads it could not prune are counted in `failed`, leave the exit code at 0, and are tried again by
+the next run. One whose stored `ts` is not a time, or whose prune ran into the server's
+`statement_timeout` or `lock_timeout`, can fail on every run and is named on stderr. Any other error,
+such as a lost connection or a cancel with `pg_cancel_backend`, ends the run with exit code 1 and no
+summary. So does a `statement_timeout` on a server whose `lc_messages` is not English, since only the
+message tells it from a cancel. What the run had pruned stays pruned; running it again is safe and
+starts from the first thread. For the same reason, leave `--max-threads` out of a scheduled job: the
+last threads would never be reached.
+
+Pruning can delete the checkpoint whose metadata names a user, and deleting that account's threads by
+metadata then no longer finds the thread. "Closing an account" in
+[Behaviour that differs](#behaviour-that-differs-from-upstreams-saver) says what to do about it.
+
 ### Thinning and deleting (`opc thin`, `opc delete`)
 
 To thin idle threads on a schedule, use the `CronJob` above with this command:
@@ -525,7 +812,14 @@ each time, so enough of those would use up the limit before the rest are reached
 ```bash
 opc delete --thread-id t1 --thread-id t2        # prints the row counts, exits with code 2
 opc delete --thread-id t1 --thread-id t2 --yes  # deletes them
+opc delete --filter '{"user_id": "u1"}' --dry-run  # names every thread u1 has a checkpoint in
+opc delete --filter '{"user_id": "u1"}' --yes      # deletes them
 ```
+
+With `--filter`, each thread goes in its own transaction. One whose delete collides with another
+transaction is kept and named on stderr, the rest are deleted, and the exit code is 1: run it again.
+What the filter matches, copies of a thread included, is under "Closing an account" in
+[Behaviour that differs](#behaviour-that-differs-from-upstreams-saver).
 
 A thread ID with no rows is reported with 0 rows and is not an error, so a repeated delete
 succeeds. The counts are read just before the delete, which also takes what a run commits in
@@ -575,8 +869,8 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
-- **Failures.** A thread with a value that cannot be read, or whose delete collided with another
-  transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
+- **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB), or
+  whose delete collided with another transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
   run with exit code 1; the threads archived before it stay archived.
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
@@ -585,6 +879,23 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
 
 `opc import --input FILE` restores a thread. An idle period should exceed the longest run, as for
 `opc sweep`; `opc sweep --dry-run` with the same `--older-than` counts the idle threads first.
+
+### Finding threads (`opc threads`)
+
+```bash
+opc threads "$DB_URI" --filter '{"tenant": "a"}' --limit 20
+opc threads "$DB_URI" --filter '{"tenant": "a"}' --json | jq -r '.threads[].thread_id'
+```
+
+Each line shows when the thread's latest root checkpoint was created, that checkpoint's ID, the thread
+ID in quotes, and the checkpoint's metadata. It is `alist_threads` on the command line, so `--filter`
+matches the latest root checkpoint only, and a thread that has none is not listed.
+
+`--limit` is 50 unless given. When more threads remain, the last line gives the `--before` argument that
+continues the list (`next_before` with `--json`, null on the last page): repeat the command with it, and
+with the same `--filter`. The time is the one stored in the checkpoint by the client that wrote it.
+`opc sweep` and `opc thin` go by the last write on the database's clock instead, so do not work out from
+this list which threads they will pick.
 
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 
@@ -641,7 +952,8 @@ or pending write, and a kind:
 - **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
   nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
   checkpoints that name a version with no stored value, so the two cannot be told apart. A clean report
-  therefore does not prove that a restore brought every row back.
+  therefore does not prove that a restore brought every row back;
+  [`opc digest`](#comparing-two-databases-opc-digest) can, if you ran it before.
 - **Not checked:** upstream's plain rows, which carry no checksum, and the serializer's own type tag:
   nothing is deserialized, so a tag the serializer does not know passes here and fails the read.
 - **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
@@ -662,6 +974,49 @@ problems = [*report.problems]
 while report.more:
     report = await averify(saver, after_thread=report.last_thread_id)
     problems += report.problems
+```
+
+### Comparing two databases (`opc digest`)
+
+```bash
+# Before and after a restore, a move, a failover, compact or rehydrate; PG* name the database
+opc digest > before.txt || exit 1
+opc digest > after.txt || exit 1
+diff <(sort before.txt) <(sort after.txt) && echo "nothing was lost"
+```
+
+`opc digest` ([ADR-0071](adr/0071-thread-digest.md)) prints one line per thread, `sha256:v1:…` and the
+quoted thread ID, with non-ASCII characters escaped. The hash covers every checkpoint, stored value, pending write and metadata of the
+thread, so a missing or changed row changes its line, and a missing thread has none. It changes nothing in
+the database, and also runs on a hot standby and on a database where `opc setup` never ran, unless its upstream
+tables are so old that `checkpoint_writes` has no `task_path` column.
+
+- **The same thread has the same line** before and after `opc compact` and `opc rehydrate`, after an
+  export and import, and on another Postgres version. Values count as the bytes the serializer made,
+  however they are stored. Nothing is deserialized.
+- **Sort before `diff`.** Threads come in the order of the database's collation, which two databases need
+  not share.
+- **Stop the writers first**, or compare idle threads only: each thread is read in a snapshot of its own,
+  and any put, prune or expiry changes its line.
+- **Exit code 1** means that a value of a thread does not decode, or that a thread named with
+  `--thread-id` has no rows. Each is reported on stderr and has no line; the others are still printed.
+  `opc verify` says what is damaged. Any other error, such as a lost connection, also exits 1, and stops
+  the run.
+- **A thread without a line is not compared.** One that is unreadable in both databases makes no
+  difference to `diff`, and two failed runs leave two equal files. So check the exit code of `opc digest`
+  itself, as above; a pipe into `sort` hides it.
+- **On Windows** lines end in CRLF: compare with a file from another system by `diff --strip-trailing-cr`.
+- **`--max-threads N`** stops after `N` threads and prints the `--after-thread` option that continues, on
+  stderr.
+- **Not a signature.** It finds loss and damage. Whoever can write to the tables can compute a new hash.
+
+From Python, `ext.athread_digest` (or `thread_digest` for the sync saver) returns one thread's hash, or
+`None` when the thread has no rows:
+
+```python
+from open_postgres_checkpointer.ext import athread_digest
+
+assert await athread_digest(restored, "t1") == await athread_digest(original, "t1")
 ```
 
 ## Calibrating configuration from existing data
@@ -787,6 +1142,10 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
+- `TranscriptChannel`, in beta in `langgraph` 1.3.3, is not supported. A put that holds one raises
+  `CheckpointerError` and stores nothing of that checkpoint. A graph compiles without an error,
+  because LangGraph does not tell the saver which channels it has. A thread that already holds a
+  plain message list goes on as one. Use `add_messages` or a `DeltaChannel` for new threads.
 - A value larger than `base_cache_bytes` is stored as compressed full copies: no base over the
   bound is held or fetched (`base_cache_bytes=0` disables patching altogether).
   Raising the bound lets such a value patch up to about 128 MB, past which a value and
@@ -945,8 +1304,8 @@ The saver takes two Postgres advisory locks:
   concurrent `setup()` calls of ours run one at a time. It polls for up to 120 seconds, then
   raises `MigrationError` naming the key; `pg_locks` shows the holder (`locktype` advisory,
   `objid` 1869637475). It releases the lock when it finishes. Upstream's `setup()` does not take
-  it. On a database already at its head `setup()` only reads the two ledgers: no lock and no
-  DDL, so a role without `CREATE` on the schema can call it.
+  it. On a database already at its head `setup()` only reads the two ledgers and which schema the
+  tables are in: no lock and no DDL, so a role without `CREATE` on the schema can call it.
 - **Copies.** `acopy_thread` / `copy_thread` takes the transaction lock on the key pair
   `(1869636468, hashtext(target_thread_id))` (`1869636468` is ASCII `opct`), so copies to one
   target run one at a time. Postgres keeps one-key and two-key advisory locks apart, so the two

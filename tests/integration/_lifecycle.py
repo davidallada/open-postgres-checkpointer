@@ -17,6 +17,7 @@ import operator
 import random
 import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
@@ -25,6 +26,7 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, AsyncCursor, sql
+from psycopg.conninfo import make_conninfo
 
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
@@ -290,6 +292,28 @@ class HandBuiltThread:
         return cp["id"]
 
 
+async def long_chain(uri: str, thread: str, length: int) -> None:
+    """A chain of ``length`` root checkpoints ``0001``, ``0002``, ... inserted by one
+    statement. Channel ``n`` holds each one's number; ``log`` has a new version in each
+    and a value, ``seed``, only in the first."""
+    await execute(
+        uri,
+        """INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id,
+                                    checkpoint, metadata)
+           SELECT %s, lpad(i::text, 4, '0'),
+                  CASE WHEN i > 1 THEN lpad((i - 1)::text, 4, '0') END,
+                  jsonb_build_object(
+                      'v', 4, 'id', lpad(i::text, 4, '0'), 'versions_seen', '{}'::jsonb,
+                      'channel_versions', jsonb_build_object('n', lpad(i::text, 4, '0'),
+                                                             'log', lpad(i::text, 4, '0')),
+                      'channel_values', jsonb_build_object('n', i)
+                          || CASE WHEN i = 1 THEN '{"log": "seed"}'::jsonb ELSE '{}' END),
+                  '{}'
+           FROM generate_series(1, %s) i""",
+        (thread, length),
+    )
+
+
 def blobs_read(
     kept: set[tuple[str, str]],
     versions: dict[tuple[str, str], dict[str, str]],
@@ -381,6 +405,16 @@ async def backdate(uri: str, thread: str) -> None:
            WHERE thread_id = %s""",
         (thread,),
     )
+
+
+def clocks_moved(uri: str, *, forward: bool) -> str:
+    """``uri`` for sessions in a time zone that moved its clocks by an hour 12 hours ago:
+    the same local time yesterday is 23 hours back if ``forward``, else 25."""
+    now = datetime.now(UTC)
+    moved, month = now - timedelta(hours=12), timedelta(days=30)
+    summer = (moved, now + month) if forward else (now - month, moved)
+    rule = ",".join(f"{d.timetuple().tm_yday - 1}/{d.hour}" for d in summer)
+    return make_conninfo(uri, options=f"-c timezone=STD0DST-1,{rule}")
 
 
 async def fail_checkpoint_deletes(uri: str, thread: str, sqlstate: str) -> None:
@@ -643,7 +677,7 @@ async def barrier(uri: str) -> AsyncGenerator[Barrier]:
 
 @asynccontextmanager
 async def paused_before(
-    uri: str, statement: str
+    uri: str, statement: str, *, pool_size: int = 4
 ) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
     """A saver that, about to send ``statement``, sets the first event and waits for the
     second: a seam between two statements of one transaction, which a trigger cannot
@@ -657,7 +691,7 @@ async def paused_before(
                 await go.wait()
             return await super().execute(query, *args, **kwargs)
 
-    async with saver_with_cursor(uri, Pausing) as saver:
+    async with saver_with_cursor(uri, Pausing, pool_size=pool_size) as saver:
         yield saver, arrived, go
 
 

@@ -10,15 +10,25 @@ Values are message lists that grow by one message per checkpoint, as in
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Literal
+import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import END, START, StateGraph
 from psycopg import AsyncConnection
 from psycopg.errors import ForeignKeyViolation
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, PatchError, _sql
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+    PatchError,
+    _sql,
+)
 from open_postgres_checkpointer.ext import aget_channel_history, aget_channel_values
 
 from ._lifecycle import (
@@ -225,6 +235,151 @@ async def test_a_channel_history_yields_a_value_newer_than_a_damaged_held_base(
     assert (await anext(history)).value == step_value(3)
     with pytest.raises(PatchError, match="version='01'"):
         _ = [entry async for entry in history]
+
+
+class _Recording(TypedDict):
+    audio: bytearray
+
+
+async def test_a_bytearray_a_node_grows_while_its_checkpoint_is_stored_reads_back(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under LangGraph's default ``durability="async"`` a node runs while the checkpoint
+    before it is still being stored. LangGraph's serde hands a ``bytearray`` over as the
+    state's own object, so a node that grows it in place changes the bytes the put has yet
+    to send, but not the base the saver keeps from them."""
+    noise = random.Random(0)  # zstd cannot shrink it, so the saver stores it as it is
+    real = ours._fetch
+    sending, grown = asyncio.Event(), asyncio.Event()
+
+    async def hold_the_first_audio(query: Any, params: Any) -> Any:
+        if query is _sql.PUT_SQL and "audio" in params["channels"]:
+            sending.set()
+            await grown.wait()
+        return await real(query, params)
+
+    async def record(state: _Recording) -> _Recording:
+        await sending.wait()
+        state["audio"].extend(noise.randbytes(200))
+        grown.set()
+        return {"audio": state["audio"]}
+
+    graph: Any = StateGraph(_Recording)
+    graph.add_node("record", record)
+    graph.add_edge(START, "record")
+    graph.add_edge("record", END)
+    monkeypatch.setattr(ours, "_fetch", hold_the_first_audio)
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        final = await graph.compile(checkpointer=ours).ainvoke(
+            {"audio": bytearray(noise.randbytes(4000))}, config("t")
+        )
+
+    read = await fresh_reader.aget_tuple(config("t"))
+    assert read is not None
+    assert read.checkpoint["channel_values"]["audio"] == final["audio"]
+
+
+def _noise(size: int) -> bytes:
+    """Bytes zstd cannot shrink, so the saver stores them as the serde returned them."""
+    return random.Random(size).randbytes(size)
+
+
+@pytest.mark.parametrize("size", [100, 100_000], ids=["small", "on-codec-thread"])
+@pytest.mark.parametrize("full_copies_only", [False, True])
+async def test_a_bytearray_write_that_grows_while_it_is_stored_is_the_one_the_task_returned(
+    db: str,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+    full_copies_only: bool,
+    size: int,
+) -> None:
+    """A resumed run replays a pending write, so it must hold what the task returned."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, full_copies_only=full_copies_only
+    ) as saver:
+        stored = await put_step(saver, config("t"), 1, step_value(1))
+        value = bytearray(_noise(size))
+        real = saver._fetch
+
+        async def grow_it_first(query: Any, params: Any) -> Any:
+            value.extend(b"grown")
+            return await real(query, params)
+
+        monkeypatch.setattr(saver, "_fetch", grow_it_first)
+        await saver.aput_writes(stored, [("audio", value)], "task")
+
+    read = await fresh_reader.aget_tuple(stored)
+    assert read is not None
+    assert read.pending_writes == [("task", "audio", bytearray(_noise(size)))]
+
+
+class _ViewSerializer(JsonPlusSerializer):
+    """Returns a view of one buffer that it fills again for each value."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.buffer = bytearray()
+
+    def dumps_typed(self, obj: Any) -> tuple[str, bytes]:
+        typ, raw = super().dumps_typed(obj)
+        self.buffer[: len(raw)] = raw
+        return typ, memoryview(self.buffer)[: len(raw)]  # pyright: ignore[reportReturnType]
+
+
+async def test_a_serde_that_reuses_its_buffer_stores_each_value(
+    db: str, fresh_reader: AsyncOpenPostgresCheckpointer
+) -> None:
+    """The saver serializes every value of a put before it sends the first one."""
+    values = {"a": b"a" * 100, "b": b"b" * 100}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, serde=_ViewSerializer()
+    ) as saver:
+        cp = empty_checkpoint()
+        cp["channel_values"] = dict(values)
+        cp["channel_versions"] = dict.fromkeys(values, "01")
+        stored = await saver.aput(config("t"), cp, META, dict.fromkeys(values, "01"))
+        await saver.aput_writes(stored, list(values.items()), "task")
+
+    read = await fresh_reader.aget_tuple(stored)
+    assert read is not None
+    assert read.checkpoint["channel_values"] == values
+    assert read.pending_writes == [("task", k, v) for k, v in values.items()]
+
+
+def test_a_bytearray_another_thread_grows_during_a_sync_put_reads_back(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sync saver's ``put`` blocks its own thread only; a sync graph runs the next node
+    on another one."""
+    value = bytearray(_noise(4000))
+
+    def put(saver: OpenPostgresCheckpointer, last: RunnableConfig, n: int) -> Any:
+        cp = versioned_checkpoint(f"c{n:02}", value, f"{n:02}")
+        return saver.put(last, cp, META, {"m": f"{n:02}"})
+
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        real = saver._saver._fetch
+        sending, grown = threading.Event(), threading.Event()
+
+        async def hold(query: Any, params: Any) -> Any:
+            sending.set()
+            await asyncio.to_thread(grown.wait, 30)
+            return await real(query, params)
+
+        monkeypatch.setattr(saver._saver, "_fetch", hold)
+        with ThreadPoolExecutor(1) as other:
+            first = other.submit(put, saver, config("t"), 1)
+            assert sending.wait(30)
+            value.extend(b"grown")
+            grown.set()
+            put(saver, first.result(30), 2)
+
+    with OpenPostgresCheckpointer.from_conn_string(db) as reader:
+        read = [t.checkpoint["channel_values"]["m"] for t in reader.list(config("t"))]
+    assert read == [value, bytearray(_noise(4000))]
 
 
 async def test_root_and_subgraph_namespaces_with_coinciding_versions_read_their_own_values(

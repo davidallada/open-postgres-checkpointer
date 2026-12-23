@@ -16,6 +16,7 @@ from psycopg import AsyncConnection
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     _migrations,
+    alist_threads,
 )
 from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.cli import _sweep
@@ -225,7 +226,7 @@ async def _put_idle(uri: str, *threads: str, checkpoints: int = 1) -> None:
         for thread in threads:
             for i in range(checkpoints):
                 await put_checkpoint(
-                    saver, tagged(thread, tenant=thread[0]), f"{i + 1:02}"
+                    saver, tagged(thread, tenant=thread[:1]), f"{i + 1:02}"
                 )
     for thread in threads:
         await backdate(uri, thread)
@@ -305,6 +306,16 @@ async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(
     assert await root_ids(db, "t2") == ["02"]
 
 
+async def test_opc_thins_hint_names_a_thread_whose_id_is_empty(db: str) -> None:
+    await _put_idle(db, "", "t2", checkpoints=2)
+    await fail_checkpoint_deletes(db, "", "40001")
+
+    proc = _run_opc("thin", db, "--older-than=1h", "--keep-last=1", "--max-threads=1")
+
+    assert "(failed=1, more=true)" in proc.stdout
+    assert "--after-thread=''" in proc.stdout
+
+
 @pytest.mark.parametrize(
     ("max_threads", "thinned", "batches", "more"),
     [(None, 4, 3, False), (3, 2, 2, True)],
@@ -379,3 +390,63 @@ async def test_opc_delete_that_fails_deletes_none_of_the_threads(db: str) -> Non
     assert proc.stderr.startswith("opc delete: injected")
     assert proc.stdout == ""
     assert await root_ids(db, "good") == ["01"]
+
+
+async def test_opc_threads_pages_through_what_alist_threads_lists(db: str) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        # two share a checkpoint ID, as a copied thread does with its source
+        for thread, checkpoint_id, tenant in (
+            ("old", "01", "a"),
+            ("other", "02", "b"),
+            ("-it's\x1b[31m 1", "03", "a"),
+            ("t3", "03", "a"),
+            ("new", "04", "a"),
+        ):
+            await put_checkpoint(saver, tagged(thread, tenant=tenant), checkpoint_id)
+        expected = [
+            {
+                "thread_id": info.config.get("configurable", {})["thread_id"],
+                "checkpoint_id": info.config.get("configurable", {})["checkpoint_id"],
+                "created_at": info.created_at,
+                "metadata": info.metadata,
+            }
+            async for info in alist_threads(saver, filter={"tenant": "a"})
+        ]
+    assert len(expected) == 4
+    # a session that refuses every write
+    env = {**os.environ, "PGOPTIONS": "-c default_transaction_read_only=on"}
+    command = ("threads", db, "--filter", '{"tenant": "a"}')
+
+    whole = _run_opc(*command, "--limit", "4", "--json", env=env)
+    assert whole.returncode == 0, whole.stderr
+    assert json.loads(whole.stdout) == {"threads": expected, "next_before": None}
+
+    listed: list[str] = []
+    hint: list[str] = []
+    for _ in expected:
+        page = _run_opc(*command, "--limit", "1", *hint, env=env)
+        assert page.returncode == 0, page.stderr
+        line, *more = page.stdout.splitlines()
+        listed.append(line)
+        # what a shell makes of the printed argument
+        hint = [w for text in more for w in shlex.split(text) if "--before=" in w]
+        assert len(hint) == len(more)
+    assert not hint
+    assert listed == [
+        f"{t['created_at']}  {t['checkpoint_id']}  {t['thread_id']!r}  "
+        + json.dumps(t["metadata"])
+        for t in expected
+    ]
+    assert not any("\x1b" in line for line in listed)
+
+
+async def test_opc_threads_is_bounded_by_default(db: str) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for i in range(51):
+            await put_checkpoint(saver, config(f"t{i}"), f"{i:02}")
+    page = json.loads(_run_opc("threads", db, "--json").stdout)
+    assert [t["thread_id"] for t in page["threads"]] == [
+        f"t{i}" for i in range(50, 0, -1)
+    ]
+    rest = _run_opc("threads", db, "--json", "--before", page["next_before"])
+    assert [t["thread_id"] for t in json.loads(rest.stdout)["threads"]] == ["t0"]

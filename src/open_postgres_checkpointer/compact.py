@@ -41,7 +41,7 @@ from psycopg import AsyncConnection
 from psycopg.errors import LockNotAvailable
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer import _connection, _console, _patch, _sql
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_head
 
@@ -698,7 +698,7 @@ async def compact(
                 conn,
                 min_compress_bytes=cfg.min_compress_bytes,
                 after_thread=after_thread,
-                limit=max_threads + 1,
+                limit=_sql.one_more(max_threads),
             )
             has_more = len(candidates) > max_threads
             last_thread_id = await run_threads(candidates[:max_threads])
@@ -852,7 +852,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         except ValueError as e:
             parser.error(str(e))
 
+    _console.escape_stdout()
     try:
+        _console.check_conninfo(args.conninfo)
         report = compact_sync(
             args.conninfo,
             patch_config=patch_config,
@@ -862,7 +864,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             thread_ids=args.thread_ids,
             dry_run=args.dry_run,
         )
-    except (CheckpointerError, psycopg.Error) as e:
+    except (CheckpointerError, psycopg.Error, ValueError) as e:
         sys.stderr.write(f"compact: {e}\n")
         sys.exit(1)
     except KeyboardInterrupt:

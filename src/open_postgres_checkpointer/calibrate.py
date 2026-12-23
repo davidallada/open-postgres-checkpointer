@@ -31,7 +31,7 @@ import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer import _connection, _console, _patch, _sql
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_calibrate_schema
 
@@ -1424,13 +1424,15 @@ async def calibrate(
             )
         else:
             rows = await _fetch_rows(
-                conn, _sql.CALIBRATE_SAMPLE_THREADS_SQL, {"limit": max_threads + 1}
+                conn,
+                _sql.CALIBRATE_SAMPLE_THREADS_SQL,
+                {"limit": _sql.one_more(max_threads)},
             )
             if not rows:
                 rows = await _fetch_rows(
                     conn,
                     _sql.CALIBRATE_SAMPLE_BLOB_THREADS_SQL,
-                    {"limit": max_threads + 1},
+                    {"limit": _sql.one_more(max_threads)},
                 )
             has_more_threads = len(rows) > max_threads
             sampled_ids = [str(r["thread_id"]) for r in rows[:max_threads]]
@@ -1691,6 +1693,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--active-threads must be at least 1")
 
     try:
+        _console.check_conninfo(args.conninfo)
         report = calibrate_sync(
             args.conninfo,
             max_threads=args.max_threads,

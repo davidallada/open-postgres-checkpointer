@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import LiteralString
 
-from langgraph.checkpoint.serde.types import TASKS
+from langgraph.checkpoint.serde.types import ERROR, INTERRUPT, RESUME, TASKS
 
 from open_postgres_checkpointer import _sql as _core_sql
 
@@ -362,6 +362,137 @@ FORK_THREAD_SHALLOW_SQL: LiteralString = _fork_sql(
 )
 
 
+# ── arewind_thread ──────────────────────────────────────────────────────────────────────
+# One READ COMMITTED transaction: give the thread a head row if it has none, lock it with
+# core's DELETE_LOCK_SQL, then REWIND_HOLD_SQL, REWIND_DELETE_SQL and core's
+# RETAIN_DELETE_SQL.
+
+# So a thread only upstream wrote has a row to lock, and to refuse stale runs with.
+REWIND_HEAD_SQL: LiteralString = """
+INSERT INTO opc_thread_head (thread_id, head_id, seq) VALUES (%(thread_id)s, NULL, 0)
+ON CONFLICT (thread_id) DO NOTHING
+"""
+
+# Whether checkpoint `c` was saved after the target. By id, as LangGraph's replay picks the
+# subgraph checkpoint to go back to (`_internal/_replay.py`). A subgraph's also when its task
+# ran from the target or a newer root checkpoint: ids are ordered only within one process.
+_SAVED_AFTER: LiteralString = """(c.checkpoint_id > %(checkpoint_id)s
+        OR (c.checkpoint_ns <> ''
+            AND coalesce(c.metadata -> 'parents' ->> '' >= %(checkpoint_id)s, FALSE)))"""
+
+# The checkpoints the next run goes on from: the target, and the latest one left of each
+# subgraph with a history of its own. A call's namespace has its task's id after a ":", and
+# no later run enters it again.
+_REWIND_TIPS: LiteralString = f"""
+    SELECT DISTINCT ON (c.checkpoint_ns) c.checkpoint_ns, c.checkpoint_id,
+           c.parent_checkpoint_id, c.checkpoint, c.metadata
+    FROM checkpoints c
+    WHERE c.thread_id = %(thread_id)s AND strpos(c.checkpoint_ns, ':') = 0
+      AND NOT {_SAVED_AFTER}
+    ORDER BY c.checkpoint_ns, c.checkpoint_id DESC"""  # noqa: S608 -- this module's fixed fragments
+
+# The DeltaChannels a checkpoint's state is replayed for, as a prune picks them.
+_REPLAYED_CHANNELS: LiteralString = _core_sql._RETAIN_CHANNELS  # pyright: ignore[reportPrivateUsage]
+
+# Rewrites the tips and the ancestors their DeltaChannel history walks through with what
+# they hold. A prune takes no head lock, and one whose snapshot is older than this
+# transaction keeps the newest checkpoints, which the rewind deletes, and deletes these; now
+# it fails with a serialization error instead. A prune that got there first is waited for.
+# Returns:
+# - `found`: the target exists;
+# - `changed`: such a prune deleted some of them, so fewer were rewritten than read;
+# - `incomplete`: an earlier prune may have deleted what the next run would go on from.
+#   Either a walk ends, with no value found, at a checkpoint that has a version of the
+#   channel; or a checkpoint to delete, of a subgraph with a history of its own, has no
+#   parent though it is not of that subgraph's first run. In a first run `__start__` gets
+#   version 1 with the input and 2 when it is read; every later run gives it a higher one.
+REWIND_HOLD_SQL: LiteralString = (
+    _core_sql.walk_sql(f"""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{{}}'::text[],
+           {_REPLAYED_CHANNELS},
+           c.checkpoint_id
+    FROM ({_REWIND_TIPS}
+    ) c""")  # noqa: S608 -- core's and this module's fixed fragments
+    + f""", needed AS MATERIALIZED (
+    SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk
+),
+held AS (
+    UPDATE checkpoints c SET metadata = c.metadata
+    FROM needed n
+    WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = n.checkpoint_ns
+      AND c.checkpoint_id = n.checkpoint_id
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM needed
+               WHERE checkpoint_ns = '' AND checkpoint_id = %(checkpoint_id)s) AS found,
+       (SELECT count(*) FROM held) < (SELECT count(*) FROM needed) AS changed,
+       EXISTS (
+           SELECT 1
+           FROM (SELECT DISTINCT ON (checkpoint_ns) checkpoint_ns, checkpoint_id, remaining
+                 FROM walk ORDER BY checkpoint_ns, depth DESC) w
+           JOIN checkpoints c
+             ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = w.checkpoint_ns
+            AND c.checkpoint_id = w.checkpoint_id
+           WHERE EXISTS (SELECT 1 FROM unnest(w.remaining) ch
+                         WHERE c.checkpoint -> 'channel_versions' ? ch)
+       ) OR EXISTS (
+           SELECT 1 FROM checkpoints c
+           WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns <> ''
+             AND strpos(c.checkpoint_ns, ':') = 0 AND {_SAVED_AFTER}
+             AND c.parent_checkpoint_id IS NULL
+             AND ltrim(split_part(c.checkpoint -> 'channel_versions' ->> '__start__', '.', 1),
+                       '0') NOT IN ('1', '2')
+       ) AS incomplete
+"""  # noqa: S608 -- this module's fixed fragments
+)
+
+# Deletes the checkpoints saved after the target, and the writes that came after it: those of
+# the deleted checkpoints, of ones never stored, of the target, and of another tip that a
+# deleted checkpoint went on from. A tip's own children are all deleted, so none left reads
+# its writes. Moves the head to the target under a new generation, claimed by an id no read
+# is ever given: PUT_SQL's forward arm would otherwise admit a stale run whose parent is the
+# target. A read from here on carries the new generation, which the other arms admit. The
+# head moves with `touched_at`, as with a put. Returns every checkpoint the thread had, newest
+# first per namespace, and whether it was deleted.
+REWIND_DELETE_SQL: LiteralString = f"""
+WITH tips AS MATERIALIZED ({_REWIND_TIPS}
+),
+gone AS (
+    DELETE FROM checkpoints c
+    WHERE c.thread_id = %(thread_id)s AND {_SAVED_AFTER}
+    RETURNING c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id
+),
+writes AS (
+    DELETE FROM checkpoint_writes w
+    WHERE w.thread_id = %(thread_id)s
+      AND (w.checkpoint_id > %(checkpoint_id)s
+           OR EXISTS (SELECT 1 FROM gone g WHERE g.checkpoint_ns = w.checkpoint_ns
+                                             AND g.checkpoint_id = w.checkpoint_id)
+           OR EXISTS (SELECT 1 FROM tips t
+                      WHERE t.checkpoint_ns = w.checkpoint_ns
+                        AND t.checkpoint_id = w.checkpoint_id
+                        AND (t.checkpoint_ns = ''
+                             OR EXISTS (SELECT 1 FROM gone g
+                                        WHERE g.checkpoint_ns = t.checkpoint_ns
+                                          AND g.parent_checkpoint_id = t.checkpoint_id))))
+),
+next_seq AS MATERIALIZED (
+    SELECT nextval('opc_head_seq') AS v
+),
+head AS (
+    UPDATE opc_thread_head h
+    SET head_id = %(checkpoint_id)s, seq = n.v, claim_id = 'rewind', claim_seq = n.v,
+        touched_at = now()
+    FROM next_seq n
+    WHERE h.thread_id = %(thread_id)s
+)
+SELECT c.checkpoint_ns, c.checkpoint_id, {_SAVED_AFTER} AS deleted
+FROM checkpoints c
+WHERE c.thread_id = %(thread_id)s
+ORDER BY c.checkpoint_ns, c.checkpoint_id DESC
+"""  # noqa: S608 -- this module's fixed fragments
+
+
 # ── aget_channel_history ────────────────────────────────────────────────────────────────
 
 
@@ -707,25 +838,28 @@ FROM unnest(
 """
 
 # The head as COPY_THREAD_SQL picks it: max() in the database's collation, over the rows
-# the statements before this one inserted.
+# the statements before this one inserted. now() is when the transaction began, which can be
+# long ago for a bundle that arrived slowly.
 IMPORT_HEAD_SQL: LiteralString = """
-INSERT INTO opc_thread_head (thread_id, head_id, seq)
+INSERT INTO opc_thread_head (thread_id, head_id, seq, touched_at)
 SELECT %(target)s,
        (SELECT max(checkpoint_id) FROM checkpoints
         WHERE thread_id = %(target)s AND checkpoint_ns = ''),
-       nextval('opc_head_seq')
+       nextval('opc_head_seq'), clock_timestamp()
 ON CONFLICT (thread_id) DO UPDATE
-SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
+SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = EXCLUDED.touched_at
 """
 
 
 # ── asweep_thin ─────────────────────────────────────────────────────────────────────────
 
+
 # The idle threads with more than `keep_last` checkpoints in some namespace. A latest root
 # checkpoint newer than the head is upstream's, as in the core's `SWEEP_DELETE_SQL`. The
 # CASE orders the work: outside one, Postgres counts first, reading the whole history of
 # every idle thread and not only of the ones that match.
-THIN_CANDIDATES_SQL: LiteralString = """
+def _thin_candidates_sql(after: LiteralString) -> LiteralString:
+    return f"""
 SELECT h.thread_id
 FROM opc_thread_head h
 CROSS JOIN LATERAL (
@@ -733,7 +867,7 @@ CROSS JOIN LATERAL (
     WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
     ORDER BY k.checkpoint_id DESC LIMIT 1
 ) latest
-WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
+WHERE now() - nullif(h.touched_at, 'infinity') > %(idle_for)s AND {after}
   AND CASE WHEN latest.checkpoint_id <= coalesce(h.head_id, '')
                 AND latest.metadata @> %(filter)s
            THEN EXISTS (SELECT 1 FROM checkpoints k WHERE k.thread_id = h.thread_id
@@ -741,7 +875,14 @@ WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
            ELSE FALSE END
 ORDER BY h.thread_id
 LIMIT %(limit)s
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed predicates
+
+
+# The first call has no thread to start after: a thread id may be empty.
+THIN_CANDIDATES_FIRST_SQL: LiteralString = _thin_candidates_sql("TRUE")
+THIN_CANDIDATES_SQL: LiteralString = _thin_candidates_sql(
+    "h.thread_id > %(after_thread)s"
+)
 
 
 # ── alist_checkpoints ───────────────────────────────────────────────────────────────────
@@ -876,6 +1017,23 @@ ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 """
 
 
+# ── opc digest ──────────────────────────────────────────────────────────────────────────
+
+# VERIFY_THREADS_SQL for the tables a digest covers: it leaves out ``checkpoints``, and a
+# thread can have rows there alone, when its values are all kept inside the checkpoint.
+DIGEST_THREADS_SQL: LiteralString = f"""
+WITH RECURSIVE {_threads_walk("c", "checkpoints")},
+{_threads_walk("b", "checkpoint_blobs")},
+{_threads_walk("w", "checkpoint_writes")}
+SELECT thread_id FROM (
+    (SELECT thread_id FROM c LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM b LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
+
+
 # ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────
 
 # The first checkpoint at or before the time, walking the primary key backwards from the
@@ -949,4 +1107,114 @@ SELECT EXISTS (SELECT 1 FROM gone),
             SELECT x FROM del_checkpoints
             UNION ALL SELECT x FROM del_blobs
             UNION ALL SELECT x FROM del_writes) r)
+"""
+
+
+# ── alist_interrupted_threads / aget_thread_statuses ────────────────────────────────────
+
+# What the pending writes of checkpoint ``c`` say about its tasks, one row per checkpoint.
+# LangGraph's own rule (langgraph 1.2.25, langgraph/pregel/_task_status.py): a task is
+# finished if and only if it has a write to a channel other than these four, and its
+# interrupt waits for an answer only until then. A `__resume__` write does not end the wait:
+# it can answer an earlier question of the same task. Not by ``idx``: LangGraph stores
+# `__error_source_node__` under a non-negative one, as it does a task's output.
+# Only the graph's own tasks count, as in `aget_state`. A task that another one called
+# (`@task`) has a path that starts with its caller's, where a `Send` task's has a number. Its
+# caller stores the question again while it waits for it, and the error unless it catches it.
+# The window over ``task_id`` wants key order, which only the primary key returns presorted.
+_TASKS_OF_CHECKPOINT: LiteralString = f"""
+    SELECT coalesce(bool_or(t.channel = '{INTERRUPT}' AND NOT t.finished), FALSE)
+               AS interrupted,
+           coalesce(bool_or(t.channel = '{ERROR}'), FALSE) AS errored,
+           array_agg(array[convert_to(t.type, 'UTF8'), t.blob])
+               FILTER (WHERE t.channel = '{INTERRUPT}' AND NOT t.finished) AS interrupts
+    FROM (
+        SELECT w.channel, w.type, w.blob,
+               bool_or(w.channel NOT IN ('{ERROR}', '__error_source_node__',
+                                         '{INTERRUPT}', '{RESUME}'))
+                   OVER (PARTITION BY w.task_id) AS finished
+        FROM checkpoint_writes w
+        WHERE w.thread_id = c.thread_id AND w.checkpoint_ns = c.checkpoint_ns
+          AND w.checkpoint_id = c.checkpoint_id
+          AND NOT starts_with(w.task_path, '~__pregel_push, ~')
+    ) t"""  # noqa: S608 -- interpolates only upstream's constant channel names
+
+
+def interrupted_threads_sql(where: LiteralString) -> LiteralString:
+    """One page of `_core_sql.list_threads_sql`'s listing, only the threads waiting on an
+    interrupt, with the stored interrupts. Pending writes are read for each thread's latest
+    root checkpoint only.
+
+    The OFFSET 0 keeps the search for a newer checkpoint one primary-key probe per row. On
+    tables without statistics the planner otherwise compares every root checkpoint with
+    every other."""
+    return f"""
+SELECT c.thread_id, c.checkpoint_id, c.metadata, c.checkpoint ->> 'ts' AS created_at,
+       w.interrupts
+FROM checkpoints c
+CROSS JOIN LATERAL ({_TASKS_OF_CHECKPOINT}
+) w
+WHERE c.checkpoint_ns = '' AND {where}
+  AND NOT EXISTS (SELECT 1 FROM checkpoints n
+                  WHERE n.thread_id = c.thread_id AND n.checkpoint_ns = ''
+                    AND n.checkpoint_id > c.checkpoint_id
+                  OFFSET 0)
+  AND w.interrupted
+ORDER BY c.checkpoint_id DESC, c.thread_id DESC
+LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only fixed predicates
+
+
+THREAD_STATUSES_SQL: LiteralString = f"""
+SELECT c.thread_id, c.checkpoint_id, c.metadata, c.checkpoint ->> 'ts' AS created_at,
+       w.interrupted, w.errored
+FROM ({_LATEST_OF_THREADS}
+) c
+CROSS JOIN LATERAL ({_TASKS_OF_CHECKPOINT}
+) w
+"""  # noqa: S608 -- interpolates only this module's fixed fragments
+
+
+# ── aprune_older_than ───────────────────────────────────────────────────────────────────
+
+# The checkpoints of a thread whose ``ts`` is older than the age, on the database's clock. One
+# without a ``ts`` is not listed, so it is kept. ``now() - ts`` is elapsed time; ``now() - age``
+# would count calendar days in the session's time zone, an hour off across a clock change.
+OLD_CHECKPOINTS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id FROM checkpoints
+WHERE thread_id = %(thread_id)s
+  AND now() - (checkpoint ->> 'ts')::timestamptz > %(age)s
+"""
+
+# One page of the threads with a head row, matched as THIN_CANDIDATES_SQL matches them. It
+# does not say which have old checkpoints: a ``ts`` it cannot read would fail the whole page.
+# ``>=`` and the inequality are ``>`` for a cursor, and let the primary key start at it; with
+# none, ``''`` sorts before every id and is one itself. The CASE keeps the planner from taking
+# the filter to match almost nothing, as in TIMELINE_FILTER.
+AGE_SWEEP_THREADS_SQL: LiteralString = """
+SELECT h.thread_id
+FROM opc_thread_head h
+CROSS JOIN LATERAL (
+    SELECT k.metadata FROM checkpoints k
+    WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
+    ORDER BY k.checkpoint_id DESC LIMIT 1
+) latest
+WHERE h.thread_id >= coalesce(%(after_thread)s::text, '')
+  AND h.thread_id IS DISTINCT FROM %(after_thread)s::text
+  AND CASE WHEN latest.metadata @> %(filter)s THEN 1 ELSE 0 END <> 0
+ORDER BY h.thread_id
+LIMIT %(limit)s
+"""
+
+# ── adelete_threads_matching ────────────────────────────────────────────────────────────
+
+# The threads any of whose checkpoints, in any namespace, has metadata containing the
+# filter. No index serves `@>`, so a page reads `checkpoints` once: whole, or in key order
+# until it is full. A NULL `after_thread` starts before every id, "" included.
+MATCHING_THREADS_SQL: LiteralString = """
+SELECT DISTINCT thread_id FROM checkpoints
+WHERE metadata @> %(filter)s
+  AND (%(after_thread)s::text IS NULL OR thread_id > %(after_thread)s::text)
+ORDER BY thread_id
+LIMIT %(limit)s
 """

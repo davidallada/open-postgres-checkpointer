@@ -115,8 +115,16 @@ record three earlier decisions that had no number. The design and its current st
 | [0057](0057-database-status.md) | A read-only database status, and what makes it fail | Proposed |
 | [0058](0058-thread-usage.md) | Rows and stored bytes per thread and channel | Proposed |
 | [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Proposed |
+| [0060](0060-interrupt-inbox.md) | Interrupted threads and thread statuses follow LangGraph's task rule | Proposed |
 | [0061](0061-checkpoint-timeline.md) | Listing a thread's checkpoints without their values | Proposed |
-| [0063](0063-namespaces-and-branches.md) | Reads for a thread's namespaces and branches | Proposed |
+| [0062](0062-rewind-thread.md) | Rewind a thread in place by deleting what came after | Proposed |
+| [0063](0063-namespaces-and-branches.md) | Reads for a thread's namespaces and branches | Proposed (amended by [ADR-0069](0069-branch-configs-carry-the-token.md)) |
 | [0064](0064-checkpoint-at-a-time.md) | The checkpoint a thread had at a time is found by `ts`, not by id | Proposed |
 | [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Proposed |
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |
+| [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Proposed |
+| [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Proposed |
+| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Proposed |
+| [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |
+| [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Proposed |
+| [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed |

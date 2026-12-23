@@ -3,9 +3,10 @@ type: gotcha
 title: Checkpoint writes race the put and carry no foreign key
 description: "checkpoint_writes or aput_writes ordering: a write can land before or after its checkpoint's aput, so add no foreign key to checkpoints and never assume row N exists when its writes arrive."
 tags: [concurrency, sql]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:31:01Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:01Z, commit: 64a390cebd3b}
+  - {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z, commit: 600679e023c8}
 sources:
   - {id: s1, resource: docs/design/s1-write-ordering.md, title: "Findings 1-2 and 6: aput_writes overlaps aput and lands on either side; 0 of 750 single-run runs reordered puts (measured, langgraph 1.2.20, langgraph-checkpoint 4.3.1, langgraph-checkpoint-postgres 3.2.0)"}
   - {id: s2, resource: src/open_postgres_checkpointer/_migrations.py, title: checkpoint_writes DDL has no REFERENCES clause}
@@ -36,6 +37,9 @@ its puts and awaits each checkpoint's delta writes before the next put[^s1].
 Writes are keyed by `checkpoint_id` alone, with no ordering against the put[^s3]. Two concurrent
 runs on one thread are a different problem: their puts overlap and fork the thread, which needs the
 second-writer fence, not a gate[^s1].
+
+Some writes never get their checkpoint: [a run refused after its thread was deleted leaves
+them](./stale-run-admitted-after-thread-delete.md).
 
 ## Verify
 
