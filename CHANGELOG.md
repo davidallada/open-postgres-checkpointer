@@ -15,6 +15,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `SystemExit` or `KeyboardInterrupt` raised by the caller's code inside a call of the sync saver,
   such as the iterator given to `ext.import_thread_stream`, reaches the caller. It ended the
   saver's own thread instead, and every call then waited forever.
+- When a second run took a thread over while the first one's tasks still ran, as when a job queue
+  delivers a turn twice, the thread could keep the first run's data where the second one had returned
+  its own. The second run now gets `ThreadConflictError`
+  ([ADR-0074](docs/adr/0074-fence-by-what-the-run-saw.md)). A takeover of a thread's very first run is
+  not covered.
+- A thread's first run went on after its thread was swept or deleted, and saved checkpoints without
+  the values stored before. It now gets `ThreadConflictError`. So does any `aput` without a fence
+  token whose parent checkpoint is gone, unless all its channel versions are in `new_versions`.
+- A run that had read a thread before it was deleted and copied back could go on writing to the copy.
+  It is now refused.
+- `update_state(as_node="__copy__")` on a checkpoint without a parent, such as the one `aprune`
+  leaves, raised `ThreadConflictError` though nobody else had written.
 
 ## [1.5.0] - 2026-12-23
 

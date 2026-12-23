@@ -494,27 +494,28 @@ to application-level hope.
 - **Admission inside `PUT_SQL`:** A root-namespace `aput` carrying a token is admitted atomically
   inside `PUT_SQL` only if:
   1. **Idempotent retry:** `head_id = checkpoint_id` (retried put leaves `seq` unchanged); or
-  2. **Forward continuation:** `head_id = parent_checkpoint_id`, that parent exists, and no other
-     run holds an active `aput_writes` claim; or
+  2. **Forward continuation:** `head_id = parent_checkpoint_id`, that parent exists, and this run holds
+     the claim (`claim_id = read_id` and `abs(claim_seq) = seq`) or `seq = token_seq`
+     ([ADR-0074](adr/0074-fence-by-what-the-run-saw.md)); or
   3. **Deliberate branch / time travel from the read:** `seq = token_seq` (or this run's own
      `aput_writes` claimed the head first: `claim_id = read_id` and `claim_seq = -seq`),
-     `parent_checkpoint_id = token_at`, and that parent exists (nothing of ours moved the head since
-     the read); or
+     `parent_checkpoint_id = token_at` (or no parent), and `token_at` exists (nothing of ours moved the
+     head since the read); or
   4. **First write on an adopted / new thread:** no head row exists, `token_seq = 0`,
-     `parent_checkpoint_id = token_at`, and parent exists.
+     `parent_checkpoint_id = token_at` (or no parent), and `token_at` exists.
 - **Admission inside the `aput_writes` statement:** A root-namespace write carrying a `read_id`
   is admitted only if its run already holds the claim (`claim_id = read_id` and
   `abs(claim_seq) = seq`), or it is the run's first write and claims the head:
-  `token_at` still exists, and either `seq = token_seq` or no head row exists and `token_seq = 0`. A
-  claim advances `seq`, so a concurrent run that read the same head is refused at its next write
-  or put. Writes
-  without a `read_id` and subgraph writes are not fenced.
+  `token_at` still exists, and either `seq = token_seq` or no head row exists and `token_seq = 0`.
+  Every such write advances `seq`, so a concurrent run that read the thread before it is refused at
+  its next write or put. Writes without a `read_id` and subgraph writes are not fenced.
 - Under `READ COMMITTED`, two racing runs both try to update the same `opc_thread_head` row: the
   second writer blocks on the first's row lock, re-evaluates the `WHERE` predicate against the newly
   committed head, fails, writes **zero** blobs/checkpoints, and raises `ThreadConflictError`
-  ([fence-and-expiry.md](design/fence-and-expiry.md)). Direct callers without a token and subgraph
-  namespaces (which have unique task-scoped namespaces and never collide across runs) pass through
-  unblocked.
+  ([fence-and-expiry.md](design/fence-and-expiry.md)). Subgraph
+  namespaces (which are task-scoped and never collide across runs) pass through unblocked. So does a
+  put without a token, unless it relies on values stored with a parent that has been deleted: a
+  thread's first run is refused once its thread is swept or deleted.
 
 #### Problem 6: Making `DeltaChannel` pruning, thinning, and `delete_for_runs` work safely
 

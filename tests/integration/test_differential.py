@@ -11,6 +11,10 @@ database.
   ledger is compared once at the end.
 - **Patches on**: the rows differ by design, so every checkpoint of every
   thread is compared as read back: ``alist`` and each checkpoint's delta-channel history.
+
+One call differs by design in both (ADR-0074): a root put that relies on a deleted parent,
+which upstream stores with values missing. Ours must refuse exactly those, so they go to
+ours alone.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from psycopg import AsyncConnection, sql
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     PatchError,
+    ThreadConflictError,
     _patch,
     _sql,
 )
@@ -258,14 +263,47 @@ async def _apply(saver: BaseCheckpointSaver[Any], op: _Op) -> None:
         await saver.adelete_thread(args[0])
 
 
+class _RootPuts:
+    """The root checkpoints stored so far, to tell which puts ours must refuse."""
+
+    def __init__(self) -> None:
+        self.stored: dict[str, list[str]] = {}  # by thread, the head last
+
+    def refuses(self, op: _Op) -> bool:
+        """Whether ``op`` relies on a root parent that is gone; otherwise it is recorded."""
+        if op.kind == "delete":
+            self.stored.pop(op.args[0], None)
+        if op.kind != "put" or op.args[0]["configurable"]["checkpoint_ns"]:
+            return False
+        config, checkpoint, _, new_versions = op.args
+        parent = config["configurable"].get("checkpoint_id")
+        ids = self.stored.setdefault(config["configurable"]["thread_id"], [])
+        if (
+            parent is not None
+            and parent not in ids
+            and ids[-1:] != [checkpoint["id"]]  # a retry of the put that made the head
+            and not checkpoint["channel_versions"].keys() <= new_versions.keys()
+        ):
+            return True
+        ids.append(checkpoint["id"])
+        return False
+
+
 async def _apply_both(
     theirs: BaseCheckpointSaver[Any],
     ours: BaseCheckpointSaver[Any],
     sequence: _Sequence,
 ) -> None:
-    """Every op of ``sequence`` to both savers; each op on both at once (two databases)."""
+    """Every op of ``sequence`` to both savers, each op on both at once (two databases),
+    but for the puts only ours refuses."""
+    puts = _RootPuts()
     for op in sequence.ops():
-        await asyncio.gather(_apply(theirs, op), _apply(ours, op))
+        if puts.refuses(op):
+            sequence.shapes["refused"] += 1
+            with pytest.raises(ThreadConflictError):
+                await _apply(ours, op)
+        else:
+            await asyncio.gather(_apply(theirs, op), _apply(ours, op))
 
 
 async def _rows(conn: AsyncConnection[Any], prefix: str) -> dict[str, list[str]]:
@@ -441,7 +479,8 @@ async def test_random_operation_sequences_write_the_same_rows_as_upstream(
         )
     }
     assert min(reached.values()) >= 20, reached
-    assert shapes["rows_compared"] >= 5_000  # 7,045 measured at 200 sequences
+    assert shapes["rows_compared"] >= 5_000  # 7,492 measured at 200 sequences
+    assert shapes["refused"] >= 10, shapes  # 20 measured
 
 
 async def test_random_operation_sequences_read_back_as_upstreams_with_patches_on(

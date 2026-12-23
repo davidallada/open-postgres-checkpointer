@@ -14,7 +14,9 @@ import operator
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send
 from psycopg import AsyncCursor
 
@@ -54,7 +56,7 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Callable
 
     from langchain_core.runnables import RunnableConfig
     from psycopg.abc import Query
@@ -518,6 +520,129 @@ async def test_a_copy_gives_its_target_a_new_generation_at_the_sources_head(
         await put_checkpoint(racing, stale, "04")
 
 
+async def test_a_run_that_read_before_its_thread_was_deleted_and_restored_is_refused(
+    racing: Racing, db: str
+) -> None:
+    """ADR-0018: a deleted and re-copied thread gets its old head id back, and a token from
+    before the delete must not match it, so the forward arm cannot go by the id alone."""
+    await put_checkpoint(racing, config("t"), "01")
+    stale = await read_config(racing, "t")
+    await racing.acopy_thread("t", "backup")
+    await racing.adelete_thread("t")
+    await racing.acopy_thread("backup", "t")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, stale, "02")
+
+    assert await root_ids(db, "t") == ["01"]
+
+
+async def test_a_second_put_from_a_read_is_refused_after_the_runs_put_and_write(
+    racing: Racing, db: str
+) -> None:
+    """The write must keep the claim's sign: a negative one says that the run has not put
+    yet, and would admit a second branch from the checkpoint it read."""
+    await put_checkpoint(racing, config("t"), "01")
+    run = await read_config(racing, "t")
+    await put_checkpoint(racing, run, "02")
+    await racing.aput_writes(continuing_config(run, "02"), [("m", "v")], "task")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, run, "03")
+
+    assert await root_ids(db, "t") == ["01", "02"]
+
+
+async def test_a_config_from_alist_is_refused_once_its_thread_was_restored(
+    racing: Racing, db: str
+) -> None:
+    """`alist`'s tokens have no read id: what the token names stands in for it."""
+    await put_checkpoint(racing, config("t"), "01")
+    [listed] = [t async for t in racing.alist(config("t"))]
+    await racing.acopy_thread("t", "backup")
+    await racing.adelete_thread("t")
+    await racing.acopy_thread("backup", "t")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, listed.config, "02")
+
+    assert await root_ids(db, "t") == ["01"]
+
+
+async def test_puts_that_go_on_from_a_config_from_alist_are_admitted(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    [listed] = [t async for t in racing.alist(config("t"))]
+
+    await put_checkpoint(racing, listed.config, "02")
+    await put_checkpoint(racing, continuing_config(listed.config, "02"), "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
+async def test_a_run_that_read_before_a_running_runs_later_writes_is_refused(
+    racing: Racing,
+) -> None:
+    """Run A saves a checkpoint, run B reads it, then A stores a task's writes on it. B has
+    not seen those, so its own writes for the same task must be refused: admitted, they are
+    dropped (the task's row exists) and B goes on as if they were stored."""
+    await put_checkpoint(racing, config("t"), "01")
+    run_a = await read_config(racing, "t")
+    await put_checkpoint(racing, run_a, "02")
+    run_b = await read_config(racing, "t")
+    await racing.aput_writes(continuing_config(run_a, "02"), [("m", "a")], "task-1")
+
+    with pytest.raises(ThreadConflictError):
+        await racing.aput_writes(run_b, [("m", "b")], "task-1")
+
+
+async def test_every_write_of_a_run_keeps_its_claim_for_its_next_put(
+    racing: Racing, db: str
+) -> None:
+    """Each write takes a new generation. The run's own next put must still be admitted: its
+    first one, from a checkpoint that is not the head, and one that goes on from the head."""
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+    run = await read_config(racing, "t", "01")
+
+    for task in ("task-1", "task-2"):
+        await racing.aput_writes(run, [("m", "v")], task)
+    await put_checkpoint(racing, run, "03")
+    for task in ("task-1", "task-2"):
+        await racing.aput_writes(continuing_config(run, "03"), [("m", "v")], task)
+    await put_checkpoint(racing, continuing_config(run, "03"), "04")
+
+    assert await root_ids(db, "t") == ["01", "02", "03", "04"]
+
+
+async def test_checkpoints_copied_newest_first_need_no_parent(
+    racing: Racing, db: str
+) -> None:
+    """A migration script copies what `alist` yields, so each parent comes later or, in a
+    pruned history, never. Such a put stores every value itself and relies on no parent."""
+    for checkpoint_id, parent in (("03", "02"), ("02", "01")):
+        await put_checkpoint(racing, config("t", parent), checkpoint_id, [parent])
+
+    assert await root_ids(db, "t") == ["02", "03"]
+
+
+async def test_a_put_without_a_token_is_refused_when_its_thread_was_deleted(
+    racing: Racing, db: str
+) -> None:
+    """A thread's first run has no token. Its put names a value stored with the deleted
+    checkpoint, so admitted, it would read back without that value (ADR-0074)."""
+    await put_checkpoint(racing, config("t"), "01", ["v"])
+    await racing.adelete_thread("t")
+    second = {**id_versioned_checkpoint("02"), "channel_versions": {"m": "01"}}
+
+    with pytest.raises(ThreadConflictError, match="no longer exists"):
+        await racing.aput(config("t", "01"), second, META, {})  # pyright: ignore[reportArgumentType]
+
+    assert await root_ids(db, "t") == []
+    assert await head_row(db, "t") is None
+
+
 # ── the fence through Pregel ────────────────────────────────────────────────────────────
 
 
@@ -675,6 +800,100 @@ async def test_a_resume_racing_an_invoke_one_wins(racing: Racing, db: str) -> No
     )
 
     await _assert_one_new_branch(db, "t", before, start)
+
+
+async def test_a_copy_of_a_checkpoint_with_no_parent_is_admitted(
+    racing: Racing, db: str
+) -> None:
+    """``aprune`` leaves the latest checkpoint without a parent, so ``__copy__`` puts with
+    the read's token and no parent id. Nobody else wrote, so nothing may refuse it."""
+    app = _chat_graph(_Chat).compile(checkpointer=racing)
+    await app.ainvoke(user_message("hi"), config("t"))
+    await racing.aprune(["t"])
+
+    await app.aupdate_state(config("t"), None, as_node="__copy__")
+
+    assert len(await root_ids(db, "t")) == 2
+
+
+async def test_a_run_that_takes_over_a_running_one_reads_back_its_own_messages(
+    racing: Racing, db: str
+) -> None:
+    """A job queue redelivers a turn whose first worker is still running: run B goes on from
+    A's checkpoint while A's tasks run, and A's ``fast`` task ends first. One of them wins;
+    the thread must then hold what the winner returned, not the loser's ``fast`` message."""
+    gates = {name: asyncio.Event() for name in ("fast-a", "slow-a", "fast-b", "slow-b")}
+    started: set[str] = set()
+
+    def app(run: str) -> Any:
+        def node(name: str) -> Any:
+            async def say(_state: Any) -> dict[str, Any]:
+                started.add(f"{name}-{run}")
+                await gates[f"{name}-{run}"].wait()
+                return {"messages": [AIMessage(f"{name}-{run}", id=f"{name}-{run}")]}
+
+            return say
+
+        g: Any = StateGraph(_DeltaChat)
+        for name in ("fast", "slow"):
+            g.add_node(name, node(name))
+            g.add_edge(START, name)
+            g.add_edge(name, END)
+        return g.compile(checkpointer=racing)
+
+    async def until(done: Callable[[], Awaitable[bool]]) -> None:
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            while not await done():
+                await asyncio.sleep(0.02)
+
+    async def running(run: str) -> bool:
+        return {f"fast-{run}", f"slow-{run}"} <= started
+
+    async def fast_a_stored() -> bool:
+        return bool(
+            await fetch(
+                db,
+                """SELECT 1 FROM checkpoint_writes
+                   WHERE channel = 'messages' AND position('fast-a'::bytea IN blob) > 0""",
+            )
+        )
+
+    await (
+        _chat_graph(_DeltaChat)
+        .compile(checkpointer=racing)
+        .ainvoke(user_message("hi"), config("t"))
+    )
+    a = asyncio.create_task(
+        app("a").ainvoke(user_message("go"), config("t"), durability="sync")
+    )
+    await until(lambda: running("a"))
+    b = asyncio.create_task(app("b").ainvoke(None, config("t"), durability="sync"))
+    await until(lambda: running("b"))
+    gates["fast-a"].set()
+    await until(fast_a_stored)
+    gates["fast-b"].set()
+    gates["slow-b"].set()
+    await asyncio.wait([b])
+    gates["slow-a"].set()
+
+    results = await asyncio.gather(a, b, return_exceptions=True)
+    (winner,) = [r for r in results if not isinstance(r, BaseException)]
+    stored = (await app("b").aget_state(config("t"))).values
+    assert [m.id for m in stored["messages"]] == [m.id for m in winner["messages"]]
+
+
+@pytest.mark.parametrize("durability", ["sync", "async", "exit"])
+@pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
+async def test_a_first_and_a_second_run_are_admitted_in_every_durability(
+    racing: Racing, schema: type[Any], durability: Any
+) -> None:
+    app = _chat_graph(schema).compile(checkpointer=racing)
+    for turn in ("one", "two"):
+        result = await app.ainvoke(
+            user_message(turn), config("t"), durability=durability
+        )
+        stored = (await app.aget_state(config("t"))).values
+        assert [m.id for m in stored["messages"]] == [m.id for m in result["messages"]]
 
 
 @pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
