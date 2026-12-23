@@ -609,96 +609,147 @@ async def test_reads_find_a_patch_row_by_its_key_on_never_analysed_tables(
     assert after_list - after_get <= page
 
 
-@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+async def _patched_and_plain_channels(conn: AsyncConnection[Any], steps: int) -> None:
+    """Thread ``t``: ``steps`` checkpoints, each with its own version of two channels. ``m``
+    holds patches against its first value. ``a`` holds only full copies, so none has a patch
+    row, and it sorts before every patch row of the thread."""
+    n = {"n": steps}
+    await conn.execute(
+        """
+        INSERT INTO checkpoints
+            (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint)
+        SELECT 't', '', lpad(i::text, 6, '0'),
+               CASE WHEN i > 1 THEN lpad((i - 1)::text, 6, '0') END,
+               jsonb_build_object('v', 4, 'channel_values', '{}'::jsonb,
+                   'channel_versions', jsonb_build_object(
+                       'a', lpad(i::text, 6, '0'), 'm', lpad(i::text, 6, '0')))
+        FROM generate_series(1, %(n)s) i
+        """,
+        n,
+    )
+    await conn.execute(
+        """
+        INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+        SELECT 't', '', ch, lpad(i::text, 6, '0'),
+               CASE WHEN ch = 'm' AND i > 1 THEN 'opc:x' ELSE 'msgpack' END, '\\x00'
+        FROM generate_series(1, %(n)s) i CROSS JOIN (VALUES ('a'), ('m')) v(ch)
+        """,
+        n,
+    )
+    await conn.execute(
+        """
+        INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
+        SELECT 't', '', 'm', lpad(i::text, 6, '0'), '000001'
+        FROM generate_series(2, %(n)s) i
+        """,
+        n,
+    )
+
+
+def _scans(plan: dict[str, Any], relation: str) -> list[dict[str, Any]]:
+    """The plan's scan nodes of ``relation``."""
+    own = [plan] if plan.get("Relation Name") == relation else []
+    return own + [s for p in plan.get("Plans", []) for s in _scans(p, relation)]
+
+
 @pytest.mark.parametrize("analyse", [False, True], ids=["never-analysed", "analysed"])
-@pytest.mark.parametrize(
-    ("text", "args", "values"),
-    [
-        pytest.param(
-            _sql.GET_LATEST_SQL,
-            {"thread_id": "t", "checkpoint_ns": ""},
-            1,
-            id="GET_LATEST_SQL",
-        ),
-        pytest.param(
+@pytest.mark.parametrize("steps", [400, 10_000])
+async def test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row(
+    db: str, steps: int, analyse: bool
+) -> None:
+    """Each lookup reads at most its own row and a key probe's few blocks, however long the
+    thread is (#151). Blocks, because entries a scan drops inside the index are in no row
+    count: Postgres before 18 walked the rest of the thread for a value with no patch row.
+    Two lengths, because the planner's costs depend on how deep each index is."""
+    one: dict[LiteralString, Any] = {"thread_id": "t", "checkpoint_ns": ""}
+    ids = [f"{i:06d}" for i in (1, steps // 2, steps)]
+    history: dict[LiteralString, Any] = {
+        **one,
+        "before": None,
+        "limit": 10,
+        "held_version": None,
+    }
+    page = _sql.select_sql(
+        "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
+    )
+    # the statement, its arguments and how many values it looks up
+    reads: dict[str, tuple[LiteralString, dict[LiteralString, Any], int]] = {
+        "latest": (_sql.GET_LATEST_SQL, one, 2),
+        "by id, bases held": (
             _sql.GET_BY_ID_SKIP_SQL,
             {
-                "thread_id": "t",
-                "checkpoint_ns": "",
-                "checkpoint_id": f"{_CHAIN:06d}",
+                **one,
+                "checkpoint_id": ids[1],
                 "limit": 1,
                 "skip_channels": ["m"],
                 "skip_versions": ["000001"],
             },
-            1,
-            id="GET_BY_ID_SKIP_SQL",
+            2,
         ),
-        pytest.param(
+        "page": (page, {**one, "limit": 20}, 40),
+        "by keys": (
             _sql.SELECT_BY_KEYS_SQL,
-            {
-                "threads": ["t"] * 3,
-                "nss": [""] * 3,
-                "ids": ["000001", "000100", "000200"],  # the first is a full copy
-            },
-            3,
-            id="SELECT_BY_KEYS_SQL",
+            {"threads": ["t"] * 3, "nss": [""] * 3, "ids": ids},
+            6,
         ),
-        pytest.param(
+        "channel values": (
             ext_sql.CHANNEL_VALUES_LATEST_SQL,
             {
-                "thread_id": "t",
-                "checkpoint_ns": "",
-                "channels": ["m"],
+                **one,
+                "channels": ["a", "m"],
                 "held_threads": ["t"],
                 "held_channels": ["m"],
                 "held_versions": ["000001"],
             },
-            1,
-            id="CHANNEL_VALUES_LATEST_SQL",
+            2,
         ),
-        pytest.param(
+        "history, patched": (
             ext_sql.CHANNEL_HISTORY_LATEST_SQL,
-            {
-                "thread_id": "t",
-                "checkpoint_ns": "",
-                "channel": "m",
-                "before": None,
-                "limit": 10,
-                "held_version": None,
-            },
+            {**history, "channel": "m"},
             10,
-            id="CHANNEL_HISTORY_LATEST_SQL",
         ),
-    ],
-)
-async def test_a_patch_row_lookup_reads_one_row_per_value(
-    db: str,
-    mode: str,
-    analyse: bool,
-    text: LiteralString,
-    args: dict[LiteralString, Any],
-    values: int,
-) -> None:
-    """Each statement that looks patch rows up reads at most one per stored value, with and
-    without statistics (#151)."""
+        "history, plain": (
+            ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {**history, "channel": "a"},
+            10,
+        ),
+    }
+    wrong: list[str] = []
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await _never_analyse(conn)
-        await _long_thread_among_many(conn, analyse=analyse)
-        await conn.execute("PREPARE probe AS " + _positional(text, args))
-        await conn.execute(
-            sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
-        )
-        cur = await conn.execute(
-            sql.SQL(
-                "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE probe ({})"
-            ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
-        )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
-
-    assert "opc_blob_patch" in str(plan)  # the lookup is in the plan at all
-    assert rows_read(plan, "opc_blob_patch") <= values
+        await _patched_and_plain_channels(conn, steps)
+        if analyse:
+            await conn.execute("VACUUM ANALYZE")
+        for name, (text, args, lookups) in reads.items():
+            await conn.execute("PREPARE probe AS " + _positional(text, args))
+            for mode in ("force_generic_plan", "force_custom_plan"):
+                await conn.execute(
+                    sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+                )
+                cur = await conn.execute(
+                    sql.SQL(
+                        "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON)"
+                        " EXECUTE probe ({})"
+                    ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
+                )
+                row = await cur.fetchone()
+                assert row is not None
+                plan = row[0][0]["Plan"]
+                scans = _scans(plan, "opc_blob_patch")
+                loops = sum(s["Actual Loops"] for s in scans)
+                rows = rows_read(plan, "opc_blob_patch")
+                blocks = sum(
+                    s["Shared Hit Blocks"] + s["Shared Read Blocks"] for s in scans
+                )
+                assert loops == lookups, name
+                # three index levels, the row, and a leaf's neighbour
+                if rows > lookups or blocks > 5 * lookups:
+                    wrong.append(
+                        f"{name}, {mode}: {rows} rows and {blocks} blocks for"
+                        f" {lookups} lookups"
+                    )
+            await conn.execute("DEALLOCATE probe")
+    assert not wrong, "\n".join(wrong)
 
 
 def _join_filter_removed(plan: dict[str, Any]) -> int:
