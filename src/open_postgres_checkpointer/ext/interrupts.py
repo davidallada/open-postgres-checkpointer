@@ -73,7 +73,8 @@ def _thread_fields(row: DictRow) -> dict[str, Any]:
 
 def _cursor(config: RunnableConfig) -> dict[str, Any]:
     """The `_core_sql.LIST_THREADS_AFTER` parameters that continue after ``config``."""
-    configurable: Mapping[str, Any] = config.get("configurable", {})
+    given = config.get("configurable")
+    configurable: Mapping[str, Any] = given if isinstance(given, Mapping) else {}
     thread_id = configurable.get("thread_id")
     checkpoint_id = configurable.get("checkpoint_id")
     if (

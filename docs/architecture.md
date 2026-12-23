@@ -48,10 +48,12 @@ upstream on disk by construction.
 | Deleting every thread with matching metadata (`open_postgres_checkpointer.ext.adelete_threads_matching`) | Ships ([ADR-0073](adr/0073-delete-threads-by-metadata.md)) |
 | Archiving idle threads before their deletion (`open_postgres_checkpointer.ext.aarchive_expired`) | Ships ([ADR-0065](adr/0065-archive-then-delete.md)) |
 | Delete a thread's checkpoints older than an age (`open_postgres_checkpointer.ext.aprune_older_than`) | Ships ([ADR-0068](adr/0068-prune-by-age.md)) |
+| Delete every thread's checkpoints older than an age (`open_postgres_checkpointer.ext.asweep_older_than`, `opc prune`) | Ships ([ADR-0070](adr/0070-sweep-by-age.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Threads waiting on an interrupt; status of given threads (`open_postgres_checkpointer.ext`: `alist_interrupted_threads`, `aget_thread_statuses`) | Ships ([ADR-0060](adr/0060-interrupt-inbox.md)) |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | List a thread's checkpoints without their values (`open_postgres_checkpointer.ext.alist_checkpoints`) | Ships ([ADR-0061](adr/0061-checkpoint-timeline.md)) |
+| What each node wrote, step by step, without the state (`open_postgres_checkpointer.ext.alist_steps`) | Ships ([ADR-0072](adr/0072-steps-without-state.md)) |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
 | Export and import of a thread as a stream, in memory that does not grow with it (`open_postgres_checkpointer.ext`: `aexport_thread_stream`, `aimport_thread_stream`) | Ships ([ADR-0052](adr/0052-streamed-export-bundle.md)) |
 | A read-only check that every stored value decodes (`open_postgres_checkpointer.ext.averify`, `opc verify`) | Ships ([ADR-0056](adr/0056-verify-stored-values.md)) |

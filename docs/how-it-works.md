@@ -556,6 +556,9 @@ to application-level hope.
   checkpoints in some namespace, in `thread_id` order from a cursor, and runs
   `aprune(keep_last=N)` on each. The cursor is needed because a thinned thread stays idle; its
   head row is left alone so that `asweep_expired` still deletes it on time.
+- **Pruning by age (`ext.asweep_older_than`):** Goes through every thread with a head row, idle or
+  not, by its primary key from a cursor, and on each deletes the checkpoints whose `ts` is older than
+  the age, with the same transaction as `aprune` ([ADR-0070](adr/0070-sweep-by-age.md)).
 - **Archiving (`ext.aarchive_expired`):** Picks threads as `asweep_expired` does, reads the `xmin`
   of each of a thread's rows, exports it, reading the bundle back as an import does, and once the
   bundle is stored deletes the thread in one

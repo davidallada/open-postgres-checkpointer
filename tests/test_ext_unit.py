@@ -30,6 +30,7 @@ from open_postgres_checkpointer.ext import (
     aimport_thread,
     alist_interrupted_threads,
     aprune_older_than,
+    asweep_older_than,
     asweep_thin,
     portability,
 )
@@ -80,6 +81,8 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "NamespaceInfo",
         "RewindReport",
         "StatusFinding",
+        "Step",
+        "StepTask",
         "TableStatus",
         "StoredSize",
         "SeedReport",
@@ -112,11 +115,14 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aimport_thread_stream",
         "alist_namespaces",
         "alist_checkpoints",
+        "alist_steps",
         "aseed_thread_heads",
         "archive_expired",
         "arewind_thread",
         "alist_interrupted_threads",
         "aprune_older_than",
+        "AgeSweepReport",
+        "asweep_older_than",
         "asweep_thin",
         "averify",
         "export_thread",
@@ -135,10 +141,12 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "import_thread_stream",
         "list_namespaces",
         "list_checkpoints",
+        "list_steps",
         "seed_thread_heads",
         "rewind_thread",
         "list_interrupted_threads",
         "prune_older_than",
+        "sweep_older_than",
         "sweep_thin",
         "verify",
     }
@@ -176,10 +184,10 @@ async def test_aget_thread_statuses_validates_and_short_circuits_empty() -> None
 
 @pytest.mark.parametrize(
     "configurable",
-    [{}, {"thread_id": "t"}, {"thread_id": "t", "checkpoint_id": ""}],
+    [None, "t", {}, {"thread_id": "t"}, {"thread_id": "t", "checkpoint_id": ""}],
 )
 async def test_alist_interrupted_threads_refuses_a_before_that_is_no_cursor(
-    configurable: dict[str, Any],
+    configurable: Any,
 ) -> None:
     pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
     async with AsyncOpenPostgresCheckpointer(pool) as saver:
@@ -268,6 +276,23 @@ async def test_adelete_threads_matching_refuses_arguments_before_reading_anythin
     async with AsyncOpenPostgresCheckpointer(pool) as saver:
         with pytest.raises(ValueError, match=message):
             await adelete_threads_matching(saver, filter_, max_threads=max_threads)
+
+
+@pytest.mark.parametrize(
+    ("age", "kwargs", "message"),
+    [
+        (timedelta(seconds=-1), {}, "age must be non-negative"),
+        (timedelta(0), {"keep_last": 0}, "keep_last must be at least 1"),
+        (timedelta(0), {"max_threads": 0}, "max_threads must be at least 1"),
+    ],
+)
+async def test_asweep_older_than_refuses_arguments_before_reading_anything(
+    age: timedelta, kwargs: dict[str, Any], message: str
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match=message):
+            await asweep_older_than(saver, age, **kwargs)
 
 
 async def test_aget_channel_history_validates_limit() -> None:
