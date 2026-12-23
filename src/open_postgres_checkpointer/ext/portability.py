@@ -17,7 +17,9 @@ import struct
 import sys
 import zlib
 from collections.abc import AsyncIterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from itertools import groupby
 from typing import (
@@ -48,7 +50,6 @@ from open_postgres_checkpointer.ext import _sql as _ext_sql
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
-        AsyncIterator,
         Callable,
         Iterable,
         Iterator,
@@ -1117,32 +1118,45 @@ async def _read_rows(
 ) -> AsyncGenerator[list[_ExportedRow]]:
     """The bundle's rows in batches; the last one only once the whole stream checked out."""
 
-    async def pull() -> AsyncIterator[bytes]:
+    async def pull() -> AsyncGenerator[bytes]:
         if isinstance(chunks, AsyncIterable):
             async for chunk in chunks:
                 yield chunk
             return
-        source = iter(chunks)  # a file or a generator: it may block, so not on the loop
-        while (chunk := await asyncio.to_thread(next, source, None)) is not None:
-            yield chunk
+        # A file or a generator: it may block, so not on the loop. Nor on one of the loop's
+        # own worker threads: a source that is an export needs those to go on, and enough
+        # imports would hold them all.
+        own_thread = ThreadPoolExecutor(1, thread_name_prefix="opc-import-source")
+        run = asyncio.get_running_loop().run_in_executor
+        plain = chunks
+        context = copy_context()  # what the caller set, as asyncio.to_thread does
+        try:
+            source = await run(own_thread, lambda: context.run(iter, plain))
+            while (
+                chunk := await run(own_thread, lambda: context.run(next, source, None))
+            ) is not None:
+                yield chunk
+        finally:
+            own_thread.shutdown(wait=False)  # a cancelled read may still block it
 
     first = True
-    async for chunk in pull():
-        if first and chunk:
-            first = False
-            if chunk[0] == _GZIP_MAGIC:
-                msg = (
-                    "this is a version 1 bundle; read it with ThreadExport.from_bytes "
-                    + "and import it with import_thread"
-                )
-                raise ValueError(msg)
-        rest, more = chunk, True
-        while more:
-            # a worker thread: decompressing must not hold up the event loop
-            rows, more = await asyncio.to_thread(reader.read, rest)
-            rest = b""
-            if rows:
-                yield rows
+    async with aclosing(pull()) as pulled:
+        async for chunk in pulled:
+            if first and chunk:
+                first = False
+                if chunk[0] == _GZIP_MAGIC:
+                    msg = (
+                        "this is a version 1 bundle; read it with ThreadExport.from_bytes "
+                        + "and import it with import_thread"
+                    )
+                    raise ValueError(msg)
+            rest, more = chunk, True
+            while more:
+                # a worker thread: decompressing must not hold up the event loop
+                rows, more = await asyncio.to_thread(reader.read, rest)
+                rest = b""
+                if rows:
+                    yield rows
     if rows := reader.finish():
         yield rows
 

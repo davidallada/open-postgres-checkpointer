@@ -106,6 +106,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   length is read. Before, a small file that announced a huge one filled the memory first.
 - Reading a bundle whose JSON is nested too deeply raises the documented `ValueError`, not a
   `RecursionError`, in both bundle versions.
+- `ext.aget_channel_history` yields the entries it read before an old value that cannot be read, and
+  raises when that value is reached, as documented. It used to drop up to half of them.
+- Copying many threads at once by passing `ext.export_thread_stream` to `ext.import_thread_stream` on
+  one saver no longer hangs. Each import reads a plain iterable on a thread of its own, not on the
+  worker threads the exports need, and now also calls its `__iter__` there, not on the event loop.
 - `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
   quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
   empty or starts with `-`.

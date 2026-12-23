@@ -6,6 +6,7 @@ exporter, so a change to either side's reading of the format fails a test.
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import struct
@@ -269,3 +270,20 @@ async def test_a_record_larger_than_an_import_takes_is_refused_at_its_length(
     with pytest.raises(ValueError, match="export bundle"):
         await _import(chunks())
     assert taken == 0, f"{taken * 16} MiB of one record were read before it was refused"
+
+
+async def test_an_iterable_may_block_on_the_loop_when_its_iteration_starts() -> None:
+    """``aimport_thread_stream``: "A plain iterable is read on a worker thread, since it may
+    block". So may its ``__iter__``: a call on a sync saver waits for this loop."""
+    loop = asyncio.get_running_loop()
+
+    async def read() -> bytes:
+        return b"not a bundle"
+
+    class Bundle:
+        def __iter__(self) -> Iterator[bytes]:
+            reading = asyncio.run_coroutine_threadsafe(read(), loop)
+            return iter([reading.result(timeout=10)])  # on the loop it never ends
+
+    with pytest.raises(ValueError, match="invalid export bundle"):
+        await _import(Bundle())
