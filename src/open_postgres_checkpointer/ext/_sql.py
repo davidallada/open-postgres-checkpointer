@@ -837,15 +837,16 @@ FROM unnest(
 """
 
 # The head as COPY_THREAD_SQL picks it: max() in the database's collation, over the rows
-# the statements before this one inserted.
+# the statements before this one inserted. now() is when the transaction began, which can be
+# long ago for a bundle that arrived slowly.
 IMPORT_HEAD_SQL: LiteralString = """
-INSERT INTO opc_thread_head (thread_id, head_id, seq)
+INSERT INTO opc_thread_head (thread_id, head_id, seq, touched_at)
 SELECT %(target)s,
        (SELECT max(checkpoint_id) FROM checkpoints
         WHERE thread_id = %(target)s AND checkpoint_ns = ''),
-       nextval('opc_head_seq')
+       nextval('opc_head_seq'), clock_timestamp()
 ON CONFLICT (thread_id) DO UPDATE
-SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
+SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = EXCLUDED.touched_at
 """
 
 

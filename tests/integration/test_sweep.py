@@ -10,6 +10,7 @@ deterministic, not timed: a barrier or a paused cursor holds a statement.
 from __future__ import annotations
 
 import asyncio
+import random
 import sys
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -34,7 +35,11 @@ from open_postgres_checkpointer import (
     ThreadConflictError,
     _sql,
 )
-from open_postgres_checkpointer.ext import aarchive_expired
+from open_postgres_checkpointer.ext import (
+    aarchive_expired,
+    aexport_thread_stream,
+    aimport_thread_stream,
+)
 
 from ._lifecycle import (
     _BARRIER_KEY,
@@ -88,9 +93,11 @@ async def _delete_ours(saver: AsyncOpenPostgresCheckpointer, _db: str) -> None:
     await saver.adelete_thread("t")
 
 
-async def _delete_upstream(_saver: AsyncOpenPostgresCheckpointer, db: str) -> None:
+async def _delete_upstream(
+    _saver: AsyncOpenPostgresCheckpointer, db: str, thread: str = "t"
+) -> None:
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        await upstream.adelete_thread("t")  # leaves our head row
+        await upstream.adelete_thread(thread)  # leaves our head row
 
 
 @pytest.mark.parametrize(
@@ -276,6 +283,39 @@ async def test_a_day_is_24_hours_across_a_clock_change(
         report = await saver.asweep_expired(timedelta(days=1))
 
     assert report == SweepReport(swept=swept, skipped=0, failed=0, more=False)
+
+
+@pytest.mark.parametrize("row_left", [False, True], ids=["new-row", "row-left"])
+async def test_an_imported_thread_is_idle_from_the_end_of_its_import(
+    ours: AsyncOpenPostgresCheckpointer, db: str, row_left: bool
+) -> None:
+    """The import is one transaction, open while its bundle arrives, and ``now()`` is that
+    transaction's start: after a slow import the next sweep would delete the new thread.
+    Upstream's delete of an earlier thread leaves a head row, which the import updates."""
+    if row_left:
+        await put_checkpoint(ours, config("dst"), "01")
+        await _delete_upstream(ours, db, "dst")
+    random_bytes = random.Random(0).randbytes
+    last = config("src")
+    for step in range(25):  # past the 8 MiB an import reads before its first insert
+        last = await put_checkpoint(
+            ours, last, f"{step:02}", [random_bytes(200_000).hex()]
+        )
+    bundle = b"".join([part async for part in aexport_thread_stream(ours, "src")])
+
+    last_bytes_at: list[tuple[Any, ...]] = []
+
+    async def arriving() -> AsyncGenerator[bytes]:
+        yield bundle[:-20]
+        last_bytes_at.extend(await fetch(db, "SELECT clock_timestamp()"))
+        yield bundle[-20:]
+
+    await aimport_thread_stream(ours, arriving(), target_thread_id="dst")
+
+    touched_at = await fetch(
+        db, "SELECT touched_at FROM opc_thread_head WHERE thread_id = 'dst'"
+    )
+    assert touched_at > last_bytes_at
 
 
 async def test_a_period_longer_than_the_calendar_expires_nothing(
