@@ -742,27 +742,25 @@ LIMIT %(limit)s
 # interrupt waits for an answer only until then. A `__resume__` write does not end the wait:
 # it can answer an earlier question of the same task. Not by ``idx``: LangGraph stores
 # `__error_source_node__` under a non-negative one, as it does a task's output.
-# A task that another one called (`@task`) has a path that starts with its caller's, where a
-# `Send` task's has a number. `aget_state` shows no called task. One that fails counts only
-# when its caller fails too, and one that asks is asked again by its caller, so each
-# interrupt says whether a called task raised it, those of graph tasks first.
+# Only the graph's own tasks count, as in `aget_state`. A task that another one called
+# (`@task`) has a path that starts with its caller's, where a `Send` task's has a number. Its
+# caller stores the question again while it waits for it, and the error unless it catches it.
 # The window over ``task_id`` wants key order, which only the primary key returns presorted.
 _TASKS_OF_CHECKPOINT: LiteralString = f"""
     SELECT coalesce(bool_or(t.channel = '{INTERRUPT}' AND NOT t.finished), FALSE)
                AS interrupted,
-           coalesce(bool_or(t.channel = '{ERROR}' AND NOT t.called), FALSE) AS errored,
-           array_agg(array[convert_to(t.type, 'UTF8'), t.blob,
-                           convert_to(t.called::text, 'UTF8')] ORDER BY t.called)
+           coalesce(bool_or(t.channel = '{ERROR}'), FALSE) AS errored,
+           array_agg(array[convert_to(t.type, 'UTF8'), t.blob])
                FILTER (WHERE t.channel = '{INTERRUPT}' AND NOT t.finished) AS interrupts
     FROM (
         SELECT w.channel, w.type, w.blob,
-               starts_with(w.task_path, '~__pregel_push, ~') AS called,
                bool_or(w.channel NOT IN ('{ERROR}', '__error_source_node__',
                                          '{INTERRUPT}', '{RESUME}'))
                    OVER (PARTITION BY w.task_id) AS finished
         FROM checkpoint_writes w
         WHERE w.thread_id = c.thread_id AND w.checkpoint_ns = c.checkpoint_ns
           AND w.checkpoint_id = c.checkpoint_id
+          AND NOT starts_with(w.task_path, '~__pregel_push, ~')
     ) t"""  # noqa: S608 -- interpolates only upstream's constant channel names
 
 

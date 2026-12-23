@@ -54,12 +54,13 @@ until then.
 - Static breakpoints (`interrupt_before`, `interrupt_after`) store nothing and are not seen.
 - An interrupt raised in a node's error handler is reported, though `aget_state` leaves it out. It
   does wait: answering it lets the run finish.
-- A `@task` that asks stores its interrupt, and so does the task that called it; the entry lists it
-  once. When several `@task` calls ask in parallel, `aget_state` shows only the one their caller
-  waits for. The entry lists them all, since each can be answered by its id.
-- A failed `@task` whose caller caught the error does not make the thread `errored`, as in
-  `aget_state`. The stored task path tells a called task from the graph's own. A write stored
-  without a path counts as the graph's own.
+- Only the graph's own tasks count, as in `aget_state`; the stored task path tells them from a
+  `@task` that another task called. When several `@task` calls ask in parallel, the entry has the one
+  question their caller waits for, and the next one once that is answered. Listing the others too was
+  rejected: they stay stored after a caller that returned without them, and would wait for ever.
+- A failed `@task` whose caller caught the error does not make the thread `errored`.
+- A write from before upstream added the task path has none and counts as the graph's own, so a
+  `@task`'s question is listed twice there.
 - If LangGraph adds a control write, the SQL fragment must learn it. The tests compare with
   `aget_state` on the installed version.
 

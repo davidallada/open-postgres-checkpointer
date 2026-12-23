@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import operator
+from itertools import product
 from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict, cast
 
 import pytest
@@ -198,10 +199,8 @@ async def _check(
     reader: AsyncOpenPostgresCheckpointer,
     state: StateSnapshot,
     thread: str,
-    hidden: frozenset[str] = frozenset(),
 ) -> ThreadStatus:
-    """Both functions say of ``thread`` what ``state``, the graph's own, says; the listing
-    adds the interrupts that ask ``hidden``, which ``aget_state`` leaves out."""
+    """Both functions say of ``thread`` what ``state``, the graph's own, says."""
     status = (await aget_thread_statuses(reader, [thread]))[thread]
     assert status.interrupted == bool(state.interrupts)
     assert status.errored == any(task.error is not None for task in state.tasks)
@@ -221,12 +220,9 @@ async def _check(
         assert listed == []
         return status
     (entry,) = listed
-    extra = [i for i in entry.interrupts if i.value in hidden]
-    assert {i.value for i in extra} == hidden
     assert sorted(entry.interrupts, key=lambda i: i.id) == sorted(
-        [*state.interrupts, *extra], key=lambda i: i.id
+        state.interrupts, key=lambda i: i.id
     )
-    assert len({i.id for i in entry.interrupts}) == len(entry.interrupts)
     assert (entry.config, entry.metadata, entry.created_at) == (
         status.config,
         status.metadata,
@@ -306,34 +302,14 @@ def _calls_a_failure(state: _Log) -> None:
     _fail_in_task().result()
 
 
-# name -> (what calls the tasks, then for each input after the first the question it
-# answers, what `aget_state` shows after each input, what it hides, whether it failed)
-_TASK_SCENARIOS: dict[
-    str, tuple[Any, list[str], list[tuple[set[str], set[str], bool]]]
-] = {
-    "one": (_calls_one, ["ask"], [({"ask"}, set(), False), (set(), set(), False)]),
-    "nested": (
-        _calls_nested,
-        ["ask"],
-        [({"ask"}, set(), False), (set(), set(), False)],
-    ),
-    "parallel, answered one by one": (
-        _calls_three_at_once,
-        # `c` first: one that `aget_state` hides can be answered by its id
-        ["c", "a", "b"],
-        [
-            ({"a"}, {"b", "c"}, False),
-            ({"a"}, {"b"}, False),
-            ({"b"}, set(), False),
-            (set(), set(), False),
-        ],
-    ),
-    "caught failure": (
-        _catches_a_failure,
-        ["ask"],
-        [({"ask"}, set(), False), (set(), set(), False)],
-    ),
-    "failure": (_calls_a_failure, [], [(set(), set(), True)]),
+# name -> (what calls the tasks, the question that waits after each input). Each input after
+# the first answers that question. Parallel questions wait one at a time, as for `aget_state`.
+_TASK_SCENARIOS: dict[str, tuple[Any, list[str | None]]] = {
+    "one": (_calls_one, ["ask", None]),
+    "nested": (_calls_nested, ["ask", None]),
+    "parallel": (_calls_three_at_once, ["a", "b", "c", None]),
+    "caught failure": (_catches_a_failure, ["ask", None]),
+    "failure": (_calls_a_failure, [None]),
 }
 
 
@@ -348,26 +324,89 @@ async def test_both_equal_aget_state_when_tasks_call_tasks(
         AsyncPostgresSaver.from_conn_string(db) as upstream,
     ):
         saver = ours if writer == "ours" else upstream
-        for name, (function, answers, expected) in _TASK_SCENARIOS.items():
+        for name, (function, waiting) in _TASK_SCENARIOS.items():
             app: Any = (
                 _graph(function).compile(checkpointer=saver)
                 if caller == "node"
                 else cast("Any", entrypoint)(checkpointer=saver)(function)
             )
             step: Any = _START
-            for i, (shown, hidden, failed) in enumerate(expected):
-                if i:
-                    (entry,) = [t for t in await _listed(ours) if _names([t]) == [name]]
-                    ids = {q.value: q.id for q in entry.interrupts}
-                    step = Command(resume={ids[answers[i - 1]]: "yes"})
+            for i, question in enumerate(waiting):
                 try:
                     await app.ainvoke(step, _config(name), durability=durability)
                 except ValueError as e:
                     assert str(e) == "boom"  # noqa: PT017 -- only one scenario fails
                 state = await app.aget_state(_config(name))
-                assert {q.value for q in state.interrupts} == shown, (name, i)
-                status = await _check(ours, state, name, frozenset(hidden))
-                assert status.errored == failed, (name, i)
+                shown = [q.value for q in state.interrupts]
+                assert shown == ([question] if question else []), (name, i)
+                status = await _check(ours, state, name)
+                assert status.errored == (name == "failure"), (name, i)
+                step = Command(resume={q.id: "yes" for q in state.interrupts})
+
+
+def _stops_at_a_no(state: _Log) -> dict[str, list[str]]:
+    first, second = _ask_in_task("a"), _ask_in_task("b")
+    if first.result() == "no":
+        return {"log": ["stopped"]}
+    return {"log": [first.result(), second.result()]}
+
+
+@pytest.mark.parametrize(
+    ("beside", "durability"),
+    [
+        *product(["nothing", "a waiting node"], ["sync", "async", "exit"]),
+        # its failure waits for a stored write, which `exit` stores only at the end
+        *product(["a failing node"], ["sync", "async"]),
+    ],
+)
+@pytest.mark.parametrize("writer", ["ours", "upstream"])
+async def test_a_question_whose_caller_has_finished_does_not_wait(
+    db: str, writer: str, beside: str, durability: str
+) -> None:
+    """The caller asked two at once and returned after the first answer: the second is still
+    stored, and answering it would do nothing."""
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours,
+        AsyncPostgresSaver.from_conn_string(db) as upstream,
+    ):
+        saver = ours if writer == "ours" else upstream
+
+        # the questions `a` and `b` and the caller's own copy of `a`
+        channel, count = "__interrupt__", 3
+
+        async def fail_once_stored(state: _Log) -> None:
+            async with asyncio.timeout(20):
+                while True:
+                    saved = await ours.aget_tuple(_config("t"))
+                    writes = (saved and saved.pending_writes) or []
+                    if [w[1] for w in writes].count(channel) == count:
+                        _fail(state)
+                    await asyncio.sleep(0.01)
+
+        app: Any
+        if beside == "nothing":
+            app = cast("Any", entrypoint)(checkpointer=saver)(_stops_at_a_no)
+        else:
+            other = fail_once_stored if beside == "a failing node" else _ask
+            app = _graph(_stops_at_a_no, other).compile(checkpointer=saver)
+
+        async def run(step: Any) -> StateSnapshot:
+            with (
+                pytest.raises(ValueError, match="boom")
+                if beside == "a failing node"
+                else contextlib.nullcontext()
+            ):
+                await app.ainvoke(step, _config("t"), durability=durability)
+            return await app.aget_state(_config("t"))
+
+        state = await run(_START)
+        (question,) = [q for q in state.interrupts if q.value == "a"]
+        channel, count = "log", 1
+        state = await run(Command(resume={question.id: "no"}))
+        waits = ["ask"] if beside == "a waiting node" else []
+        assert [q.value for q in state.interrupts] == waits
+        status = await _check(ours, state, "t")
+        assert status.interrupted == bool(waits)
 
 
 @pytest.mark.parametrize("durability", ["sync", "async"])

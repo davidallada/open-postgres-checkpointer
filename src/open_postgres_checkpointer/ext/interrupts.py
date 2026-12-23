@@ -35,9 +35,9 @@ class InterruptedThread(ThreadInfo):
 
     interrupts: tuple[Any, ...]
     """The `langgraph.types.Interrupt` objects waiting for an answer, in no particular order:
-    those of `graph.aget_state(thread).interrupts`, and two kinds that `aget_state` leaves
-    out though each can be answered by its `id`: one raised in a node's error handler, and
-    those of parallel `@task` calls beyond the one their caller waits for."""
+    those of `graph.aget_state(thread).interrupts`, and any raised in a node's error handler,
+    which `aget_state` leaves out. When several `@task` calls ask in parallel, only the
+    question their caller waits for is here; the next one follows once it is answered."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +100,9 @@ async def alist_interrupted_threads(
 
     A thread is listed when a task of its latest root checkpoint raised an interrupt and has
     not finished since: when `graph.aget_state(thread).interrupts` is not empty, also for an
-    interrupt raised in a subgraph or a `@task`. An interrupt raised in a node's error handler
-    counts too, though `aget_state` leaves it out. Order, `filter`, `before` and paging are those of
+    interrupt raised in a subgraph or in a `@task` its caller waits for. An interrupt raised
+    in a node's error handler counts too, though `aget_state` leaves it out. Order, `filter`,
+    `before` and paging are those of
     [`alist_threads`][open_postgres_checkpointer.alist_threads].
 
     What the tables cannot tell:
@@ -146,19 +147,15 @@ async def alist_interrupted_threads(
         threads: list[InterruptedThread] = []
         for row in rows:
             interrupts: list[Any] = []
-            for typ, blob, called in row["interrupts"]:
+            for typ, blob in row["interrupts"]:
                 value: Any = saver.serde.loads_typed(
                     _patch.decode(typ.decode(), blob, None, "interrupt")
                 )
-                asked = (
+                interrupts.extend(
                     cast("Sequence[Any]", value)
                     if isinstance(value, Sequence)
                     else [value]
                 )
-                if called == b"true":  # its caller usually asks the same
-                    listed = {i.id for i in interrupts}
-                    asked = [i for i in asked if i.id not in listed]
-                interrupts.extend(asked)
             threads.append(
                 InterruptedThread(**_thread_fields(row), interrupts=tuple(interrupts))
             )
