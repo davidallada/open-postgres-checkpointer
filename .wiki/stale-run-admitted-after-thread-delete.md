@@ -3,11 +3,12 @@ type: gotcha
 title: A run that read a deleted thread can still write to it
 description: "A run that read a thread before adelete_thread still writes into it: its surviving head row matches the token. Keep PUT_SQL's parent check and copy_thread's row recount, or the delete is undone."
 tags: [lifecycle, concurrency, data-loss]
-generated: {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-23T19:31:23Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:04Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:20Z, commit: c10cfc9e06e1}
   - {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z, commit: 600679e023c8}
+  - {by: okf-wiki/unknown, at: 2026-12-23T19:31:23Z, commit: 73900323968d}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "PUT_SQL fence: token arms, parent_exists, created ON CONFLICT DO UPDATE WHERE"}
   - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: COPY_TARGET_ROWS_SQL recount in copy_thread's transaction}
@@ -49,7 +50,8 @@ nothing[^s6]. So a test or a cleanup must not take "no checkpoints" for "no rows
 Upstream's delete leaves the head row, so the fence needs the parent check. Without the re-check, an
 insert that meets a row committed after the snapshot can overwrite it. Without the recount, a put
 committed during a copy can have its head row overwritten. A put that commits while a delete runs
-is still admitted[^s4].
+is still admitted[^s4];
+[the fix tried for a first put was rejected](./delete-lock-does-not-insert-head-row.md).
 
 See also [the other way a run is treated as re-entry, by run_id](./repeated-run-id-is-reentry.md), and
 [writes that land before or after put, which this fence must tolerate](./checkpoint-writes-race-put.md).
