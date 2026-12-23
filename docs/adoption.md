@@ -395,6 +395,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
   prints how many rows each thread has, deletes nothing and exits with code 2.
+- `opc threads [CONNINFO]` — lists threads, newest first, for the commands that need a thread ID
+  (`--filter`, `--limit`, `--before`, `--json`, `--prepare-threshold {N|none}`). It changes nothing.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
 - `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
@@ -585,6 +587,23 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
 
 `opc import --input FILE` restores a thread. An idle period should exceed the longest run, as for
 `opc sweep`; `opc sweep --dry-run` with the same `--older-than` counts the idle threads first.
+
+### Finding threads (`opc threads`)
+
+```bash
+opc threads "$DB_URI" --filter '{"tenant": "a"}' --limit 20
+opc threads "$DB_URI" --filter '{"tenant": "a"}' --json | jq -r '.threads[].thread_id'
+```
+
+Each line shows when the thread's latest root checkpoint was created, that checkpoint's ID, the thread
+ID in quotes, and the checkpoint's metadata. It is `alist_threads` on the command line, so `--filter`
+matches the latest root checkpoint only, and a thread that has none is not listed.
+
+`--limit` is 50 unless given. When more threads remain, the last line gives the `--before` argument that
+continues the list (`next_before` with `--json`, null on the last page): repeat the command with it, and
+with the same `--filter`. The time is the one stored in the checkpoint by the client that wrote it.
+`opc sweep` and `opc thin` go by the last write on the database's clock instead, so do not work out from
+this list which threads they will pick.
 
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 

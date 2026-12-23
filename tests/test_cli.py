@@ -478,9 +478,15 @@ def test_cli_refuses_a_second_filter(
         ["thin", "--older-than", "1d", "--keep-last", "1", "--dry-run"],
         ["delete"],
         ["delete", "--yes"],
+        ["threads", "--limit", "0"],
+        ["threads", "--filter", "{}"],
+        ["threads", "--before", "t1"],
+        ["threads", "--before", '["01"]'],
+        ["threads", "--before", '["", "t1"]'],
+        ["threads", "--before", '["01", 1]'],
     ],
 )
-def test_cli_thin_and_delete_validate_arguments(bad_args: list[str]) -> None:
+def test_cli_thin_delete_and_threads_validate_arguments(bad_args: list[str]) -> None:
     with pytest.raises(SystemExit) as exited:
         cli_module.main(bad_args)
     assert exited.value.code == 2
