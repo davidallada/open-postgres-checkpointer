@@ -1157,3 +1157,17 @@ SELECT checkpoint_ns, checkpoint_id FROM checkpoints
 WHERE thread_id = %(thread_id)s
   AND now() - (checkpoint ->> 'ts')::timestamptz > %(age)s
 """
+
+
+# ── adelete_threads_matching ────────────────────────────────────────────────────────────
+
+# The threads any of whose checkpoints, in any namespace, has metadata containing the
+# filter. No index serves `@>`, so a page reads `checkpoints` once: whole, or in key order
+# until it is full. A NULL `after_thread` starts before every id, "" included.
+MATCHING_THREADS_SQL: LiteralString = """
+SELECT DISTINCT thread_id FROM checkpoints
+WHERE metadata @> %(filter)s
+  AND (%(after_thread)s::text IS NULL OR thread_id > %(after_thread)s::text)
+ORDER BY thread_id
+LIMIT %(limit)s
+"""

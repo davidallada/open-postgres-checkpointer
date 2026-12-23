@@ -45,6 +45,7 @@ upstream on disk by construction.
 | Thread expiry and a sweeper method the application calls | Ships |
 | Expiry by metadata filter; thinning idle threads (`open_postgres_checkpointer.ext.asweep_thin`) | Ships ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)) |
 | Head rows for threads upstream created after `setup()` (`open_postgres_checkpointer.ext.aseed_thread_heads`, `opc seed-heads`) | Ships ([ADR-0066](adr/0066-seed-thread-heads.md)) |
+| Deleting every thread with matching metadata (`open_postgres_checkpointer.ext.adelete_threads_matching`) | Ships ([ADR-0073](adr/0073-delete-threads-by-metadata.md)) |
 | Archiving idle threads before their deletion (`open_postgres_checkpointer.ext.aarchive_expired`) | Ships ([ADR-0065](adr/0065-archive-then-delete.md)) |
 | Delete a thread's checkpoints older than an age (`open_postgres_checkpointer.ext.aprune_older_than`) | Ships ([ADR-0068](adr/0068-prune-by-age.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
