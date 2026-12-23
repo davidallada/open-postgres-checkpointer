@@ -690,7 +690,8 @@ starts from the first thread. For the same reason, leave `--max-threads` out of 
 last threads would never be reached.
 
 Pruning can delete the checkpoint whose metadata names a user, and deleting that account's threads by
-metadata then no longer finds the thread.
+metadata then no longer finds the thread. "Closing an account" in
+[Behaviour that differs](#behaviour-that-differs-from-upstreams-saver) says what to do about it.
 
 ### Thinning and deleting (`opc thin`, `opc delete`)
 
