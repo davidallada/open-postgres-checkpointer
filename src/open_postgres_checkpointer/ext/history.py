@@ -281,7 +281,7 @@ async def aget_channel_history(
     To read a history in pages, pass `limit` and, from the second page on, the last entry's
     `config` as `before`, with the same `config` each time. A page shorter than `limit` is
     the last one. The pages join into the history read at once, also when a run adds
-    checkpoints to the thread in between.
+    checkpoints to the thread in between, from the latest checkpoint or an older one.
 
     For a plain channel, only checkpoints where `channel`'s version changed are yielded.
     For a `DeltaChannel`, pass `channel_spec` (such as `graph.channels[channel]`); the
@@ -303,7 +303,10 @@ async def aget_channel_history(
         channel_spec: Optional channel prototype (`ChannelProtocol`, e.g.
             `graph.channels[channel]`), required when `channel` is a `DeltaChannel`.
         before: Yield only entries whose checkpoint is older than this config's
-            `checkpoint_id`, as `alist`'s `before` does.
+            `checkpoint_id`, as `alist`'s `before` does. When `config` names no
+            `checkpoint_id` and this checkpoint exists, the walk starts at it and not at the
+            latest one, so for a checkpoint on an abandoned branch you get that branch's
+            older entries.
         limit: Maximum number of versions to yield (newest first).
 
     Raises:

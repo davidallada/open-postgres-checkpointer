@@ -97,6 +97,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connection. Rows now go in about 8 MiB at a time, still in one transaction. One value that alone
   is too large for a statement (more than 1 GiB less 4 KiB) is refused with a `ValueError` that
   names its row.
+- `ext.aget_channel_history` and `ext.get_channel_history` lost entries when a run went on from an
+  older checkpoint between two pages: the next page followed the new branch. A read with `before`
+  and no `checkpoint_id` now starts at the `before` checkpoint when it exists, so for one on an
+  abandoned branch it returns that branch's older entries, not the latest branch's.
+- `ext.aimport_thread_stream`, `ext.import_thread_stream`, `opc import` and `opc inspect` refuse a
+  version 2 bundle's record header or value that is too large for one statement as soon as its
+  length is read. Before, a small file that announced a huge one filled the memory first.
+- Reading a bundle whose JSON is nested too deeply raises the documented `ValueError`, not a
+  `RecursionError`, in both bundle versions.
 - `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
   quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
   empty or starts with `-`.
