@@ -120,6 +120,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A saver's `with_allowlist` clone keeps the saver alive. With `LANGGRAPH_STRICT_MSGPACK` on,
   `compile()` keeps only the clone, so a graph returned by a function that built the saver
   failed with "cannot schedule new futures after shutdown".
+- A `bytearray` channel value that a node changed in place while the put before it was still being
+  stored could make the thread's later checkpoints unreadable by any other saver, or raise
+  `BufferError` in the node. The put, and `aput_writes`, now store the value as it was when they
+  serialized it.
+- `PatchConfig` with a `patch_fraction` near zero, such as `1e-306`, made a put raise
+  `OverflowError`. Such a saver stores full copies.
 - `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
   time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. The
   server now sends no value past the cap.
