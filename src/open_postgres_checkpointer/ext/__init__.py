@@ -13,6 +13,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.age import aprune_older_than, prune_older_than
     from open_postgres_checkpointer.ext.archive import (
         ArchiveReport,
         aarchive_expired,
@@ -202,6 +203,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.interrupts",
         "alist_interrupted_threads",
     ),
+    "aprune_older_than": ("open_postgres_checkpointer.ext.age", "aprune_older_than"),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "adelete_threads_matching": (
         "open_postgres_checkpointer.ext.matching",
@@ -259,6 +261,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.interrupts",
         "list_interrupted_threads",
     ),
+    "prune_older_than": ("open_postgres_checkpointer.ext.age", "prune_older_than"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
     "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
@@ -308,6 +311,7 @@ __all__ = [
     "alist_checkpoints",
     "alist_interrupted_threads",
     "alist_namespaces",
+    "aprune_older_than",
     "archive_expired",
     "arewind_thread",
     "aseed_thread_heads",
@@ -331,6 +335,7 @@ __all__ = [
     "list_checkpoints",
     "list_interrupted_threads",
     "list_namespaces",
+    "prune_older_than",
     "rewind_thread",
     "seed_thread_heads",
     "sweep_thin",

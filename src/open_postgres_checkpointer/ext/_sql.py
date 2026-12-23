@@ -1147,6 +1147,18 @@ CROSS JOIN LATERAL ({_TASKS_OF_CHECKPOINT}
 """  # noqa: S608 -- interpolates only this module's fixed fragments
 
 
+# ── aprune_older_than ───────────────────────────────────────────────────────────────────
+
+# The checkpoints of a thread whose ``ts`` is older than the age, on the database's clock. One
+# without a ``ts`` is not listed, so it is kept. ``now() - ts`` is elapsed time; ``now() - age``
+# would count calendar days in the session's time zone, an hour off across a clock change.
+OLD_CHECKPOINTS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id FROM checkpoints
+WHERE thread_id = %(thread_id)s
+  AND now() - (checkpoint ->> 'ts')::timestamptz > %(age)s
+"""
+
+
 # ── adelete_threads_matching ────────────────────────────────────────────────────────────
 
 # The threads any of whose checkpoints, in any namespace, has metadata containing the
