@@ -21,9 +21,9 @@ from psycopg_pool import AsyncConnectionPool
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     OpenPostgresCheckpointer,
+    ThreadConflictError,
     aio,
 )
-from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 from open_postgres_checkpointer.ext import (
     Branch,
     NamespaceInfo,
@@ -170,16 +170,15 @@ async def _check_branches(
     assert latest is not None
     tuples = (await _by_namespace(saver, thread))[ns]
     assert _as_expected(branches) == _expected_branches(tuples, _id(latest.config))
-    listed = [t.checkpoint["id"] for t in tuples]
+    by_id = {t.checkpoint["id"]: t.config for t in tuples}
+    listed = list(by_id)
     tips = [_id(b.config) for b in branches]
     assert tips == sorted(tips, key=listed.index)  # newest first, as alist orders ids
     for b in branches:
         for conf in filter(None, (b.config, b.forked_from)):
-            assert _conf(conf).keys() == {"thread_id", "checkpoint_ns", "checkpoint_id"}
-            assert (_conf(conf)["thread_id"], _conf(conf)["checkpoint_ns"]) == (
-                thread,
-                ns,
-            )
+            assert (
+                conf == by_id[_id(conf)]
+            )  # with alist's fence token, on the root only
     return branches
 
 
@@ -193,12 +192,11 @@ async def _check_namespaces(
     assert set(names) == set(await _by_namespace(saver, thread))
     for info in infos:
         ns = _conf(info.config)["checkpoint_ns"]
-        latest = await saver.aget_tuple(config(thread, checkpoint_ns=ns))
-        assert latest is not None
-        expected = {
-            k: v for k, v in _conf(latest.config).items() if k != HEAD_TOKEN_KEY
-        }
-        assert _conf(info.config) == expected
+        # alist's config, not aget_tuple's, whose token also names the read
+        (latest,) = [
+            t async for t in saver.alist(config(thread, checkpoint_ns=ns), limit=1)
+        ]
+        assert info.config == latest.config
         assert info.metadata == latest.metadata
         assert info.created_at == latest.checkpoint["ts"]
     return names
@@ -419,10 +417,49 @@ async def test_a_branch_can_be_read_and_gone_on_from(
     after = await _check_branches(ours, "t")
     assert len(after) == 2
     assert after[0].is_latest
-    assert after[0].forked_from == branches[1].forked_from
+    assert _id(after[0].forked_from) == _id(branches[1].forked_from)
     assert after[0].length > branches[1].length
     values = (await app.aget_state(config("t"))).values["log"]
     assert values[: len(logs[1]) + 1] == [*logs[1], "again"]
+
+
+async def test_a_run_from_a_branch_whose_tip_was_pruned_is_refused(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """As from `alist`'s config: the run must not start over with an empty state and become
+    the thread's latest checkpoint, which hides the conversation the thread still holds."""
+    app = _steps_graph().compile(checkpointer=ours)
+    await app.ainvoke({"log": ["first"]}, config("t"))
+    fork_at = (await _history_ids(app, "t"))[2]
+    edited = await app.aupdate_state(config("t", fork_at), {"log": ["edit"]})
+    await app.ainvoke(None, edited)
+    picked = (await aget_branches(ours, config("t")))[1]
+    await ours.aprune(["t"], keep_last=1)
+    left = await _history_ids(app, "t")
+    assert picked.config.get("configurable", {})["checkpoint_id"] not in left
+
+    with pytest.raises(ThreadConflictError):
+        await app.ainvoke({"log": ["again"]}, picked.config)
+    assert await _history_ids(app, "t") == left
+
+
+@pytest.mark.parametrize("gone", ["pruned", "deleted"])
+async def test_a_run_from_a_listed_root_namespace_whose_checkpoint_is_gone_is_refused(
+    ours: AsyncOpenPostgresCheckpointer, gone: str
+) -> None:
+    app = _steps_graph().compile(checkpointer=ours)
+    await app.ainvoke({"log": ["first"]}, config("t"))
+    (root,) = [i async for i in alist_namespaces(ours, "t")]
+    if gone == "pruned":
+        await app.ainvoke({"log": ["second"]}, config("t"))
+        await ours.aprune(["t"], keep_last=1)
+    else:
+        await ours.adelete_thread("t")
+    left = await _history_ids(app, "t")
+
+    with pytest.raises(ThreadConflictError):
+        await app.ainvoke({"log": ["again"]}, root.config)
+    assert await _history_ids(app, "t") == left
 
 
 async def test_branches_of_a_subgraph_with_its_own_history(
@@ -553,7 +590,8 @@ def _indexes(plan: dict[str, Any]) -> set[str]:
     own: set[str] = set()
     if plan.get("Relation Name") == "checkpoints":
         own = {plan.get("Index Name", plan["Node Type"])}
-    elif "Index Name" in plan:  # a bitmap index scan names no relation
+    elif "Index Name" in plan and plan.get("Relation Name") != "opc_thread_head":
+        # a bitmap index scan names no relation; the head row is read for the fence's token
         own = {plan["Index Name"]}
     return own.union(*(_indexes(p) for p in plan.get("Plans", [])))
 

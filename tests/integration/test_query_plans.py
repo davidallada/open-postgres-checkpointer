@@ -918,6 +918,22 @@ _IDLE, _HISTORY = 200, 50
             _IDLE + _HISTORY,
             id="thin-rare-first",
         ),
+        pytest.param(
+            ext_sql.AGE_SWEEP_THREADS_SQL,
+            "text, jsonb, bigint",
+            {"after_thread": "", "filter": '{"k": "rare"}', "limit": 11},
+            1,
+            _IDLE,
+            id="age-rare",
+        ),
+        pytest.param(
+            ext_sql.AGE_SWEEP_THREADS_SQL,
+            "text, jsonb, bigint",
+            {"after_thread": "t5", "filter": "{}", "limit": 11},
+            11,
+            11,
+            id="age-page",
+        ),
     ],
 )
 async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_checkpoint(

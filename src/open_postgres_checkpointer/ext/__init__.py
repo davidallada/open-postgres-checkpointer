@@ -13,6 +13,13 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.age import (
+        AgeSweepReport,
+        aprune_older_than,
+        asweep_older_than,
+        prune_older_than,
+        sweep_older_than,
+    )
     from open_postgres_checkpointer.ext.archive import (
         ArchiveReport,
         aarchive_expired,
@@ -55,6 +62,11 @@ if TYPE_CHECKING:
         get_branches,
         list_namespaces,
     )
+    from open_postgres_checkpointer.ext.matching import (
+        DeleteReport,
+        adelete_threads_matching,
+        delete_threads_matching,
+    )
     from open_postgres_checkpointer.ext.portability import (
         EXPORT_FORMAT_VERSION,
         ExportedBlob,
@@ -95,6 +107,12 @@ if TYPE_CHECKING:
         aget_status,
         get_status,
     )
+    from open_postgres_checkpointer.ext.steps import (
+        Step,
+        StepTask,
+        alist_steps,
+        list_steps,
+    )
     from open_postgres_checkpointer.ext.timeline import (
         CheckpointInfo,
         alist_checkpoints,
@@ -129,6 +147,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "NamespaceInfo": ("open_postgres_checkpointer.ext.lineage", "NamespaceInfo"),
     "RewindReport": ("open_postgres_checkpointer.ext.rewind", "RewindReport"),
     "StatusFinding": ("open_postgres_checkpointer.ext.status", "StatusFinding"),
+    "Step": ("open_postgres_checkpointer.ext.steps", "Step"),
+    "StepTask": ("open_postgres_checkpointer.ext.steps", "StepTask"),
     "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
     "StoredSize": ("open_postgres_checkpointer.ext.usage", "StoredSize"),
     "SeedReport": ("open_postgres_checkpointer.ext.heads", "SeedReport"),
@@ -136,6 +156,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.interrupts",
         "InterruptedThread",
     ),
+    "DeleteReport": ("open_postgres_checkpointer.ext.matching", "DeleteReport"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "VerifyProblem": ("open_postgres_checkpointer.ext.integrity", "VerifyProblem"),
@@ -187,6 +208,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "alist_checkpoints",
     ),
+    "alist_steps": ("open_postgres_checkpointer.ext.steps", "alist_steps"),
     "aseed_thread_heads": (
         "open_postgres_checkpointer.ext.heads",
         "aseed_thread_heads",
@@ -196,9 +218,20 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.interrupts",
         "alist_interrupted_threads",
     ),
+    "AgeSweepReport": ("open_postgres_checkpointer.ext.age", "AgeSweepReport"),
+    "aprune_older_than": ("open_postgres_checkpointer.ext.age", "aprune_older_than"),
+    "asweep_older_than": ("open_postgres_checkpointer.ext.age", "asweep_older_than"),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
+    "adelete_threads_matching": (
+        "open_postgres_checkpointer.ext.matching",
+        "adelete_threads_matching",
+    ),
     "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "archive_expired": ("open_postgres_checkpointer.ext.archive", "archive_expired"),
+    "delete_threads_matching": (
+        "open_postgres_checkpointer.ext.matching",
+        "delete_threads_matching",
+    ),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -239,24 +272,29 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "list_checkpoints",
     ),
+    "list_steps": ("open_postgres_checkpointer.ext.steps", "list_steps"),
     "seed_thread_heads": ("open_postgres_checkpointer.ext.heads", "seed_thread_heads"),
     "rewind_thread": ("open_postgres_checkpointer.ext.rewind", "rewind_thread"),
     "list_interrupted_threads": (
         "open_postgres_checkpointer.ext.interrupts",
         "list_interrupted_threads",
     ),
+    "prune_older_than": ("open_postgres_checkpointer.ext.age", "prune_older_than"),
+    "sweep_older_than": ("open_postgres_checkpointer.ext.age", "sweep_older_than"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
     "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
+    "AgeSweepReport",
     "ArchiveReport",
     "Branch",
     "ChannelUsage",
     "ChannelVersion",
     "CheckpointInfo",
     "DatabaseStatus",
+    "DeleteReport",
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
@@ -265,6 +303,8 @@ __all__ = [
     "RewindReport",
     "SeedReport",
     "StatusFinding",
+    "Step",
+    "StepTask",
     "StoredSize",
     "TableStatus",
     "ThinReport",
@@ -275,6 +315,7 @@ __all__ = [
     "VerifyProblem",
     "VerifyReport",
     "aarchive_expired",
+    "adelete_threads_matching",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -292,11 +333,15 @@ __all__ = [
     "alist_checkpoints",
     "alist_interrupted_threads",
     "alist_namespaces",
+    "alist_steps",
+    "aprune_older_than",
     "archive_expired",
     "arewind_thread",
     "aseed_thread_heads",
+    "asweep_older_than",
     "asweep_thin",
     "averify",
+    "delete_threads_matching",
     "export_thread",
     "export_thread_stream",
     "fork_thread",
@@ -314,8 +359,11 @@ __all__ = [
     "list_checkpoints",
     "list_interrupted_threads",
     "list_namespaces",
+    "list_steps",
+    "prune_older_than",
     "rewind_thread",
     "seed_thread_heads",
+    "sweep_older_than",
     "sweep_thin",
     "verify",
 ]

@@ -20,8 +20,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   read, so a truncated or damaged bundle writes nothing. `ThreadExport` and version 1 bundles are
   unchanged ([ADR-0052](docs/adr/0052-streamed-export-bundle.md), #56).
 - `ext.aarchive_expired` / `archive_expired` and `opc archive`: write each idle thread to a version 2
-  bundle, then delete it, only once the bundle is stored and only if no row of the thread changed
-  since the export began. `opc archive` writes one file per thread and never replaces one
+  bundle, then delete it, only once the whole bundle was stored, only if an import would take it, and
+  only if no row of the thread changed since the export began. `opc archive` writes one file per thread and never replaces one
   ([ADR-0065](docs/adr/0065-archive-then-delete.md)).
 - `opc export`, `opc import` and `opc inspect`: one thread to a version 2 bundle file or stdout, a
   bundle of either version into an unoccupied thread, and what a bundle holds, read without a
@@ -58,6 +58,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
   metadata and times, without loading their values, for a history panel or an undo menu
   ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).
+- `ext.alist_steps` / `list_steps`: the same list, each checkpoint with the tasks that ran from it:
+  node, writes, error and interrupts, as `aget_state_history` has them, without loading the state
+  ([ADR-0072](docs/adr/0072-steps-without-state.md)).
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
   from it (ADR-0054). The default still copies the whole lineage.
 - `ext.arewind_thread` / `ext.rewind_thread`: undo turns in place. An earlier root checkpoint becomes
@@ -67,10 +70,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0062](docs/adr/0062-rewind-thread.md)).
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
+- `ext.adelete_threads_matching` / `delete_threads_matching` and `opc delete --filter JSON`: delete
+  every thread of which any checkpoint's metadata contains a filter, for closing an account or
+  offboarding a tenant. `alist_threads(filter=...)` matches only the latest root checkpoint and so
+  misses threads whose last run left the key out. `dry_run=True`, or `opc delete --dry-run`, names the
+  threads first ([ADR-0073](docs/adr/0073-delete-threads-by-metadata.md)).
 - `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
   call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
   the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
-  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)).
+  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)). A run started
+  from a config of either whose root checkpoint was deleted meanwhile is refused
+  ([ADR-0069](docs/adr/0069-branch-configs-carry-the-token.md)).
 - `opc threads` lists threads newest first, with the time and ID of each one's latest root checkpoint
   and its metadata, so an operator can find the thread IDs `opc export` and `opc delete` need. It
   lists 50 by default, takes `--filter`, and prints the `--before` argument for the next page.
@@ -85,9 +95,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
   `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
   `last_thread_id` resumes the pass.
+- `ext.aprune_older_than` / `ext.prune_older_than` delete the checkpoints of given threads older than
+  an age, also in threads in daily use, always keeping the latest `keep_last` per namespace and what
+  the kept ones need ([ADR-0068](docs/adr/0068-prune-by-age.md)).
+- `ext.asweep_older_than` / `ext.sweep_older_than` and `opc prune --older-than 30d` do that for every
+  thread, or those a metadata filter matches, so a scheduled job can keep 30 days of history also in
+  threads in daily use ([ADR-0070](docs/adr/0070-sweep-by-age.md)).
 - `opc sweep --filter JSON`, `opc thin` and `opc delete`: expiry by metadata, thinning idle threads
   and deleting named threads from the command line, so a scheduled job can run them. `--filter`
-  refuses `{}`, and `opc delete` without `--yes` only prints row counts and exits with code 2
+  refuses `{}`, `NaN`, `Infinity` and more than 100 levels of nesting, and `opc delete` without
+  `--yes` only prints row counts and exits with code 2
   ([ADR-0059](docs/adr/0059-destructive-commands.md)).
 
 ### Changed
@@ -107,6 +124,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saver-wide lock on a pool, and say which ratios were measured against 3.2.0, which did. They also
   no longer say that upstream's `aput` is not atomic or takes several round trips: it is one
   pipeline, on both versions.
+- The docs give speed ratios against upstream 3.3.0 under concurrency. On a pool our async saver no
+  longer leads: 0.92×–1.02× its turns/s on a plain graph and 0.78× on a `DeltaChannel` graph, at 8
+  and 32 threads (`docs/design/upstream-3-3-0.md`).
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at
