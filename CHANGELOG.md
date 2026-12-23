@@ -98,6 +98,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aprune_older_than` / `ext.prune_older_than` delete the checkpoints of given threads older than
   an age, also in threads in daily use, always keeping the latest `keep_last` per namespace and what
   the kept ones need ([ADR-0068](docs/adr/0068-prune-by-age.md)).
+- `ext.asweep_older_than` / `ext.sweep_older_than` and `opc prune --older-than 30d` do that for every
+  thread, or those a metadata filter matches, so a scheduled job can keep 30 days of history also in
+  threads in daily use ([ADR-0070](docs/adr/0070-sweep-by-age.md)).
 - `opc sweep --filter JSON`, `opc thin` and `opc delete`: expiry by metadata, thinning idle threads
   and deleting named threads from the command line, so a scheduled job can run them. `--filter`
   refuses `{}`, `NaN`, `Infinity` and more than 100 levels of nesting, and `opc delete` without

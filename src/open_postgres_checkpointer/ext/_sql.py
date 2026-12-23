@@ -1158,6 +1158,25 @@ WHERE thread_id = %(thread_id)s
   AND now() - (checkpoint ->> 'ts')::timestamptz > %(age)s
 """
 
+# One page of the threads with a head row, matched as THIN_CANDIDATES_SQL matches them. It
+# does not say which have old checkpoints: a ``ts`` it cannot read would fail the whole page.
+# ``>=`` and the inequality are ``>`` for a cursor, and let the primary key start at it; with
+# none, ``''`` sorts before every id and is one itself. The CASE keeps the planner from taking
+# the filter to match almost nothing, as in TIMELINE_FILTER.
+AGE_SWEEP_THREADS_SQL: LiteralString = """
+SELECT h.thread_id
+FROM opc_thread_head h
+CROSS JOIN LATERAL (
+    SELECT k.metadata FROM checkpoints k
+    WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
+    ORDER BY k.checkpoint_id DESC LIMIT 1
+) latest
+WHERE h.thread_id >= coalesce(%(after_thread)s::text, '')
+  AND h.thread_id IS DISTINCT FROM %(after_thread)s::text
+  AND CASE WHEN latest.metadata @> %(filter)s THEN 1 ELSE 0 END <> 0
+ORDER BY h.thread_id
+LIMIT %(limit)s
+"""
 
 # ── adelete_threads_matching ────────────────────────────────────────────────────────────
 

@@ -30,6 +30,7 @@ from open_postgres_checkpointer.ext import (
     aimport_thread,
     alist_interrupted_threads,
     aprune_older_than,
+    asweep_older_than,
     asweep_thin,
     portability,
 )
@@ -120,6 +121,8 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "arewind_thread",
         "alist_interrupted_threads",
         "aprune_older_than",
+        "AgeSweepReport",
+        "asweep_older_than",
         "asweep_thin",
         "averify",
         "export_thread",
@@ -143,6 +146,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "rewind_thread",
         "list_interrupted_threads",
         "prune_older_than",
+        "sweep_older_than",
         "sweep_thin",
         "verify",
     }
@@ -272,6 +276,23 @@ async def test_adelete_threads_matching_refuses_arguments_before_reading_anythin
     async with AsyncOpenPostgresCheckpointer(pool) as saver:
         with pytest.raises(ValueError, match=message):
             await adelete_threads_matching(saver, filter_, max_threads=max_threads)
+
+
+@pytest.mark.parametrize(
+    ("age", "kwargs", "message"),
+    [
+        (timedelta(seconds=-1), {}, "age must be non-negative"),
+        (timedelta(0), {"keep_last": 0}, "keep_last must be at least 1"),
+        (timedelta(0), {"max_threads": 0}, "max_threads must be at least 1"),
+    ],
+)
+async def test_asweep_older_than_refuses_arguments_before_reading_anything(
+    age: timedelta, kwargs: dict[str, Any], message: str
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match=message):
+            await asweep_older_than(saver, age, **kwargs)
 
 
 async def test_aget_channel_history_validates_limit() -> None:
