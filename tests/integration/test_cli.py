@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from datetime import timedelta
@@ -16,15 +17,18 @@ from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     _migrations,
 )
+from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.cli import _sweep
 
 from ._lifecycle import (
+    backdate,
     config,
     execute,
     fail_checkpoint_deletes,
     fetch,
     put_checkpoint,
     root_ids,
+    tagged,
 )
 
 pytestmark = pytest.mark.integration
@@ -213,3 +217,165 @@ async def test_opc_sweep_goes_past_a_batch_of_locked_threads(db: str) -> None:
         summary = await _sweep(db, older_than=timedelta(0), batch_size=2)
 
     assert (summary.swept, summary.skipped, summary.more) == (2, 2, False)
+
+
+async def _put_idle(uri: str, *threads: str, checkpoints: int = 1) -> None:
+    """Threads last written two hours ago, each tagged with its first letter as tenant."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        for thread in threads:
+            for i in range(checkpoints):
+                await put_checkpoint(
+                    saver, tagged(thread, tenant=thread[0]), f"{i + 1:02}"
+                )
+    for thread in threads:
+        await backdate(uri, thread)
+
+
+async def test_opc_sweep_filter_deletes_only_the_matching_threads(db: str) -> None:
+    await _put_idle(db, "a1", "a2", "b1")
+    sweep = ("sweep", db, "--older-than", "1h", "--filter", '{"tenant": "a"}', "--json")
+
+    preview = _run_opc(*sweep, "--dry-run")
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout)["swept"] == 2
+    assert await root_ids(db, "a1") == ["01"]
+
+    swept = _run_opc(*sweep)
+    assert swept.returncode == 0, swept.stderr
+    assert json.loads(swept.stdout)["swept"] == 2
+    assert await fetch(db, "SELECT DISTINCT thread_id FROM checkpoints") == [("b1",)]
+
+
+async def test_opc_thin_keeps_the_latest_checkpoints_of_matching_idle_threads(
+    db: str,
+) -> None:
+    await _put_idle(db, "a-idle", "b-idle", checkpoints=3)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for checkpoint_id in ("01", "02", "03"):
+            await put_checkpoint(saver, tagged("a-busy", tenant="a"), checkpoint_id)
+
+    proc = _run_opc(
+        "thin",
+        db,
+        "--older-than=1h",
+        "--keep-last=2",
+        '--filter={"tenant": "a"}',
+        "--json",
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {
+        "thinned": 1,
+        "failed": 0,
+        "more": False,
+        "batches": 1,
+        "last_thread_id": "a-idle",
+    }
+    assert await root_ids(db, "a-idle") == ["02", "03"]
+    for untouched in ("a-busy", "b-idle"):
+        assert await root_ids(db, untouched) == ["01", "02", "03"]
+
+
+async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(
+    db: str,
+) -> None:
+    await _put_idle(db, "-it's 1", "t2", "t3", checkpoints=2)
+    thin = ("thin", db, "--older-than", "1h", "--keep-last", "1")
+
+    first = _run_opc(*thin, "--max-threads", "1")
+    assert first.returncode == 0, first.stderr
+    assert "Thinned 1 thread(s) in 1 batch(es) (failed=0, more=true)" in first.stdout
+    assert await root_ids(db, "-it's 1") == ["02"]
+    assert await root_ids(db, "t2") == ["01", "02"]
+
+    # what a shell makes of the printed argument
+    (hint,) = [
+        word for word in shlex.split(first.stdout) if word.startswith("--after-thread=")
+    ]
+    assert hint == "--after-thread=-it's 1"
+    # after t2 instead: the cursor, not the first run's work, decides where it starts
+    skipping = _run_opc(*thin, "--after-thread=t2", "--json")
+    assert json.loads(skipping.stdout)["last_thread_id"] == "t3"
+    assert await root_ids(db, "t2") == ["01", "02"]
+
+    rest = _run_opc(*thin, hint)
+    assert rest.returncode == 0, rest.stderr
+    assert "Thinned 1 thread(s) in 1 batch(es) (failed=0, more=false)" in rest.stdout
+    assert "--after-thread" not in rest.stdout
+    assert await root_ids(db, "t2") == ["02"]
+
+
+@pytest.mark.parametrize(
+    ("max_threads", "thinned", "batches", "more"),
+    [(None, 4, 3, False), (3, 2, 2, True)],
+)
+async def test_opc_thin_tries_a_thread_it_cannot_prune_once(
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    max_threads: int | None,
+    thinned: int,
+    batches: int,
+    more: bool,
+) -> None:
+    await _put_idle(db, "t0", "t1", "t2", "t3", "t4", checkpoints=2)
+    await fail_checkpoint_deletes(db, "t1", "40001")
+    monkeypatch.setattr(cli_module, "DEFAULT_SWEEP_BATCH_SIZE", 2)
+
+    summary = await cli_module._thin(
+        db,
+        older_than=timedelta(hours=1),
+        keep_last=1,
+        metadata_filter=None,
+        max_threads=max_threads,
+        after_thread=None,
+        conn_kwargs=None,
+    )
+
+    assert (summary.thinned, summary.failed) == (thinned, 1)
+    assert (summary.batches, summary.more) == (batches, more)
+    assert summary.last_thread_id == ("t4" if max_threads is None else "t2")
+    assert await root_ids(db, "t1") == ["01", "02"]
+
+
+async def test_opc_delete_needs_yes_and_deletes_only_the_named_threads(
+    db: str,
+) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for thread in ("t1", "t2", "keep"):
+            for checkpoint_id in ("01", "02"):
+                await put_checkpoint(saver, config(thread), checkpoint_id, ["value"])
+    delete = ("delete", db, "--thread-id", "t1", "--thread-id", "t2")
+    # each checkpoint is one row, and so is the list it stores
+    rows = [{"thread_id": "t1", "rows": 4}, {"thread_id": "t2", "rows": 4}]
+
+    refused = _run_opc(*delete, "--thread-id", "typo")
+    assert refused.returncode == 2
+    assert refused.stdout.splitlines() == [
+        "Would delete thread 't1': 4 row(s).",
+        "Would delete thread 't2': 4 row(s).",
+        "Would delete thread 'typo': 0 row(s).",
+    ]
+    assert "pass --yes" in refused.stderr
+    as_json = _run_opc(*delete, "--json")
+    assert as_json.returncode == 2
+    assert json.loads(as_json.stdout) == {"deleted": False, "threads": rows}
+    assert await root_ids(db, "t1") == await root_ids(db, "t2") == ["01", "02"]
+
+    deleted = _run_opc(*delete, "--yes", "--json")
+    assert deleted.returncode == 0, deleted.stderr
+    assert json.loads(deleted.stdout) == {"deleted": True, "threads": rows}
+    for table in ("checkpoints", "checkpoint_blobs", "opc_thread_head"):
+        left = await fetch(db, f"SELECT DISTINCT thread_id FROM {table}")  # noqa: S608 -- fixed names
+        assert left == [("keep",)]
+
+
+async def test_opc_delete_that_fails_deletes_none_of_the_threads(db: str) -> None:
+    await _put_idle(db, "good", "bad")
+    await fail_checkpoint_deletes(db, "bad", "40P01")
+
+    proc = _run_opc("delete", db, "--thread-id=good", "--thread-id=bad", "--yes")
+
+    assert proc.returncode == 1
+    assert proc.stderr.startswith("opc delete: injected")
+    assert proc.stdout == ""
+    assert await root_ids(db, "good") == ["01"]
