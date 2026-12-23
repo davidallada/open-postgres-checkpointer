@@ -609,3 +609,24 @@ def test_cli_forwards_calibrate_and_rehydrate_verbatim(
     )
     assert proc.returncode == 0, proc.stderr
     assert __version__ in proc.stdout
+
+
+@pytest.mark.parametrize("command", ["setup", "rehydrate"])
+@pytest.mark.parametrize(
+    "conninfo",
+    [
+        "postgresql://u:not-a-real-pw@[::1/db",
+        "postgresql://u:not-a-real-pw@[::1]x/db",
+        "host=h password=two not-a-real-pw",
+    ],
+    ids=["open-bracket", "after-bracket", "unquoted-space"],
+)
+def test_a_malformed_conninfo_is_refused_without_its_password(
+    capsys: pytest.CaptureFixture[str], command: str, conninfo: str
+) -> None:
+    """libpq quotes the text it could not parse, and a job's log keeps stderr."""
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([command, conninfo])
+    assert exited.value.code == 1
+    leaked = "not-a-real-pw" in capsys.readouterr().err
+    assert not leaked, "stderr holds the password"
