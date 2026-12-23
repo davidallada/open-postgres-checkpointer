@@ -267,7 +267,8 @@ class ThreadExport:
             raw = gzip.decompress(data)
             parsed = json.loads(raw.decode("utf-8"))
         # gzip raises EOFError for a cut stream and zlib.error for a damaged one
-        except (OSError, EOFError, zlib.error, UnicodeDecodeError, ValueError) as e:
+        # and json RecursionError for deep nesting
+        except (OSError, EOFError, zlib.error, RecursionError, ValueError) as e:
             msg = f"invalid ThreadExport bundle: {e}"
             raise ValueError(msg) from e
         obj = _require_dict(parsed, "root")
@@ -456,26 +457,36 @@ def _check_checkpoint(c: ExportedCheckpoint) -> None:
 _VALUE_LIMIT: Final = (1 << 30) - 4096
 
 
+def _refuse_size(row: str, size: int) -> NoReturn:
+    msg = (
+        f"export bundle {row} holds a value of {size} bytes; Postgres takes "
+        + f"less than 1 GiB in one statement, so at most {_VALUE_LIMIT} here"
+    )
+    raise ValueError(msg)
+
+
 def _check_value(row: str, typ: str | None, value: bytes | None) -> None:
     if typ is not None and typ.startswith(_patch.OUR_PREFIX):
         msg = f"export bundle {row} holds non-portable encoding {typ!r}"
         raise ValueError(msg)
     if value is not None and len(value) > _VALUE_LIMIT:
-        msg = (
-            f"export bundle {row} holds a value of {len(value)} bytes; Postgres takes "
-            + f"less than 1 GiB in one statement, so at most {_VALUE_LIMIT} here"
-        )
-        raise ValueError(msg)
+        _refuse_size(row, len(value))
+
+
+def _blob_name(b: ExportedBlob) -> str:
+    return f"blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r})"
+
+
+def _write_name(w: ExportedWrite) -> str:
+    return f"write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, {w.task_id!r}, {w.idx})"
 
 
 def _check_blob(b: ExportedBlob) -> None:
-    row = f"blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r})"
-    _check_value(row, b.type, b.blob)
+    _check_value(_blob_name(b), b.type, b.blob)
 
 
 def _check_write(w: ExportedWrite) -> None:
-    row = f"write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, {w.task_id!r}, {w.idx})"
-    _check_value(row, w.type, w.blob)
+    _check_value(_write_name(w), w.type, w.blob)
 
 
 _Row = TypeVar("_Row", ExportedCheckpoint, ExportedBlob, ExportedWrite)
@@ -700,6 +711,9 @@ _STREAM_OPTIONS: Final[dict[int, int]] = {
     zstd.CompressionParameter.checksum_flag: 1,
 }
 _RECORD_LENGTH: Final = struct.Struct(">I")
+#: The longest header an import reads: a checkpoint's is its whole row, which goes to
+#: Postgres in one statement too.
+_HEADER_LIMIT: Final = _VALUE_LIMIT
 _GZIP_MAGIC: Final = 0x1F  # version 1 bundles start with it, zstd frames never do
 
 _ExportedRow = ExportedCheckpoint | ExportedBlob | ExportedWrite
@@ -1003,12 +1017,18 @@ class _StreamReader:
             if len(self._data) < _RECORD_LENGTH.size:
                 return None
             (length,) = _RECORD_LENGTH.unpack_from(self._data)
+            # here and for `size`, before the bytes are held: a few can decompress to many
+            if length > _HEADER_LIMIT:
+                self._refuse(
+                    f"a record's header takes {length} bytes, more than {_HEADER_LIMIT}"
+                )
             if len(self._data) < _RECORD_LENGTH.size + length:
                 return None
             del self._data[: _RECORD_LENGTH.size]
             try:
                 parsed = json.loads(self._cut(length))
-            except ValueError as e:  # UnicodeDecodeError and JSONDecodeError are ones
+            # UnicodeDecodeError and JSONDecodeError are ValueErrors
+            except (RecursionError, ValueError) as e:
                 self._refuse(f"a record's header is not JSON: {e}", e)
             self._header = _require_dict(parsed, "record")
         size = self._header.get("size")
@@ -1017,12 +1037,23 @@ class _StreamReader:
         elif type(size) is not int or size < 0:
             msg = "export bundle field 'size' must be a non-negative int or null"
             raise ValueError(msg)
+        elif size > _VALUE_LIMIT:
+            self._refuse_value(self._header, size)
         elif len(self._data) < size:
             return None
         else:
             value = self._cut(size)
         header, self._header = self._header, None
         return header, value
+
+    def _refuse_value(self, header: dict[str, Any], size: int) -> NoReturn:
+        """Refuse a value by its announced ``size``, naming its row."""
+        kind = header.get("kind")
+        if kind == "blob":
+            _refuse_size(_blob_name(_parse_blob(header, None)), size)
+        if kind == "write":
+            _refuse_size(_write_name(_parse_write(header, b"")), size)
+        self._refuse(f"a {kind!r} record has a value of {size} bytes")
 
     def _cut(self, length: int) -> bytes:
         """The first ``length`` bytes of ``self._data``, removed from it."""

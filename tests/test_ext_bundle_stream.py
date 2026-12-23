@@ -169,6 +169,16 @@ async def _import(chunks: Iterable[bytes] | AsyncIterator[bytes]) -> str:
             id="negative-size",
         ),
         pytest.param(
+            frame(THREAD + record({**WRITE_FIELDS, "size": 1 << 40})),
+            rf"write \(.*\) holds a value of {1 << 40} bytes",
+            id="write-too-large",
+        ),
+        pytest.param(
+            frame(THREAD + record({**CHECKPOINT_FIELDS, "size": 1 << 40})),
+            f"a 'checkpoint' record has a value of {1 << 40} bytes",
+            id="checkpoint-with-a-value",
+        ),
+        pytest.param(
             frame(THREAD + record({**WRITE_FIELDS, "size": None}) + end(0, 0, 1)),
             "'size'",
             id="write-without-value",
