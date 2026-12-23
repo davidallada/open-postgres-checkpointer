@@ -16,9 +16,16 @@ channel value of every checkpoint they return.
 `ext.alist_checkpoints(saver, config, *, filter, before, limit)` (sync: `list_checkpoints`) will
 yield a `CheckpointInfo(config, parent_config, metadata, created_at)` for each checkpoint `alist`
 yields for the same arguments, in the same order. It reads `checkpoints` and the thread's head row,
-never a stored value or a pending write. In one namespace each page is one statement that reads the
-primary key backwards from a cursor. Without a namespace it reads the matching keys first and then
-loads entries by key, as `alist` does.
+never `checkpoint_blobs` or `checkpoint_writes`. Small values that LangGraph keeps inline sit in the
+`checkpoints` row; they are not returned. In one namespace each page is one statement that starts at
+a cursor and reads the primary key backwards until the page is full. When a page takes nearly the
+whole thread, Postgres may read all of it and sort instead. Without a namespace it reads the
+matching keys first and then loads entries by key, as `alist` does.
+
+The filter is written as `CASE WHEN metadata @> … THEN 1 ELSE 0 END <> 0`. With a plain `@>` and a
+generic plan, Postgres expects almost no match, and reads and sorts the whole thread for each page:
+4,000 rows for a page of 5 in our test. Written this way, a filtered page gets the plan of an
+unfiltered one.
 
 The configs are `alist`'s, with its fence token on root checkpoints.
 
@@ -42,8 +49,8 @@ The configs are `alist`'s, with its fence token on root checkpoints.
 - An entry's `config` can replace one from `alist` or `aget_state_history` in `aget_tuple`, in
   `before` and in a graph run.
 - Each listed checkpoint costs one more primary-key probe, for the head row the token needs.
-- A filter is checked against each checkpoint's metadata in turn, so one that matches few
-  checkpoints reads the rest of the namespace. No index is added
+- A filter is checked against each checkpoint's metadata, newest first, until the page is full, so
+  one that matches few checkpoints can read the whole namespace. No index is added
   ([ADR-0016](0016-no-run-id-index.md)).
 
 ## References

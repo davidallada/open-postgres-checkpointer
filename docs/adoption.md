@@ -267,8 +267,8 @@ refuses calls in child processes with `CheckpointerError`.
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
 - **Undo menu or history panel.** `ext.alist_checkpoints` (or `list_checkpoints` for the sync saver)
-  lists a thread's checkpoints newest first with their metadata and parents, and reads no channel
-  value. With `filter={"source": "input"}` there is one entry per user turn, and its
+  lists a thread's checkpoints newest first with their metadata and parents, and loads no channel
+  values. With `filter={"source": "input"}` there is one entry per user turn, and its
   `parent_config` is the state before that turn, or None for the first:
 
   ```python

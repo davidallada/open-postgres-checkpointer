@@ -736,18 +736,26 @@ LIMIT %(limit)s
 
 # ── alist_checkpoints ───────────────────────────────────────────────────────────────────
 
-# What an entry is made of: no value, no write. ``head_seq`` is for the fence's token, as in
+# What an entry is made of: no row of values or writes. ``head_seq`` is for the fence's token, as in
 # core's ``_read_sql``.
 _TIMELINE_COLUMNS: LiteralString = """
     c.thread_id, c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.metadata,
     c.checkpoint ->> 'ts' AS created_at,
     (SELECT h.seq FROM opc_thread_head h WHERE h.thread_id = c.thread_id) AS head_seq"""
 
+# ``metadata @> filter``, written so that the planner takes nearly every row to match. It
+# takes a bare ``@>`` with a parameter to match almost none: a page then looks as if it must
+# read the whole thread anyway, and it reads and sorts the thread for every page.
+TIMELINE_FILTER: LiteralString = (
+    "CASE WHEN metadata @> %(filter)s THEN 1 ELSE 0 END <> 0"
+)
+
 
 def timeline_sql(where: LiteralString) -> LiteralString:
     """The entries of the first ``%(limit)s`` checkpoints meeting ``where`` (a fixed
     predicate on ``checkpoints``), in core's ``ORDER``. With the thread and namespace fixed,
-    the primary key read backwards serves the order and stops at the cursor."""
+    the primary key read backwards serves the order and stops once the page is full. When a
+    page takes nearly the whole thread, Postgres may read all of it and sort instead."""
     return f"""
 SELECT {_TIMELINE_COLUMNS}
 FROM checkpoints c

@@ -305,6 +305,9 @@ async def test_list_checkpoints_sync_parity(db: str) -> None:
 _SCOPE: LiteralString = "thread_id = $1 AND checkpoint_ns = $2"
 
 
+_FILTER: LiteralString = ext_sql.TIMELINE_FILTER.replace("%(filter)s", "$5")
+
+
 def _nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
     return [plan, *(n for p in plan.get("Plans", []) for n in _nodes(p))]
 
@@ -319,6 +322,9 @@ async def test_a_page_reads_the_primary_key_backwards_and_no_more_than_the_page(
         "first": _SCOPE,
         "rest": f"{_SCOPE} AND checkpoint_id < $4",
         "both": f"{_SCOPE} AND checkpoint_id < $4 AND checkpoint_id < $4",
+        # every checkpoint here matches `{}`, so a page still needs no more than its own rows
+        "filtered": f"{_SCOPE} AND {_FILTER}",
+        "filtered_rest": f"{_SCOPE} AND {_FILTER} AND checkpoint_id < $4",
     }
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await conn.execute("ALTER TABLE checkpoints SET (autovacuum_enabled = false)")
@@ -332,13 +338,15 @@ async def test_a_page_reads_the_primary_key_backwards_and_no_more_than_the_page(
         )
         for name, where in pages.items():
             await conn.execute(
-                sql.SQL("PREPARE {} (text, text, bigint, text) AS ").format(
+                sql.SQL("PREPARE {} (text, text, bigint, text, jsonb) AS ").format(
                     sql.Identifier(name)
                 )
                 + sql.SQL(ext_sql.timeline_sql(where).replace("%(limit)s", "$3"))
             )
             await conn.execute(
-                sql.SQL("EXECUTE {} ('t', '', 10, '1')").format(sql.Identifier(name))
+                sql.SQL("EXECUTE {} ('t', '', 10, '1', '{{}}')").format(
+                    sql.Identifier(name)
+                )
             )
         # one thread with half of all rows, and 200 of 20, their ids interleaved with its own
         await conn.execute(
@@ -355,7 +363,7 @@ async def test_a_page_reads_the_primary_key_backwards_and_no_more_than_the_page(
         for name in pages:
             cur = await conn.execute(
                 sql.SQL(
-                    "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE {} ({}, '', 10, {})"
+                    "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE {} ({}, '', 10, {}, '{{}}')"
                 ).format(
                     sql.Identifier(name), sql.Literal(thread), sql.Literal("00003000")
                 )

@@ -74,8 +74,8 @@ async def alist_checkpoints(
     """Yield checkpoints newest first without reading their values, for a history panel, an
     undo menu or a branch picker.
 
-    The arguments select the checkpoints `alist` selects, in the same order. Stored values
-    and pending writes are neither read nor decoded.
+    The arguments select the checkpoints `alist` selects, in the same order. The tables of
+    channel values and pending writes are not read, and nothing is decoded.
 
     Name the namespace: `checkpoint_ns` is `""` for the graph's own checkpoints. Without it
     the checkpoints of every subgraph are listed too, and the keys of all matching
@@ -84,8 +84,8 @@ async def alist_checkpoints(
     `filter={"source": "input"}` lists one checkpoint per user turn, the one stored before
     the turn ran; its `parent_config` is the state before that turn. A run with
     `durability="exit"` stores no such checkpoint. `filter={"run_id": ...}` lists one run's
-    checkpoints. A filter that matches few checkpoints reads the metadata of the others
-    until `limit` is reached.
+    checkpoints. A filter is checked against each checkpoint's metadata, newest first, until
+    `limit` have matched, so one that matches few checkpoints can read the whole thread.
 
     Pages are separate statements, not one snapshot: a checkpoint deleted while the caller
     iterates may be left out, and a newer one written meanwhile is not listed.
@@ -115,7 +115,7 @@ async def alist_checkpoints(
             wheres.append("checkpoint_id = %(checkpoint_id)s")
             params["checkpoint_id"] = checkpoint_id
     if filter:
-        wheres.append("metadata @> %(filter)s")
+        wheres.append(_ext_sql.TIMELINE_FILTER)
         params["filter"] = Jsonb(filter)
     if before is not None:
         wheres.append("checkpoint_id < %(before)s")
