@@ -49,6 +49,7 @@ upstream on disk by construction.
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
 | Export and import of a thread as a stream, in memory that does not grow with it (`open_postgres_checkpointer.ext`: `aexport_thread_stream`, `aimport_thread_stream`) | Ships ([ADR-0052](adr/0052-streamed-export-bundle.md)) |
 | Extended reads, thread forking, and portable export/import (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `aget_latest_channel_values`, `afork_thread`, `aexport_thread`, `aimport_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md), [ADR-0054](adr/0054-fork-without-history.md)) |
+| The checkpoint a thread had at a given time (`open_postgres_checkpointer.ext.aget_checkpoint_at`) | Ships ([ADR-0064](adr/0064-checkpoint-at-a-time.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`

@@ -13,6 +13,10 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.as_of import (
+        aget_checkpoint_at,
+        get_checkpoint_at,
+    )
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
     from open_postgres_checkpointer.ext.history import (
         ChannelVersion,
@@ -76,6 +80,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_channel_values",
     ),
+    "aget_checkpoint_at": (
+        "open_postgres_checkpointer.ext.as_of",
+        "aget_checkpoint_at",
+    ),
     "aget_latest_channel_values": (
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_channel_values",
@@ -104,6 +112,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "get_channel_values",
     ),
+    "get_checkpoint_at": ("open_postgres_checkpointer.ext.as_of", "get_checkpoint_at"),
     "get_latest_channel_values": (
         "open_postgres_checkpointer.ext.reads",
         "get_latest_channel_values",
@@ -133,6 +142,7 @@ __all__ = [
     "afork_thread",
     "aget_channel_history",
     "aget_channel_values",
+    "aget_checkpoint_at",
     "aget_latest_channel_values",
     "aget_latest_tuples",
     "aimport_thread",
@@ -143,6 +153,7 @@ __all__ = [
     "fork_thread",
     "get_channel_history",
     "get_channel_values",
+    "get_checkpoint_at",
     "get_latest_channel_values",
     "get_latest_tuples",
     "import_thread",
