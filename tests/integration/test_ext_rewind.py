@@ -237,7 +237,12 @@ async def test_an_undone_turn_leaves_nothing_and_the_next_one_runs_as_if_it_neve
     assert "undone" not in str(await _said(app, "t"))
     assert await _said(app, "t") == await _said(app, "clean")
     assert await _history(app, "t") == await _history(app, "clean")
-    assert await counts(db, "t") == await counts(db, "clean")
+    # not how many values are patches: the size limit that decides it is so close here that
+    # the random message ids can tip it
+    either_form = {"opc_blob_patch": None}
+    assert (await counts(db, "t")) | either_form == (
+        await counts(db, "clean")
+    ) | either_form
 
 
 @pytest.mark.parametrize("durability", ["async", "exit"])
