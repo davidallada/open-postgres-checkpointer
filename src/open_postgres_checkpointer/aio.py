@@ -102,7 +102,7 @@ from langgraph.checkpoint.serde.types import (
     TASKS,
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
 )
-from psycopg import AsyncConnection, Connection
+from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
     DeadlockDetected,
     ForeignKeyViolation,
@@ -242,7 +242,8 @@ class SweepReport:
     ``DeadlockDetected`` (a prune of the same thread); the next call tries them
     again."""
     more: bool
-    """Whether more idle threads were found than the call's ``max_threads``."""
+    """Whether more idle threads were found than the call's ``max_threads``, or an error
+    ended the call after it had deleted some."""
     thread_ids: tuple[str, ...] = field(default=(), compare=False)
     """The threads counted in ``swept``, longest idle first, so an application can delete
     what it keeps beside each thread. Two reports are equal when their counts are."""
@@ -1531,6 +1532,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         also skips a candidate a put is writing or that changed since it was picked. A
         dry run never clears `more`, so do not call it in a loop.
 
+        A database error, such as a lost connection or a pool with none to give back, is
+        raised only while no thread is deleted yet. Later it ends the call, which returns its
+        report with `more` true, as no other call can name the threads that are gone; an
+        error that lasts is raised by the next call. When a connection is lost while a delete
+        commits, that thread may be gone and not named.
+
         Cancelling a call leaves every thread swept or untouched. A thread swept under a
         running run is gone; that run's next put raises
         [`ThreadConflictError`][open_postgres_checkpointer.ThreadConflictError], so
@@ -1596,30 +1603,40 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         skipped = failed = 0
         swept: list[str] = []
         remaining = deque(candidates)
-        while remaining:
-            async with self._connection() as conn:
-                while remaining:
-                    # a held connection outlives neither the saver nor its pool
-                    self._check_open(check_pool=True)
-                    candidate = remaining.popleft()
-                    try:
-                        deleted = await self._sweep_thread(conn, candidate, idle_for)
-                    except (
-                        ForeignKeyViolation,
-                        SerializationFailure,
-                        DeadlockDetected,
-                    ):
-                        failed += 1
-                        left_alone.add(candidate["thread_id"])
-                    else:
-                        if deleted:
-                            swept.append(candidate["thread_id"])
-                        else:
-                            skipped += 1
+        try:
+            while remaining:
+                async with self._connection() as conn:
+                    while remaining:
+                        # a held connection outlives neither the saver nor its pool
+                        self._check_open(check_pool=True)
+                        candidate = remaining.popleft()
+                        try:
+                            deleted = await self._sweep_thread(
+                                conn, candidate, idle_for
+                            )
+                        except (
+                            ForeignKeyViolation,
+                            SerializationFailure,
+                            DeadlockDetected,
+                        ):
+                            failed += 1
                             left_alone.add(candidate["thread_id"])
-                    # returned now, the pool gives it to whoever has waited longest
-                    if self.pool.get_stats()["requests_waiting"]:
-                        break
+                        else:
+                            if deleted:
+                                swept.append(candidate["thread_id"])
+                            else:
+                                skipped += 1
+                                left_alone.add(candidate["thread_id"])
+                        # returned now, the pool gives it to whoever has waited longest
+                        if self.pool.get_stats()["requests_waiting"]:
+                            break
+        except PoolClosed:
+            raise  # the application closed it, as when the saver is closed
+        except Error:
+            # the report is the only thing that ever names the threads already deleted
+            if not swept:
+                raise
+            more = True
         # 3. Drop the swept threads' cached bases, in one scan of the cache. A base of
         # a swept thread held meanwhile is safe, as aput retries a patch whose base is
         # gone.

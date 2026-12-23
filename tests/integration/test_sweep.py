@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import AsyncConnection, AsyncCursor, sql
+from psycopg import AsyncConnection, AsyncCursor, OperationalError, sql
 from psycopg.conninfo import make_conninfo
 from psycopg_pool import AsyncConnectionPool
 
@@ -709,6 +709,68 @@ async def test_a_sweep_hands_its_connection_to_a_waiting_client_between_threads(
     assert sent == ["sweep", "read", "sweep", "sweep"]
 
 
+async def test_a_sweep_that_gets_no_connection_back_still_names_what_it_deleted(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The client it gave its connection to keeps it past the pool's timeout. ``t0`` is
+    gone by then, and no later call can name it, so what the application keeps beside the
+    thread would never be deleted."""
+    for i in range(3):
+        await put_checkpoint(ours, config(f"t{i}"), "01")
+    async with (
+        paused_before(db, _sql.SWEEP_DELETE_SQL, pool_size=1) as (saver, arrived, go),
+        asyncio.timeout(30),
+    ):
+        saver.pool.timeout = 0.2
+
+        async def keep_the_connection() -> None:
+            async with saver.pool.connection(timeout=30):
+                await asyncio.wait([sweep])
+
+        sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
+        await arrived.wait()
+        client = asyncio.create_task(keep_the_connection())
+        while not saver.pool.get_stats()["requests_waiting"]:
+            await asyncio.sleep(0.01)
+        go.set()
+        await client
+        report = await sweep
+        rest = await saver.asweep_expired(timedelta(0))
+
+    assert (report.thread_ids, report.more) == (("t0",), True)
+    assert (rest.thread_ids, rest.more) == (("t1", "t2"), False)
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+async def test_a_sweep_that_loses_its_connection_names_what_it_deleted_or_raises(
+    ours: AsyncOpenPostgresCheckpointer, db: str, nth: int
+) -> None:
+    """Killed before the ``nth`` thread's delete. With nothing deleted there is nothing to
+    name, and the error must not look like a pass that found no work."""
+    for i in range(3):
+        await put_checkpoint(ours, config(f"t{i}"), "01")
+    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, nth) as (saver, arrived, go):
+        sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()
+        await execute(
+            db,
+            """SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+               WHERE datname = current_database() AND state = 'idle in transaction'""",
+        )
+        go.set()
+        if nth == 1:
+            with pytest.raises(OperationalError):
+                await sweep
+        else:
+            report = await sweep
+            assert report == SweepReport(swept=1, skipped=0, failed=0, more=True)
+            assert report.thread_ids == ("t0",)
+        rest = await saver.asweep_expired(timedelta(0))
+
+    assert rest.thread_ids == ("t0", "t1", "t2")[nth - 1 :]
+
+
 async def test_a_saver_closed_during_a_sweep_stops_it_before_the_next_thread(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
@@ -791,10 +853,10 @@ async def test_two_sweeps_at_once_sweep_each_thread_exactly_once(
 @asynccontextmanager
 async def _paused_at(
     uri: str, statement: str, nth: int
-) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event]]:
-    """A saver that, about to send ``statement`` for the ``nth`` time, sets the event
-    and waits until cancelled."""
-    arrived = asyncio.Event()
+) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
+    """A saver that, about to send ``statement`` for the ``nth`` time, sets the first event
+    and waits for the second."""
+    arrived, go = asyncio.Event(), asyncio.Event()
     sent = 0
 
     class Pausing(AsyncCursor[Any]):
@@ -804,11 +866,11 @@ async def _paused_at(
                 sent += 1
                 if sent == nth:
                     arrived.set()
-                    await asyncio.Event().wait()
+                    await go.wait()
             return await super().execute(query, *args, **kwargs)
 
     async with saver_with_cursor(uri, Pausing) as saver:
-        yield saver, arrived
+        yield saver, arrived, go
 
 
 async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_or_gone(
@@ -819,7 +881,7 @@ async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_o
     gone with the cancelled transaction."""
     for thread in ("t0", "t1", "t2"):
         await put_checkpoint(ours, config(thread), "01")
-    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived):
+    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived, _go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
             await arrived.wait()

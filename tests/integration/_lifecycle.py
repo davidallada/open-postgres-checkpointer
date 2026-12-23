@@ -677,7 +677,7 @@ async def barrier(uri: str) -> AsyncGenerator[Barrier]:
 
 @asynccontextmanager
 async def paused_before(
-    uri: str, statement: str
+    uri: str, statement: str, *, pool_size: int = 4
 ) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
     """A saver that, about to send ``statement``, sets the first event and waits for the
     second: a seam between two statements of one transaction, which a trigger cannot
@@ -691,7 +691,7 @@ async def paused_before(
                 await go.wait()
             return await super().execute(query, *args, **kwargs)
 
-    async with saver_with_cursor(uri, Pausing) as saver:
+    async with saver_with_cursor(uri, Pausing, pool_size=pool_size) as saver:
         yield saver, arrived, go
 
 

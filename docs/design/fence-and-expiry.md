@@ -335,7 +335,9 @@ and refuses; `copy_thread` from it reads one snapshot, as today.
 transaction, so cancelling the call rolls back at most one thread and a re-run continues. The old
 repository's "sweeper cancellation fix" was `psycopg>=3.3.6`, which this repository already requires (`pyproject.toml`). The
 sweeper uses the saver's own pool, so an earlier design's lost connection settings cannot recur, and
-its failures raise typed errors or are counted, never swallowed. Rows are not bounded within one
+its failures raise typed errors or are counted, never swallowed. An error after the first delete,
+a lost connection say, ends the pass with the report of what it deleted and `more` true, since no
+later pass can name those threads; the next pass raises it if it lasts. Rows are not bounded within one
 thread: a thread is deleted whole or not at all, the same unit as `adelete_thread`. Splitting a
 large thread across statements would show half-deleted threads to readers.
 

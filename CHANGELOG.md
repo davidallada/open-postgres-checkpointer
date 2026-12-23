@@ -200,6 +200,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no thread instead of raising `DatetimeFieldOverflow`.
 - The same functions accept any `max_threads`. `sys.maxsize`, for "no limit", raised
   `NumericValueOutOfRange`.
+- `asweep_expired` and `sweep_expired` name the threads they deleted also when a database error, such
+  as a lost connection or a pool timeout, stops them: they return the report, with `more` true. They
+  raised the error, and no later call could name those threads. An error before the first delete is
+  still raised.
 - `ext.asweep_thin`, `ext.sweep_thin` and `opc thin` thin a thread whose id is the empty string.
   They passed over it.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
