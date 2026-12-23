@@ -619,6 +619,17 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         """Whether this saver may insert bases into ``_base_cache``."""
         return not self._full_copies and not self._codec_state.closed
 
+    def _dump(self, value: Any) -> tuple[str, bytes]:
+        """The serde's ``(type, bytes)`` for ``value``, in bytes nothing else can change.
+
+        LangGraph's serde returns a ``bytearray`` value itself, and a node may grow it while
+        the put waits for the database. The stored full copy would then differ from the base
+        held for it, and no other saver could read the patches made against that base.
+        """
+        typ, raw = self.serde.dumps_typed(value)
+        _patch.refuse_reserved_type(typ)
+        return typ, bytes(raw)  # no copy when it is `bytes` already
+
     async def _on_codec_thread(self, fn: Callable[[], _T]) -> _T:
         """Run ``fn`` on the saver's codec thread and return its result."""
         # After from_conn_string exits, the pool and codec thread are shut down: raise
@@ -772,8 +783,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 missing_limits: dict[str, int] = {}
                 built_bases: dict[str, _patch.Base] = {}
                 for k in changed:
-                    typ, raw = self.serde.dumps_typed(blob_values[k])
-                    _patch.refuse_reserved_type(typ)
+                    typ, raw = self._dump(blob_values[k])
                     v = _Value(k, str(new_versions[k]), typ, raw)
                     vals.append(v)
                     if full_copies:
@@ -1063,9 +1073,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
-        dumped = [self.serde.dumps_typed(v) for _, v in by_idx.values()]
-        for typ, _ in dumped:
-            _patch.refuse_reserved_type(typ)
+        dumped = [self._dump(v) for _, v in by_idx.values()]
 
         def encode() -> list[_patch.Encoded]:
             """Each write in the form to write now."""
