@@ -176,6 +176,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
   time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. The
   server now sends no value past the cap.
+- `alist_threads` and `list_threads` no longer compare every root checkpoint with every other on a
+  `checkpoints` table that Postgres has not analysed yet. With 40,000 root checkpoints, a page of
+  20 threads made about 8.8 million row reads and comparisons; it now makes 762. The entries are the
+  same.
 - `aprune`, `asweep_thin` and `adelete_for_runs` walk history that kept `DeltaChannel` checkpoints
   share once, not once per kept checkpoint, so the rows visited grow with the thread instead of
   with its square. What they keep is unchanged.
