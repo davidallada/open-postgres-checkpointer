@@ -364,16 +364,24 @@ async def test_the_step_after_the_target_runs_whole_again_after_a_failed_task(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     ran: list[str] = []
+    broken = [True]
+
+    async def written() -> set[str]:
+        got = await ours.aget_tuple(config("t"))
+        return {w[1] for w in (got.pending_writes if got else None) or []}
 
     def finishes(_: dict[str, Any]) -> dict[str, Any]:
         ran.append("finishes")
         return {"messages": [("ai", f"run {len(ran)}")]}
 
-    def fails(_: dict[str, Any]) -> dict[str, Any]:
-        if len(ran) < 2:
-            msg = "boom"
-            raise RuntimeError(msg)
-        return {}
+    async def fails(_: dict[str, Any]) -> dict[str, Any]:
+        if not broken:
+            return {}
+        async with asyncio.timeout(30):  # until the other task's result is stored
+            while "messages" not in await written():
+                await asyncio.sleep(0.02)
+        msg = "boom"
+        raise RuntimeError(msg)
 
     g: Any = StateGraph(_DeltaChat)
     g.add_node("finishes", finishes)
@@ -384,16 +392,13 @@ async def test_the_step_after_the_target_runs_whole_again_after_a_failed_task(
     with pytest.raises(RuntimeError, match="boom"):
         await app.ainvoke(user_message("hi"), config("t"), durability="sync")
     kept = await newest_root_id(db, "t")
-    failed = await ours.aget_tuple(config("t"))
-    assert failed is not None
-    assert {"messages", "__error__"} <= {w[1] for w in failed.pending_writes or []}
+    assert {"messages", "__error__"} <= await written()
+    broken.clear()
 
     report = await arewind_thread(ours, config("t", kept))
 
     assert report == RewindReport(checkpoint_ids=(), subgraph_checkpoints=0)
-    rewound = await ours.aget_tuple(config("t"))
-    assert rewound is not None
-    assert rewound.pending_writes == []
+    assert await written() == set()
     await app.ainvoke(None, config("t"))
     assert await _contents(app, "t") == ["hi", "run 2"]
 
@@ -804,17 +809,19 @@ async def test_a_subgraph_checkpoint_goes_by_its_id_or_by_the_root_it_ran_from(
                WHERE checkpoint_id = %s""",
             (root, checkpoint_id),
         )
+    # stays: no deleted checkpoint went on from this one, so nothing says it came after
+    await ours.aput_writes(
+        config("t", "a1", checkpoint_ns="child"), [("m", "kept")], "task"
+    )
     # a write whose checkpoint was never stored
     await ours.aput_writes(config("t", "c04"), [("m", "late")], "task")
 
     report = await arewind_thread(ours, config("t", "c02"))
 
     assert report == RewindReport(checkpoint_ids=("c03",), subgraph_checkpoints=3)
-    assert set(await read_back(ours, "t")) == {
-        ("", "c01"),
-        ("", "c02"),
-        ("child", "a1"),
-    }
+    left = await read_back(ours, "t")
+    assert set(left) == {("", "c01"), ("", "c02"), ("child", "a1")}
+    assert [w[1:] for w in left["child", "a1"][2]] == [("m", "kept")]
     assert await _unread_rows(db, "t") == []
 
 
