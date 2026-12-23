@@ -266,6 +266,26 @@ refuses calls in child processes with `CheckpointerError`.
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
+- **Branches.** Running a graph from an older checkpoint leaves the checkpoints after it in place,
+  so the thread then holds two branches, and `aget_state_history` lists both in one sequence.
+  `ext.aget_branches(saver, config)` (or `get_branches`) returns each branch's tip, newest first,
+  the checkpoint it forked from and its length. A branch picker, and a run that goes on from the
+  picked branch:
+
+  ```python
+  from open_postgres_checkpointer.ext import aget_branches
+
+  branches = await aget_branches(saver, {"configurable": {"thread_id": thread_id}})
+  for branch in branches:
+      state = await app.aget_state(branch.config)
+      print(branch.created_at, branch.length, branch.is_latest, state.values)
+
+  await app.ainvoke(new_input, branches[picked].config)
+  ```
+- **Subgraph calls.** `ext.alist_namespaces(saver, thread_id)` (or `list_namespaces`) lists the
+  thread's checkpoint namespaces, one per subgraph call, each with its latest checkpoint, also
+  for calls that have finished. `prefix="node"` lists the calls that node made and what they
+  called.
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
   on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
