@@ -42,6 +42,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
   `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
   `last_thread_id` resumes the pass.
+- `opc sweep --filter JSON`, `opc thin` and `opc delete`: expiry by metadata, thinning idle threads
+  and deleting named threads from the command line, so a scheduled job can run them. `--filter`
+  refuses `{}`, and `opc delete` without `--yes` only prints row counts and exits with code 2
+  ([ADR-0059](docs/adr/0059-destructive-commands.md)).
 
 ### Changed
 

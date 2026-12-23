@@ -324,7 +324,9 @@ def test_cli_sweep_dry_run_calls_once_without_looping(
             *,
             max_threads: int = 100,
             dry_run: bool = False,
+            filter: dict[str, Any] | None = None,  # noqa: A002 -- the saver's name
         ) -> SweepReport:
+            assert filter is None
             calls.append((idle_for, max_threads, dry_run))
             return SweepReport(swept=50, skipped=2, failed=0, more=True)
 
@@ -412,6 +414,75 @@ def test_cli_sweep_validates_arguments() -> None:
         with pytest.raises(SystemExit) as exited:
             cli_module.main(bad_args)
         assert exited.value.code == 2
+
+
+# ── opc sweep --filter, opc thin, opc delete ────────────────────────────────────────────
+
+
+@pytest.fixture
+def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test when the CLI goes as far as opening the database."""
+
+    def refuse(*_a: Any, **_kw: Any) -> None:
+        pytest.fail("the CLI opened a connection")
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        refuse,
+    )
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        *("", "tenant=a", "{}", "[]", '["tenant"]', '"a"', "1", "null"),
+        '{"tenant": "a", "tenant": "b"}',
+        '{"user": {"id": 1, "id": 2}}',
+    ],
+)
+def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
+    command: list[str], bad: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([*command, "--older-than", "1d", "--filter", bad])
+    assert exited.value.code == 2
+    assert "--filter" in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
+def test_cli_refuses_a_second_filter(
+    command: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The last one alone would match threads the first one leaves out."""
+    filters = ["--filter", '{"tenant": "a"}', "--filter", '{"plan": "free"}']
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([*command, "--older-than", "1d", *filters])
+    assert exited.value.code == 2
+    assert "--filter can be given only once" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["thin", "--older-than", "1d"],
+        ["thin", "--keep-last", "1"],
+        ["thin", "--older-than", "0s", "--keep-last", "1"],
+        ["thin", "--older-than", "1M", "--keep-last", "1"],
+        ["thin", "--older-than", "1d", "--keep-last", "0"],
+        ["thin", "--older-than", "1d", "--keep-last", "1", "--max-threads", "0"],
+        ["thin", "--older-than", "1d", "--keep-last", "1", "--dry-run"],
+        ["delete"],
+        ["delete", "--yes"],
+    ],
+)
+def test_cli_thin_and_delete_validate_arguments(bad_args: list[str]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(bad_args)
+    assert exited.value.code == 2
 
 
 def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
