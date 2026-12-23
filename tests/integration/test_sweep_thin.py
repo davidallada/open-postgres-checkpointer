@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import timedelta
 
 import pytest
@@ -20,7 +21,9 @@ from ._lifecycle import (
     META,
     all_read_back,
     backdate,
+    clocks_moved,
     config,
+    execute,
     fail_checkpoint_deletes,
     fetch,
     grow,
@@ -54,6 +57,37 @@ async def test_only_idle_threads_are_thinned_and_what_stays_reads_back(
     assert await fetch(db, touched) == before
 
 
+@pytest.mark.parametrize(
+    ("forward", "idle", "thinned"), [(True, "23:30", ()), (False, "24:30", ("t",))]
+)
+async def test_a_day_is_24_hours_across_a_clock_change(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    forward: bool,
+    idle: str,
+    thinned: tuple[str, ...],
+) -> None:
+    await grow(ours, "t", 3)
+    await execute(
+        db, "UPDATE opc_thread_head SET touched_at = now() - %s::interval", (idle,)
+    )
+    uri = clocks_moved(db, forward=forward)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        report = await asweep_thin(saver, timedelta(days=1), keep_last=1)
+
+    assert report.thread_ids == thinned
+
+
+async def test_a_period_longer_than_the_calendar_thins_nothing(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await grow(ours, "t", 3)
+
+    report = await asweep_thin(ours, timedelta.max, keep_last=1)
+
+    assert report.thread_ids == ()
+
+
 async def test_a_loop_visits_every_thread_once_and_the_next_pass_finds_no_work(
     ours: AsyncOpenPostgresCheckpointer,
 ) -> None:
@@ -80,6 +114,33 @@ async def test_a_loop_visits_every_thread_once_and_the_next_pass_finds_no_work(
     assert await asweep_thin(ours, timedelta(0), keep_last=1) == ThinReport(
         thread_ids=(), failed=0, more=False, last_thread_id=None
     )
+
+
+async def test_a_thread_whose_id_is_empty_is_thinned(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Its id sorts before every other, so nothing comes before it to start after."""
+    for thread in ("", "a"):
+        await grow(ours, thread, 3)
+
+    first = await asweep_thin(ours, timedelta(0), keep_last=1, max_threads=1)
+    rest = await asweep_thin(
+        ours, timedelta(0), keep_last=1, after_thread=first.last_thread_id
+    )
+
+    assert first == ThinReport(thread_ids=("",), failed=0, more=True, last_thread_id="")
+    assert rest.thread_ids == ("a",)
+    assert await all_read_back(ours, "") == 1
+
+
+async def test_the_largest_max_threads_takes_every_thread(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await grow(ours, "t", 3)
+
+    report = await asweep_thin(ours, timedelta(0), keep_last=1, max_threads=sys.maxsize)
+
+    assert (report.thread_ids, report.more) == (("t",), False)
 
 
 async def test_a_thread_is_picked_by_its_longest_namespace_not_by_all_of_them(

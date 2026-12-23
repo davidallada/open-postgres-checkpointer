@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -706,6 +707,8 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
 
     assert len(visited) == 4
     assert set(visited) == {"a", "B", "c", "D"}
+    whole = await compact(fresh_db, max_threads=sys.maxsize, dry_run=True)
+    assert whole.has_more is False
 
     # explicit thread_ids truncated by max_threads leaves last_thread_id=None.
     trunc = await compact(fresh_db, thread_ids=["a", "B"], max_threads=1, dry_run=True)

@@ -14,6 +14,7 @@ from psycopg import DataError, Error
 from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.retention import CONFLICTS, prune_each
 
@@ -288,7 +289,7 @@ async def asweep_older_than(
         {
             "after_thread": after_thread,
             "filter": Jsonb(filter or {}),  # every metadata object contains {}
-            "limit": max_threads + 1,
+            "limit": _core_sql.one_more(max_threads),
         },
     )
     picked = [row["thread_id"] for row in rows[:max_threads]]

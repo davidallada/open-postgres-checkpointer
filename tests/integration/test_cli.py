@@ -226,7 +226,7 @@ async def _put_idle(uri: str, *threads: str, checkpoints: int = 1) -> None:
         for thread in threads:
             for i in range(checkpoints):
                 await put_checkpoint(
-                    saver, tagged(thread, tenant=thread[0]), f"{i + 1:02}"
+                    saver, tagged(thread, tenant=thread[:1]), f"{i + 1:02}"
                 )
     for thread in threads:
         await backdate(uri, thread)
@@ -304,6 +304,16 @@ async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(
     assert "Thinned 1 thread(s) in 1 batch(es) (failed=0, more=false)" in rest.stdout
     assert "--after-thread" not in rest.stdout
     assert await root_ids(db, "t2") == ["02"]
+
+
+async def test_opc_thins_hint_names_a_thread_whose_id_is_empty(db: str) -> None:
+    await _put_idle(db, "", "t2", checkpoints=2)
+    await fail_checkpoint_deletes(db, "", "40001")
+
+    proc = _run_opc("thin", db, "--older-than=1h", "--keep-last=1", "--max-threads=1")
+
+    assert "(failed=1, more=true)" in proc.stdout
+    assert "--after-thread=''" in proc.stdout
 
 
 @pytest.mark.parametrize(

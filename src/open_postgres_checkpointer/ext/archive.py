@@ -13,6 +13,7 @@ from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationF
 from psycopg.rows import DictRow, tuple_row
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -172,7 +173,7 @@ async def _archive_expired(
         else _core_sql.SWEEP_CANDIDATES_SQL,
         {
             "idle_for": idle_for,
-            "limit": max_threads + 1,
+            "limit": _core_sql.one_more(max_threads),
             "dry_run": True,  # only for `has_newer_root`, which saves a useless export
             "filter": Jsonb(filter),
             "left_alone": list(left_alone),
@@ -290,7 +291,7 @@ async def _delete_unchanged(
     deleted = False
     async with (
         saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
-        conn.transaction(),
+        _connection.read_committed(conn),
         conn.cursor(row_factory=tuple_row) as cur,
     ):
         await cur.execute(_core_sql.SWEEP_LOCK_SQL, params)

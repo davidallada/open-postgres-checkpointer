@@ -222,6 +222,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   which names the channel, and stores nothing. This saver does not support that channel. With a
   custom serde that accepts any value, the first turn used to succeed and store a value that no
   later turn could read.
+- `asweep_expired`, `ext.asweep_thin`, `ext.aarchive_expired`, their sync twins and `opc sweep`,
+  `opc thin` and `opc archive` measure idle time as elapsed time. They counted a day as a calendar
+  day in the session's time zone, so after its clocks moved forward they deleted or thinned threads
+  up to an hour too early. A period too long for the calendar, such as `timedelta.max`, now matches
+  no thread instead of raising `DatetimeFieldOverflow`.
+- The same functions, `compact` and `calibrate` accept any `max_threads`. `sys.maxsize`, for "no
+  limit", raised `NumericValueOutOfRange`.
+- `asweep_expired` and `sweep_expired` name the threads they deleted also when a database error, such
+  as a lost connection or a pool timeout, stops them: they return the report, with `more` true, and
+  log the error. They raised it, and no later call could name those threads. An error before the
+  first delete is still raised.
+- `asweep_expired`, `ext.aarchive_expired`, `adelete_thread` and `aprune(strategy="delete")` (and
+  their sync twins) are safe beside a running write in a database whose
+  `default_transaction_isolation` is `repeatable read`. They could miss what the write had just
+  committed and leave its rows with no head row, where no sweep finds them.
+- A thread imported by `ext.aimport_thread_stream`, `ext.aimport_thread`, their sync twins or
+  `opc import` is idle from the end of the import. It counted from the start, so after an import that
+  took longer than a sweep's period the next sweep could delete the new thread.
+- `ext.asweep_thin`, `ext.sweep_thin` and `opc thin` thin a thread whose id is the empty string.
+  They passed over it.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.
