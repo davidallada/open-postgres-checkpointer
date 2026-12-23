@@ -246,16 +246,20 @@ _MAX_FILTER_DEPTH = 100
 
 def _check_jsonb_can_hold(value: Any) -> None:
     """Raise ``ValueError`` for what ``json.loads`` takes and ``jsonb`` may not: ``NaN``, an
-    infinity (also a number too large for a float), and deep nesting."""
+    infinity (also a number too large for a float), U+0000, half a surrogate pair, and deep
+    nesting."""
     level = [value]
     for _ in range(_MAX_FILTER_DEPTH + 1):
         if any(isinstance(v, float) and not math.isfinite(v) for v in level):
             msg = "NaN, Infinity and numbers too large for a float are not allowed"
             raise ValueError(msg)
+        if any(isinstance(v, str) and re.search("[\0\ud800-\udfff]", v) for v in level):
+            msg = "U+0000 and half a surrogate pair are not allowed in a string"
+            raise ValueError(msg)
         inner: list[Any] = []
         for v in level:
             if isinstance(v, dict):
-                inner += cast("dict[str, Any]", v).values()
+                inner += [x for item in cast("dict[str, Any]", v).items() for x in item]
             elif isinstance(v, list):
                 inner += cast("list[Any]", v)
         if not inner:
@@ -270,7 +274,8 @@ def _filter_from_args(
 ) -> dict[str, Any] | None:
     """``--filter``, or None without it. Refused, since each would match more threads than
     the user meant: ``{}``, a second ``--filter``, and a key given twice. Refused too, since
-    Postgres cannot hold them: numbers JSON does not have, and objects nested too deep."""
+    Postgres cannot hold them: numbers and characters ``jsonb`` does not have, and objects
+    nested too deep."""
     if args.filter is None:
         return None
     if len(args.filter) > 1:

@@ -472,6 +472,9 @@ def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
         '{"score": Infinity}',
         '{"score": 1e999}',
         '{"a": [{"b": -Infinity}]}',
+        '{"a": "x\\u0000"}',
+        '{"a": {"\\u0000": 1}}',
+        '{"a": ["\\ud800"]}',
         '{"a": ' * 101 + "1" + "}" * 101,
         '{"a": ' * 20_000 + "1" + "}" * 20_000,
         '{"a": ' * 200_000 + "1" + "}" * 200_000,
@@ -481,6 +484,9 @@ def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
         "infinity",
         "too-large",
         "nested",
+        "nul",
+        "nul-in-a-key",
+        "lone-surrogate",
         "101-deep",
         "too-deep",
         "unparsable",
@@ -497,8 +503,15 @@ def test_cli_refuses_a_filter_postgres_cannot_hold(
     assert "--filter" in capsys.readouterr().err.splitlines()[-1]
 
 
-def test_a_filter_may_be_nested_a_hundred_levels_deep() -> None:
-    raw = '{"a": ' * 100 + "1" + "}" * 100
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"a": ' * 100 + "1" + "}" * 100,
+        '{"\\ud83d\\ude00": "\\\\u0000 \\ud83d\\ude00"}',
+    ],
+    ids=["a-hundred-levels", "surrogate-pair"],
+)
+def test_a_filter_postgres_can_hold_is_taken(raw: str) -> None:
     parser = argparse.ArgumentParser()
     args = argparse.Namespace(filter=[raw])
     assert cli_module._filter_from_args(args, parser) == json.loads(raw)
