@@ -106,13 +106,84 @@ of them does it create all tables, in the path's first schema.
 - **A schema per tenant.** With a path such as `tenant_a, public`, a tenant without tables of its
   own uses the ones in `public`, if there are any, and shares their threads. To give it its own, run
   `setup()` once with `tenant_a` alone in the path.
+- **Upstream's tables in one schema, ours in a later one.** With `tenant_a, public`, upstream's
+  tables in `tenant_a` and a database of ours in `public`, `setup()` adds our tables to `tenant_a`.
+  Savers of this package that already run on that path have used `public`'s until then, and their
+  runs fail while `setup()` works. Here, stop them before `setup()` and start them after it.
 - **Tables in several schemas.** When there are migrations to apply and the path finds one
   database's tables in more than one schema, `setup()` changes nothing and raises
-  `MigrationError`, naming the tables in each. It never moves or drops a table.
+  `MigrationError`, naming the tables in each. It never moves or drops a table. See
+  [Repairing tables split over two schemas](#repairing-tables-split-over-two-schemas).
 - **Upstream's `setup()`** always creates its tables in the path's first schema. On a path that
-  finds them in a later one, calling it hides the threads behind new, empty tables. Up to version
-  1.4.0 ours did the same. The threads are still in the later schema: point the `search_path` at
-  that schema to read them.
+  finds them in a later one, calling it hides the threads behind new, empty tables. Do not call it
+  on such a path.
+
+### Repairing tables split over two schemas
+
+Up to version 1.4.0, our `setup()` split a database when the path found upstream's tables in a later
+schema. Each start did a part of it. After one start, `setup()` now raises `MigrationError`. After a
+second one it raises nothing, but `opc status` reports the foreign keys of `opc_blob_patch` and the
+index `opc_checkpoints_root_latest` as missing. Below, `app` is the path's first schema and `public` the one
+with the threads; put your own names in their place. Do not drop the tables in `app` or take `app`
+out of the path instead: `app.opc_blob_patch` is the only record of which full copy each patch needs.
+
+First see which state you have:
+
+```sql
+SELECT schemaname, tablename FROM pg_tables
+WHERE schemaname IN ('app', 'public') AND tablename ~ '^(checkpoint|opc_)' ORDER BY 1, 2;
+SELECT count(*) FROM app.checkpoint_migrations;
+SELECT DISTINCT n.nspname FROM pg_constraint k
+JOIN pg_class c ON c.oid = k.confrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE k.conrelid = 'app.opc_blob_patch'::regclass AND k.contype = 'f';
+```
+
+| | After one start | After a second start |
+| --- | --- | --- |
+| In `app` | `checkpoint_migrations`, `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head` | those, and `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` |
+| In `public` | `checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` | the same |
+| Rows in `app.checkpoint_migrations` | 0: this is the empty ledger | 10 |
+| Schema the last query names | `public` | `public` |
+| Threads | all in `public` | those written since the second start are in `app` |
+
+If yours differs in any row, these steps are not for it: change nothing and
+[open an issue](https://github.com/davidallada/open-postgres-checkpointer/issues). Otherwise take a
+backup, stop every saver on this database, upstream's too, and run the steps for your state as the
+owner of the tables. They are one transaction: when a statement fails, nothing has changed.
+
+After one start:
+
+```sql
+BEGIN;
+DROP TABLE app.checkpoint_migrations;
+ALTER TABLE app.opc_migrations SET SCHEMA public;
+ALTER TABLE app.opc_blob_patch SET SCHEMA public;
+ALTER TABLE app.opc_patching_off SET SCHEMA public;
+ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
+COMMIT;
+```
+
+After a second start, the threads in `app` are added to those in `public` first. A thread that went
+on after its history disappeared gets it back, and its newest checkpoint stays the newest:
+
+```sql
+BEGIN;
+INSERT INTO public.checkpoints SELECT * FROM app.checkpoints;
+INSERT INTO public.checkpoint_blobs SELECT * FROM app.checkpoint_blobs;
+INSERT INTO public.checkpoint_writes SELECT * FROM app.checkpoint_writes;
+DROP TABLE app.checkpoints, app.checkpoint_blobs, app.checkpoint_writes;
+DROP TABLE app.checkpoint_migrations;
+ALTER TABLE app.opc_migrations SET SCHEMA public;
+ALTER TABLE app.opc_blob_patch SET SCHEMA public;
+ALTER TABLE app.opc_patching_off SET SCHEMA public;
+ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
+COMMIT;
+```
+
+Then call `setup()` and start the savers, all of a version after 1.4.0: that one and older ones would
+split the tables again. The `search_path` can stay as it is.
 
 ## In a web service
 
@@ -154,7 +225,9 @@ async def turn(thread_id: str, request: Request, inputs: dict):
 
 Calling `await saver.setup()` at startup is safe across rolling replicas: concurrent boots are
 serialized by the migration lock, and on an already-current database `setup()` only reads the two
-migration ledgers and which schema the tables are in.
+migration ledgers and which schema the tables are in. The exception is a `search_path` with
+upstream's tables in one schema and ours in a later one
+([Which schema `setup()` uses](#which-schema-setup-uses)).
 
 ### Close a sync stream you stop reading
 

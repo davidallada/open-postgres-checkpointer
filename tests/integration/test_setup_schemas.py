@@ -7,18 +7,21 @@ usually followed by ``public``. ``test_pool.py`` covers a path of one schema.
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import InsufficientPrivilege
+from psycopg.errors import InsufficientPrivilege, UniqueViolation
 from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _migrations
 from open_postgres_checkpointer._errors import MigrationError
+from open_postgres_checkpointer.ext import aget_status
 
 from ._lifecycle import (
     all_read_back,
@@ -27,7 +30,9 @@ from ._lifecycle import (
     fetch,
     grow,
     opc_ledger,
+    put_step,
     put_values,
+    step_value,
 )
 from .test_setup import _migrate_to
 
@@ -453,7 +458,7 @@ async def test_setup_refuses_to_migrate_tables_split_over_two_schemas(
     assert "checkpoint_migrations, checkpoints" in message
     assert "in schema 'app'; " in message
     assert "in schema 'public'" in message
-    assert "SET SCHEMA" in message
+    assert "docs/adoption.md, 'Repairing tables split over two schemas'" in message
 
 
 async def test_a_current_database_spread_over_two_schemas_still_boots(
@@ -500,3 +505,149 @@ async def test_upgrading_a_schema_keeps_the_listing_index_of_the_one_behind_it(
 
     await _boot(fresh_db)
     assert await fetch(fresh_db, indexes) == [("app", True), ("public", True)]
+
+
+async def test_setup_on_a_connection_that_read_the_other_schemas_ledger(
+    fresh_db: str, app_uri: str
+) -> None:
+    """Every statement is prepared on first use, and a plan made while the path found
+    public's ledger keeps reading that one after ``setup()`` created app's."""
+    async with AsyncPostgresSaver.from_conn_string(app_uri) as upstream:
+        await upstream.setup()
+    await _boot(fresh_db)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        app_uri, min_size=1, max_size=1
+    ) as used:
+        await used.aget_tuple(config("t"))
+        await used.setup()
+
+    assert await _tables(fresh_db) == {"app": _ALL, "public": _ALL}
+    assert await opc_ledger(app_uri) == list(range(_migrations.OPC_HEAD + 1))
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
+        await grow(saver, "new", 2)
+
+
+def _documented_repair() -> tuple[str, str, str]:
+    """The SQL of docs/adoption.md's repair: the look, then the steps after one start and
+    after a second."""
+    text = (Path(__file__).parents[2] / "docs" / "adoption.md").read_text("utf-8")
+    section = text.split("\n### Repairing tables split over two schemas\n")[1]
+    look, one, two = re.findall(
+        r"```sql\n(.*?)```", re.split(r"\n##+ ", section)[0], re.DOTALL
+    )
+    return look, one, two
+
+
+async def _look(uri: str) -> list[list[tuple[Any, ...]]]:
+    """What each query of the documented look answers."""
+    queries = [q for q in _documented_repair()[0].split(";") if q.strip()]
+    return [await fetch(uri, q.encode()) for q in queries]
+
+
+async def _split_by_1_4_0(fresh_db: str, app_uri: str) -> None:
+    """What one start of 1.4.0 on ``app_uri`` leaves of a database upstream set up in
+    ``public``, and the patched thread its process then writes. It made both ledgers in
+    ``app``, still read upstream's in ``public`` through a prepared plan, and so ran only
+    our migrations, up to version 9."""
+    await _upstream_database(fresh_db)
+    await execute(app_uri, _migrations.MIGRATIONS[0])
+    await _migrate_to(app_uri, 0, 10)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as served:
+        served._codec_state.migrations_checked = True  # its setup() returned
+        await grow(served, "ours", 4)
+        assert served.stats().patch_writes == 3
+
+
+async def _assert_repaired(fresh_db: str, app_uri: str, path_uri: str) -> None:
+    """The patched thread reads, takes a patch more, and ``setup()`` has nothing to refuse."""
+    assert await _tables(fresh_db) == {"public": _ALL}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(path_uri) as saver:
+        assert await all_read_back(saver, "ours") == 4
+        last = await saver.aget_tuple(config("ours"))
+        assert last is not None
+        await put_step(saver, last.config, 5, step_value(5))
+        assert saver.stats().patch_writes == 1
+        await saver.setup()
+        assert await all_read_back(saver, "ours") == 5
+        assert (await aget_status(saver)).failures == ()
+    assert await _tables(fresh_db) == {"public": _ALL}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
+        await grow(saver, "new", 2)
+        assert await all_read_back(saver, "new") == 2
+
+
+@pytest.mark.parametrize("path", ["app,public", "public"])
+async def test_the_documented_repair_after_one_start_of_1_4_0(
+    fresh_db: str, app_uri: str, path: str
+) -> None:
+    await _split_by_1_4_0(fresh_db, app_uri)
+    with pytest.raises(MigrationError, match="more than one schema"):
+        await _boot(app_uri)
+    tables, app_ledger, keys_name = await _look(fresh_db)
+    assert {t for s, t in tables if s == "app"} == _ALL - _UPSTREAMS | {
+        "checkpoint_migrations"
+    }
+    assert {t for s, t in tables if s == "public"} == _UPSTREAMS
+    assert (app_ledger, keys_name) == ([(0,)], [("public",)])
+
+    await execute(fresh_db, _documented_repair()[1].encode())
+
+    uri = make_conninfo(fresh_db, options=f"-c search_path={path}")
+    await _assert_repaired(fresh_db, app_uri, uri)
+    await _assert_reads_upstreams_thread(uri)
+
+
+async def _second_start_of_1_4_0(app_uri: str, *, goes_on_at: str) -> None:
+    """The next process read the empty ledger in ``app`` and ran upstream's migrations
+    there. It served a new thread, and one whose history had disappeared."""
+    await _migrate_to(app_uri, _migrations.HEAD + 1, 0)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as served:
+        assert await served.aget_tuple(config("t")) is None
+        await put_values(served, "t", goes_on_at, {"m": ["hello again"]})
+        await grow(served, "since", 3)
+
+
+@pytest.mark.parametrize("path", ["app,public", "public"])
+async def test_the_documented_repair_after_a_second_start_of_1_4_0(
+    fresh_db: str, app_uri: str, path: str
+) -> None:
+    await _split_by_1_4_0(fresh_db, app_uri)
+    await _second_start_of_1_4_0(app_uri, goes_on_at="c2")
+    tables, app_ledger, keys_name = await _look(fresh_db)
+    assert {t for s, t in tables if s == "app"} == _ALL
+    assert {t for s, t in tables if s == "public"} == _UPSTREAMS
+    assert (app_ledger, keys_name) == ([(10,)], [("public",)])
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
+        await saver.setup()  # every table is found in app, so this says nothing
+        failures = (await aget_status(saver)).failures
+    assert {(f.code, f.name) for f in failures} == {
+        ("foreign_key_missing", "opc_blob_patch"),
+        ("index_missing", "opc_checkpoints_root_latest"),
+    }
+
+    await execute(fresh_db, _documented_repair()[2].encode())
+
+    uri = make_conninfo(fresh_db, options=f"-c search_path={path}")
+    await _assert_repaired(fresh_db, app_uri, uri)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        assert await all_read_back(saver, "since") == 3
+        history = [
+            (t.checkpoint["id"], t.checkpoint["channel_values"]["m"])
+            async for t in saver.alist(config("t"))
+        ]
+        assert history == [("c2", ["hello again"]), ("c1", ["hello"])]
+
+
+async def test_the_documented_repair_that_fails_changes_nothing(
+    fresh_db: str, app_uri: str
+) -> None:
+    """Both schemas hold a checkpoint of the same id."""
+    await _split_by_1_4_0(fresh_db, app_uri)
+    await _second_start_of_1_4_0(app_uri, goes_on_at="c1")
+    before = await _tables(fresh_db)
+
+    with pytest.raises(UniqueViolation):
+        await execute(fresh_db, _documented_repair()[2].encode())
+
+    assert await _tables(fresh_db) == before
+    assert await fetch(fresh_db, "SELECT count(*) FROM public.checkpoints") == [(5,)]

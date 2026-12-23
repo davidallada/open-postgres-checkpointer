@@ -346,10 +346,11 @@ def _schema_to_name(found: Mapping[str, _Found]) -> str | None:
         msg = (
             "setup() has migrations to apply, but the search_path finds the checkpoint "
             f"tables in more than one schema: {where}. It cannot tell which one to apply "
-            "them to, so it stopped. Set the search_path to the one schema that holds your "
-            "threads, or, if the tables really are spread over these schemas, move them "
-            "into one (ALTER TABLE ... SET SCHEMA), then call setup() again. If "
-            "langgraph-checkpoint-postgres's setup() is running now, let it finish first."
+            "them to, so it stopped. If langgraph-checkpoint-postgres's setup() is running "
+            "now, let it finish and call setup() again. Otherwise an interrupted setup(), "
+            "or one of open-postgres-checkpointer 1.4.0 or older, left them so: do not drop "
+            "or move one table by itself, reading the threads can take all of them. "
+            "docs/adoption.md, 'Repairing tables split over two schemas', has the steps."
         )
         raise MigrationError(msg)
     (home,) = homes
@@ -365,7 +366,9 @@ async def _recorded_head(
     """The highest version recorded in ``ledger``; -1 when empty, None if the table is missing."""
     async with conn.cursor(row_factory=tuple_row) as cur:
         try:
-            await cur.execute(f"SELECT max(v) FROM {ledger}")  # noqa: S608 -- a fixed table name
+            # Never prepared: a plan keeps the table it first found when one of that name
+            # appears in an earlier schema of the path, as when migrate() creates it.
+            await cur.execute(f"SELECT max(v) FROM {ledger}", prepare=False)  # noqa: S608 -- a fixed table name
         except UndefinedTable:
             return None
         row = await cur.fetchone()

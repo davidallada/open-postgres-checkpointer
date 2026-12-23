@@ -170,10 +170,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lasted.
 - `setup()` no longer hides existing threads when the `search_path` names several schemas and the
   tables are not in the first one, as on the default path once the role gets a schema of its own. It
-  created a second, empty set of tables in the first schema, which upstream's saver then read too;
-  it now migrates the tables the path finds. The hidden threads are still in the later schema
-  (`docs/adoption.md`, "Which schema `setup()` uses"). When the path finds one database's tables in several
-  schemas and there are migrations to apply, it raises `MigrationError` before it creates anything.
+  created our tables, and on the next start a second set of upstream's, in the first schema; it now
+  migrates the tables the path finds. When the path finds one database's tables in several schemas
+  and there are migrations to apply, it raises `MigrationError` before it creates anything. A
+  database already split needs the steps in `docs/adoption.md`, "Repairing tables split over two
+  schemas". Do not drop the tables in the first schema: reading the patched threads needs them. A
+  tenant on `tenant_x, public` that has no tables of its own now shares upstream's in `public`,
+  where `setup()` used to make it a set of its own.
 - `setup()` on a schema that holds upstream's tables, with a database of ours in a later schema of
   the `search_path`, adds our tables to it. It took the other database's for its own, so the two
   shared head rows (deleting a thread in one removed the other's) and no patch was stored.
