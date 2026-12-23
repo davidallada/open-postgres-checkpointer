@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import shlex
+import sys
 from datetime import timedelta
 
 import pytest
@@ -113,6 +114,8 @@ async def test_a_loop_visits_every_thread_once_also_when_nothing_is_old(
     assert await asweep_older_than(ours, _MONTH, after_thread="d") == AgeSweepReport(
         threads=0, deleted=0, failed=0, more=False, last_thread_id=None
     )
+    whole = await asweep_older_than(ours, _MONTH, max_threads=sys.maxsize)
+    assert (whole.threads, whole.more) == (5, False)
 
 
 async def test_a_filter_matches_the_latest_root_checkpoints_metadata(

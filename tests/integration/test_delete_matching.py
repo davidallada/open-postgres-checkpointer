@@ -131,6 +131,10 @@ async def test_a_loop_from_the_cursor_reaches_every_thread_once(
 ) -> None:
     await _put(ours, "", "a", "b", "c", "d")
     await fail_checkpoint_deletes(db, "a", "40P01")
+    whole = await adelete_threads_matching(
+        ours, U1, dry_run=True, max_threads=sys.maxsize
+    )
+    assert (len(whole.thread_ids), whole.more) == (5, False)
 
     pages: list[DeleteReport] = []
     while not pages or pages[-1].more:
