@@ -779,6 +779,8 @@ CROSS JOIN LATERAL (
 ) c
 ORDER BY {_core_sql.ORDER}
 """  # noqa: S608 -- interpolates this module's columns and core's ORDER
+
+
 # ── averify ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -861,4 +863,20 @@ SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type LIKE 'opc:%%'
 ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
+"""
+
+
+# ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────
+
+# The first checkpoint at or before the time, walking the primary key backwards from the
+# newest. No bound on ``checkpoint_id`` can stand in for ``ts`` (ADR-0064). ``head_seq`` is
+# for the fence's token, as in core's ``_read_sql``.
+CHECKPOINT_AT_SQL: LiteralString = """
+SELECT c.checkpoint_id,
+       (SELECT h.seq FROM opc_thread_head h WHERE h.thread_id = c.thread_id) AS head_seq
+FROM checkpoints c
+WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = %(checkpoint_ns)s
+  AND (c.checkpoint ->> 'ts')::timestamptz <= %(at)s
+ORDER BY c.checkpoint_id DESC
+LIMIT 1
 """

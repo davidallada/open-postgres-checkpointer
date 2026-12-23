@@ -6,7 +6,7 @@ import gzip
 import hashlib
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -21,6 +21,7 @@ from open_postgres_checkpointer.ext import (
     ThreadExport,
     aget_channel_history,
     aget_channel_values,
+    aget_checkpoint_at,
     aget_latest_channel_values,
     aget_latest_tuples,
     aimport_thread,
@@ -83,6 +84,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aget_branches",
         "aget_channel_history",
         "aget_channel_values",
+        "aget_checkpoint_at",
         "aget_latest_channel_values",
         "aget_latest_tuples",
         "aget_status",
@@ -98,6 +100,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "get_branches",
         "get_channel_history",
         "get_channel_values",
+        "get_checkpoint_at",
         "get_latest_channel_values",
         "get_latest_tuples",
         "get_status",
@@ -190,6 +193,17 @@ async def test_aget_channel_history_validates_limit() -> None:
                 saver, {"configurable": {"thread_id": "t"}}, "messages", limit=0
             )
         ] == []
+
+
+async def test_aget_checkpoint_at_refuses_a_naive_datetime() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="must have a time zone"):
+            _ = await aget_checkpoint_at(
+                saver,
+                {"configurable": {"thread_id": "t"}},
+                datetime(2026, 1, 1),
+            )
 
 
 def test_thread_export_bytes_round_trip_and_validation() -> None:

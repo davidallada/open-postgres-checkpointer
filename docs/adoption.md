@@ -309,6 +309,23 @@ refuses calls in child processes with `CheckpointerError`.
   `durability="exit"` store no `input` checkpoint. If the checkpoint was pruned after it was listed,
   the run raises `ThreadConflictError`
   ([ADR-0061](adr/0061-checkpoint-timeline.md)).
+- **A thread as it was at a time.** `ext.aget_checkpoint_at` (or `get_checkpoint_at` for the sync
+  saver) returns the config of the newest checkpoint created at or before a time, or None:
+
+  ```python
+  from datetime import UTC, datetime
+
+  from open_postgres_checkpointer.ext import aget_checkpoint_at
+
+  thread = {"configurable": {"thread_id": "t1"}}
+  then = await aget_checkpoint_at(saver, thread, datetime(2026, 12, 1, 14, 5, tzinfo=UTC))
+  if then is not None:
+      state = await graph.aget_state(then)
+  ```
+
+  The time is the checkpoint's `ts`, from the clock of the process that ran the graph. A pruned
+  checkpoint cannot be found, so on a pruned or thinned thread the answer can be older than what
+  the thread held then ([ADR-0064](adr/0064-checkpoint-at-a-time.md)).
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
   on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing

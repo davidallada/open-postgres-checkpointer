@@ -55,6 +55,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
   threads a sweep would delete; reports still compare equal by their counts
   ([ADR-0051](docs/adr/0051-retention-by-metadata-and-thinning.md)).
+- `ext.aget_checkpoint_at` / `get_checkpoint_at`: the config of the newest checkpoint a thread had
+  at a given time, to read the thread as it was or to fork it from there
+  ([ADR-0064](docs/adr/0064-checkpoint-at-a-time.md)).
 - `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
   `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
   `last_thread_id` resumes the pass.
