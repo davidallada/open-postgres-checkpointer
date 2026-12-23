@@ -13,6 +13,11 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.archive import (
+        ArchiveReport,
+        aarchive_expired,
+        archive_expired,
+    )
     from open_postgres_checkpointer.ext.as_of import (
         aget_checkpoint_at,
         get_checkpoint_at,
@@ -98,6 +103,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "Branch": ("open_postgres_checkpointer.ext.lineage", "Branch"),
     "ChannelUsage": ("open_postgres_checkpointer.ext.usage", "ChannelUsage"),
+    "ArchiveReport": ("open_postgres_checkpointer.ext.archive", "ArchiveReport"),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
     "DatabaseStatus": ("open_postgres_checkpointer.ext.status", "DatabaseStatus"),
     "CheckpointInfo": ("open_postgres_checkpointer.ext.timeline", "CheckpointInfo"),
@@ -118,6 +124,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "VerifyReport": ("open_postgres_checkpointer.ext.integrity", "VerifyReport"),
     "ThreadUsage": ("open_postgres_checkpointer.ext.usage", "ThreadUsage"),
     "ValueUsage": ("open_postgres_checkpointer.ext.usage", "ValueUsage"),
+    "aarchive_expired": ("open_postgres_checkpointer.ext.archive", "aarchive_expired"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -163,6 +170,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
+    "archive_expired": ("open_postgres_checkpointer.ext.archive", "archive_expired"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -206,6 +214,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
+    "ArchiveReport",
     "Branch",
     "ChannelUsage",
     "ChannelVersion",
@@ -225,6 +234,7 @@ __all__ = [
     "ValueUsage",
     "VerifyProblem",
     "VerifyReport",
+    "aarchive_expired",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -240,6 +250,7 @@ __all__ = [
     "aimport_thread_stream",
     "alist_checkpoints",
     "alist_namespaces",
+    "archive_expired",
     "aseed_thread_heads",
     "asweep_thin",
     "averify",
