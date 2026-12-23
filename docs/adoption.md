@@ -68,6 +68,10 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
    stores changed values as patches, and a thread it writes is ours to read.
+4. **If you expire threads, run `opc seed-heads` once** (or `ext.aseed_thread_heads`). A thread
+   upstream's replicas created after step 1, and that our saver never wrote to, has no head row,
+   so no sweep finds it and it never expires. This gives it one. It counts as idle from then on,
+   not from its last write ([ADR-0066](adr/0066-seed-thread-heads.md)).
 
 The async saver:
 
@@ -378,6 +382,11 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
 - `opc verify [CONNINFO]` — checks that every value this saver stored still decodes (`--thread-id`,
   `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`).
+- `opc seed-heads [CONNINFO]` — gives a head row to each thread that has checkpoints and none, so
+  `opc sweep` finds it (`--dry-run`, `--max-threads`, `--after-thread ID`, `--json`,
+  `--prepare-threshold {N|none}`). Needed once, after [rolling out](#rolling-out). It is safe while
+  graphs run, and running it again seeds only what is still missing. Each run passes every thread
+  in the database, so do not schedule it with every sweep.
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.

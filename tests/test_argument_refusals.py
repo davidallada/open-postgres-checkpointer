@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer.ext import aseed_thread_heads
 
 from .conftest import OpenPool
 
@@ -64,3 +65,11 @@ async def test_prune_and_delete_for_runs_refuse_a_str_or_an_unknown_strategy(
             await saver.adelete_for_runs("r-0")
         with pytest.raises(ValueError, match="Unknown prune strategy"):
             await saver.aprune(["t"], strategy="keep_last")
+
+
+@pytest.mark.parametrize("max_threads", [0, -1])
+async def test_seeding_heads_refuses_max_threads_below_one(max_threads: int) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="max_threads must be at least 1"):
+            await aseed_thread_heads(saver, max_threads=max_threads)

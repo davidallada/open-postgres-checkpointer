@@ -27,6 +27,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every value and pending write this saver stored still decodes and that `opc_blob_patch` agrees with
   the values it names. Each problem is reported with its row's key and a kind; the command exits 1
   when there is one ([ADR-0056](docs/adr/0056-verify-stored-values.md)).
+- `ext.aseed_thread_heads` / `seed_thread_heads` and `opc seed-heads`: give a head row to threads
+  `langgraph-checkpoint-postgres` created after `setup()`, for example during a rolling deploy, so
+  `asweep_expired` finds and expires them ([ADR-0066](docs/adr/0066-seed-thread-heads.md)).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.

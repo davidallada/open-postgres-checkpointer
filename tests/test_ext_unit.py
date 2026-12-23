@@ -77,6 +77,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "StatusFinding",
         "TableStatus",
         "StoredSize",
+        "SeedReport",
         "ThinReport",
         "ThreadExport",
         "VerifyProblem",
@@ -98,6 +99,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aimport_thread_stream",
         "alist_namespaces",
         "alist_checkpoints",
+        "aseed_thread_heads",
         "asweep_thin",
         "averify",
         "export_thread",
@@ -115,6 +117,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "import_thread_stream",
         "list_namespaces",
         "list_checkpoints",
+        "seed_thread_heads",
         "sweep_thin",
         "verify",
     }

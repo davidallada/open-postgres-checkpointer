@@ -18,6 +18,11 @@ if TYPE_CHECKING:
         get_checkpoint_at,
     )
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
+    from open_postgres_checkpointer.ext.heads import (
+        SeedReport,
+        aseed_thread_heads,
+        seed_thread_heads,
+    )
     from open_postgres_checkpointer.ext.history import (
         ChannelVersion,
         aget_channel_history,
@@ -106,6 +111,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "StatusFinding": ("open_postgres_checkpointer.ext.status", "StatusFinding"),
     "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
     "StoredSize": ("open_postgres_checkpointer.ext.usage", "StoredSize"),
+    "SeedReport": ("open_postgres_checkpointer.ext.heads", "SeedReport"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "VerifyProblem": ("open_postgres_checkpointer.ext.integrity", "VerifyProblem"),
@@ -151,6 +157,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "alist_checkpoints",
     ),
+    "aseed_thread_heads": (
+        "open_postgres_checkpointer.ext.heads",
+        "aseed_thread_heads",
+    ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
@@ -189,6 +199,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "list_checkpoints",
     ),
+    "seed_thread_heads": ("open_postgres_checkpointer.ext.heads", "seed_thread_heads"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
     "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
@@ -204,6 +215,7 @@ __all__ = [
     "ExportedCheckpoint",
     "ExportedWrite",
     "NamespaceInfo",
+    "SeedReport",
     "StatusFinding",
     "StoredSize",
     "TableStatus",
@@ -228,6 +240,7 @@ __all__ = [
     "aimport_thread_stream",
     "alist_checkpoints",
     "alist_namespaces",
+    "aseed_thread_heads",
     "asweep_thin",
     "averify",
     "export_thread",
@@ -245,6 +258,7 @@ __all__ = [
     "import_thread_stream",
     "list_checkpoints",
     "list_namespaces",
+    "seed_thread_heads",
     "sweep_thin",
     "verify",
 ]
