@@ -1,0 +1,190 @@
+"""What the sync saver must survive that only a real process and server show: an exit with
+its block still open, and an interrupt while it opens."""
+
+from __future__ import annotations
+
+import gc
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+pytestmark = pytest.mark.integration
+
+
+_LEFT_OPEN = {
+    # docs/adoption.md's recipe for Flask, Django and Celery, without the shutdown hook
+    # having run: a worker that exits through sys.exit(), a management command, a REPL
+    "exit-stack": """
+from contextlib import ExitStack
+_stack = ExitStack()
+saver = _stack.enter_context(OpenPostgresCheckpointer.from_conn_string(URI))
+""",
+    "entered-by-hand": """
+block = OpenPostgresCheckpointer.from_conn_string(URI)
+saver = block.__enter__()
+""",
+    "with-an-iterator-half-read": """
+block = OpenPostgresCheckpointer.from_conn_string(URI)
+saver = block.__enter__()
+async def rows():
+    while True:
+        yield 1
+iterator = saver._iterate(rows())  # as list() does, without rows to write first
+next(iterator)
+""",
+}
+
+
+@pytest.mark.parametrize("held", _LEFT_OPEN.values(), ids=_LEFT_OPEN.keys())
+def test_a_process_exits_with_the_block_still_open(db: str, held: str) -> None:
+    script = (
+        "import os\n"
+        "from open_postgres_checkpointer import OpenPostgresCheckpointer\n"
+        "URI = os.environ['OPC_TEST_URI']\n"
+        f"{held}"
+        "assert saver.get_tuple({'configurable': {'thread_id': 't'}}) is None\n"
+        "print('done', flush=True)\n"
+    )
+    child = subprocess.Popen(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", script],
+        env={**os.environ, "OPC_TEST_URI": db},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out, err = child.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        out, err = child.communicate()
+        pytest.fail(f"the process never exited; stdout={out!r} stderr={err!r}")
+    assert (child.returncode, out) == (0, "done\n"), err
+
+
+def test_the_block_can_be_left_from_an_atexit_hook(db: str) -> None:
+    """The hook of a framework that has none of its own (Flask, a script)."""
+    script = """
+import atexit, os
+from contextlib import ExitStack
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+stack = ExitStack()
+atexit.register(stack.close)
+saver = stack.enter_context(OpenPostgresCheckpointer.from_conn_string(os.environ["OPC_TEST_URI"]))
+assert saver.get_tuple({"configurable": {"thread_id": "t"}}) is None
+"""
+    child = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", script],
+        env={**os.environ, "OPC_TEST_URI": db},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (child.returncode, child.stderr) == (0, "")
+
+
+#: An application object in a reference cycle that never left its block. The collector finds
+#: it while the saver's loop runs Python code, here on purpose, with another thread still in
+#: a call and an iterator half read. In a process of its own: a collection that never ends
+#: leaves Python's garbage collector off for good.
+_COLLECT_AN_OPEN_BLOCK = """
+import asyncio, gc, os, threading
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+class App:
+    def __init__(self):
+        self.itself = self
+        self.block = OpenPostgresCheckpointer.from_conn_string(os.environ["OPC_TEST_URI"])
+        self.saver = self.block.__enter__()
+
+collected = threading.Event()
+
+async def collect():
+    gc.collect()
+    collected.set()
+
+async def call():
+    asyncio.ensure_future(collect())
+    while not collected.is_set():
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.1)
+    return "answered"
+
+async def rows():
+    try:
+        while True:
+            yield 1
+    finally:
+        print("closed", flush=True)
+
+gc.disable()
+saver = App().saver
+(thread,) = (t for t in threading.enumerate() if t.name == "opc-sync-loop")
+iterator = saver._iterate(rows())
+next(iterator)
+answer = saver._run(call())
+thread.join()
+assert saver._loop.is_closed()
+gc.collect()  # logs what was left half closed
+print(answer, flush=True)
+"""
+
+
+def test_an_open_block_collected_on_the_loops_thread_is_closed_there(db: str) -> None:
+    child = subprocess.Popen(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-W", "always", "-c", _COLLECT_AN_OPEN_BLOCK],
+        env={**os.environ, "OPC_TEST_URI": db},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out, err = child.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        out, err = child.communicate()
+        pytest.fail(f"the block was never closed; stdout={out!r} stderr={err!r}")
+    assert (child.returncode, out, err) == (0, "closed\nanswered\n", "")
+
+
+@pytest.mark.skipif(
+    not hasattr(signal, "pthread_kill"), reason="POSIX pthread_kill required"
+)
+def test_an_interrupt_while_the_block_opens_ends_its_work_on_the_loop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Ctrl-C, or a time limit's signal, while the server does not answer. The loop must not
+    be stopped with the opening half way: its connection or pool then stays until garbage
+    collection finds it, which logs "Task was destroyed but it is pending!"."""
+    main = threading.get_ident()
+    gc.collect()  # what earlier tests left must not be found below
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        accepted: list[socket.socket] = []
+
+        def interrupt_once_connected() -> None:
+            accepted.append(server.accept()[0])
+            time.sleep(0.5)  # the caller waits for the server's answer now
+            signal.pthread_kill(main, signal.SIGINT)
+
+        threading.Thread(target=interrupt_once_connected, daemon=True).start()
+        port: int = server.getsockname()[1]
+        with (
+            pytest.raises(KeyboardInterrupt),
+            OpenPostgresCheckpointer.from_conn_string(
+                f"host=127.0.0.1 port={port} sslmode=disable gssencmode=disable"
+            ),
+        ):
+            pass
+        with accepted[0], caplog.at_level(logging.ERROR, logger="asyncio"):
+            gc.collect()
+
+    assert [r.getMessage().splitlines()[0] for r in caplog.records] == []

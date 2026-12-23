@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import threading
 from collections.abc import AsyncGenerator
 from concurrent.futures import CancelledError
@@ -143,8 +144,14 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         creator_pid = os.getpid()
         loop = new_event_loop()
         gate = _LoopGate()
+        # The stack holds the async block open between two calls on the loop: one enters it
+        # below, the other exits it when this block exits.
+        stack = AsyncExitStack()
         thread = threading.Thread(
-            target=loop.run_forever, name="opc-sync-loop", daemon=True
+            target=_run_loop,
+            args=(loop, gate, stack),
+            name="opc-sync-loop",
+            daemon=True,
         )
         thread.start()
         try:
@@ -159,31 +166,13 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 pool_kwargs=pool_kwargs,
                 conn_kwargs=conn_kwargs,
             )
-            # The stack holds the async block open between two calls on the loop: one
-            # enters it now, the other exits it when this block exits.
-            stack = AsyncExitStack()
             saver = _run_on(loop, stack.enter_async_context(async_block), gate)
-            try:
-                yield cls(saver, loop, gate)
-            finally:
-                if os.getpid() == creator_pid:
-                    closer = _LoopGate()  # the saver's own refuses calls from here on
-                    try:
-                        _end_calls(loop, gate)
-                    finally:
-                        # Close the exit stack before the generators so pool/codec teardown
-                        # errors propagate directly to the caller instead of being swallowed
-                        # by shutdown_asyncgens.
-                        try:
-                            _run_on(loop, stack.aclose(), closer)
-                        finally:
-                            _run_on(loop, _shutdown_asyncgens(), closer)
+            yield cls(saver, loop, gate)
         finally:
-            # a forked child has neither the loop's thread nor the parent's pool to tear down
-            if os.getpid() == creator_pid:
-                loop.call_soon_threadsafe(loop.stop)
-                thread.join()
-                loop.close()
+            # A forked child has neither the loop's thread nor the parent's pool to tear
+            # down. In an exiting interpreter that thread no longer runs.
+            if os.getpid() == creator_pid and not sys.is_finalizing():
+                _leave(loop, gate, stack, thread)
 
     def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Run ``coro`` on the saver's loop and wait for its result; refuse in a forked child."""
@@ -216,21 +205,19 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 not exhausted
                 and isinstance(agen, AsyncGenerator)
                 and os.getpid() == self._pid
+                and not sys.is_finalizing()  # else the loop's thread has stopped
                 and self._loop.is_running()
             ):
                 try:
                     on_loop = asyncio.get_running_loop() is self._loop
                 except RuntimeError:  # no loop running on this thread
                     on_loop = False
-                if on_loop:
-                    asyncio.run_coroutine_threadsafe(agen.aclose(), self._loop)
-                else:
-                    in_call = threading.get_ident() in self._gate.in_call
-                    with suppress(CheckpointerError, RuntimeError):
-                        if in_call:
-                            _submit(self._loop, _closed(agen.aclose), self._gate)
-                        else:
-                            self._run(_closed(agen.aclose))
+                in_call = threading.get_ident() in self._gate.in_call
+                with suppress(CheckpointerError, RuntimeError):
+                    if on_loop or in_call:
+                        _submit(self._loop, _closed(agen.aclose), self._gate)
+                    else:
+                        self._run(_closed(agen.aclose))
 
     def stats(self) -> _aio.SaverStats:
         """[`AsyncOpenPostgresCheckpointer.stats`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.stats]."""
@@ -395,6 +382,56 @@ async def _tracked(coro: Coroutine[Any, Any, _T], calls: set[asyncio.Task[Any]])
         return await coro
     finally:
         calls.discard(task)
+
+
+def _run_loop(
+    loop: asyncio.AbstractEventLoop, gate: _LoopGate, stack: AsyncExitStack
+) -> None:
+    """The loop's thread: run ``loop`` until ``_leave`` stops it, then close it. In between
+    it does what ``_leave`` could not wait for, usually nothing. That it holds ``stack``
+    keeps garbage collection from closing the pool's parts on their own, in any order."""
+
+    async def leave() -> None:
+        await _end(gate.calls)
+        await stack.aclose()
+        await _shutdown_asyncgens()
+
+    try:
+        loop.run_forever()
+        loop.run_until_complete(leave())
+    finally:
+        loop.close()
+
+
+def _leave(
+    loop: asyncio.AbstractEventLoop,
+    gate: _LoopGate,
+    stack: AsyncExitStack,
+    thread: threading.Thread,
+) -> None:
+    """End the calls still running, exit the async block and end the loop's ``thread``."""
+    if threading.current_thread() is thread:
+        # Garbage collection closes a block that was never left, and waiting for the loop
+        # here would deadlock: _run_loop does the rest.
+        with gate.lock:
+            gate.closing = True
+        loop.call_soon(loop.stop)  # by then a call just submitted is in gate.calls
+        return
+    closer = _LoopGate()  # the saver's own refuses calls from here on
+    try:
+        _end_calls(loop, gate)
+    finally:
+        # Close the exit stack before the generators so pool/codec teardown errors
+        # propagate directly to the caller instead of being swallowed by
+        # shutdown_asyncgens.
+        try:
+            _run_on(loop, stack.aclose(), closer)
+        finally:
+            try:
+                _run_on(loop, _shutdown_asyncgens(), closer)
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                thread.join()
 
 
 def _end_calls(loop: asyncio.AbstractEventLoop, gate: _LoopGate) -> None:

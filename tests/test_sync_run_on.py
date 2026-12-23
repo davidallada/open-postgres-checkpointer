@@ -26,7 +26,7 @@ from open_postgres_checkpointer.sync import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator, Generator, Iterator
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
@@ -123,6 +123,24 @@ def test_the_exit_waits_for_an_iterator_closed_during_a_call(
         next(iterator)
         saver._gate.in_call.add(threading.get_ident())  # as in the middle of a call
         cast("Generator[int]", iterator).close()
+        _end_calls(saver._loop, saver._gate)
+        assert closed.is_set()
+
+
+def test_the_exit_waits_for_an_iterator_collected_on_the_loops_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Else the loop is stopped under it: the generator never ends, and an export's
+    connection is not given back."""
+    closed = threading.Event()
+
+    async def close(iterator: Iterator[int]) -> None:
+        cast("Generator[int]", iterator).close()  # where the collector can run it
+
+    with _saver_on_a_loop(monkeypatch) as saver:
+        iterator = saver._iterate(_rows_slow_to_close(closed))
+        next(iterator)
+        saver._run(close(iterator))
         _end_calls(saver._loop, saver._gate)
         assert closed.is_set()
 
