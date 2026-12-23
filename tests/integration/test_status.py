@@ -1,0 +1,440 @@
+# pyright: reportPrivateUsage=false
+"""``ext.aget_status`` and ``opc status``: whether a database is ready for this version."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import uuid
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from psycopg import AsyncConnection, sql
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+    _migrations,
+)
+from open_postgres_checkpointer._errors import PoolConfigError
+from open_postgres_checkpointer.ext import DatabaseStatus, aget_status, get_status
+
+from ._lifecycle import execute, fetch, grow
+from .test_setup import _migrate_to
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from open_postgres_checkpointer.ext import StatusFinding
+
+pytestmark = pytest.mark.integration
+
+_LEDGERS = {"checkpoint_migrations", "opc_migrations"}
+_ALL_TABLES = {
+    *_LEDGERS,
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+    "opc_blob_patch",
+    "opc_patching_off",
+    "opc_thread_head",
+    "opc_transcript",
+    "opc_transcript_entry",
+    "opc_transcript_ref",
+}
+
+
+async def _status(uri: str) -> DatabaseStatus:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        return await aget_status(saver)
+
+
+def _found(findings: Iterable[StatusFinding]) -> list[tuple[str, str]]:
+    return sorted((f.code, f.name) for f in findings)
+
+
+async def test_a_migrated_database_is_ready(db: str) -> None:
+    status = await _status(db)
+    assert status.ok
+    assert status.failures == status.notes == ()
+    assert (status.checkpoint_migrations, status.opc_migrations) == (
+        _migrations.HEAD,
+        _migrations.OPC_HEAD,
+    )
+    assert not status.in_recovery
+    assert status.patching_off_since is None
+    assert {t.name for t in status.tables} == _ALL_TABLES
+    assert {t.schema for t in status.tables} == {"public"}
+
+
+async def test_an_empty_database_only_lacks_its_ledgers(fresh_db: str) -> None:
+    status = await _status(fresh_db)
+    assert _found(status.failures) == [("ledger_missing", n) for n in sorted(_LEDGERS)]
+    assert (status.checkpoint_migrations, status.opc_migrations) == (None, None)
+    assert status.tables == status.notes == ()
+    assert await fetch(fresh_db, "SELECT to_regclass('checkpoint_migrations')") == [
+        (None,)
+    ]
+
+
+async def test_a_database_only_upstream_set_up(fresh_db: str) -> None:
+    await _migrate_to(fresh_db, len(_migrations.MIGRATIONS), 0)
+    status = await _status(fresh_db)
+    assert _found(status.failures) == [("ledger_missing", "opc_migrations")]
+    assert status.notes == ()
+    assert {t.name for t in status.tables} == {
+        n for n in _ALL_TABLES if not n.startswith("opc_")
+    }
+
+
+async def test_a_half_migrated_database_is_behind_and_nothing_else(
+    fresh_db: str,
+) -> None:
+    """What the versions still to come make is not reported missing, nor an index that
+    setup() will rebuild reported invalid."""
+    await _migrate_to(fresh_db, len(_migrations.MIGRATIONS), 4)
+    await execute(
+        fresh_db,
+        "CREATE INDEX opc_checkpoints_root_latest ON checkpoints (checkpoint_id)",
+    )
+    await _invalidate(fresh_db, "opc_checkpoints_root_latest")
+    status = await _status(fresh_db)
+    assert _found(status.failures) == [("ledger_behind", "opc_migrations")]
+    assert status.notes == ()
+    assert status.opc_migrations == 3
+
+
+async def test_an_empty_ledger_is_behind(fresh_db: str) -> None:
+    await execute(fresh_db, _migrations.MIGRATIONS[0])
+    status = await _status(fresh_db)
+    assert status.checkpoint_migrations == -1
+    assert ("ledger_behind", "checkpoint_migrations") in _found(status.failures)
+
+
+async def test_a_newer_ledger_is_the_only_failure(db: str) -> None:
+    await execute(db, "INSERT INTO opc_migrations VALUES (999)")
+    await execute(db, "DROP INDEX opc_blob_patch_base")  # as a newer release might
+    status = await _status(db)
+    assert _found(status.failures) == [("ledger_ahead", "opc_migrations")]
+
+
+async def _invalidate(uri: str, index: str) -> None:
+    """Mark ``index`` as an interrupted concurrent build leaves it."""
+    await execute(
+        uri,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = %s::regclass",
+        (index,),
+    )
+
+
+async def test_missing_objects_and_the_statement_that_makes_an_index_again(
+    db: str,
+) -> None:
+    for statement in (
+        "DROP INDEX opc_blob_patch_base",
+        "DROP INDEX opc_checkpoints_root_latest",
+        "DROP INDEX checkpoints_thread_id_idx",
+        "DROP SEQUENCE opc_head_seq",
+        "DROP TABLE opc_patching_off",
+        "ALTER TABLE checkpoint_writes DROP CONSTRAINT checkpoint_writes_pkey",
+    ):
+        await execute(db, statement)
+    status = await _status(db)
+    assert _found(status.failures) == [
+        ("index_missing", "checkpoint_writes"),
+        ("index_missing", "opc_blob_patch_base"),
+        ("index_missing", "opc_checkpoints_root_latest"),
+        ("relation_missing", "opc_head_seq"),
+        ("relation_missing", "opc_patching_off"),
+    ]
+    # its table's primary key serves every lookup it does
+    assert _found(status.notes) == [("index_missing", "checkpoints_thread_id_idx")]
+
+    for finding in (*status.failures, *status.notes):
+        _, found, statement = finding.message.partition(": run ")
+        if found:
+            assert statement.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS")
+            assert " ON public." in statement
+            await execute(db, statement)  # pyright: ignore[reportArgumentType]
+    status = await _status(db)
+    assert {code for code, _ in _found(status.failures)} == {
+        "index_missing",
+        "relation_missing",
+    }
+    assert ("index_missing", "checkpoint_writes") in _found(status.failures)
+    assert len(status.failures) == 3
+    assert status.notes == ()
+
+
+async def _repair(uri: str, finding: StatusFinding) -> None:
+    await execute(uri, finding.message.rpartition(": run ")[2])  # pyright: ignore[reportArgumentType]
+
+
+async def test_a_restored_table_lost_the_foreign_keys_that_pointed_at_it(
+    db: str,
+) -> None:
+    """``DROP TABLE ... CASCADE`` drops the keys of the table that stays, and restoring the
+    dropped one does not bring them back."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 5)
+    for statement in (
+        "CREATE TABLE backup (LIKE checkpoint_blobs INCLUDING ALL)",
+        "INSERT INTO backup SELECT * FROM checkpoint_blobs",
+        "DROP TABLE checkpoint_blobs CASCADE",
+        "ALTER TABLE backup RENAME TO checkpoint_blobs",
+        "ALTER INDEX backup_thread_id_idx RENAME TO checkpoint_blobs_thread_id_idx",
+        "ANALYZE",
+    ):
+        await execute(db, statement)
+    status = await _status(db)
+    assert _found(status.failures) == [("foreign_key_missing", "opc_blob_patch")] * 2, (
+        status.failures
+    )
+    assert status.notes == ()
+
+    for finding in status.failures:
+        await _repair(db, finding)
+    assert (await _status(db)).ok
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await saver.adelete_thread("t")
+    assert await fetch(db, "SELECT count(*) FROM opc_blob_patch") == [(0,)]
+
+
+_BASE_KEY = (
+    "FOREIGN KEY (thread_id, checkpoint_ns, channel, base_version) REFERENCES "
+    + "{}checkpoint_blobs (thread_id, checkpoint_ns, channel, version)"
+)
+_ROW_KEY = "FOREIGN KEY (thread_id, checkpoint_ns, channel, version) REFERENCES checkpoint_blobs"
+
+
+@pytest.mark.parametrize(
+    ("columns", "changed"),
+    [
+        ("base_version", _BASE_KEY.format("")),
+        ("base_version", _BASE_KEY.format("") + " DEFERRABLE"),
+        (
+            "base_version",
+            _BASE_KEY.format("") + " DEFERRABLE INITIALLY DEFERRED NOT VALID",
+        ),
+        (
+            "base_version",
+            _BASE_KEY.format("elsewhere.") + " DEFERRABLE INITIALLY DEFERRED",
+        ),
+        ("version", _ROW_KEY),
+    ],
+    ids=["immediate", "initially-immediate", "not-valid", "other-table", "no-cascade"],
+)
+async def test_a_changed_foreign_key_fails_and_its_repair_replaces_it(
+    db: str, columns: str, changed: str
+) -> None:
+    await execute(db, "CREATE SCHEMA elsewhere")
+    await execute(
+        db,
+        "CREATE TABLE elsewhere.checkpoint_blobs (LIKE checkpoint_blobs INCLUDING ALL)",
+    )
+    ((name,),) = await fetch(
+        db,
+        """SELECT conname FROM pg_constraint
+           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'
+             AND pg_get_constraintdef(oid) LIKE %s""",
+        (f"%channel, {columns}) REFERENCES%",),
+    )
+    statement = f'ALTER TABLE opc_blob_patch DROP CONSTRAINT {name}, ADD CONSTRAINT "My Key" {changed}'
+    await execute(db, statement)  # pyright: ignore[reportArgumentType]
+    status = await _status(db)
+    (finding,) = status.failures
+    assert (finding.code, finding.name) == ("foreign_key_missing", "opc_blob_patch")
+    await _repair(db, finding)
+    assert (await _status(db)).ok
+    assert await fetch(
+        db,
+        """SELECT count(*) FROM pg_constraint
+           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'""",
+    ) == [(2,)]
+
+
+async def test_invalid_indexes_and_the_statements_that_repair_them(db: str) -> None:
+    await execute(db, 'CREATE INDEX "Left_ccnew" ON checkpoint_blobs (channel)')
+    for index in ("opc_blob_patch_base", "checkpoints_thread_id_idx", '"Left_ccnew"'):
+        await _invalidate(db, index)
+    status = await _status(db)
+    assert _found(status.failures) == [("index_invalid", "opc_blob_patch_base")]
+    assert _found(status.notes) == [
+        ("index_invalid", "Left_ccnew"),
+        ("index_invalid", "checkpoints_thread_id_idx"),
+    ]
+    for finding in (*status.failures, *status.notes):
+        statement = finding.message.rpartition("run ")[2]
+        await execute(db, statement)  # pyright: ignore[reportArgumentType]
+    status = await _status(db)
+    assert status.failures == status.notes == ()
+
+
+async def test_the_patching_switch_is_a_note(db: str) -> None:
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+    status = await _status(db)
+    assert status.ok
+    assert _found(status.notes) == [("patching_off", "opc_patching_off")]
+    ((since,),) = await fetch(db, "SELECT since FROM opc_patching_off")
+    assert status.patching_off_since == since
+    assert status.to_dict()["patching_off_since"] == since.isoformat()
+
+
+async def test_statistics_sizes_and_dead_rows(db: str) -> None:
+    for table in ("checkpoints", "checkpoint_blobs", "opc_blob_patch"):
+        await execute(
+            db,
+            sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
+                sql.Identifier(table)
+            ),
+        )
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 5)
+    await execute(
+        db,
+        """INSERT INTO checkpoint_blobs
+           SELECT 't', '', 'big', '1', 'bytes', string_agg(sha256(i::text::bytea), ''::bytea)
+           FROM generate_series(1, 2000) i""",
+    )
+    before = await _status(db)
+    notes = _found(before.notes)
+    assert before.ok
+    for table in ("checkpoints", "checkpoint_blobs", "opc_blob_patch"):
+        assert ("no_statistics", table) in notes
+    # no rows, so ANALYZE would store no statistics; the ledgers are not reported at all
+    assert not {"checkpoint_writes", *_LEDGERS} & {name for _, name in notes}
+
+    for finding in before.notes:
+        await execute(db, finding.message.rpartition("run ")[2])  # pyright: ignore[reportArgumentType]
+    await execute(db, "DELETE FROM opc_blob_patch")
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        # the counts reach the view when the session that changed them flushes them
+        await conn.execute("SELECT pg_stat_force_next_flush()")
+    after = await _status(db)
+    assert after.notes == ()
+    tables = {t.name: t for t in after.tables}
+    assert tables["opc_blob_patch"].has_statistics is True
+    assert tables["opc_blob_patch"].dead_rows == 4
+    assert tables["checkpoint_writes"].has_statistics is False
+    assert tables["checkpoint_blobs"].estimated_rows == 6
+    assert tables["checkpoint_blobs"].toast_bytes > 64_000
+    for table in after.tables:
+        assert await fetch(
+            db, "SELECT pg_total_relation_size(%s::regclass)", (table.name,)
+        ) == [(table.table_bytes + table.index_bytes + table.toast_bytes,)]
+
+
+async def test_tables_are_found_through_the_search_path(db: str) -> None:
+    """The saver's tables in a schema of their own, beside a set in ``public`` that is
+    broken: only the connection's ``search_path`` says which one it uses."""
+    await execute(db, 'CREATE SCHEMA "My App"')
+    uri = make_conninfo(db, options='-csearch_path="My\\ App",public')
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        # an unqualified name finds public's ledgers, so the copy has to be made first
+        for ledger in sorted(_LEDGERS):
+            await execute(uri, f'CREATE TABLE "My App".{ledger} (v int PRIMARY KEY)')  # pyright: ignore[reportArgumentType]
+        await saver.setup()
+        await grow(saver, "t", 1)
+        await execute(db, "DROP TABLE public.opc_blob_patch")
+        await _invalidate(db, "public.checkpoints_thread_id_idx")
+        status = await aget_status(saver)
+    assert status.failures == ()
+    assert {t.schema for t in status.tables} == {"My App"}
+    for finding in status.notes:
+        assert finding.code == "no_statistics"
+        await execute(db, finding.message.rpartition("run ")[2])  # pyright: ignore[reportArgumentType]
+    assert (await _status(uri)).notes == ()
+    assert not (await _status(db)).ok
+
+
+async def test_a_role_that_may_not_see_statistics(db: str) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 3)
+    role = sql.Identifier(f"monitor_{uuid.uuid4().hex[:12]}")
+    async with await AsyncConnection.connect(db, autocommit=True) as owner:
+        await owner.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(role))
+        try:
+            await owner.execute(
+                sql.SQL(
+                    "GRANT SELECT ON checkpoint_migrations, opc_migrations, "
+                    + "opc_patching_off, checkpoints TO {}"
+                ).format(role)
+            )
+            await owner.execute("ALTER TABLE checkpoints ENABLE ROW LEVEL SECURITY")
+            await owner.execute("ANALYZE")
+            status = await _status(
+                make_conninfo(db, user=role.as_string(None).strip('"'), password="pw")
+            )
+        finally:
+            await owner.execute(sql.SQL("DROP OWNED BY {}").format(role))
+            await owner.execute(sql.SQL("DROP ROLE {}").format(role))
+    assert status.failures == status.notes == ()
+    tables = {t.name: t for t in status.tables}
+    assert set(tables) == _ALL_TABLES
+    assert tables["checkpoints"].has_statistics is None  # row security hides them
+    assert tables["checkpoint_blobs"].has_statistics is None  # no SELECT
+    assert tables["opc_migrations"].has_statistics is True
+    assert tables["checkpoint_blobs"].table_bytes > 0
+
+
+async def test_a_dict_row_pool_and_one_without_autocommit(db: str) -> None:
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db, kwargs={"autocommit": True, "row_factory": dict_row}, open=False
+    )
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        assert await aget_status(saver) == await _status(db)
+    pool = AsyncConnectionPool(db, open=False)
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(PoolConfigError):
+            await aget_status(saver)
+
+
+async def test_the_sync_twin(db: str) -> None:
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        status = get_status(saver)
+    assert status == await _status(db)
+
+
+def _opc_status(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
+        [sys.executable, "-m", "open_postgres_checkpointer", "status", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+async def test_opc_status_exits_1_only_when_a_check_fails(db: str) -> None:
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+    ready = _opc_status(db)
+    assert ready.returncode == 0, ready.stderr
+    assert ready.stdout.startswith("Ready for this version.\n")
+    assert "note: rehydrate turned patching off at " in ready.stdout
+    assert "public.checkpoint_blobs" in ready.stdout
+    assert "row bytes" in ready.stdout
+
+    await execute(db, "DELETE FROM opc_migrations WHERE v > 3")
+    behind = _opc_status(db)
+    assert behind.returncode == 1
+    assert behind.stderr == ""
+    assert behind.stdout.startswith("Not ready for this version.\n")
+    assert "FAIL: opc_migrations records version 3" in behind.stdout
+
+    as_json = _opc_status(db, "--json")
+    assert as_json.returncode == 1
+    report = json.loads(as_json.stdout)
+    assert report == json.loads(json.dumps((await _status(db)).to_dict()))
+    assert report["ok"] is False
+    assert [f["code"] for f in report["failures"]] == ["ledger_behind"]
+
+
+async def test_opc_status_on_an_empty_database(fresh_db: str) -> None:
+    proc = _opc_status(fresh_db)
+    assert proc.returncode == 1
+    assert "checkpoint_migrations: none (needs " in proc.stdout
+    assert "row bytes" not in proc.stdout

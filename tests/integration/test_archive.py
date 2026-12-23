@@ -1,0 +1,615 @@
+"""``ext.aarchive_expired`` and ``opc archive``: an idle thread is deleted only once its
+bundle is stored, and only if every row deleted is one the bundle holds."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+import subprocess
+import sys
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
+
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+)
+from open_postgres_checkpointer import cli as cli_module
+from open_postgres_checkpointer.ext import (
+    ArchiveReport,
+    aarchive_expired,
+    aexport_thread,
+    aimport_thread_stream,
+    archive_expired,
+)
+from open_postgres_checkpointer.ext import _sql as ext_sql
+
+from ._lifecycle import (
+    META,
+    backdate,
+    big_graph,
+    config,
+    counts,
+    execute,
+    fail_checkpoint_deletes,
+    fetch,
+    grow,
+    id_versioned_checkpoint,
+    put_checkpoint,
+    read_back,
+    root_ids,
+    run_turns,
+    tagged,
+    wait_for_lock,
+)
+from .conftest import _new_database, _subgraph_graph, saver_with_cursor, without_token
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from pathlib import Path
+
+pytestmark = pytest.mark.integration
+
+HOUR = timedelta(hours=1)
+
+
+class Store:
+    """Bundles in memory; ``then`` runs once a bundle is whole, before ``write`` returns."""
+
+    def __init__(self, then: Callable[[], Awaitable[None]] | None = None) -> None:
+        self.bundles: dict[str, bytes] = {}
+        self.discarded: list[str] = []
+        self._then = then
+
+    async def write(self, thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        self.bundles[thread_id] = b"".join([c async for c in chunks])
+        if self._then is not None:
+            await self._then()
+
+    async def discard(self, thread_id: str, /) -> None:
+        del self.bundles[thread_id]
+        self.discarded.append(thread_id)
+
+
+async def _states(saver: Any, thread: str, graph: Any) -> list[Any]:
+    """What LangGraph reads at each step of the thread, newest first: values (each
+    ``DeltaChannel`` replayed), pending writes as tasks, and metadata."""
+    app = graph.compile(checkpointer=saver)
+    return [
+        without_token(state) async for state in app.aget_state_history(config(thread))
+    ]
+
+
+# ── the archive holds the thread ────────────────────────────────────────────────────────
+
+
+async def test_an_archived_thread_reads_back_the_same_from_its_bundle(
+    saver: AsyncOpenPostgresCheckpointer, db: str, postgres_uri: str
+) -> None:
+    """Patches, ``DeltaChannel`` lists, subgraph namespaces and pending writes: every
+    checkpoint through our saver, and LangGraph's states through upstream's, which shares
+    no code with the export."""
+    graphs = {"big": big_graph(), "sub": _subgraph_graph()}
+    await run_turns(graphs["big"].compile(checkpointer=saver), "big", 6)
+    await run_turns(graphs["sub"].compile(checkpointer=saver), "sub", 2)
+    head = await saver.aget_tuple(config("big"))
+    assert head is not None
+    await saver.aput_writes(head.config, [("notes", ["p" * 2000]), ("n", 1)], "pw")
+    before = {t: await read_back(saver, t) for t in graphs}
+    states = {t: await _states(saver, t, g) for t, g in graphs.items()}
+    assert any(ns for ns, _ in before["sub"])
+    assert all(states.values())
+    for thread in graphs:
+        await backdate(db, thread)
+    store = Store()
+
+    report = await aarchive_expired(saver, HOUR, store.write, discard=store.discard)
+
+    assert sorted(report.thread_ids) == ["big", "sub"]
+    assert (report.kept, report.failed, report.more) == ((), (), False)
+    for thread in graphs:
+        assert not any((await counts(db, thread)).values())
+    async with (
+        _new_database(postgres_uri, "restored") as other,
+        AsyncOpenPostgresCheckpointer.from_conn_string(other) as restored,
+    ):
+        await restored.setup()
+        for data in store.bundles.values():
+            await aimport_thread_stream(restored, [data])
+        async with AsyncPostgresSaver.from_conn_string(other) as upstream:
+            for thread, graph in graphs.items():
+                assert await read_back(restored, thread) == before[thread]
+                assert await _states(upstream, thread, graph) == states[thread]
+
+
+async def test_only_idle_matching_threads_go_up_to_max_threads(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread, tenant in (("a1", "a"), ("a2", "a"), ("b1", "b"), ("busy", "a")):
+        await put_checkpoint(ours, tagged(thread, tenant=tenant), "01", ["v"])
+        if thread != "busy":
+            await backdate(db, thread)
+    store = Store()
+
+    async def archive() -> ArchiveReport:
+        return await aarchive_expired(
+            ours,
+            HOUR,
+            store.write,
+            discard=store.discard,
+            filter={"tenant": "a"},
+            max_threads=1,
+        )
+
+    assert await archive() == ArchiveReport(("a1",), (), (), more=True)
+    assert await archive() == ArchiveReport(("a2",), (), (), more=False)
+    assert sorted(store.bundles) == ["a1", "a2"]
+    left = await fetch(db, "SELECT thread_id FROM opc_thread_head ORDER BY 1")
+    assert left == [("b1",), ("busy",)]
+
+
+async def test_a_frozen_thread_is_archived(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Vacuum freezing a row between the two reads leaves the ``xmin`` they compare."""
+    await grow(ours, "t", 3)
+    await backdate(db, "t")
+
+    async def freeze() -> None:
+        await execute(
+            db, "VACUUM (FREEZE) checkpoints, checkpoint_blobs, checkpoint_writes"
+        )
+
+    store = Store(freeze)
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+    assert report.thread_ids == ("t",)
+
+
+async def test_a_head_row_without_rows_goes_without_a_bundle(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await grow(ours, "t", 1)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.adelete_thread("t")
+    await backdate(db, "t")
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport((), (), (), more=False)
+    assert store.bundles == {}
+    assert await fetch(db, "SELECT 1 FROM opc_thread_head") == []
+
+
+# ── a write between the export and the delete ───────────────────────────────────────────
+
+_Mutation = tuple[str, "Callable[[AsyncOpenPostgresCheckpointer, str], Awaitable[Any]]"]
+
+
+async def _upstream(
+    uri: str, op: Callable[[AsyncPostgresSaver], Awaitable[Any]]
+) -> None:
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        await op(upstream)
+
+
+_MUTATIONS: list[_Mutation] = [
+    ("root put", lambda s, _: put_checkpoint(s, config("t"), "zz", ["new"])),
+    (
+        "subgraph put",
+        lambda s, _: put_checkpoint(s, config("t", checkpoint_ns="sub:1"), "01", ["n"]),
+    ),
+    (
+        "unfenced write",
+        lambda s, _: s.aput_writes(config("t", "c01"), [("m", ["w"])], "late"),
+    ),
+    (
+        "subgraph write",
+        lambda s, _: s.aput_writes(
+            config("t", "c01", checkpoint_ns="sub:1"), [("m", ["w"])], "late"
+        ),
+    ),
+    (
+        "overwritten write",
+        lambda s, _: s.aput_writes(config("t", "c01"), [("__error__", "new")], "task"),
+    ),
+    (
+        "upstream put",
+        lambda _, uri: _upstream(
+            uri,
+            lambda u: u.aput(config("t"), id_versioned_checkpoint("zz"), META, {}),
+        ),
+    ),
+    (
+        "upstream put retried",  # updates a row in place: no new key, no newer root
+        lambda _, uri: _upstream(
+            uri,
+            lambda u: u.aput(config("t"), id_versioned_checkpoint("c01"), META, {}),
+        ),
+    ),
+    (
+        "upstream write",
+        lambda _, uri: _upstream(
+            uri, lambda u: u.aput_writes(config("t", "c01"), [("m", ["w"])], "late")
+        ),
+    ),
+    ("prune", lambda s, _: s.aprune(["t"])),
+]
+
+
+async def _thread_with_writes(saver: AsyncOpenPostgresCheckpointer, uri: str) -> None:
+    await grow(saver, "t", 3)
+    await saver.aput_writes(config("t", "c01"), [("__error__", "old")], "task")
+    await backdate(uri, "t")
+
+
+@pytest.mark.parametrize(
+    "mutate", [m for _, m in _MUTATIONS], ids=[n for n, _ in _MUTATIONS]
+)
+async def test_a_thread_changed_after_its_export_is_kept_and_its_bundle_discarded(
+    ours: AsyncOpenPostgresCheckpointer, db: str, mutate: Any
+) -> None:
+    await _thread_with_writes(ours, db)
+    changed = None
+
+    async def change() -> None:
+        nonlocal changed
+        await mutate(ours, db)
+        changed = await aexport_thread(ours, "t")
+
+    store = Store(change)
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport((), ("t",), (), more=False)
+    assert store.discarded == ["t"]
+    assert changed is not None
+    assert await aexport_thread(ours, "t") == changed
+
+
+async def test_a_running_write_of_ours_keeps_the_thread(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await _thread_with_writes(ours, db)
+    async with await AsyncConnection.connect(db) as holder:
+
+        async def hold() -> None:  # what a subgraph put or an unfenced write holds
+            await holder.execute(
+                "SELECT FROM opc_thread_head WHERE thread_id = 't' FOR KEY SHARE"
+            )
+
+        store = Store(hold)
+        report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report.kept == ("t",)
+    assert store.discarded == ["t"]
+
+
+async def test_an_update_the_delete_waited_on_keeps_the_thread(db: str) -> None:
+    """Upstream's saver takes no lock on the head row, so its update can be uncommitted
+    when the delete runs. The delete waits, then finds the updated row, which no bundle
+    holds."""
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver,
+        await AsyncConnection.connect(db) as writer,
+    ):
+        await _thread_with_writes(saver, db)
+
+        async def update() -> None:
+            await writer.execute(
+                "UPDATE checkpoints SET metadata = '{\"late\": 1}' WHERE checkpoint_id = 'c01'"
+            )
+
+        store = Store(update)
+        task = asyncio.create_task(
+            aarchive_expired(saver, HOUR, store.write, discard=store.discard)
+        )
+        await wait_for_lock(db, marker="del_checkpoints")
+        await writer.commit()
+        report = await task
+
+    assert report.kept == ("t",)
+    late = "SELECT metadata FROM checkpoints WHERE checkpoint_id = 'c01'"
+    assert await fetch(db, late) == [({"late": 1},)]
+    assert len(await root_ids(db, "t")) == 3
+
+
+async def test_an_insert_just_before_the_delete_statement_keeps_the_thread(
+    db: str,
+) -> None:
+    """After the head row is locked, upstream can still commit a row."""
+    from psycopg import AsyncCursor
+
+    class Racing(AsyncCursor[Any]):
+        async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            if query is ext_sql.ARCHIVE_DELETE_SQL:
+                await _upstream(
+                    db,
+                    lambda u: u.aput_writes(config("t", "c01"), [("m", ["w"])], "late"),
+                )
+            return await super().execute(query, *args, **kwargs)
+
+    async with saver_with_cursor(db, Racing) as saver:
+        await _thread_with_writes(saver, db)
+        store = Store()
+        report = await aarchive_expired(saver, HOUR, store.write, discard=store.discard)
+
+    assert report.kept == ("t",)
+    rows = "SELECT count(*) FROM checkpoint_writes WHERE task_id = 'late'"
+    assert await fetch(db, rows) == [(1,)]
+    assert len(await root_ids(db, "t")) == 3
+
+
+async def test_a_thread_upstream_went_on_with_is_kept_and_counted_idle_from_now(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await grow(ours, "t", 2)
+    await _upstream(
+        db, lambda u: u.aput(config("t"), id_versioned_checkpoint("zz"), META, {})
+    )
+    await backdate(db, "t")
+    store = Store()
+
+    first = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+    again = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert first == ArchiveReport((), ("t",), (), more=False)
+    assert again == ArchiveReport((), (), (), more=False)
+    assert (store.bundles, store.discarded) == ({}, [])
+    assert len(await root_ids(db, "t")) == 3
+
+
+# ── failures ────────────────────────────────────────────────────────────────────────────
+
+
+async def test_a_failed_delete_and_an_unreadable_thread_are_counted_and_the_pass_goes_on(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread in ("locked", "damaged", "good"):
+        await grow(ours, thread, 2)
+        await backdate(db, thread)
+    await fail_checkpoint_deletes(db, "locked", "40P01")
+    await execute(
+        db,
+        "UPDATE checkpoint_blobs SET type = 'opc:zstd:x', blob = 'x' WHERE thread_id = 'damaged'",
+    )
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report.thread_ids == ("good",)
+    assert sorted(report.failed) == ["damaged", "locked"]
+    assert store.discarded == ["locked"]
+    assert len(await root_ids(db, "damaged")) == len(await root_ids(db, "locked")) == 2
+
+
+@pytest.mark.parametrize("how", ["raises", "stops early"])
+async def test_a_write_that_does_not_store_the_whole_bundle_deletes_nothing(
+    ours: AsyncOpenPostgresCheckpointer, db: str, how: str
+) -> None:
+    await grow(ours, "t", 3)
+    await backdate(db, "t")
+
+    async def write(_thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        await anext(chunks)
+        if how == "raises":
+            msg = "disk full"
+            raise OSError(msg)
+
+    with pytest.raises(
+        (OSError, ValueError), match=r"disk full|before it read the whole"
+    ):
+        await aarchive_expired(ours, HOUR, write, discard=Store().discard)
+    assert len(await root_ids(db, "t")) == 3
+
+
+async def test_a_connection_lost_in_the_delete_keeps_the_bundle(db: str) -> None:
+    """The delete may have committed, so the bundle may be the only copy."""
+    from psycopg import AsyncCursor, OperationalError
+
+    class Lost(AsyncCursor[Any]):
+        async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            got = await super().execute(query, *args, **kwargs)
+            if query is ext_sql.ARCHIVE_DELETE_SQL:
+                msg = "connection lost"
+                raise OperationalError(msg)
+            return got
+
+    async with saver_with_cursor(db, Lost) as saver:
+        await grow(saver, "t", 1)
+        await backdate(db, "t")
+        store = Store()
+        with pytest.raises(OperationalError, match="connection lost"):
+            await aarchive_expired(saver, HOUR, store.write, discard=store.discard)
+    assert (list(store.bundles), store.discarded) == (["t"], [])
+
+
+async def test_the_sync_twin_archives_and_discards(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread, tenant in (("a", "x"), ("b", "y"), ("c", "x"), ("d", "x")):
+        await put_checkpoint(ours, tagged(thread, tenant=tenant), "01", ["v"])
+        await backdate(db, thread)
+    bundles: dict[str, bytes] = {}
+
+    def archive() -> ArchiveReport:
+        with OpenPostgresCheckpointer.from_conn_string(db) as sync_saver:
+
+            def write(thread_id: str, chunks: Iterator[bytes]) -> None:
+                bundles[thread_id] = b"".join(chunks)
+                if thread_id == "c":
+                    sync_saver.put_writes(config("c", "01"), [("m", ["w"])], "late")
+
+            return archive_expired(
+                sync_saver,
+                HOUR,
+                write,
+                discard=lambda t: bundles.update({t: b"discarded"}),
+                filter={"tenant": "x"},
+                max_threads=2,
+            )
+
+    report = await asyncio.to_thread(archive)
+
+    assert report == ArchiveReport(("a",), ("c",), (), more=True)
+    assert bundles.pop("c") == b"discarded"
+    assert list(bundles) == ["a"]
+    await aimport_thread_stream(ours, [bundles["a"]])
+    assert await root_ids(db, "a") == ["01"]
+
+
+# ── opc archive ─────────────────────────────────────────────────────────────────────────
+
+
+def _opc(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
+        [sys.executable, "-m", "open_postgres_checkpointer", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+async def test_opc_archive_writes_importable_files_then_deletes(
+    ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
+) -> None:
+    # they differ in case only, climb out, are too long for a name, and have no safe part
+    threads = ["Tenant/A", "tenant/a", "../../etc/x", "n" * 1000, "日本"]
+    for thread in threads:
+        await put_checkpoint(ours, tagged(thread, tenant="a"), "01", ["v", thread])
+        await backdate(db, thread)
+    await put_checkpoint(ours, tagged("other", tenant="b"), "01")
+    await backdate(db, "other")
+    before = {t: await read_back(ours, t) for t in threads}
+    out = tmp_path / "out"
+    out.mkdir()
+
+    proc = _opc(
+        *("archive", db, "--older-than=1h", f"--output-dir={out}", "--json"),
+        '--filter={"tenant": "a"}',
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert (summary["kept"], summary["failed"], summary["more"]) == ([], [], False)
+    files = {a["thread_id"]: a["file"] for a in summary["archived"]}
+    assert sorted(files) == sorted(threads)
+    assert sorted(p.name for p in out.iterdir()) == sorted(files.values())
+    assert len({name.casefold() for name in files.values()}) == len(threads)
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]
+    left = await fetch(db, "SELECT DISTINCT thread_id FROM checkpoints")
+    assert left == [("other",)]
+    for thread, name in files.items():
+        assert stat.S_IMODE((out / name).stat().st_mode) == 0o600
+        restored = _opc("import", db, f"--input={out / name}")
+        assert restored.returncode == 0, restored.stderr
+        assert await read_back(ours, thread) == before[thread]
+
+    # the same id archived again gets a file of its own
+    await backdate(db, "tenant/a")
+    old = {p.name: p.read_bytes() for p in out.iterdir()}
+    again = _opc(
+        "archive", db, "--older-than=1h", f"--output-dir={out}", "--max-threads=9"
+    )
+    assert again.returncode == 0, again.stderr
+    assert "Archived 2 thread(s)" in again.stdout  # it and "other"
+    assert old.items() <= {p.name: p.read_bytes() for p in out.iterdir()}.items()
+    assert len(list(out.iterdir())) == len(old) + 2
+
+
+async def test_opc_archive_refuses_a_missing_directory(
+    ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
+) -> None:
+    await grow(ours, "t", 1)
+    await backdate(db, "t")
+    proc = _opc("archive", db, "--older-than=1h", f"--output-dir={tmp_path / 'no'}")
+    assert proc.returncode == 1
+    assert "not an existing directory" in proc.stderr
+    assert await root_ids(db, "t") == ["c01"]
+
+
+async def test_opc_archive_syncs_the_file_and_the_directory_before_the_delete(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await grow(ours, "t", 1)
+    await backdate(db, "t")
+    seen: list[tuple[str, list[str]]] = []
+    real_fsync = os.fsync
+
+    def fsync(fd: int) -> None:
+        kind = "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        seen.append((kind, [p.suffix for p in tmp_path.iterdir()]))
+        real_fsync(fd)
+
+    real_write = cli_module._BundleDir.write
+
+    async def write(self: Any, thread_id: str, chunks: Any) -> None:
+        await real_write(self, thread_id, chunks)
+        assert await root_ids(db, "t") == ["c01"]  # not deleted before write returned
+        seen.append(("returned", []))
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(cli_module._BundleDir, "write", write)
+    await _archive(db, tmp_path)
+
+    assert seen == [("file", [".partial"]), ("dir", [".bundle"]), ("returned", [])]
+    assert await root_ids(db, "t") == []
+
+
+async def _archive(
+    uri: str, path: Path, max_threads: int | None = None
+) -> dict[str, Any]:
+    return await cli_module._archive(
+        uri,
+        older_than=HOUR,
+        output_dir=str(path),
+        metadata_filter=None,
+        max_threads=max_threads,
+        conn_kwargs=None,
+    )
+
+
+@pytest.mark.parametrize("max_threads", [None, 3])
+async def test_opc_archive_tries_a_thread_it_cannot_delete_once_and_leaves_no_file(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_threads: int | None,
+) -> None:
+    for thread in ("t0", "t1", "t2", "t3", "t4"):  # t0 is the longest idle
+        await grow(ours, thread, 1)
+        await backdate(db, thread)
+    await fail_checkpoint_deletes(db, "t0", "40001")
+    monkeypatch.setattr(cli_module, "DEFAULT_SWEEP_BATCH_SIZE", 2)
+
+    summary = await _archive(db, tmp_path, max_threads)
+
+    archived = ["t1", "t2", "t3", "t4"] if max_threads is None else ["t1", "t2"]
+    assert [a["thread_id"] for a in summary["archived"]] == archived
+    assert (summary["failed"], summary["kept"]) == (["t0"], [])
+    assert summary["more"] is (max_threads is not None)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        a["file"] for a in summary["archived"]
+    )
+
+
+async def test_opc_archive_leaves_no_file_of_a_failed_export(
+    ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
+) -> None:
+    await grow(ours, "t", 2)
+    await backdate(db, "t")
+    await execute(db, "UPDATE checkpoint_blobs SET type = 'opc:zstd:x', blob = 'x'")
+    summary = await _archive(db, tmp_path)
+    assert summary["failed"] == ["t"]
+    assert list(tmp_path.iterdir()) == []
+    assert len(await root_ids(db, "t")) == 2

@@ -17,7 +17,9 @@ import struct
 import sys
 import zlib
 from collections.abc import AsyncIterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from itertools import groupby
 from typing import (
@@ -27,6 +29,7 @@ from typing import (
     LiteralString,
     NamedTuple,
     NoReturn,
+    Protocol,
     TypeVar,
     cast,
 )
@@ -41,14 +44,14 @@ from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4
 
-from open_postgres_checkpointer import _patch, _transcripts
+from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
-        AsyncIterator,
         Callable,
         Iterable,
         Iterator,
@@ -267,7 +270,8 @@ class ThreadExport:
             raw = gzip.decompress(data)
             parsed = json.loads(raw.decode("utf-8"))
         # gzip raises EOFError for a cut stream and zlib.error for a damaged one
-        except (OSError, EOFError, zlib.error, UnicodeDecodeError, ValueError) as e:
+        # and json RecursionError for deep nesting
+        except (OSError, EOFError, zlib.error, RecursionError, ValueError) as e:
             msg = f"invalid ThreadExport bundle: {e}"
             raise ValueError(msg) from e
         obj = _require_dict(parsed, "root")
@@ -395,6 +399,22 @@ def _build_export(
     )
 
 
+async def _refuse_transcripts(conn: AsyncConnection[Any], thread_id: str) -> None:
+    """Raise when ``thread_id`` holds a `TranscriptChannel`: a bundle has no place for its
+    messages yet (ADR-0067)."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM opc_transcript WHERE thread_id = %s)",
+            (thread_id,),
+        )
+        if await cur.fetchone() == (True,):
+            msg = (
+                f"thread {thread_id!r} holds a TranscriptChannel, whose messages an "
+                "export does not carry yet; nothing was exported"
+            )
+            raise CheckpointerError(msg)
+
+
 async def aexport_thread(
     saver: AsyncOpenPostgresCheckpointer,
     thread_id: str,
@@ -416,7 +436,7 @@ async def aexport_thread(
         conn.cursor(binary=True, row_factory=dict_row) as cur,
     ):
         await cur.execute(_core_sql.SNAPSHOT_SQL)
-        await _transcripts.refuse_export(conn, tid)
+        await _refuse_transcripts(conn, tid)
         await cur.execute(_ext_sql.EXPORT_CHECKPOINTS_SQL, params)
         cp_rows = await cur.fetchall()
         await cur.execute(_ext_sql.EXPORT_BLOBS_SQL, params)
@@ -457,26 +477,36 @@ def _check_checkpoint(c: ExportedCheckpoint) -> None:
 _VALUE_LIMIT: Final = (1 << 30) - 4096
 
 
+def _refuse_size(row: str, size: int) -> NoReturn:
+    msg = (
+        f"export bundle {row} holds a value of {size} bytes; Postgres takes "
+        + f"less than 1 GiB in one statement, so at most {_VALUE_LIMIT} here"
+    )
+    raise ValueError(msg)
+
+
 def _check_value(row: str, typ: str | None, value: bytes | None) -> None:
     if typ is not None and typ.startswith(_patch.OUR_PREFIX):
         msg = f"export bundle {row} holds non-portable encoding {typ!r}"
         raise ValueError(msg)
     if value is not None and len(value) > _VALUE_LIMIT:
-        msg = (
-            f"export bundle {row} holds a value of {len(value)} bytes; Postgres takes "
-            + f"less than 1 GiB in one statement, so at most {_VALUE_LIMIT} here"
-        )
-        raise ValueError(msg)
+        _refuse_size(row, len(value))
+
+
+def _blob_name(b: ExportedBlob) -> str:
+    return f"blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r})"
+
+
+def _write_name(w: ExportedWrite) -> str:
+    return f"write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, {w.task_id!r}, {w.idx})"
 
 
 def _check_blob(b: ExportedBlob) -> None:
-    row = f"blob ({b.checkpoint_ns!r}, {b.channel!r}, {b.version!r})"
-    _check_value(row, b.type, b.blob)
+    _check_value(_blob_name(b), b.type, b.blob)
 
 
 def _check_write(w: ExportedWrite) -> None:
-    row = f"write ({w.checkpoint_ns!r}, {w.checkpoint_id!r}, {w.task_id!r}, {w.idx})"
-    _check_value(row, w.type, w.blob)
+    _check_value(_write_name(w), w.type, w.blob)
 
 
 _Row = TypeVar("_Row", ExportedCheckpoint, ExportedBlob, ExportedWrite)
@@ -701,6 +731,9 @@ _STREAM_OPTIONS: Final[dict[int, int]] = {
     zstd.CompressionParameter.checksum_flag: 1,
 }
 _RECORD_LENGTH: Final = struct.Struct(">I")
+#: The longest header an import reads: a checkpoint's is its whole row, which goes to
+#: Postgres in one statement too.
+_HEADER_LIMIT: Final = _VALUE_LIMIT
 _GZIP_MAGIC: Final = 0x1F  # version 1 bundles start with it, zstd frames never do
 
 _ExportedRow = ExportedCheckpoint | ExportedBlob | ExportedWrite
@@ -761,6 +794,17 @@ class _StreamWriter:
         if not any(self._counts.values()):
             return b""
         return self._record({"kind": "end", **self._counts}) + self._zstd.flush()
+
+
+class _KeyedTable(Protocol):
+    """What reading a table by batches of keys needs; ``integrity`` has its own."""
+
+    @property
+    def keys_sql(self) -> LiteralString: ...
+    @property
+    def rows_sql(self) -> LiteralString: ...
+    @property
+    def key(self) -> tuple[str, ...]: ...
 
 
 class _StreamTable(NamedTuple):
@@ -826,7 +870,7 @@ def _base_key(row: DictRow) -> tuple[str, str, str] | None:
 
 
 async def _key_batches(
-    conn: AsyncConnection[Any], table: _StreamTable, thread_id: str
+    conn: AsyncConnection[Any], table: _KeyedTable, thread_id: str
 ) -> AsyncGenerator[list[DictRow]]:
     """The table's key rows, in batches of at most ``_STREAM_KEYS`` whose rows, with each
     base their patches name counted once, fit ``_STREAM_BATCH_BYTES`` as stored."""
@@ -855,7 +899,7 @@ async def _key_batches(
 
 async def _fetch_batch(
     cur: AsyncCursor[DictRow],
-    table: _StreamTable,
+    table: _KeyedTable,
     thread_id: str,
     batch: Sequence[DictRow],
 ) -> dict[tuple[Any, ...], DictRow]:
@@ -911,7 +955,7 @@ async def aexport_thread_stream(
         conn.cursor(binary=True, row_factory=dict_row) as cur,
     ):
         await cur.execute(_core_sql.SNAPSHOT_SQL)
-        await _transcripts.refuse_export(conn, tid)
+        await _refuse_transcripts(conn, tid)
         for table in _STREAM_TABLES:
             # closed here, not by the garbage collector: its cursor must be gone before
             # the connection is back in the pool
@@ -1005,12 +1049,18 @@ class _StreamReader:
             if len(self._data) < _RECORD_LENGTH.size:
                 return None
             (length,) = _RECORD_LENGTH.unpack_from(self._data)
+            # here and for `size`, before the bytes are held: a few can decompress to many
+            if length > _HEADER_LIMIT:
+                self._refuse(
+                    f"a record's header takes {length} bytes, more than {_HEADER_LIMIT}"
+                )
             if len(self._data) < _RECORD_LENGTH.size + length:
                 return None
             del self._data[: _RECORD_LENGTH.size]
             try:
                 parsed = json.loads(self._cut(length))
-            except ValueError as e:  # UnicodeDecodeError and JSONDecodeError are ones
+            # UnicodeDecodeError and JSONDecodeError are ValueErrors
+            except (RecursionError, ValueError) as e:
                 self._refuse(f"a record's header is not JSON: {e}", e)
             self._header = _require_dict(parsed, "record")
         size = self._header.get("size")
@@ -1019,12 +1069,23 @@ class _StreamReader:
         elif type(size) is not int or size < 0:
             msg = "export bundle field 'size' must be a non-negative int or null"
             raise ValueError(msg)
+        elif size > _VALUE_LIMIT:
+            self._refuse_value(self._header, size)
         elif len(self._data) < size:
             return None
         else:
             value = self._cut(size)
         header, self._header = self._header, None
         return header, value
+
+    def _refuse_value(self, header: dict[str, Any], size: int) -> NoReturn:
+        """Refuse a value by its announced ``size``, naming its row."""
+        kind = header.get("kind")
+        if kind == "blob":
+            _refuse_size(_blob_name(_parse_blob(header, None)), size)
+        if kind == "write":
+            _refuse_size(_write_name(_parse_write(header, b"")), size)
+        self._refuse(f"a {kind!r} record has a value of {size} bytes")
 
     def _cut(self, length: int) -> bytes:
         """The first ``length`` bytes of ``self._data``, removed from it."""
@@ -1088,32 +1149,45 @@ async def _read_rows(
 ) -> AsyncGenerator[list[_ExportedRow]]:
     """The bundle's rows in batches; the last one only once the whole stream checked out."""
 
-    async def pull() -> AsyncIterator[bytes]:
+    async def pull() -> AsyncGenerator[bytes]:
         if isinstance(chunks, AsyncIterable):
             async for chunk in chunks:
                 yield chunk
             return
-        source = iter(chunks)  # a file or a generator: it may block, so not on the loop
-        while (chunk := await asyncio.to_thread(next, source, None)) is not None:
-            yield chunk
+        # A file or a generator: it may block, so not on the loop. Nor on one of the loop's
+        # own worker threads: a source that is an export needs those to go on, and enough
+        # imports would hold them all.
+        own_thread = ThreadPoolExecutor(1, thread_name_prefix="opc-import-source")
+        run = asyncio.get_running_loop().run_in_executor
+        plain = chunks
+        context = copy_context()  # what the caller set, as asyncio.to_thread does
+        try:
+            source = await run(own_thread, lambda: context.run(iter, plain))
+            while (
+                chunk := await run(own_thread, lambda: context.run(next, source, None))
+            ) is not None:
+                yield chunk
+        finally:
+            own_thread.shutdown(wait=False)  # a cancelled read may still block it
 
     first = True
-    async for chunk in pull():
-        if first and chunk:
-            first = False
-            if chunk[0] == _GZIP_MAGIC:
-                msg = (
-                    "this is a version 1 bundle; read it with ThreadExport.from_bytes "
-                    + "and import it with import_thread"
-                )
-                raise ValueError(msg)
-        rest, more = chunk, True
-        while more:
-            # a worker thread: decompressing must not hold up the event loop
-            rows, more = await asyncio.to_thread(reader.read, rest)
-            rest = b""
-            if rows:
-                yield rows
+    async with aclosing(pull()) as pulled:
+        async for chunk in pulled:
+            if first and chunk:
+                first = False
+                if chunk[0] == _GZIP_MAGIC:
+                    msg = (
+                        "this is a version 1 bundle; read it with ThreadExport.from_bytes "
+                        + "and import it with import_thread"
+                    )
+                    raise ValueError(msg)
+            rest, more = chunk, True
+            while more:
+                # a worker thread: decompressing must not hold up the event loop
+                rows, more = await asyncio.to_thread(reader.read, rest)
+                rest = b""
+                if rows:
+                    yield rows
     if rows := reader.finish():
         yield rows
 

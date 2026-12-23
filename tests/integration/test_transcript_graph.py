@@ -104,10 +104,18 @@ async def compiled(db: str, request: Any) -> AsyncIterator[Any]:
     """Compiles a graph on our async saver, then on our sync one."""
     if request.param == "async":
         async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-            yield lambda g: _Async(g.compile(checkpointer=saver))
+
+            def on_async(graph: Any) -> _Async:
+                return _Async(graph.compile(checkpointer=saver))
+
+            yield on_async
     else:
         with OpenPostgresCheckpointer.from_conn_string(db) as saver:
-            yield lambda g: _Sync(g.compile(checkpointer=saver))
+
+            def on_sync(graph: Any) -> _Async:
+                return _Sync(graph.compile(checkpointer=saver))
+
+            yield on_sync
 
 
 def _contents(snapshot: Any) -> list[tuple[str, str]]:

@@ -195,7 +195,8 @@ ON CONFLICT (thread_id) DO NOTHING""",
     fork_seq             integer,  -- up to this seq, and adds its own after it
     PRIMARY KEY (thread_id, checkpoint_ns, transcript_id),
     CHECK ((parent_transcript_id IS NULL) = (fork_seq IS NULL)),
-    FOREIGN KEY (thread_id, checkpoint_ns, parent_transcript_id) REFERENCES opc_transcript
+    FOREIGN KEY (thread_id, checkpoint_ns, parent_transcript_id)
+        REFERENCES opc_transcript (thread_id, checkpoint_ns, transcript_id)
 )""",
     """CREATE TABLE IF NOT EXISTS opc_transcript_entry (
     thread_id     text NOT NULL,

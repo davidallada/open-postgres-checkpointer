@@ -214,6 +214,7 @@ def test_rehydrate_forwards_conn_kwargs_and_rejects_autocommit_false(
 
     monkeypatch.setattr(rehydrate_module, "_scan", AsyncMock(return_value=[]))
     monkeypatch.setattr(rehydrate_module, "check_head", AsyncMock())
+    monkeypatch.setattr(rehydrate_module, "_refuse_transcripts", AsyncMock())
     monkeypatch.setattr(
         rehydrate_module.AsyncConnection, "connect", staticmethod(fake_connect)
     )

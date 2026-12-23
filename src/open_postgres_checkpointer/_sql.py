@@ -306,7 +306,13 @@ copied_head AS (
     ON CONFLICT (thread_id) DO UPDATE
     SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq,
         claim_id = NULL, claim_seq = NULL, touched_at = now()
-),
+){copy_transcripts_sql(blobs, where)}"""  # noqa: S608 -- interpolates only callers' fixed fragments
+
+
+def copy_transcripts_sql(blobs: LiteralString, where: LiteralString) -> LiteralString:
+    """The last CTEs of :func:`copy_rows_sql`, with its ``blobs`` and ``where``: the
+    pointers among the copied values, and the transcripts they read (ADR-0067)."""
+    return f""",
 pointers AS MATERIALIZED (
     SELECT r.checkpoint_ns, r.channel, r.version, r.transcript_id, r.head
     FROM opc_transcript_ref r

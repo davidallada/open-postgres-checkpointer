@@ -45,7 +45,7 @@ import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _patch, _sql, _transcripts
+from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_head
 
@@ -283,6 +283,23 @@ class _Pass(NamedTuple):
     """Rewrites one batch as upstream's rows, in one statement."""
 
 
+async def _refuse_transcripts(conn: AsyncConnection[Any]) -> None:
+    """Raise when any thread holds a `TranscriptChannel`: this module cannot write its
+    messages as a row upstream's saver reads yet (ADR-0067)."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(
+            "SELECT count(DISTINCT thread_id), min(thread_id) FROM opc_transcript"
+        )
+        threads, first = cast("tuple[int, str | None]", await cur.fetchone())
+    if threads:
+        msg = (
+            f"{threads} threads hold a TranscriptChannel (the first is {first!r}), whose "
+            "messages rehydrate cannot yet rewrite as rows langgraph-checkpoint-postgres "
+            "reads. Delete those threads with adelete_thread first, or stay on this saver"
+        )
+        raise CheckpointerError(msg)
+
+
 async def rehydrate(
     conn_string: str = "",
     *,
@@ -322,14 +339,14 @@ async def rehydrate(
     report = RehydrateReport()
     async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
         await check_head(conn)
-        await _transcripts.refuse_rehydrate(conn)
+        await _refuse_transcripts(conn)
 
         # 1. Turn patching off. 2. Wait out the transactions that started before.
         if not dry_run:
             await conn.execute(_sql.PATCHING_OFF_SQL)
             await _wait_for_older_transactions(conn)
             # again: one of those may have stored a transcript, and none can from now on
-            await _transcripts.refuse_rehydrate(conn)
+            await _refuse_transcripts(conn)
 
         # 3. Rewrite patches, then full copies, then pending writes, a batch at a time.
         passes: tuple[_Pass, ...] = (

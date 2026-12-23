@@ -48,6 +48,7 @@ What each operation does with a transcript:
 | `aprune`, `adelete_for_runs`, `ext.asweep_thin` | delete each transcript that no checkpoint left reads, itself or through a fork |
 | `acopy_thread`, `ext.afork_thread` | copy what the copied checkpoints read, and no more |
 | `ext` export, both bundle versions | **refused** with `CheckpointerError`: a bundle has no place for the messages yet |
+| `ext.aarchive_expired` | stops with that error at the first thread holding one, before it deletes the thread |
 | `rehydrate` | **refused** with `CheckpointerError` while any thread holds one, before it changes anything |
 | a put in full-copies mode, or after `rehydrate` ran | **refused** with `CheckpointerError`: upstream's saver could not read it |
 
@@ -90,10 +91,12 @@ What each operation does with a transcript:
 1. `rehydrate`: write each pointer as a plain message list, which `TranscriptChannel` accepts as a
    starting value. It needs the application's serializer, which `rehydrate` does not take today.
 2. Export and import: a place for transcripts in the bundle format, and so a new format version.
-3. Decide whether a prune must erase the entries only deleted checkpoints read.
-4. The four-arm benchmark for `put`, and timings of delete, sweep, prune and copy on a graph
+3. `ext` reads that check or count stored values (integrity check, thread usage): they do not look
+   at the transcript tables yet, and do not say so in their results.
+4. Decide whether a prune must erase the entries only deleted checkpoints read.
+5. The four-arm benchmark for `put`, and timings of delete, sweep, prune and copy on a graph
    without the channel.
-5. Follow upstream: the channel is beta, and its types have private names.
+6. Follow upstream: the channel is beta, and its types have private names.
 
 ## References
 

@@ -6,7 +6,7 @@ the same database, without migrating data. The way back is [Rolling back](rollba
 ## What you need
 
 - The Python, PostgreSQL and `psycopg` versions in [Supported versions](#supported-versions).
-- A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0,
+- A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0 or 3.3.0 (the same list),
   or an empty one. The saver checks upstream's migration ledger on its first operation and raises
   `MigrationError` unless `setup()` has brought it to the head this saver knows.
 - Every pooled connection in autocommit mode. `from_conn_string` sets that up; a pool you build
@@ -69,6 +69,10 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
    stores changed values as patches, and a thread it writes is ours to read.
+4. **If you expire threads, run `opc seed-heads` once** (or `ext.aseed_thread_heads`). A thread
+   upstream's replicas created after step 1, and that our saver never wrote to, has no head row,
+   so no sweep finds it and it never expires. This gives it one. It counts as idle from then on,
+   not from its last write ([ADR-0066](adr/0066-seed-thread-heads.md)).
 
 The async saver:
 
@@ -264,9 +268,91 @@ refuses calls in child processes with `CheckpointerError`.
           saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
       )
   ```
+- **Archiving idle threads.** `ext.aarchive_expired(saver, idle_for, write, discard=...)` passes each
+  idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
+  the export began. `write` must return only once the bundle is durable. `discard` removes the
+  bundle of a thread that was kept because it did change. `opc archive` does this with one file per
+  thread (see [Command-line operations](#command-line-operations)). To write to an object store:
+
+  ```python
+  import uuid
+  from open_postgres_checkpointer.ext import aarchive_expired
+
+  keys: dict[str, str] = {}
+
+  async def write(thread_id, chunks):
+      keys[thread_id] = f"threads/{uuid.uuid4()}.bundle"  # never replaces an earlier one
+      await upload(keys[thread_id], chunks)  # yours: returns once stored, or raises
+
+  async def discard(thread_id):
+      await delete(keys.pop(thread_id))
+
+  report = await aarchive_expired(saver, timedelta(days=90), write, discard=discard)
+  # keys now names the bundle of each thread in report.thread_ids
+  ```
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
+- **Branches.** Running a graph from an older checkpoint leaves the checkpoints after it in place,
+  so the thread then holds two branches, and `aget_state_history` lists both in one sequence.
+  `ext.aget_branches(saver, config)` (or `get_branches`) returns each branch's tip, newest first,
+  the checkpoint it forked from and its length. A branch picker, and a run that goes on from the
+  picked branch:
+
+  ```python
+  from open_postgres_checkpointer.ext import aget_branches
+
+  branches = await aget_branches(saver, {"configurable": {"thread_id": thread_id}})
+  for branch in branches:
+      state = await app.aget_state(branch.config)
+      print(branch.created_at, branch.length, branch.is_latest, state.values)
+
+  await app.ainvoke(new_input, branches[picked].config)
+  ```
+- **Subgraph calls.** `ext.alist_namespaces(saver, thread_id)` (or `list_namespaces`) lists the
+  thread's checkpoint namespaces, one per subgraph call, each with its latest checkpoint, also
+  for calls that have finished. `prefix="node"` lists the calls that node made and what they
+  called.
+- **Undo menu or history panel.** `ext.alist_checkpoints` (or `list_checkpoints` for the sync saver)
+  lists a thread's checkpoints newest first with their metadata and parents, and loads no channel
+  values. With `filter={"source": "input"}` there is one entry per user turn, and its
+  `parent_config` is the state before that turn, or None for the first:
+
+  ```python
+  from open_postgres_checkpointer.ext import alist_checkpoints
+
+  thread = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+  turns = [
+      c async for c in alist_checkpoints(saver, thread, filter={"source": "input"}, limit=20)
+  ]
+  # undo the last turn, and send something else instead
+  if turns and turns[0].parent_config:
+      await graph.ainvoke(new_input, turns[0].parent_config)
+  ```
+
+  Keep `checkpoint_ns` in the config: without it every subgraph's checkpoints are listed too.
+  Nothing is deleted by an undo, so the menu goes on listing the undone turn; follow
+  `parent_config` from the newest checkpoint of an unfiltered listing to show one branch. Runs with
+  `durability="exit"` store no `input` checkpoint. If the checkpoint was pruned after it was listed,
+  the run raises `ThreadConflictError`
+  ([ADR-0061](adr/0061-checkpoint-timeline.md)).
+- **A thread as it was at a time.** `ext.aget_checkpoint_at` (or `get_checkpoint_at` for the sync
+  saver) returns the config of the newest checkpoint created at or before a time, or None:
+
+  ```python
+  from datetime import UTC, datetime
+
+  from open_postgres_checkpointer.ext import aget_checkpoint_at
+
+  thread = {"configurable": {"thread_id": "t1"}}
+  then = await aget_checkpoint_at(saver, thread, datetime(2026, 12, 1, 14, 5, tzinfo=UTC))
+  if then is not None:
+      state = await graph.aget_state(then)
+  ```
+
+  The time is the checkpoint's `ts`, from the clock of the process that ran the graph. A pruned
+  checkpoint cannot be found, so on a pruned or thinned thread the answer can be older than what
+  the thread held then ([ADR-0064](adr/0064-checkpoint-at-a-time.md)).
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
   on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
@@ -291,6 +377,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 
 - `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently (`--json`,
   `--prepare-threshold {N|none}`).
+- `opc status [CONNINFO]` — says whether the database is ready for the installed release, without
+  changing it (`--json`, `--prepare-threshold {N|none}`; see
+  [below](#checking-a-database-opc-status)).
 - `opc sweep --older-than DURATION [CONNINFO]` — loops `asweep_expired` across batches until
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
@@ -298,6 +387,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
   whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
   and a key given twice are refused: put every key in one object.
+- `opc archive --older-than DURATION --output-dir DIR [CONNINFO]` — writes each idle thread to its own
+  bundle file, then deletes the thread (`--filter`, `--max-threads`, `--json`,
+  `--prepare-threshold {N|none}`).
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
   `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
@@ -306,14 +398,50 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   prints how many rows each thread has, deletes nothing and exits with code 2.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+- `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
+  per channel (`--json`, `--prepare-threshold {N|none}`; see
+  [below](#finding-what-holds-the-disk-opc-usage)).
 - `opc export --thread-id ID --output FILE [CONNINFO]` — writes one thread to a bundle file
   (`--force`, `--json`, `--prepare-threshold {N|none}`).
 - `opc import --input FILE [CONNINFO]` — reads a bundle into a thread that has no rows
   (`--target-thread-id`, `--json`, `--prepare-threshold {N|none}`).
 - `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
+- `opc verify [CONNINFO]` — checks that every value this saver stored still decodes (`--thread-id`,
+  `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`).
+- `opc seed-heads [CONNINFO]` — gives a head row to each thread that has checkpoints and none, so
+  `opc sweep` finds it (`--dry-run`, `--max-threads`, `--after-thread ID`, `--json`,
+  `--prepare-threshold {N|none}`). Needed once, after [rolling out](#rolling-out). It is safe while
+  graphs run, and running it again seeds only what is still missing. Each run passes every thread
+  in the database, so do not schedule it with every sweep.
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.
+
+### Checking a database (`opc status`)
+
+`opc status` reads the two migration ledgers and Postgres's catalogs, scans no table that holds
+threads, and exits with 1 when a check fails:
+
+| Reported as | What | Exit status |
+|---|---|---|
+| `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; a foreign key of `opc_blob_patch` gone or changed; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid | 1 |
+| `note` | patching switched off by `rehydrate`; a table with rows and no planner statistics; one of upstream's `*_thread_id_idx` indexes missing or invalid, or another invalid index | 0 |
+
+Where one statement repairs a finding, its message gives it. Adding a foreign key back blocks writes
+while Postgres checks the rows, and is refused while a patch names a value that is gone. Restoring
+`checkpoint_blobs` after a `DROP TABLE ... CASCADE` does not bring these keys back, so run
+`opc status` again after a restore.
+
+`opc status` does not check that the role has the privileges the saver needs. The rest of the output is each table's
+estimated and dead rows, and the bytes in its rows, indexes and TOAST. A `?` is a number the server
+does not have: an estimate before the first `ANALYZE`, or dead rows on a standby, which keeps its own
+counters.
+
+It also runs on an empty database, on one only upstream's saver set up, and on a hot standby. The role
+needs `SELECT` on `checkpoint_migrations`, `opc_migrations` and `opc_patching_off`; missing
+statistics are only reported for the tables it can read. From code, `ext.aget_status(saver)` (sync:
+`get_status`) returns the same as a `DatabaseStatus`
+([ADR-0057](adr/0057-database-status.md)).
 
 ### Kubernetes `initContainer` (`opc setup`)
 
@@ -404,6 +532,61 @@ A thread ID with no rows is reported with 0 rows and is not an error, so a repea
 succeeds. The counts are read just before the delete, which also takes what a run commits in
 between.
 
+### Finding what holds the disk (`opc usage`)
+
+```bash
+# The ten threads with the most stored bytes
+opc usage --top 10
+
+# Two threads you name, as JSON
+opc usage --thread-id t1 --thread-id t2 --json
+```
+
+For each thread it reports its checkpoints, and per channel its values and pending writes, split into
+plain values (as upstream stores them), full copies the saver compressed, and patches. Checkpoint
+namespaces are added together. Small values LangGraph keeps inside the checkpoint row, such as
+numbers and strings, count as checkpoint bytes.
+
+- **Bytes** are the values as Postgres stores them, after its own compression. Keys, row headers,
+  indexes, dead rows and free space are not counted, so the tables on disk are larger than the sum.
+- **`--thread-id`** reads only the named threads' rows, by index. A thread that does not exist reports
+  0 rows. From code, `ext.aget_thread_usage(saver, thread_ids)` (sync: `get_thread_usage`) returns the
+  same as `ThreadUsage` objects, one per ID in the order given.
+- **`--top`** reads every row of `checkpoints`, `checkpoint_blobs` and `checkpoint_writes`, without the
+  values in TOAST. Run it when that load is acceptable, or against a replica. It has no function in
+  `ext`.
+
+It never writes. The database must be migrated, as for the saver
+([ADR-0058](adr/0058-thread-usage.md)).
+### Archiving before deletion (`opc archive`)
+
+To keep a copy of what a schedule deletes, use the `CronJob` above with this command and a volume
+mounted at the output directory:
+
+```yaml
+command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "--json"]
+```
+
+- **The directory** must exist. It is not created, so a volume that is not mounted is an error and not
+  a copy on the container's own disk.
+- **Each thread** is written to a temporary file, synced to disk, and renamed; the directory is synced
+  too (not on Windows). Only then is the thread deleted, in one transaction, and only if its rows are
+  the ones present before the export began. Otherwise it is kept and its file removed (`kept`).
+- **File names** are lowercase: up to 64 letters, digits and hyphens made from the thread ID, a hash
+  of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
+  thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
+  they hold the messages in the clear.
+- **Failures.** A thread with a value that cannot be read, or whose delete collided with another
+  transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
+  run with exit code 1; the threads archived before it stay archived.
+- **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
+  whose thread still exists. The next run writes that thread another file.
+- `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root
+  checkpoint. `{}`, a second `--filter` and a key given twice are refused.
+
+`opc import --input FILE` restores a thread. An idle period should exceed the longest run, as for
+`opc sweep`; `opc sweep --dry-run` with the same `--older-than` counts the idle threads first.
+
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 
 ```bash
@@ -429,6 +612,58 @@ opc export "$DB_URI" --thread-id t1 --output - | opc import "$DB_URI" --input - 
   source: the values are stored as given and reach the application's serializer on the next read.
 - **Inspect** reads the bundle to its end, so it also finds a truncated or damaged one (exit code 1). It
   never deserializes a value.
+
+### Checking stored values (`opc verify`)
+
+```bash
+# After a restore, or on a standby: check everything; exit code 1 means a problem was found
+opc verify
+
+# One thread, as JSON
+opc verify --thread-id t1 --json
+```
+
+`opc verify` ([ADR-0056](adr/0056-verify-stored-values.md)) decompresses every compressed value, patch
+and pending write, which checks the checksum stored with each, and compares `opc_blob_patch` with the
+values it names. It changes nothing, so savers can keep running, and it also runs on a hot standby and on
+a database where `opc setup` never ran. It lists each problem with its thread, namespace, channel, version
+or pending write, and a kind:
+
+| Kind | What is wrong |
+|---|---|
+| `damaged` | The stored bytes do not decode, or a patch does not fit its base's bytes |
+| `damaged-base` | A patch whose base does not decode |
+| `missing-base` | A patch whose base has no row |
+| `base-is-patch` | A patch whose base is itself a patch |
+| `no-side-row` | A patch for which `opc_blob_patch` names no base |
+| `side-row-not-patch` | An `opc_blob_patch` row for a value that is not a patch |
+| `side-row-no-value` | An `opc_blob_patch` row for a value that has no row |
+
+- **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
+  nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
+  checkpoints that name a version with no stored value, so the two cannot be told apart. A clean report
+  therefore does not prove that a restore brought every row back.
+- **Not checked:** upstream's plain rows, which carry no checksum, and the serializer's own type tag:
+  nothing is deserialized, so a tag the serializer does not know passes here and fails the read.
+- **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
+  threads and prints the `--after-thread` option that continues. Prefer such batches on a large
+  database: a run that is interrupted or fails, as a standby can cancel a long query, prints none of the
+  problems it had found.
+- **Exit code 1** also means that the check itself failed, for example to connect; then the reason is on
+  stderr and no report is printed.
+- **Repair.** There is none: restore the thread from a backup or a bundle, or delete it.
+
+From Python, `ext.averify` (or `verify` for the sync saver) checks up to `max_threads` threads per call:
+
+```python
+from open_postgres_checkpointer.ext import averify
+
+report = await averify(saver)
+problems = [*report.problems]
+while report.more:
+    report = await averify(saver, after_thread=report.last_thread_id)
+    problems += report.problems
+```
 
 ## Calibrating configuration from existing data
 
@@ -543,13 +778,13 @@ while True:
 
 Figures below come from the benchmark cases in
 [benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md)
-on PostgreSQL 16, run before the first release.
+on PostgreSQL 16, run before the first release against upstream 3.2.0.
 
 - On a `DeltaChannel` graph, where upstream's `put` is already cheap, ours pays about 1–1.5 ms
   more per `put` on a new connection, planning its larger statement; on a pool that stays open it
   is 0.72–1.16× upstream's. Keep the saver's pool open across runs, not one per request.
 - At 8 concurrent threads on one saver, the plain graph's `put` p50 is 3.6–5.2× its
-  single-thread p50, below upstream's at the same concurrency. The time is spent
+  single-thread p50, below upstream 3.2.0's at the same concurrency. The time is spent
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
@@ -644,7 +879,7 @@ the saver does not retry it. Not tested.
 | Python | 3.11, 3.12, 3.13, 3.14 (CI runs the unit suite on each; the integration suite runs on 3.13 and 3.14) |
 | PostgreSQL | 15 and 16, required in the weekly integration matrix; 17 and 18 run in that matrix as early warning, without failing it |
 | `langgraph-checkpoint` | 4.3.1 up to, not including, 5 |
-| `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 (not a dependency: the saver carries its migrations) |
+| `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 and 3.3.0, which are the same (not a dependency: the saver carries its migrations) |
 | `psycopg` | 3.3.6 or newer (older versions can hang when a task is cancelled on Python 3.11) |
 | `psycopg-pool` | 3.2 or newer |
 
@@ -742,7 +977,7 @@ duplicate row.
 
 ## When upstream adds a migration
 
-The saver carries upstream's migrations as of `langgraph-checkpoint-postgres` 3.2.0 (version 9 in
+The saver carries upstream's migrations as of `langgraph-checkpoint-postgres` 3.3.0 (version 9 in
 `checkpoint_migrations`) and refuses a database whose ledger records a newer version, raising
 `MigrationError`: a newer upstream's tables may differ from the ones this saver writes. So:
 

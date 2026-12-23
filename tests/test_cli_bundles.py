@@ -353,3 +353,30 @@ def test_help_lists_the_commands_and_import_warns_about_trust(
 
     assert _exits("import", "--help") == 0
     assert "only from a trusted source" in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["--older-than", "0s"],
+        ["--older-than", "1d", "--max-threads", "0"],
+        ["--older-than", "1d", "--filter", "{}"],
+        ["--older-than", "1d", "--filter", "[1]"],
+        ["--older-than", "1d", "--filter", "tenant=a"],
+        ["--older-than", "1d", "--filter", '{"tenant": "a", "tenant": "b"}'],
+        ["--older-than", "1d", "--filter", '{"a": 1}', "--filter", '{"b": 1}'],
+    ],
+)
+def test_archive_refuses_bad_arguments_before_connecting(
+    bad: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_a: Any, **_kw: Any) -> None:
+        pytest.fail("the CLI opened a connection")
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        refuse,
+    )
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["archive", "--output-dir", str(tmp_path), *bad])
+    assert exited.value.code == 2

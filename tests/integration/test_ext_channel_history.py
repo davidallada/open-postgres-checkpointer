@@ -139,6 +139,35 @@ async def test_a_plain_history_decodes_no_more_than_the_caller_reads(
     assert whole == decoded == values[::-1]
 
 
+async def test_a_history_raises_for_an_old_value_only_when_it_is_reached(
+    ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As its docstring says: "an old value that cannot be read raises when it is
+    reached". The unreadable value is not the first of its batch."""
+    parent = None
+    for step in range(1, 5):
+        await put_values(ours, "t", f"0{step}", {"v": [step]}, parent=parent)
+        parent = f"0{step}"
+    loads_typed = ours.serde.loads_typed
+
+    def loads(data: tuple[str, bytes]) -> Any:
+        if (value := loads_typed(data)) == [2]:
+            msg = "this value cannot be read"
+            raise ValueError(msg)
+        return value
+
+    monkeypatch.setattr(ours.serde, "loads_typed", loads)
+    got: list[list[int]] = []
+
+    async def read() -> None:
+        async for entry in aget_channel_history(ours, config("t"), "v"):
+            got.append(entry.value)
+
+    with pytest.raises(ValueError, match="cannot be read"):
+        await read()
+    assert got == [[4], [3]]
+
+
 async def test_history_replays_when_only_an_older_value_is_a_snapshot(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:

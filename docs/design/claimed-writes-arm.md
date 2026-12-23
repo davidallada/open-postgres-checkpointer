@@ -101,7 +101,7 @@ worker's claimed write. The effect shows on the plain graph, where a put rewrite
 work the turn waits for anyway.
 
 For context, the four-arm run's `aput_writes` per arm on `W-send`, repetition 0
-(`four_arm.py.out`): upstream 20.77 ms p50 (of which 16.12 ms waits on its saver-wide lock),
+(`four_arm.py.out`): upstream 20.77 ms p50 (of which 16.12 ms waits on 3.2.0's saver-wide lock),
 upstream pipeline 21.75 ms, ours 10.11 ms, ours-core 14.96 ms. On `W-send-delta`: upstream
 5.20 ms, ours 4.89 ms, ours-core 4.53 ms.
 

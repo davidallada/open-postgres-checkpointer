@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import os
+import threading
+from concurrent.futures import Future, wait
 from typing import Any, NamedTuple
 
 import pytest
@@ -26,7 +29,9 @@ from open_postgres_checkpointer.ext import (
     aimport_thread,
     aimport_thread_stream,
     export_thread,
+    export_thread_stream,
     import_thread,
+    import_thread_stream,
     portability,
 )
 from open_postgres_checkpointer.ext import _sql as ext_sql
@@ -552,3 +557,33 @@ async def test_a_small_bundle_goes_in_as_one_statement_per_table(
 
     assert await _stored(db, "dst") == _bundled(bundle)
     assert await _stored(db, "by-row") == _bundled(bundle)
+
+
+def test_copies_on_one_saver_do_not_starve_its_worker_threads(db: str) -> None:
+    """An import reads its plain iterable on a worker thread, and an export compresses on
+    one of the loop's. As many copies at once as the loop has such threads must not wait
+    for each other."""
+    threads = min(32, (os.cpu_count() or 1) + 4)  # the default executor's
+    with OpenPostgresCheckpointer.from_conn_string(
+        db, min_size=4, max_size=2 * threads + 1
+    ) as saver:
+        saver.put(config("t"), empty_checkpoint(), META, {})
+        start = threading.Barrier(threads)
+
+        def copy(target: str, outcome: Future[str]) -> None:
+            start.wait()
+            try:
+                chunks = export_thread_stream(saver, "t")
+                outcome.set_result(
+                    import_thread_stream(saver, chunks, target_thread_id=target)
+                )
+            except BaseException as e:  # handed to the test
+                outcome.set_exception(e)
+
+        copies = {f"copy-{i}": Future[str]() for i in range(threads)}
+        for args in copies.items():
+            # daemons: a stranded one must not hang the run
+            threading.Thread(target=copy, args=args, daemon=True).start()
+        _, waiting = wait(copies.values(), timeout=20)  # a hang guard
+        assert len(waiting) == 0
+        assert [c.result() for c in copies.values()] == list(copies)

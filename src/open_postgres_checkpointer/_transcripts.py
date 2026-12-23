@@ -26,11 +26,10 @@ from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, cast
 from langgraph.checkpoint import base as _base
 from langgraph.checkpoint.serde import types as _types
 from psycopg import Rollback
-from psycopg.rows import dict_row, tuple_row
+from psycopg.rows import dict_row
 from psycopg.types.numeric import Int4
 
 from open_postgres_checkpointer import _connection, _patch, _sql
-from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -241,10 +240,6 @@ WHERE t.thread_id = %(thread_id)s
                   WHERE k.checkpoint_ns = t.checkpoint_ns
                     AND k.transcript_id = t.transcript_id)
 """
-
-_HOLDS_SQL: LiteralString = (
-    "SELECT EXISTS (SELECT 1 FROM opc_transcript WHERE thread_id = %(thread_id)s)"
-)
 
 
 # ── put ─────────────────────────────────────────────────────────────────────────────────
@@ -539,35 +534,3 @@ def load(
         for r in stored
     ]
     return Transcript(ref.transcript_id, entries, last["later"])
-
-
-# ── what does not support transcripts yet ───────────────────────────────────────────────
-
-
-async def refuse_export(conn: AsyncConnection[Any], thread_id: str) -> None:
-    """Raise when ``thread_id`` holds a transcript: a bundle has no place for its entries."""
-    async with conn.cursor(row_factory=tuple_row) as cur:
-        await cur.execute(_HOLDS_SQL, {"thread_id": thread_id})
-        if await cur.fetchone() == (True,):
-            msg = (
-                f"thread {thread_id!r} holds a TranscriptChannel, whose messages an "
-                "export does not carry yet; nothing was exported"
-            )
-            raise CheckpointerError(msg)
-
-
-async def refuse_rehydrate(conn: AsyncConnection[Any]) -> None:
-    """Raise when any thread holds a transcript: ``rehydrate`` cannot write one as a row
-    upstream's saver reads."""
-    async with conn.cursor(row_factory=tuple_row) as cur:
-        await cur.execute(
-            "SELECT count(DISTINCT thread_id), min(thread_id) FROM opc_transcript"
-        )
-        threads, first = cast("tuple[int, str | None]", await cur.fetchone())
-    if threads:
-        msg = (
-            f"{threads} threads hold a TranscriptChannel (the first is {first!r}), whose "
-            "messages rehydrate cannot yet rewrite as rows langgraph-checkpoint-postgres "
-            "reads. Delete those threads with adelete_thread first, or stay on this saver"
-        )
-        raise CheckpointerError(msg)

@@ -196,11 +196,10 @@ async def _put(
     with no ``ref`` starts a new transcript, sharing nothing."""
     base = 0 if after is None else len(after.texts)
     parent = None
-    if after is None or after.ref is None or fork_at is not None:
-        transcript = str(uuid.uuid4())
-        if after is not None and fork_at is not None:
-            base, parent = fork_at, after.ref.transcript_id
-    else:
+    transcript = str(uuid.uuid4())
+    if after is not None and fork_at is not None:
+        base, parent = fork_at, after.ref.transcript_id
+    elif after is not None and after.ref is not None:
         transcript = after.ref.transcript_id
     entries = [
         Entry(seq, f"id-{text}", text) for seq, text in enumerate(texts, base + 1)
@@ -372,8 +371,8 @@ async def test_prune_deletes_a_transcript_only_once_nothing_reads_it(
     assert set(latest.texts) <= set(held)
     assert await fetch(
         db,
-        "SELECT count(*) FROM opc_transcript_ref WHERE thread_id = 't' "
-        "AND transcript_id = %s",
+        """SELECT count(*) FROM opc_transcript_ref
+           WHERE thread_id = 't' AND transcript_id = %s""",
         (side.ref.transcript_id,),
     ) == [(0,)]
     # the thread goes on from what is left
@@ -468,6 +467,25 @@ async def test_an_export_refuses_a_thread_with_a_transcript(
         await ext.aexport_thread(ours, "t")
     with pytest.raises(CheckpointerError, match="nothing was exported"):
         await anext(ext.aexport_thread_stream(ours, "t"))
+
+
+async def test_archiving_stops_before_it_deletes_a_thread_with_a_transcript(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    turn = await _put(ours, "t", ["a"])
+    await backdate(db, "t")
+    discarded: list[str] = []
+
+    async def write(_thread_id: str, chunks: AsyncIterator[bytes]) -> None:
+        async for _ in chunks:
+            pass
+
+    async def discard(thread_id: str) -> None:
+        discarded.append(thread_id)
+
+    with pytest.raises(CheckpointerError, match="nothing was exported"):
+        await ext.aarchive_expired(ours, timedelta(hours=1), write, discard=discard)
+    assert await _texts(ours, turn) == ["a"]
 
 
 async def test_rehydrate_refuses_a_transcript_before_it_changes_anything(
