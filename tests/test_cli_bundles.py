@@ -5,9 +5,13 @@ the end-to-end runs."""
 from __future__ import annotations
 
 import json
+import os
+import random
+import signal
 import stat
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -199,6 +203,43 @@ def test_a_missing_input_file_is_an_error_not_a_traceback(
     for argv in (("inspect", gone), ("import", "--input", gone, "dbname=x")):
         assert _exits(*argv) == 1
         assert "No such file" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals and pipes")
+@pytest.mark.parametrize("sent", [10, 150_000], ids=["first-block", "later-block"])
+def test_ctrl_c_stops_a_command_that_waits_for_stdin(sent: int) -> None:
+    """One Ctrl-C is enough, whichever block of the bundle the command waits for."""
+    import fcntl
+    import termios
+
+    value = random.Random(0).randbytes(200_000)
+    data = frame(THREAD + record({**BLOB_FIELDS, "size": len(value)}, value))[:sent]
+    unread, stdin = os.pipe()
+    with subprocess.Popen(
+        [sys.executable, "-m", "open_postgres_checkpointer", "inspect", "-"],
+        stdin=unread,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as inspecting:
+        try:
+            os.write(stdin, data[:10])
+            for i in range(10, len(data), 4096):
+                os.write(stdin, data[i : i + 4096])
+            # an empty pipe: the command took it all and waits for more
+            for _ in range(600):
+                left = fcntl.ioctl(unread, termios.FIONREAD, bytes(4))
+                if left == bytes(4):
+                    break
+                time.sleep(0.05)
+            inspecting.send_signal(signal.SIGINT)
+            _, err = inspecting.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            inspecting.kill()
+            pytest.fail("still running 10 s after Ctrl-C")
+        finally:
+            os.close(stdin)
+            os.close(unread)
+    assert (inspecting.returncode, err) == (130, b"opc inspect: interrupted\n")
 
 
 # ── opc export ──────────────────────────────────────────────────────────────────────────
