@@ -50,6 +50,7 @@ upstream on disk by construction.
 | Threads waiting on an interrupt; status of given threads (`open_postgres_checkpointer.ext`: `alist_interrupted_threads`, `aget_thread_statuses`) | Ships ([ADR-0060](adr/0060-interrupt-inbox.md)) |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | List a thread's checkpoints without their values (`open_postgres_checkpointer.ext.alist_checkpoints`) | Ships ([ADR-0061](adr/0061-checkpoint-timeline.md)) |
+| What each node wrote, step by step, without the state (`open_postgres_checkpointer.ext.alist_steps`) | Ships ([ADR-0072](adr/0072-steps-without-state.md)) |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
 | Export and import of a thread as a stream, in memory that does not grow with it (`open_postgres_checkpointer.ext`: `aexport_thread_stream`, `aimport_thread_stream`) | Ships ([ADR-0052](adr/0052-streamed-export-bundle.md)) |
 | A read-only check that every stored value decodes (`open_postgres_checkpointer.ext.averify`, `opc verify`) | Ships ([ADR-0056](adr/0056-verify-stored-values.md)) |

@@ -351,6 +351,24 @@ refuses calls in child processes with `CheckpointerError`.
   `durability="exit"` store no `input` checkpoint. If the checkpoint was pruned after it was listed,
   the run raises `ThreadConflictError`
   ([ADR-0061](adr/0061-checkpoint-timeline.md)).
+- **What the agent did.** `ext.alist_steps` (or `list_steps` for the sync saver) lists the same
+  checkpoints with the tasks that ran from each: node, what it wrote, its error, its interrupts. It
+  shows a run's progress after a page reload without loading the state at every step:
+
+  ```python
+  from open_postgres_checkpointer.ext import alist_steps
+
+  thread = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+  latest = [s async for s in alist_steps(saver, thread, limit=20)]
+  for step in reversed(latest):
+      for task in step.tasks:
+          print(task.node, task.error or task.interrupts or task.writes)
+  ```
+
+  A task a `Send` started has `node=None`, because the tables do not hold its name. A `@task` is not
+  listed, its caller is. Runs with `durability="exit"` store no steps, so there is nothing to show for
+  them but a failure or an open interrupt
+  ([ADR-0072](adr/0072-steps-without-state.md)).
 - **A thread as it was at a time.** `ext.aget_checkpoint_at` (or `get_checkpoint_at` for the sync
   saver) returns the config of the newest checkpoint created at or before a time, or None:
 
