@@ -17,8 +17,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import AsyncConnection, AsyncCursor, OperationalError, sql
-from psycopg.conninfo import make_conninfo
+from psycopg import (
+    AsyncConnection,
+    AsyncCursor,
+    IsolationLevel,
+    OperationalError,
+    sql,
+)
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import (
@@ -28,6 +34,7 @@ from open_postgres_checkpointer import (
     ThreadConflictError,
     _sql,
 )
+from open_postgres_checkpointer.ext import aarchive_expired
 
 from ._lifecycle import (
     _BARRIER_KEY,
@@ -61,7 +68,13 @@ from ._lifecycle import (
 from .conftest import _Chat, _chat_graph, _subgraph_graph, saver_with_cursor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Coroutine,
+    )
 
     from psycopg.abc import Query
 
@@ -471,6 +484,51 @@ async def test_a_write_committing_after_the_sweeps_snapshot_but_before_its_lock_
     assert await head_row(db, "t") is None
 
 
+async def _repeatable_read_by_default(db: str) -> None:
+    await execute(
+        db,
+        sql.SQL(
+            "ALTER DATABASE {} SET default_transaction_isolation = 'repeatable read'"
+        ).format(sql.Identifier(conninfo_to_dict(db)["dbname"])),  # pyright: ignore[reportArgumentType]
+    )
+
+
+async def _archive(saver: AsyncOpenPostgresCheckpointer) -> None:
+    async def write(_thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        async for _ in chunks:
+            pass
+
+    async def discard(_thread_id: str, /) -> None:
+        pass
+
+    await aarchive_expired(saver, timedelta(0), write, discard=discard)
+
+
+async def _sweep(saver: AsyncOpenPostgresCheckpointer) -> None:
+    await saver.asweep_expired(timedelta(0))
+
+
+@pytest.mark.parametrize("expire", [_sweep, _archive], ids=["sweep", "archive"])
+async def test_expiry_on_a_repeatable_read_database_leaves_no_rows_without_a_head_row(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    expire: Callable[[AsyncOpenPostgresCheckpointer], Coroutine[Any, Any, None]],
+) -> None:
+    """The delete needs a snapshot newer than its lock's, which only READ COMMITTED gives;
+    a database may default to another level, and the delete must not inherit it."""
+    await put_checkpoint(ours, config("t"), "01")
+    await _repeatable_read_by_default(db)
+    async with _sweeper_held_before_its_lock(db) as (sweeper, held):
+        expiring = asyncio.create_task(expire(sweeper))
+        await held.reached()  # past its snapshot, the head row not yet locked
+        await _writes(ours, "t")  # commits
+        await held.release()
+        await expiring
+
+    left = await counts(db, "t")
+    assert (await head_row(db, "t") is not None) or left == dict.fromkeys(TABLES, 0)
+
+
 @_KEY_SHARE_WRITERS
 async def test_a_write_arriving_while_the_sweep_holds_the_head_row_waits_then_still_expires(
     ours: AsyncOpenPostgresCheckpointer,
@@ -559,6 +617,53 @@ async def test_writes_racing_the_delete_of_their_thread_are_deleted_too(
 
     assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
     assert await head_row(db, "t") is None
+
+
+async def test_writes_racing_a_delete_on_a_repeatable_read_database_are_deleted_too(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The delete must not read the snapshot its lock's statement took while the writes
+    were uncommitted."""
+    await put_checkpoint(ours, config("t"), "01")
+    await install_barrier(db, "checkpoint_writes", "t")
+    await _repeatable_read_by_default(db)
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as deleter,
+        barrier(db) as held,
+    ):
+        writes = asyncio.create_task(_writes(ours, "t"))
+        await held.reached()
+        deleting = asyncio.create_task(deleter.adelete_thread("t"))
+        await held.reached(2)  # the delete waits on the head row the writes hold
+        await held.release()
+        await writes
+        await deleting
+
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+
+
+async def test_a_delete_and_a_sweep_give_the_connection_its_isolation_level_back(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The pool can be the application's, whose own transactions rely on its level."""
+
+    async def configure(conn: AsyncConnection[Any]) -> None:
+        await conn.set_isolation_level(IsolationLevel.SERIALIZABLE)
+
+    for thread in ("bad", "good", "t"):
+        await put_checkpoint(ours, config(thread), "01")
+    await fail_checkpoint_deletes(db, "bad", "40001")
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db, min_size=1, kwargs={"autocommit": True}, configure=configure, open=False
+    )
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        await saver.adelete_thread("t")
+        report = await saver.asweep_expired(timedelta(0))
+        async with pool.connection() as conn:
+            level = conn.isolation_level
+
+    assert report == SweepReport(swept=1, skipped=0, failed=1, more=False)
+    assert level == IsolationLevel.SERIALIZABLE
 
 
 async def test_a_subgraph_put_after_its_thread_was_swept_still_expires(

@@ -204,6 +204,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   as a lost connection or a pool timeout, stops them: they return the report, with `more` true. They
   raised the error, and no later call could name those threads. An error before the first delete is
   still raised.
+- `asweep_expired`, `ext.aarchive_expired`, `adelete_thread` and `aprune(strategy="delete")` (and
+  their sync twins) are safe beside a running write in a database whose
+  `default_transaction_isolation` is `repeatable read`. They could miss what the write had just
+  committed and leave its rows with no head row, where no sweep finds them.
 - `ext.asweep_thin`, `ext.sweep_thin` and `opc thin` thin a thread whose id is the empty string.
   They passed over it.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's

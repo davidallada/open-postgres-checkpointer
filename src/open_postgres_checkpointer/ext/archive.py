@@ -13,6 +13,7 @@ from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationF
 from psycopg.rows import DictRow, tuple_row
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -223,7 +224,7 @@ async def _delete_unchanged(
     deleted = False
     async with (
         saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
-        conn.transaction(),
+        _connection.read_committed(conn),
         conn.cursor(row_factory=tuple_row) as cur,
     ):
         await cur.execute(_core_sql.SWEEP_LOCK_SQL, params)

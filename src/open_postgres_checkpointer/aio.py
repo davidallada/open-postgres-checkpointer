@@ -1230,7 +1230,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             params = {"thread_ids": threads}
             async with (
                 self._connection() as conn,
-                conn.transaction(),
+                _connection.read_committed(conn),
                 _connection.one_round_trip(conn),
             ):
                 await conn.execute(_sql.DELETE_LOCK_SQL, params)
@@ -1661,7 +1661,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "touched_at": candidate["touched_at"],
             "idle_for": idle_for,
         }
-        async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+        async with (
+            _connection.read_committed(conn),
+            conn.cursor(row_factory=tuple_row) as cur,
+        ):
             await cur.execute(_sql.SWEEP_LOCK_SQL, params)
             # no row: a put holds the head row, or the thread changed since it was picked
             if await cur.fetchone() is None:

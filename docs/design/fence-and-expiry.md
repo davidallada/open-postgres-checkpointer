@@ -324,7 +324,8 @@ nor the lagging-clock case and adds conditions to the fence's statement. Tests:
 `test_a_thread_whose_fenced_put_came_from_a_lagging_clock_still_expires`, all failing before the
 change (`measured`).
 
-**Isolation and locking.** `READ COMMITTED`, one transaction per thread. Under
+**Isolation and locking.** `READ COMMITTED`, whatever level the database defaults to, one
+transaction per thread. Under
 `REPEATABLE READ` a row updated after the snapshot makes `FOR UPDATE` raise a serialization failure
 instead of skipping (`inferred` from PostgreSQL's documentation of `FOR UPDATE` at that level), and
 the skip is what keeps a pass moving past busy threads. The head row is the
