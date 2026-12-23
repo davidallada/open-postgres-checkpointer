@@ -1,7 +1,7 @@
 ---
 type: convention
 title: Read SQL must not bet on planner statistics
-description: "Read SQL in _sql.py: keep LIMIT 1 or OFFSET 0 on primary-key probes, and put a NOT EXISTS over the same table in a lateral with OFFSET 0; without planner statistics, LIMIT 1 alone can still make opc_blob_patch's probe read a whole channel."
+description: "Read SQL in _sql.py: keep LIMIT 1 or OFFSET 0 on primary-key probes, and put a NOT EXISTS over the same table in a lateral with OFFSET 0; four equalities and LIMIT 1 can still make an opc_blob_patch lookup read a whole channel."
 tags: [sql, testing]
 generated: {by: okf-wiki/unknown, at: 2026-12-23T17:12:49Z}
 verified:
@@ -49,27 +49,29 @@ join and keeps the estimate; it read no more than the plain form in any case mea
 How to apply: count rows read plus `Rows Removed by Join Filter`. A materialized scan is read once
 and compared many times, so rows read alone hide the problem.
 
-## Limit: the patch probe can read a whole channel
+## Limit: four equalities do not pick `opc_blob_patch`'s primary key
 
-observed: on PostgreSQL 16 (`postgres:16-alpine`), autovacuum disabled, a thread of 600
-checkpoints written by the saver (596 patch rows on one channel, 4 bases): one `aget_tuple`
-read 596 rows through `opc_blob_patch_base` (`pg_stat_user_indexes.idx_tup_read`) and 0
-through `opc_blob_patch_pkey`; `alist(limit=50)` read 28,575 rows. After `VACUUM ANALYZE`
-the same calls read 1 and 50 rows, all through `opc_blob_patch_pkey`. [^s5]
+observed: `opc_blob_patch_base` starts with the same three columns as the primary key and is the
+smaller index, so the planner prices a lookup by four equalities the same or a little lower through
+it, and each lookup reads every patch row of the channel. On PostgreSQL 16, never analysed, 596
+patch rows on one channel: `aget_tuple` read 596 rows and `alist(limit=50)` 28,575; analysed, 1 and
+50. [^s2] [^s5]
 
-observed: the probe is the `s` lateral in `_with_bases`, keyed on `thread_id, checkpoint_ns,
-channel, version` with `LIMIT 1`. `opc_blob_patch_base` is on `(thread_id, checkpoint_ns,
-channel, base_version)`, so its first three columns match the probe. [^s1] [^s5]
+observed: the reads' lookup (`_with_bases`, and its copy in `ext.aget_channel_history`) therefore
+gives `version` as a range of one value, orders by it, and joins a two-row constant list, `twice`,
+so that the planner expects two rows and the presorted primary key wins. It used the primary key in
+every case tried on PostgreSQL 15 to 18, from 400 to 60,000 checkpoints. [^s1] [^s2]
 
-observed: `test_query_plans.py` runs `VACUUM ANALYZE` before checking the core read's plans on
-`opc_blob_patch`; its unanalysed test disables autovacuum only on `checkpoints`,
-`checkpoint_blobs` and `checkpoint_writes`. No test there covers this case. [^s2]
+observed: three simpler forms failed. The key as a row comparison reads past its upper bound before
+PostgreSQL 18, so a value with no patch row costs the rest of the thread. The range without `twice`,
+with `LIMIT 1` or `LIMIT (SELECT 1)`, still used `opc_blob_patch_base` on short threads. [^s2]
 
-Inferred: without statistics the planner prices both indexes alike. Confirm by running
-`EXPLAIN` on the probe against an unanalysed table and comparing each index path's cost.
+observed: `BASES_SQL` and `DELTA_HISTORY_LATEST_SQL` still use four equalities and read the whole
+channel without statistics. [^s1]
 
-How to apply: to check a new read on `opc_blob_patch`, disable autovacuum on the table, do
-not `ANALYZE`, and compare `idx_tup_read` per index. Asserting "no Seq Scan" does not catch this.
+How to apply: test a new read on `opc_blob_patch` with autovacuum off and no `ANALYZE`, on a short
+and a long thread, with a channel that has no patch rows. Bound blocks (`EXPLAIN (ANALYZE, BUFFERS)`)
+as well as rows: entries dropped inside the index are in no row count.
 
 ## Example
 
@@ -90,4 +92,6 @@ this: at about 100 rows the table fits one page and a scan is legitimate.
 - `src/open_postgres_checkpointer/_sql.py` :: `without the LIMIT 1 the planner flattens the lateral`
 - `src/open_postgres_checkpointer/_sql.py` :: `That check is a lateral with OFFSET 0`
 - `tests/integration/test_query_plans.py` :: `Seq Scan on opc_blob_patch`
+- `src/open_postgres_checkpointer/_sql.py` :: `CROSS JOIN (VALUES (1), (1)) twice (n)`
+- `tests/integration/test_query_plans.py` :: `test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row`
 - `src/open_postgres_checkpointer/_migrations.py` :: `CREATE INDEX IF NOT EXISTS opc_blob_patch_base`
