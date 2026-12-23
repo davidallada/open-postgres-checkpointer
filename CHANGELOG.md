@@ -198,6 +198,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   day in the session's time zone, so after its clocks moved forward they deleted or thinned threads
   up to an hour too early. A period too long for the calendar, such as `timedelta.max`, now matches
   no thread instead of raising `DatetimeFieldOverflow`.
+- The same functions accept any `max_threads`. `sys.maxsize`, for "no limit", raised
+  `NumericValueOutOfRange`.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.

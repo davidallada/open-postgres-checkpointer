@@ -896,6 +896,11 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # One READ COMMITTED transaction per thread: lock its head row, then decide and delete.
 
 
+def one_more(max_threads: int) -> int:
+    """The LIMIT that also tells whether more than ``max_threads`` wait, within a bigint."""
+    return min(max_threads, 2**63 - 2) + 1
+
+
 # The time elapsed is compared, as `now() - idle_for` counts a day as a calendar day of the
 # session's time zone, which has 23 or 25 hours when its clocks change.
 # `left_alone`: threads an earlier pass of the same run could not delete, so none is tried

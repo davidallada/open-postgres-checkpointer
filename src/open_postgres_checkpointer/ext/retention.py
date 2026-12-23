@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -98,7 +99,7 @@ async def asweep_thin(
             "keep_last": keep_last,
             "filter": Jsonb(filter or {}),  # every metadata object contains {}
             "after_thread": after_thread or "",
-            "limit": max_threads + 1,
+            "limit": _core_sql.one_more(max_threads),
         },
     )
     picked = [row["thread_id"] for row in rows[:max_threads]]

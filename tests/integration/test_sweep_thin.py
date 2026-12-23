@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import timedelta
 
 import pytest
@@ -113,6 +114,16 @@ async def test_a_loop_visits_every_thread_once_and_the_next_pass_finds_no_work(
     assert await asweep_thin(ours, timedelta(0), keep_last=1) == ThinReport(
         thread_ids=(), failed=0, more=False, last_thread_id=None
     )
+
+
+async def test_the_largest_max_threads_takes_every_thread(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await grow(ours, "t", 3)
+
+    report = await asweep_thin(ours, timedelta(0), keep_last=1, max_threads=sys.maxsize)
+
+    assert (report.thread_ids, report.more) == (("t",), False)
 
 
 async def test_a_thread_is_picked_by_its_longest_namespace_not_by_all_of_them(

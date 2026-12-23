@@ -1574,7 +1574,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             _sql.SWEEP_CANDIDATES_MATCHING_SQL if filter else _sql.SWEEP_CANDIDATES_SQL,
             {
                 "idle_for": idle_for,
-                "limit": max_threads + 1,
+                "limit": _sql.one_more(max_threads),
                 "dry_run": dry_run,
                 "filter": Jsonb(filter),  # only the matching statement names it
                 "left_alone": list(left_alone),

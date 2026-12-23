@@ -10,6 +10,7 @@ deterministic, not timed: a barrier or a paused cursor holds a statement.
 from __future__ import annotations
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -632,6 +633,16 @@ async def test_a_sweep_takes_at_most_max_threads_and_says_more_are_waiting(
 
     assert first == SweepReport(swept=2, skipped=0, failed=0, more=True)
     assert second == SweepReport(swept=1, skipped=0, failed=0, more=False)
+
+
+async def test_a_sweep_with_the_largest_max_threads_takes_every_thread(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await put_checkpoint(ours, config("t"), "01")
+
+    report = await ours.asweep_expired(timedelta(0), max_threads=sys.maxsize)
+
+    assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
 
 
 @pytest.mark.parametrize("n", [1, 2])

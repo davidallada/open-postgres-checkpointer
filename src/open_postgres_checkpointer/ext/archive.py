@@ -136,7 +136,7 @@ async def _archive_expired(
         else _core_sql.SWEEP_CANDIDATES_SQL,
         {
             "idle_for": idle_for,
-            "limit": max_threads + 1,
+            "limit": _core_sql.one_more(max_threads),
             "dry_run": True,  # only for `has_newer_root`, which saves a useless export
             "filter": Jsonb(filter),
             "left_alone": list(left_alone),
