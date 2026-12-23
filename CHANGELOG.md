@@ -135,6 +135,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The sync saver could hang for good when Python's garbage collector closed one of its iterators,
   such as `list()`'s, before it was read to its end, at the moment the same thread was making
   another call.
+- The same hang no longer happens when that thread was handing a task to a thread pool, as
+  LangGraph does for each node, nor when the collector found a `from_conn_string` block that was
+  never left. Importing the sync saver adds one small function to `gc.callbacks` for this.
+- `SystemExit` or `KeyboardInterrupt` raised by code the caller passed to the sync saver, such as
+  the iterator given to `ext.import_thread_stream`, reaches the caller. It ended the saver's own
+  thread instead, and every call then waited forever.
 - `ext.aimport_thread` and `ext.import_thread` sent each table's rows in one statement, so a thread
   with 1 GiB or more in one table could be exported but not imported: Postgres closed the
   connection. Rows now go in about 8 MiB at a time, still in one transaction. One value that alone
