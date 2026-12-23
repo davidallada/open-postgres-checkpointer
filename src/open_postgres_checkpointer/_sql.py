@@ -902,11 +902,13 @@ def one_more(max_threads: int) -> int:
 
 
 # The time elapsed is compared, as `now() - idle_for` counts a day as a calendar day of the
-# session's time zone, which has 23 or 25 hours when its clocks change.
+# session's time zone, which has 23 or 25 hours when its clocks change. A thread pinned by
+# hand at `infinity` is never idle; without the nullif, Postgres 16 cannot subtract it.
 # `left_alone`: threads an earlier pass of the same run could not delete, so none is tried
 # twice. Empty from `asweep_expired`.
 _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
-    WHERE now() - touched_at > %(idle_for)s AND thread_id <> ALL (%(left_alone)s::text[])
+    WHERE now() - nullif(touched_at, 'infinity') > %(idle_for)s
+      AND thread_id <> ALL (%(left_alone)s::text[])
     ORDER BY touched_at"""
 
 

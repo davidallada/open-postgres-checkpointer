@@ -40,6 +40,7 @@ from open_postgres_checkpointer.ext import (
     aarchive_expired,
     aexport_thread_stream,
     aimport_thread_stream,
+    asweep_thin,
 )
 
 from ._lifecycle import (
@@ -47,6 +48,7 @@ from ._lifecycle import (
     META,
     TABLES,
     Barrier,
+    all_read_back,
     backdate,
     barrier,
     big_graph,
@@ -57,6 +59,7 @@ from ._lifecycle import (
     execute,
     fail_checkpoint_deletes,
     fetch,
+    grow,
     head_row,
     id_versioned_checkpoint,
     install_barrier,
@@ -921,6 +924,23 @@ async def test_a_sweep_that_loses_its_connection_names_what_it_deleted_or_raises
         rest = await saver.asweep_expired(timedelta(0))
 
     assert rest.thread_ids == ("t0", "t1", "t2")[nth - 1 :]
+
+
+async def test_a_thread_someone_pinned_at_infinity_is_never_idle(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread in ("pinned", "t"):
+        await grow(ours, thread, 2)
+    await execute(
+        db,
+        "UPDATE opc_thread_head SET touched_at = 'infinity' WHERE thread_id = 'pinned'",
+    )
+
+    thinned = await asweep_thin(ours, timedelta(0), keep_last=1)
+    swept = await ours.asweep_expired(timedelta(0))
+
+    assert (thinned.thread_ids, swept.thread_ids) == (("t",), ("t",))
+    assert await all_read_back(ours, "pinned") == 2
 
 
 async def test_a_saver_closed_during_a_sweep_stops_it_before_the_next_thread(
