@@ -182,6 +182,12 @@ class Turn(NamedTuple):
     texts: list[str]
 
 
+# what a database or role can default to
+_ISOLATIONS = pytest.mark.parametrize(
+    "isolation", [r"read\ committed", r"repeatable\ read"]
+)
+
+
 async def _put(
     saver: Any,
     thread: str,
@@ -318,14 +324,19 @@ async def test_a_put_the_fence_refuses_stores_no_entry(
     assert await _dump(db) == rows
 
 
+@_ISOLATIONS
 async def test_two_puts_appending_at_once_conflict_and_the_second_stores_nothing(
-    db: str, ours: AsyncOpenPostgresCheckpointer
+    db: str, isolation: str
 ) -> None:
-    first = await _put(ours, "t", ["a"])
-    outcomes = await asyncio.gather(
-        *(_put(ours, "t", [text], after=first) for text in ("b", "c", "d")),
-        return_exceptions=True,
-    )
+    options = {"options": f"-c default_transaction_isolation={isolation}"}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, conn_kwargs=options
+    ) as saver:
+        first = await _put(saver, "t", ["a"])
+        outcomes = await asyncio.gather(
+            *(_put(saver, "t", [text], after=first) for text in ("b", "c", "d")),
+            return_exceptions=True,
+        )
     won = [o for o in outcomes if isinstance(o, Turn)]
     assert len(won) == 1
     assert all(isinstance(o, (Turn, TranscriptConflictError)) for o in outcomes)
@@ -616,7 +627,7 @@ async def test_rehydrate_refused_by_a_put_under_way_changes_nothing(
     assert await _texts(ours, await _put(ours, "t", ["b"], after=turn)) == ["a", "b"]
 
 
-@pytest.mark.parametrize("isolation", [r"read\ committed", r"repeatable\ read"])
+@_ISOLATIONS
 async def test_a_put_that_meets_rehydrate_setting_its_switch_stores_nothing(
     db: str, isolation: str
 ) -> None:

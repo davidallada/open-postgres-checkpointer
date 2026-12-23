@@ -392,7 +392,8 @@ async def put(
     }
     stored: list[DictRow] = []
     async with (
-        conn.transaction() as tx,
+        # so that the rules see what the lock's last holder stored
+        _connection.read_committed(conn),
         conn.cursor(binary=True, row_factory=dict_row) as cur,
     ):
         # 1. Read what the rules need, and check them before anything is written.
@@ -417,7 +418,7 @@ async def put(
         await cur.execute(_sql.PUT_SQL, params)
         stored = await cur.fetchall()
         if any(r["refusal"] is not None for r in stored):
-            raise Rollback(tx)
+            raise Rollback
         if created is None:
             return stored
         inserted = {(r["channel"], r["version"]) for r in stored}
