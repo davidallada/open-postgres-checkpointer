@@ -47,12 +47,21 @@ if TYPE_CHECKING:
         asweep_thin,
         sweep_thin,
     )
+    from open_postgres_checkpointer.ext.usage import (
+        ChannelUsage,
+        StoredSize,
+        ThreadUsage,
+        ValueUsage,
+        aget_thread_usage,
+        get_thread_usage,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "EXPORT_FORMAT_VERSION": (
         "open_postgres_checkpointer.ext.portability",
         "EXPORT_FORMAT_VERSION",
     ),
+    "ChannelUsage": ("open_postgres_checkpointer.ext.usage", "ChannelUsage"),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
     "ExportedBlob": ("open_postgres_checkpointer.ext.portability", "ExportedBlob"),
     "ExportedCheckpoint": (
@@ -60,8 +69,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ExportedCheckpoint",
     ),
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
+    "StoredSize": ("open_postgres_checkpointer.ext.usage", "StoredSize"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
+    "ThreadUsage": ("open_postgres_checkpointer.ext.usage", "ThreadUsage"),
+    "ValueUsage": ("open_postgres_checkpointer.ext.usage", "ValueUsage"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -84,6 +96,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_tuples",
     ),
+    "aget_thread_usage": ("open_postgres_checkpointer.ext.usage", "aget_thread_usage"),
     "aimport_thread": ("open_postgres_checkpointer.ext.portability", "aimport_thread"),
     "aimport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -112,6 +125,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "get_latest_tuples",
     ),
+    "get_thread_usage": ("open_postgres_checkpointer.ext.usage", "get_thread_usage"),
     "import_thread": ("open_postgres_checkpointer.ext.portability", "import_thread"),
     "import_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -122,12 +136,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
+    "ChannelUsage",
     "ChannelVersion",
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
+    "StoredSize",
     "ThinReport",
     "ThreadExport",
+    "ThreadUsage",
+    "ValueUsage",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -135,6 +153,7 @@ __all__ = [
     "aget_channel_values",
     "aget_latest_channel_values",
     "aget_latest_tuples",
+    "aget_thread_usage",
     "aimport_thread",
     "aimport_thread_stream",
     "asweep_thin",
@@ -145,6 +164,7 @@ __all__ = [
     "get_channel_values",
     "get_latest_channel_values",
     "get_latest_tuples",
+    "get_thread_usage",
     "import_thread",
     "import_thread_stream",
     "sweep_thin",

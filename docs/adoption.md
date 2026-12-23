@@ -305,6 +305,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   prints how many rows each thread has, deletes nothing and exits with code 2.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+- `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
+  per channel (`--json`, `--prepare-threshold {N|none}`; see
+  [below](#finding-what-holds-the-disk-opc-usage)).
 - `opc export --thread-id ID --output FILE [CONNINFO]` — writes one thread to a bundle file
   (`--force`, `--json`, `--prepare-threshold {N|none}`).
 - `opc import --input FILE [CONNINFO]` — reads a bundle into a thread that has no rows
@@ -402,6 +405,33 @@ opc delete --thread-id t1 --thread-id t2 --yes  # deletes them
 A thread ID with no rows is reported with 0 rows and is not an error, so a repeated delete
 succeeds. The counts are read just before the delete, which also takes what a run commits in
 between.
+
+### Finding what holds the disk (`opc usage`)
+
+```bash
+# The ten threads with the most stored bytes
+opc usage --top 10
+
+# Two threads you name, as JSON
+opc usage --thread-id t1 --thread-id t2 --json
+```
+
+For each thread it reports its checkpoints, and per channel its values and pending writes, split into
+plain values (as upstream stores them), full copies the saver compressed, and patches. Checkpoint
+namespaces are added together. Small values LangGraph keeps inside the checkpoint row, such as
+numbers and strings, count as checkpoint bytes.
+
+- **Bytes** are the values as Postgres stores them, after its own compression. Keys, row headers,
+  indexes, dead rows and free space are not counted, so the tables on disk are larger than the sum.
+- **`--thread-id`** reads only the named threads' rows, by index. A thread that does not exist reports
+  0 rows. From code, `ext.aget_thread_usage(saver, thread_ids)` (sync: `get_thread_usage`) returns the
+  same as `ThreadUsage` objects, one per ID in the order given.
+- **`--top`** reads every row of `checkpoints`, `checkpoint_blobs` and `checkpoint_writes`, without the
+  values in TOAST. Run it when that load is acceptable, or against a replica. It has no function in
+  `ext`.
+
+It never writes. The database must be migrated, as for the saver
+([ADR-0058](adr/0058-thread-usage.md)).
 
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 

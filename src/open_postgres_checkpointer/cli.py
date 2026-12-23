@@ -7,6 +7,7 @@ Subcommands:
 - ``opc thin [CONNINFO] --older-than DURATION --keep-last N`` — prune idle threads' history.
 - ``opc delete [CONNINFO] --thread-id ID --yes`` — delete the named threads.
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
+- ``opc usage [CONNINFO] {--thread-id ID | --top N}`` — rows and stored bytes per thread and channel.
 - ``opc rehydrate [...]`` — forward to ``opc-rehydrate``.
 - ``opc compact [...]`` — forward to ``opc-compact``.
 - ``opc export [CONNINFO] --thread-id ID --output FILE`` — write one thread to a bundle.
@@ -410,6 +411,56 @@ async def _delete(
     return {"deleted": yes, "threads": threads}
 
 
+async def _usage(
+    conn_string: str,
+    *,
+    thread_ids: Sequence[str] | None,
+    top: int | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import usage
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        if top is not None:
+            thread_ids = await usage.top_threads(saver, top)
+        threads = await usage.aget_thread_usage(saver, thread_ids or [])
+    return {"threads": [t.to_dict() for t in threads]}
+
+
+def _format_usage(report: Mapping[str, Any]) -> str:
+    """``opc usage``'s text; names from the database are quoted, as in
+    :func:`_format_inspection`."""
+
+    def sizes(usage: Mapping[str, Mapping[str, int]]) -> str:
+        return ", ".join(
+            f"{label} {size['rows']:,} ({size['bytes']:,} bytes)"
+            for kind, label in (
+                ("plain", "plain"),
+                ("full_copy", "full copy"),
+                ("patch", "patch"),
+            )
+            if (size := usage[kind])["rows"]
+        )
+
+    lines: list[str] = []
+    for thread in report["threads"]:
+        checkpoints = thread["checkpoints"]
+        lines += [
+            f"Thread {thread['thread_id']!r}: {thread['bytes']:,} bytes",
+            f"  checkpoints: {checkpoints['rows']:,} ({checkpoints['bytes']:,} bytes)",
+            *(
+                f"  {channel['channel']!r} {part}: {text}"
+                for channel in thread["channels"]
+                for part in ("blobs", "writes")
+                if (text := sizes(channel[part]))
+            ),
+        ]
+    return "\n".join(lines) or "No threads."
+
+
 _BUNDLE_BLOCK: Final = 64 * 1024
 """Bytes read from a bundle file at a time."""
 
@@ -709,10 +760,45 @@ def _build_parser() -> tuple[
         add_help=False,
         help="compress existing upstream rows in place",
     )
+    _add_usage_parser(subparsers)
     _add_bundle_parsers(subparsers)
     _add_thin_parser(subparsers)
     _add_delete_parser(subparsers)
     return parser, setup_parser, sweep_parser
+
+
+def _add_usage_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    usage_parser = subparsers.add_parser(
+        "usage",
+        help="report the rows and stored bytes of threads, per channel",
+        description=(
+            "Report how many rows and stored bytes threads hold, per channel and by the "
+            + "way each value is stored: plain, compressed full copy or patch. Bytes are "
+            + "the values as Postgres stores them, without keys, row headers and indexes. "
+            + "Read-only."
+        ),
+    )
+    _add_common_args(usage_parser, json_help="emit the report as JSON")
+    which = usage_parser.add_mutually_exclusive_group(required=True)
+    which.add_argument(
+        "--thread-id",
+        action="append",
+        dest="thread_ids",
+        metavar="ID",
+        help="a thread to report (repeatable); one that does not exist reports 0 rows",
+    )
+    which.add_argument(
+        "--top",
+        type=int,
+        metavar="N",
+        help=(
+            "report the N threads with the most stored bytes; reads every row of the "
+            + "checkpoint tables"
+        ),
+    )
+    usage_parser.set_defaults(run=_run_usage, parser=usage_parser)
 
 
 def _add_bundle_parsers(
@@ -938,6 +1024,22 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
         sys.stdout.write(f"{json.dumps(summary.to_dict(), indent=2)}\n")
     else:
         sys.stdout.write(f"{summary.format_text()}\n")
+
+
+def _run_usage(args: argparse.Namespace) -> None:
+    if args.top is not None and args.top < 1:
+        args.parser.error("--top must be at least 1")
+    report = _run_async(
+        "usage",
+        _usage(
+            args.conninfo,
+            thread_ids=args.thread_ids,
+            top=args.top,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    text = json.dumps(report, indent=2) if args.as_json else _format_usage(report)
+    sys.stdout.write(f"{text}\n")
 
 
 def _run_export(args: argparse.Namespace) -> None:

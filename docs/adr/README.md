@@ -112,3 +112,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Proposed |
 | [0055](0055-migration-inherited-timeouts.md) | Migrations clear every inherited timeout, and bound the ledger statements too | Proposed |
 | [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Proposed |
+| [0058](0058-thread-usage.md) | Rows and stored bytes per thread and channel | Proposed |
