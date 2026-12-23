@@ -113,7 +113,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
 - `ext.aget_channel_values`, `ext.aget_latest_channel_values` and `ext.aget_channel_history` (and
-  their sync twins) make the saver forget a cached base that is not the stored one, as `aget_tuple`
+  their sync twins) make the saver forget a cached base when they find it is not the stored one, as `aget_tuple`
   does when a patch does not fit it. That happens when another process deletes a thread and writes
   it again under the same versions. They read the right value but kept the old base, so the saver's
   next put could store a value that no other saver can read.
