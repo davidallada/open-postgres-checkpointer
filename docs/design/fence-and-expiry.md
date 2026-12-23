@@ -98,10 +98,10 @@ For a root namespace put with parent `P`, new checkpoint `N` and token `(s, A)`:
 | Arm | Admit when | Covers |
 |---|---|---|
 | idempotent | `head_id = N` | A retried put whose first attempt committed (one round trip per `put`, safe to retry: a retry is a no-op). Head unchanged |
-| forward | `head_id = P`, `P` still exists, and no other run holds an active `aput_writes` claim (`claim_id` is NULL, `abs(claim_seq) <> seq`, or `claim_id = read_id`; [ADR-0047](../adr/0047-fence-aput-writes.md)) | Every put after the run's first (U3), and a first put from the current head |
-| from the read | `seq = s` (or this run's own `aput_writes` claimed the head first: `claim_id = read_id` and `claim_seq = -seq`), `P = A`, and `A` still exists | A run's first put when nothing of ours wrote since its read: time travel, `__copy__`, and a resume after an upstream saver wrote during a rolling deploy (E2.4) |
-| first write | no row, and either no token, or `s` is 0, `P = A` and `A` still exists | An adopted thread, a new thread |
-| no token | always | Conformance (U7), direct `aput` callers, a run's first put on a new thread (its read returned nothing) |
+| forward | `head_id = P`, `P` still exists, and this run's claim is active (`claim_id = read_id` and `abs(claim_seq) = seq`) or `seq = s` ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)). A token without a `read_id` needs only that no claim is active | Every put after the run's first (U3), and a first put from the current head |
+| from the read | `seq = s` (or this run's own `aput_writes` claimed the head first: `claim_id = read_id` and `claim_seq = -seq`), `P = A` or there is no `P`, and `A` still exists | A run's first put when nothing of ours wrote since its read: time travel, `__copy__`, and a resume after an upstream saver wrote during a rolling deploy (E2.4) |
+| first write | no row, and either no token, or `s` is 0, `P = A` or there is no `P`, and `A` still exists | An adopted thread, a new thread |
+| no token | unless the put names versions it does not store and `P` is gone ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)) | Conformance (U7), direct `aput` callers, a run's first put on a new thread (its read returned nothing) |
 
 Unlike attempt 1, the rule never looks at `metadata["source"]`: the "from the read" arm covers
 every deliberate branch, because a branch is exactly a first put whose parent is the checkpoint the
@@ -187,10 +187,12 @@ exists, so admitting none means the row is gone. Test:
 
 1. **Two first runs on a thread that does not exist yet.** Their reads return nothing, so no token
    exists, and conformance (U7) rules out refusing an unparented put on an existing thread. Both
-   are admitted, as today.
+   are admitted, as today. For the same reason a run that takes over a thread's very first run
+   while its tasks still run can keep that run's pending writes for a task in place of its own
+   ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)).
 2. **Upstream savers during a rolling deploy.** They take no lock on our row. A race between one of
    theirs and one of ours is not detected. Their writes never cause a false refusal (E2.4).
-3. **Puts without a token** (by design, U7).
+3. **Puts without a token** (by design, U7), unless their parent is gone and they rely on it.
 4. **Subgraph namespaces.** Not fenced; a race is caught at the root namespace's next put.
 5. **Double execution.** The fence picks the winner; it does not stop the loser's nodes (U5).
 6. **Concurrent resumes that both stop at an interrupt (`aput_writes`) — closed by [ADR-0047](../adr/0047-fence-aput-writes.md).**
@@ -254,7 +256,7 @@ Who writes `touched_at`:
 | Writer | How |
 |---|---|
 | Root namespace `aput` | The fence's head move |
-| A fenced root `aput_writes` (with a `read_id`) | Claims the row in its statement: sets `claim_id` and `claim_seq`, takes a new generation on the run's first write, and sets `touched_at = now()`; with no row yet (`token_seq` 0, the read checkpoint still there) it inserts one holding the claim ([ADR-0047](../adr/0047-fence-aput-writes.md)) |
+| A fenced root `aput_writes` (with a `read_id`) | Claims the row in its statement: sets `claim_id` and `claim_seq`, takes a new generation, and sets `touched_at = now()`; with no row yet (`token_seq` 0, the read checkpoint still there) it inserts one holding the claim ([ADR-0047](../adr/0047-fence-aput-writes.md)) |
 | An unfenced `aput_writes` (subgraph, or no `read_id`), and a subgraph `aput` | `INSERT … (thread_id, NULL, 0, now()) ON CONFLICT DO NOTHING` in its statement, so a thread whose only rows are writes (U6), or a run that wrote after its thread was swept, has a row and expires. It does not refresh an existing row; it holds it `FOR KEY SHARE`, so a sweep skips a thread whose writes are still uncommitted, which it could not see to delete (before, they were left with no row, as were a swept run's later subgraph checkpoints: `test_writes_racing_the_sweep_of_their_thread_still_expire`, `test_a_subgraph_put_after_its_thread_was_swept_still_expires`, both failing before the change, `measured`) |
 | `acopy_thread` | Creates or replaces the target's row with a new generation and `now()` |
 | The ledger migration that creates the table | Backfills one row per existing thread: `head_id` the newest root checkpoint, generation 0, `now()`. Adopted threads then expire `idle_for` after adoption unless written (decision D4). `head_id` must be set: the sweep's confirmation treats a NULL head as "no checkpoint of ours" and skips any thread that has a root checkpoint, which suits a row an unfenced `put_writes` made but would put every adopted thread's expiry off by one more `idle_for` |

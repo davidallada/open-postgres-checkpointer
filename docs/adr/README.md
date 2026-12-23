@@ -72,7 +72,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0014](0014-thinning.md) | Thinning keeps the newest N and each run's newest | Accepted |
 | [0015](0015-copy-thread-destination.md) | `copy_thread` refuses a destination that has rows | Accepted |
 | [0016](0016-no-run-id-index.md) | No index on the run id | Accepted |
-| [0017](0017-fence-scope.md) | Fence scope and what the loser sees | Accepted |
+| [0017](0017-fence-scope.md) | Fence scope and what the loser sees | Accepted (amended by [ADR-0074](0074-fence-by-what-the-run-saw.md)) |
 | [0018](0018-fence-token.md) | The fence token | Accepted |
 | [0019](0019-expiry-model.md) | Expiry by inactivity on the database clock | Accepted |
 | [0020](0020-head-rows-for-upstream-threads.md) | Head rows for threads only upstream wrote | Accepted |
@@ -102,7 +102,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0044](0044-ext-module.md) | Opt-in `ext` submodule for extended operations | Accepted |
 | [0045](0045-configurable-patch-thresholds-and-calibration.md) | Configurable patch thresholds (`PatchConfig`) and corpus calibration | Superseded by [ADR-0053](0053-full-copy-compression-level.md) |
 | [0046](0046-migration-statement-timeout.md) | Clear and restore `statement_timeout` during migrations | Accepted |
-| [0047](0047-fence-aput-writes.md) | Fence `aput_writes` with a per-read claim | Accepted |
+| [0047](0047-fence-aput-writes.md) | Fence `aput_writes` with a per-read claim | Accepted (amended by [ADR-0074](0074-fence-by-what-the-run-saw.md)) |
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
 | [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Proposed |
@@ -128,3 +128,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |
 | [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Proposed |
 | [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed |
+| [0074](0074-fence-by-what-the-run-saw.md) | The fence admits a run only on what it has seen | Accepted |

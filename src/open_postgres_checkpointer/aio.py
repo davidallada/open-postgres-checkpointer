@@ -721,15 +721,19 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         every put of the run. A put in the root namespace that carries a token is admitted
         only when one of these holds:
 
-        - it continues from the thread's head (its parent is the head);
-        - no writer of ours has moved the head since the read, and the put starts from
-          the checkpoint that read returned (time travel, or a deliberate fork);
+        - it continues from the thread's head (its parent is the head), and the run put or
+          claimed that head itself or read the thread when it was as it is now;
+        - no writer of ours has moved the head or stored a task's writes since the read,
+          and the put starts from the checkpoint that read returned (time travel, or a
+          deliberate fork);
         - it retries a put that already committed (the head is already this checkpoint);
         - the thread has no head row, the read found none either, and the put starts
           from the checkpoint that read returned.
 
         All but the retry also need the parent checkpoint to still exist. A put without a
-        token, or in a subgraph's namespace, is admitted, as upstream's is.
+        token, or in a subgraph's namespace, is admitted, as upstream's is. The exception is
+        a root put without a token, as a thread's first run sends, that names values it does
+        not store and whose parent is gone: the thread was deleted or expired under the run.
 
         Raises:
             ThreadConflictError: the fence refused the put; nothing was written and the
@@ -873,6 +877,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "versions": [v.version for v in values],
             "checkpoint_id": checkpoint["id"],
             "parent_checkpoint_id": parent_id,
+            # Without a token, only a parent that is gone can tell a run that its thread was
+            # deleted under it. It matters when the put relies on values stored before; a
+            # caller copying checkpoints one by one stores all of each one's.
+            "needs_parent": token is None
+            and parent_id is not None
+            and not checkpoint["channel_versions"].keys() <= new_versions.keys(),
             "checkpoint": Jsonb(row_checkpoint),
             "metadata": Jsonb(get_serializable_checkpoint_metadata(config, metadata)),
         }
@@ -1028,6 +1038,16 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # nothing was written; the retry writes upstream's rows, which hold no tag
             # of ours, so the switch does not refuse it
             self._turn_patching_off()
+        if refusal == "fenced" and params["token_seq"] is None:
+            self._codec_state.thread_conflicts += 1
+            msg = (
+                f"thread {params['thread_id']!r}: the thread was deleted or expired while "
+                f"this run was going on; the put from {params['parent_checkpoint_id']!r}, "
+                "which no longer exists, was refused and wrote nothing. Run the turn again "
+                "from its input. If a sweep deleted the thread, its idle period is shorter "
+                "than the run's longest node."
+            )
+            raise ThreadConflictError(msg)
         if refusal == "fenced":
             head = await self._fetch(_sql.HEAD_SQL, {"thread_id": params["thread_id"]})
             msg = (
@@ -1067,10 +1087,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         an existing head row is left as it is for unfenced writes.
 
         Root-namespace writes carrying an ``aget_tuple`` fence token are fenced via a
-        per-read claim (ADR-0047): the first write of a run claims the thread head
-        generation, subsequent writes of the same run (including parallel ``Send`` tasks
-        and ``__interrupt__`` after ``__resume__``) stay admitted, and a concurrent run
-        holding a stale token is refused with
+        per-read claim (ADR-0047): the first write of a run claims the thread's head,
+        subsequent writes of the same run (including parallel ``Send`` tasks and
+        ``__interrupt__`` after ``__resume__``) stay admitted, and a concurrent run that
+        read the thread before the latest of them (ADR-0074) is refused with
         [`ThreadConflictError`][open_postgres_checkpointer.ThreadConflictError] without
         writing anything. Subgraph writes and tokenless calls are not fenced.
 

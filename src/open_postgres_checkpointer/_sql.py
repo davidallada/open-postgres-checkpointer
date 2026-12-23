@@ -46,6 +46,10 @@ head AS (
 )"""  # noqa: S608 -- interpolates only callers' fixed predicates
 
 
+# The run that sent this statement holds the active claim on head row `h` (ADR-0047).
+_OWN: LiteralString = "(h.claim_id = %(read_id)s::text AND abs(h.claim_seq) = h.seq)"
+
+
 # One put. Upstream's two statements (blobs, then the checkpoint) as one, plus each patch's
 # side row and the thread's head row. One statement is one round trip and one transaction,
 # so a put retried after a lost reply is idempotent: it stores the same rows again and
@@ -64,15 +68,21 @@ head AS (
 # ADR-0047) `read_id`, a per-read claim id shared across all writes and puts of one run.
 # A root-namespace put carrying a token is admitted by one of four arms:
 # - retry: the head is already this checkpoint;
-# - forward: the head is the put's parent, with no conflicting active claim
-#   (`claim_id IS NULL OR abs(claim_seq) <> seq OR claim_id = read_id`);
+# - forward: the head is the put's parent, and the run moved it there or claimed it (`_OWN`)
+#   or the head's generation is still the token's. The parent's id alone would also match a
+#   thread deleted and restored since the read (ADR-0018). A token without a `read_id`
+#   cannot tell, and needs only that no other run's claim is active;
 # - from-the-read: the head's generation is still the token's — or this run claimed it
 #   with `aput_writes` before its first `aput` (`claim_id = read_id AND claim_seq = -seq`) —
-#   and the put's parent is `token_at` (time travel, a fork);
+#   and the put's parent is `token_at` (time travel, a fork), or it has none (a `__copy__`
+#   of a checkpoint without a parent, which carries that checkpoint's own token);
 # - token-0: the thread has no head row (`created`), the token's generation is 0, and the
-#   put's parent is `token_at`.
-# All but retry also need the parent checkpoint to exist (`parent`). A put without a token
-# is admitted. Admitting moves the head to this checkpoint under a new generation and
+#   put's parent is `token_at`, or it has none.
+# All but retry also need the checkpoint the put goes on from to exist (`parent`). A put
+# without a token is admitted, unless it relies on a parent that is gone (`needs_parent`: it
+# names values it does not store): the thread was deleted or swept under its first run, and
+# the checkpoint would read back without those values (ADR-0074).
+# Admitting moves the head to this checkpoint under a new generation and
 # records `(claim_id = read_id, claim_seq = +new_seq)` (or NULLs when `read_id` is NULL;
 # positive `claim_seq` marks a head moved by `aput`, negative marks a pre-`aput` claim by
 # `aput_writes`, and `abs(claim_seq) <> seq` ignores stale claims after an older replica
@@ -99,7 +109,8 @@ next_seq AS MATERIALIZED (
 parent AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints
                    WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
-                     AND checkpoint_id = %(parent_checkpoint_id)s) AS parent_exists
+                     AND checkpoint_id = coalesce(%(parent_checkpoint_id)s, %(token_at)s)
+                  ) AS parent_exists
 ),
 moved AS (
     UPDATE opc_thread_head h
@@ -115,14 +126,16 @@ moved AS (
         touched_at = now()
     WHERE h.thread_id = %(thread_id)s AND %(checkpoint_ns)s = ''
       AND NOT (SELECT refused FROM refused)
-      AND (%(token_seq)s::bigint IS NULL
+      AND ((%(token_seq)s::bigint IS NULL AND NOT %(needs_parent)s)
            OR h.head_id = %(checkpoint_id)s
-           OR (((h.head_id = %(parent_checkpoint_id)s
-                 AND (h.claim_id IS NULL OR abs(h.claim_seq) <> h.seq
-                      OR h.claim_id = %(read_id)s::text))
+           OR ((%(token_seq)s::bigint IS NULL
+                OR (h.head_id = %(parent_checkpoint_id)s
+                    AND (h.seq = %(token_seq)s OR {_OWN}
+                         OR (%(read_id)s::text IS NULL
+                             AND (h.claim_id IS NULL OR abs(h.claim_seq) <> h.seq))))
                 OR ((h.seq = %(token_seq)s
                      OR (h.claim_id = %(read_id)s::text AND h.claim_seq = -h.seq))
-                    AND %(parent_checkpoint_id)s = %(token_at)s))
+                    AND coalesce(%(parent_checkpoint_id)s, %(token_at)s) = %(token_at)s))
                AND (SELECT parent_exists FROM parent)))
     RETURNING 1
 ),
@@ -132,13 +145,17 @@ created AS (
            %(read_id)s::text,
            CASE WHEN %(read_id)s::text IS NULL THEN NULL ELSE (SELECT v FROM next_seq) END
     WHERE %(checkpoint_ns)s = '' AND NOT (SELECT refused FROM refused)
-      AND (%(token_seq)s::bigint IS NULL
-           OR (%(token_seq)s = 0 AND %(parent_checkpoint_id)s = %(token_at)s
+      AND ((%(token_seq)s::bigint IS NULL AND NOT %(needs_parent)s)
+           OR ((%(token_seq)s::bigint IS NULL
+                OR (%(token_seq)s = 0
+                    AND coalesce(%(parent_checkpoint_id)s, %(token_at)s) = %(token_at)s))
                AND (SELECT parent_exists FROM parent)))
       AND (NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)
-           -- moved admits every tokenless put, so moving nothing means the row this
-           -- snapshot shows was deleted under it (a sweep): the thread needs a new one
-           OR (%(token_seq)s::bigint IS NULL AND NOT EXISTS (SELECT 1 FROM moved)))
+           -- moved admits every tokenless put whose parent it does not need, so moving
+           -- nothing means the row this snapshot shows was deleted under it (a sweep): the
+           -- thread needs a new one. One that needs its parent lost it there: refused
+           OR (%(token_seq)s::bigint IS NULL AND NOT %(needs_parent)s
+               AND NOT EXISTS (SELECT 1 FROM moved)))
     -- A row committed after this statement's snapshot (`moved` cannot see it): the run's
     -- own writes made it, or a racing put. `moved`'s rule, on its newest version
     -- under its row lock; the WHERE above already holds the token-0 arm's other terms.
@@ -152,11 +169,7 @@ created AS (
         touched_at = now()
     WHERE %(token_seq)s::bigint IS NULL
        OR h.head_id = %(checkpoint_id)s
-       OR (h.head_id = %(parent_checkpoint_id)s
-           AND (h.claim_id IS NULL OR abs(h.claim_seq) <> h.seq
-                OR h.claim_id = %(read_id)s::text))
-       OR (h.claim_id = %(read_id)s::text AND h.claim_seq = -h.seq
-           AND %(parent_checkpoint_id)s = %(token_at)s)
+       OR (h.claim_id = %(read_id)s::text AND h.claim_seq = -h.seq)
        OR h.seq = 0
     RETURNING 1
 ),
@@ -165,7 +178,8 @@ created AS (
 {_ensure_head("%(checkpoint_ns)s <> ''")},
 gate AS (
     SELECT refused,
-           NOT refused AND (%(checkpoint_ns)s <> '' OR %(token_seq)s IS NULL
+           NOT refused AND (%(checkpoint_ns)s <> ''
+                            OR (%(token_seq)s IS NULL AND NOT %(needs_parent)s)
                             OR EXISTS (SELECT 1 FROM moved)
                             OR EXISTS (SELECT 1 FROM created)) AS go
     FROM refused
@@ -362,12 +376,14 @@ SELECT (SELECT count(*) FROM checkpoints WHERE thread_id = %(target)s)
 # Pending writes (ADR-0047). Root-namespace writes carrying a 4-element read token
 # (`token_seq`, `token_at`, `read_id`) are fenced via a per-read claim on `opc_thread_head`:
 # - first write of the run (`h.seq = token_seq`, or `token_seq = 0` with no head row yet)
-#   advances `seq` and sets `(claim_id = read_id, claim_seq = -new_seq)` when `token_at`
-#   still exists (negative `claim_seq` lets the run's first `aput` still use the
-#   from-the-read arm for time-travel or adopted threads);
-# - subsequent writes of the same run (`h.claim_id = read_id AND abs(h.claim_seq) = h.seq`)
-#   stay admitted without bumping `seq` again (covers parallel Send tasks, `__interrupt__`
-#   after `__resume__`, and post-`aput` steps).
+#   sets `(claim_id = read_id, claim_seq = -new_seq)` when `token_at` still exists (negative
+#   `claim_seq` lets the run's first `aput` still use the from-the-read arm for time-travel
+#   or adopted threads);
+# - subsequent writes of the same run (`_OWN`) stay admitted (covers parallel Send tasks,
+#   `__interrupt__` after `__resume__`, and post-`aput` steps) and keep `claim_seq`'s sign.
+# Each advances `seq`: a run that read the checkpoint before this write has not seen it. If
+# that run were admitted, its own write for the same task would be dropped, as the row exists,
+# and its thread would hold this run's value (ADR-0074).
 # Subgraph writes and tokenless / legacy 3-element writes are unfenced and keep
 # `_ensure_head` so a thread whose only rows are writes still expires.
 # Returns `refusal`: 'patching_off', 'fenced', or NULL.
@@ -388,23 +404,17 @@ parent AS (
 ),
 claimed AS (
     UPDATE opc_thread_head h
-    SET seq = CASE
-            WHEN h.claim_id = %(read_id)s::text AND abs(h.claim_seq) = h.seq THEN h.seq
-            ELSE (SELECT v FROM next_seq)
-        END,
+    SET seq = (SELECT v FROM next_seq),
         claim_id = %(read_id)s::text,
-        claim_seq = CASE
-            WHEN h.claim_id = %(read_id)s::text AND abs(h.claim_seq) = h.seq
-                THEN h.claim_seq
-            ELSE -(SELECT v FROM next_seq)
-        END,
+        claim_seq = (SELECT v FROM next_seq)
+                    * CASE WHEN {_OWN} THEN sign(h.claim_seq)::int ELSE -1 END,
         touched_at = now()
     WHERE h.thread_id = %(thread_id)s
       AND %(checkpoint_ns)s = ''
       AND %(read_id)s::text IS NOT NULL
       AND NOT (SELECT refused FROM refused)
       AND (
-          (h.claim_id = %(read_id)s::text AND abs(h.claim_seq) = h.seq)
+          {_OWN}
           OR (h.seq = %(token_seq)s::bigint AND (SELECT parent_exists FROM parent))
       )
     RETURNING 1
@@ -421,19 +431,12 @@ created AS (
       AND NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)
     ON CONFLICT (thread_id) DO UPDATE
     SET head_id = COALESCE(h.head_id, EXCLUDED.head_id),
-        seq = CASE
-            WHEN h.claim_id = EXCLUDED.claim_id AND abs(h.claim_seq) = h.seq THEN h.seq
-            ELSE EXCLUDED.seq
-        END,
+        seq = EXCLUDED.seq,
         claim_id = EXCLUDED.claim_id,
-        claim_seq = CASE
-            WHEN h.claim_id = EXCLUDED.claim_id AND abs(h.claim_seq) = h.seq
-                THEN h.claim_seq
-            ELSE EXCLUDED.claim_seq
-        END,
+        claim_seq = EXCLUDED.seq
+                    * CASE WHEN {_OWN} THEN sign(h.claim_seq)::int ELSE -1 END,
         touched_at = now()
-    WHERE h.seq = 0
-       OR (h.claim_id = EXCLUDED.claim_id AND abs(h.claim_seq) = h.seq)
+    WHERE h.seq = 0 OR {_OWN}
     RETURNING 1
 ),
 {_ensure_head("(%(checkpoint_ns)s <> '' OR %(read_id)s::text IS NULL)")},

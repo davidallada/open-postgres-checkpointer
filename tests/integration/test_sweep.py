@@ -14,10 +14,11 @@ import random
 import sys
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.graph import START, StateGraph
 from psycopg import (
     AsyncConnection,
     AsyncCursor,
@@ -710,6 +711,37 @@ async def test_a_delete_and_a_sweep_give_the_connection_its_isolation_level_back
     assert level == IsolationLevel.SERIALIZABLE
 
 
+async def test_a_first_run_swept_under_is_refused_or_keeps_its_state(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """ADR-0023: a run its thread expired under is refused loudly, with no silent partial
+    state. A thread's first run read nothing, so its puts carry no token."""
+
+    class _Notes(TypedDict):
+        first: list[str]
+        second: list[str]
+
+    async def write_first(_state: Any) -> dict[str, list[str]]:
+        return {"first": ["kept"]}
+
+    async def outlive_the_thread(_state: Any) -> dict[str, list[str]]:
+        async with asyncio.timeout(30):  # skipped while the last task's writes commit
+            while not (await ours.asweep_expired(timedelta(0))).swept:
+                await asyncio.sleep(0.02)
+        return {"second": ["kept"]}
+
+    g: Any = StateGraph(_Notes)
+    g.add_sequence([write_first, outlive_the_thread])
+    g.add_edge(START, "write_first")
+    app = g.compile(checkpointer=ours)
+
+    run: Awaitable[Any] = app.ainvoke({"first": []}, config("t"), durability="sync")
+    result: Any = (await asyncio.gather(run, return_exceptions=True))[0]
+
+    stored = (await app.aget_state(config("t"))).values
+    assert isinstance(result, ThreadConflictError) or stored == result
+
+
 async def test_a_subgraph_put_after_its_thread_was_swept_still_expires(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
@@ -744,6 +776,33 @@ async def test_a_put_without_a_token_that_waited_on_the_sweep_still_expires(
     await ours.asweep_expired(timedelta(0))
 
     assert await root_ids(db, "t") == []
+
+
+async def test_a_put_that_needs_the_checkpoint_the_sweep_deleted_is_refused(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The same wait, by a put that relies on a value stored with its parent. Its snapshot
+    still shows the parent, so only the missing head row tells that the thread is gone."""
+    await put_checkpoint(ours, config("t"), "01", ["v"])
+    second = {**id_versioned_checkpoint("02"), "channel_versions": {"m": "01"}}
+    async with await AsyncConnection.connect(db) as sweep:
+        await sweep.execute(
+            "SELECT 1 FROM opc_thread_head WHERE thread_id = 't' FOR UPDATE"
+        )
+        put = asyncio.create_task(ours.aput(config("t", "01"), second, META, {}))  # pyright: ignore[reportArgumentType]
+        await wait_for_lock(db, marker="opc_head_seq")
+        for table in ("opc_thread_head", *TABLES):
+            await sweep.execute(
+                sql.SQL("DELETE FROM {} WHERE thread_id = 't'").format(
+                    sql.Identifier(table)
+                )
+            )
+        await sweep.commit()
+        with pytest.raises(ThreadConflictError, match="deleted or expired"):
+            await put
+
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+    assert await head_row(db, "t") is None
 
 
 async def test_writes_that_waited_on_the_sweep_still_expire(

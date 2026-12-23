@@ -196,11 +196,12 @@ database's clock ([fence and expiry design](design/fence-and-expiry.md)).
   ([ADR-0047](adr/0047-fence-aput-writes.md)). A root `put` that carries a token is admitted only
   forward from the head, from the read when nothing of ours wrote since (both only onto a parent
   that still exists), idempotently, or as a thread's first write; a `put` without a token is
-  admitted. A refused `put` writes nothing and
+  admitted, unless it relies on values stored with a parent that is gone
+  ([ADR-0074](adr/0074-fence-by-what-the-run-saw.md)). A refused `put` writes nothing and
   raises `ThreadConflictError` ([ADR-0017](adr/0017-fence-scope.md)). The check runs inside the
   `put` statement, so `put` stays one round trip. A root `aput_writes` carrying a `read_id`
-  is fenced by a per-read claim on the head row: the run's first write claims the head
-  generation, later writes of the same run (parallel `Send` tasks included) stay admitted, and a
+  is fenced by a per-read claim on the head row: the run's first write claims it, later writes
+  of the same run (parallel `Send` tasks included) stay admitted, each under a new generation, and a
   concurrent run's write is refused with `ThreadConflictError`, still in one statement
   ([ADR-0047](adr/0047-fence-aput-writes.md)). Subgraph writes and writes without a `read_id`
   stay unfenced, and the fence is optimistic: a losing run's nodes may already have run, so
