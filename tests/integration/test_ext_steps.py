@@ -316,6 +316,55 @@ async def test_a_task_that_failed_and_then_succeeded_keeps_its_error(
     assert (node, writes, error) == ("n0", (("log", ["ok"]),), "ValueError('boom')")
 
 
+def _asks(state: Any) -> dict[str, list[str]]:
+    return {"log": [interrupt("ok?")]}
+
+
+def _waiting(saver: AsyncOpenPostgresCheckpointer) -> Any:
+    g: Any = StateGraph(_Log)
+    g.add_sequence([("plan", _plan), ("ask", _asks)])
+    g.add_edge(START, "plan")
+    return g.compile(checkpointer=saver)
+
+
+async def test_an_edit_as_a_waiting_node_is_not_its_write(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """The one place where `aget_state_history` says something else of a stored task."""
+    app = _waiting(ours)
+    await app.ainvoke(_INPUT, config("t"))
+    await app.aupdate_state(config("t"), {"log": ["edit"]}, as_node="ask")
+    (_, theirs, *_) = [s async for s in app.aget_state_history(config("t"))]
+    (edit, step, *_) = await _all(alist_steps(ours, config("t")))
+    assert (edit.metadata.get("source"), edit.tasks) == ("update", ())
+    ((their_task,), (task_,)) = theirs.tasks, step.tasks
+    assert (task_.id, task_.node) == (their_task.id, "ask")
+    assert their_task.result == {"log": ["edit"]}
+    assert task_.writes == ()
+    assert [i.value for i in task_.interrupts] == ["ok?"]
+
+
+@pytest.mark.parametrize("how", ["resume", "goto"])
+async def test_a_commands_update_is_in_no_step(
+    ours: AsyncOpenPostgresCheckpointer, how: str
+) -> None:
+    """It is in the state. A resumed node is listed under the run that asked."""
+    app = _waiting(ours)
+    await app.ainvoke(_INPUT, {**config("t"), "metadata": {"run_id": "asked"}})
+    command: Any = Command(update={"log": ["update"]}, **{how: "plan"})
+    await app.ainvoke(command, {**config("t"), "metadata": {"run_id": "went on"}})
+    assert "update" in (await app.aget_state(config("t"))).values["log"]
+    listed = await _all(alist_steps(ours, config("t")))
+    written = [v for s in listed for t in s.tasks for _, v in t.writes]
+    assert ["update"] not in written
+    assert [s.metadata.get("source") for s in listed].count("input") == 1
+    if how == "resume":
+        (ask,) = [(s, t) for s in listed for t in s.tasks if t.node == "ask"]
+        assert ask[0].metadata.get("run_id") == "asked"
+        assert ask[1].writes == (("log", ["plan"]),)
+        assert [i.value for i in ask[1].interrupts] == ["ok?"]
+
+
 async def test_exit_runs_leave_no_step_that_looks_like_a_real_one(
     ours: AsyncOpenPostgresCheckpointer,
 ) -> None:

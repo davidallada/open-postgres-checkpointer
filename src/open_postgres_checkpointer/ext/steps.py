@@ -63,21 +63,25 @@ class StepTask:
     """What one task of a [`Step`][open_postgres_checkpointer.ext.Step] did."""
 
     id: str
-    """The task's ID, as in `graph.aget_state_history`'s `tasks`. A subgraph's checkpoints
-    are in the namespace `f"{node}:{id}"`."""
+    """The task's ID, as in `graph.aget_state_history`'s `tasks`. The checkpoints of a
+    subgraph that a root node ran are in the namespace `f"{node}:{id}"`. Deeper ones have
+    the outer namespace and `|` in front, and a subgraph compiled with `checkpointer=True`
+    has names without IDs. `alist_namespaces` lists a thread's namespaces."""
     node: str | None
     """The node that ran, `"__start__"` for the task that stores a run's input. None for a
     task a `Send` started: the tables hold its place among the step's sends, not its node.
     A node's error handler is a task of its own, under the name of the node that failed."""
     writes: tuple[tuple[str, Any], ...]
     """The `(channel, value)` pairs it wrote, in order: what the node returned, not the
-    channels' values after the step. Empty for a node that returned nothing and for one that
-    has not finished. A task that failed can have written some."""
+    channels' values after the step. Empty for a node that returned nothing, for one that
+    has not finished, and for one that wrote only to an `UntrackedValue`, which is never
+    stored. A task that failed can have written some."""
     error: Any
     """The error it failed with, as `aget_state_history` gives it (a string such as
     `"ValueError('boom')"`), or None. A task that failed and then succeeded keeps it."""
     interrupts: tuple[Any, ...]
-    """The `langgraph.types.Interrupt` objects it raised last, answered or not."""
+    """The `langgraph.types.Interrupt` objects it raised last, answered or not. They
+    do not say that the thread waits: `aget_thread_statuses` does."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,10 +214,16 @@ async def alist_steps(
     one task `"__start__"`, whose writes are the input. A run's own output is in the entries
     after that one.
 
+    After a run from an earlier checkpoint the list holds both branches, newest first; follow
+    `parent_config` to show one.
+
     The tasks are those of `graph.aget_state_history`, with these differences:
 
-    - A task with nothing stored is left out: one that has not finished, and one whose
-      result came from a node cache.
+    - A task with nothing stored is left out: one that has not finished, one whose result
+      came from a node cache, and a last node that wrote only to an `UntrackedValue`.
+    - `update_state` as a node that has not finished, such as one that waits on an interrupt:
+      `aget_state_history` shows the edit as that task's result. Here the task has only what
+      it stored itself, so its question and no writes.
     - The writes are pairs in the order they were made, also those to channels that are not
       part of the graph's output. What LangGraph writes to choose the next nodes (edges,
       `Send`) is left out.
@@ -225,6 +235,8 @@ async def alist_steps(
       tasks are only those that failed or wait on an interrupt.
     - A `@task` is not listed: the node or entrypoint that called it is, once it finishes.
     - `update_state` is an edit, not a task: only its checkpoint is listed.
+    - `Command(update=...)` as a run's input, with `goto` or `resume`: the update is in the
+      thread's state, but no task wrote it, and such a run has no `"input"` entry.
     - Rows from before `langgraph-checkpoint-postgres` stored a write's task path have
       no tasks.
 
@@ -239,7 +251,9 @@ async def alist_steps(
         config: As for `alist_checkpoints`: `configurable.thread_id`, and optionally
             `checkpoint_ns` and `checkpoint_id`. None lists every thread.
         filter: JSONB containment filter (`@>`) on each checkpoint's metadata. A run's
-            checkpoints carry its `run_id`.
+            checkpoints carry its `run_id`. A run that resumes starts from a checkpoint of the
+            run before it, so the node that was waiting is listed under the run that asked,
+            not the one that answered.
         before: List only checkpoints older than this config's `checkpoint_id`, such as the
             last entry's `config` to get the next page.
         limit: Maximum number of steps to yield.

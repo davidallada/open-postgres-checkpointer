@@ -21,7 +21,10 @@ interrupts. It takes the checkpoints from `alist_checkpoints` and reads each pag
 statement, by primary key. It never reads `checkpoint_blobs`.
 
 **`aget_state_history` defines the meaning.** For every task it returns that has something stored,
-id, error, interrupts and result are the same. The stored task path (langgraph 1.2.25) decides what
+id, error, interrupts and result are the same, with one exception: after `update_state` as a node
+that has not finished, such as one that waits on an interrupt, it shows the edit as that task's
+result, because LangGraph stores the edit under the task's id. `alist_steps` shows the task with its
+open question and no writes. The stored task path (langgraph 1.2.25) decides what
 is a task of the graph:
 
 | Stored writes of | Listed | `node` |
@@ -31,7 +34,7 @@ is a task of the graph:
 | a node's error handler | yes, though `aget_state_history` does not show it | the node that failed |
 | a `@task` call | no: its caller owns it, as in [ADR-0060](0060-interrupt-inbox.md) | |
 | `update_state` | no: an edit, not a task | |
-| the run itself (input, answers to interrupts), or rows without a path | no | |
+| the run itself (answers to interrupts, `Command(update=...)`), or rows without a path | no | |
 | `durability="exit"`, to rebuild a `DeltaChannel` | no | |
 
 The last kind is filed under the checkpoint the run started from, though the writes come from many
@@ -59,7 +62,11 @@ fetched, since a `Send` can hold a whole state; that they exist still shows that
 ## Consequences
 
 - Runs with `durability="exit"` have no steps to list, only tasks that failed or wait.
-- A task that has stored nothing is not listed: a node that has not finished, or a cached result.
+- A task that has stored nothing is not listed: a node that has not finished, a cached result, or a
+  last node that wrote only to an `UntrackedValue`.
+- What `Command(update=...)` put into the state is in no step.
+- A step carries the metadata of the checkpoint it started from. So the output of a node that waited
+  is under the `run_id` of the run that asked, not of the one that answered.
 - The rules rest on LangGraph's path format, which is not a public interface. The tests compare
   with `aget_state_history` over every kind of task, so a change shows there.
 - Values are decoded in memory a page at a time, 100 checkpoints at most.
