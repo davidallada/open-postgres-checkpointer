@@ -692,7 +692,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             self._connection() as conn,
             conn.cursor(binary=True, row_factory=dict_row) as cur,
         ):
-            await cur.execute(query, params)
+            await cur.execute(*_sql.shorten(query, params))
             return await cur.fetchall()
 
     async def _fetch_tuples(
@@ -703,7 +703,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             self._connection() as conn,
             conn.cursor(binary=True, row_factory=tuple_row) as cur,
         ):
-            await cur.execute(query, params)
+            await cur.execute(*_sql.shorten(query, params))
             return await cur.fetchall()
 
     # ── writes ──────────────────────────────────────────────────────────────

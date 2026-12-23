@@ -18,7 +18,7 @@ import random
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict, cast
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.channels.delta import DeltaChannel
@@ -27,6 +27,8 @@ from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
+
+from open_postgres_checkpointer import _sql
 
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
@@ -675,6 +677,13 @@ async def barrier(uri: str) -> AsyncGenerator[Barrier]:
         yield Barrier(conn)
 
 
+def is_statement(query: Query, statement: str) -> bool:
+    """Whether ``query``, as a cursor gets it, is ``statement``. The saver shortens most
+    statements before it sends them."""
+    shortened, _ = _sql._shortened(cast("LiteralString", statement))
+    return query in (statement, shortened)
+
+
 @asynccontextmanager
 async def paused_before(
     uri: str, statement: str, *, pool_size: int = 4
@@ -686,7 +695,7 @@ async def paused_before(
 
     class Pausing(AsyncCursor[Any]):
         async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-            if query is statement:
+            if is_statement(query, statement):
                 arrived.set()
                 await go.wait()
             return await super().execute(query, *args, **kwargs)

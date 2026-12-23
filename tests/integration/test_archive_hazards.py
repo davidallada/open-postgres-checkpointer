@@ -40,6 +40,7 @@ from ._lifecycle import (
     config,
     execute,
     id_versioned_checkpoint,
+    is_statement,
     put_checkpoint,
     root_ids,
 )
@@ -255,7 +256,8 @@ async def test_a_thread_deleted_before_its_export_is_not_passed_to_write(
     class DeletesFirst(AsyncCursor[Any]):
         async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
             got = await super().execute(query, *args, **kwargs)
-            if query is ext_sql.ARCHIVE_ROWS_SQL and args[0]["thread_id"] == "gone":
+            exported = is_statement(query, ext_sql.ARCHIVE_ROWS_SQL)
+            if exported and "gone" in args[0].values():
                 await other.adelete_thread("gone")
             return got
 
