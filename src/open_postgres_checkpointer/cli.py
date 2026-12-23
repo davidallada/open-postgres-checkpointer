@@ -32,8 +32,10 @@ import logging
 import os
 import re
 import shlex
+import signal
 import sys
 import tempfile
+import threading
 from collections import defaultdict
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
@@ -44,12 +46,13 @@ from typing import IO, TYPE_CHECKING, Any, Final, TypeVar, cast
 
 import psycopg
 
-from open_postgres_checkpointer import _connection, _migrations
+from open_postgres_checkpointer import _connection, _console, _migrations
 from open_postgres_checkpointer.__version__ import __version__
 from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
     from collections.abc import (
+        AsyncGenerator,
         AsyncIterator,
         Callable,
         Coroutine,
@@ -58,6 +61,7 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+    from types import FrameType
 
     from open_postgres_checkpointer.ext import DatabaseStatus
 
@@ -664,7 +668,11 @@ def _bundle_output(name: str, *, force: bool) -> Generator[IO[bytes]]:
     if name == "-":
         # its own buffer: a closed pipe is then reported here, not again at exit
         with open(sys.stdout.fileno(), "wb", closefd=False) as out:
-            yield out
+            try:
+                yield out
+            except BaseException:
+                out.raw.close()  # drops what is buffered: the reader may take no more
+                raise
         return
     path = Path(name).resolve()  # through a symlink, not in place of it
 
@@ -703,6 +711,13 @@ def _bundle_input(name: str) -> Generator[tuple[int, Iterator[bytes]]]:
         blocks = chain([first], iter(lambda: f.read(_BUNDLE_BLOCK), b""))
         gzipped = first[:1] == bytes([portability._GZIP_MAGIC])  # pyright: ignore[reportPrivateUsage]
         yield (1 if gzipped else 2), blocks
+
+
+async def _each(blocks: Iterator[bytes]) -> AsyncGenerator[bytes]:
+    """``blocks`` read on the main thread, not on a worker as a plain iterable is: Ctrl-C
+    interrupts no other thread. Nothing else runs on a command's loop meanwhile."""
+    for block in blocks:
+        yield block
 
 
 async def _export(
@@ -759,7 +774,7 @@ async def _import(
                 )
             else:
                 thread_id = await portability.aimport_thread_stream(
-                    saver, blocks, target_thread_id=target_thread_id
+                    saver, _each(blocks), target_thread_id=target_thread_id
                 )
     return {"thread_id": thread_id, "format_version": version}
 
@@ -794,7 +809,7 @@ async def _inspect(source: str) -> dict[str, Any]:
             count([*bundle.checkpoints, *bundle.blobs, *bundle.writes])
         else:
             reader = p._StreamReader()  # pyright: ignore[reportPrivateUsage]
-            async for rows in p._read_rows(reader, blocks):  # pyright: ignore[reportPrivateUsage]
+            async for rows in p._read_rows(reader, _each(blocks)):  # pyright: ignore[reportPrivateUsage]
                 count(rows)
             thread_id = reader.thread_id
     return {
@@ -1344,6 +1359,28 @@ def _add_seed_heads_parser(
     parser.set_defaults(run=_run_seed_heads, parser=parser)
 
 
+@contextmanager
+def _interrupt_blocking_io() -> Generator[None]:
+    """Let Ctrl-C stop a command that waits for a pipe. asyncio's own handler only cancels
+    the task, which a blocked read or write never sees."""
+    if (
+        threading.current_thread() is not threading.main_thread()  # can set no handler
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield
+        return
+
+    def interrupt(signum: int, frame: FrameType | None) -> None:
+        # not default_int_handler itself, which asyncio replaces
+        signal.default_int_handler(signum, frame)
+
+    signal.signal(signal.SIGINT, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
     try:
         with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
@@ -1502,16 +1539,17 @@ def _run_seed_heads(args: argparse.Namespace) -> None:
 
 
 def _run_export(args: argparse.Namespace) -> None:
-    summary = _run_async(
-        "export",
-        _export(
-            args.conninfo,
-            thread_id=args.thread_id,
-            output=args.output,
-            force=args.force,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
-        ),
-    )
+    with _interrupt_blocking_io():
+        summary = _run_async(
+            "export",
+            _export(
+                args.conninfo,
+                thread_id=args.thread_id,
+                output=args.output,
+                force=args.force,
+                conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            ),
+        )
     text = (
         json.dumps(summary, indent=2)
         if args.as_json
@@ -1522,21 +1560,23 @@ def _run_export(args: argparse.Namespace) -> None:
 
 
 def _run_import(args: argparse.Namespace) -> None:
-    summary = _run_async(
-        "import",
-        _import(
-            args.conninfo,
-            source=args.input,
-            target_thread_id=args.target_thread_id,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
-        ),
-    )
+    with _interrupt_blocking_io():
+        summary = _run_async(
+            "import",
+            _import(
+                args.conninfo,
+                source=args.input,
+                target_thread_id=args.target_thread_id,
+                conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            ),
+        )
     text = json.dumps(summary, indent=2) if args.as_json else summary["thread_id"]
     sys.stdout.write(f"{text}\n")
 
 
 def _run_inspect(args: argparse.Namespace) -> None:
-    report = _run_async("inspect", _inspect(args.file))
+    with _interrupt_blocking_io():
+        report = _run_async("inspect", _inspect(args.file))
     text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
     sys.stdout.write(f"{text}\n")
 
@@ -1671,6 +1711,7 @@ def _run_status(args: argparse.Namespace) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``opc`` and ``python -m open_postgres_checkpointer``."""
+    _console.escape_stdout()
     argv_list = list(sys.argv[1:] if argv is None else argv)
     fwd = argv_list[1:] if argv_list[:1] == ["--"] else argv_list
     if fwd:
@@ -1693,6 +1734,12 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     parser, setup_parser, sweep_parser = _build_parser()
     args = parser.parse_args(argv_list)
+    if "conninfo" in args:
+        try:
+            _console.check_conninfo(args.conninfo)
+        except (psycopg.Error, ValueError) as e:
+            sys.stderr.write(f"opc {args.command}: {e}\n")
+            sys.exit(1)
     if args.command == "setup":
         _run_setup(args, setup_parser)
     elif args.command == "sweep":
