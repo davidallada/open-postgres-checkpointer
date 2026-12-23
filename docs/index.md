@@ -16,6 +16,8 @@ patches on upstream's own tables — with lock-free connection pooling, concurre
   connection. Upstream's async saver does so on a pool since 3.3.0; its sync saver, and an
   async one from `from_conn_string` (a single connection), still hold one lock. Against 3.2.0, which locked both: **1.5×–1.7×** higher turns/sec at 8–32 threads, and
   **3.9×** lower tail latency when a 50 MB thread runs beside small threads.
+  Against 3.3.0 on a pool there is no such lead: **0.78×–1.02×** the turns/sec
+  ([measurements](design/upstream-3-3-0.md)).
 - **Optimistic concurrent-run fencing:** Two overlapping runs on the same `thread_id` cannot
   silently fork history — the losing writer writes nothing and raises `ThreadConflictError`.
 - **Production lifecycle primitives:** Thinning (`keep_last=N`), `aprune` that actually works on

@@ -18,7 +18,7 @@
 ## Top Improvements over `langgraph-checkpoint-postgres`
 
 1. **4×–12.5× smaller disk with zero graph changes** — Upstream rewrites every changed channel value in full at every step (O(N²) disk and WAL growth). We store changed channel blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy (at most 1 hop to read, auto-rebased) and zstd-compress pending writes ≥ 256 B when smaller: **6.9× smaller** on 400-step chat and **4.0× / 5.7× / 12.5× smaller** on 1 / 3 / 10 MB plain agent threads.
-2. **Lock-free concurrency & single-statement atomic writes** — Each call checks out its own pooled autocommit connection, with no saver-wide lock, on the async and the sync saver. Upstream's async saver does the same on a pool since 3.3.0; up to 3.2.0 it held one `asyncio.Lock` around every operation, and in 3.3.0 its sync `PostgresSaver` (on a pool too) and an async saver on a single connection, which is what `AsyncPostgresSaver.from_conn_string` opens, still hold one. We fuse fence check, blob inserts, patch side rows, checkpoint upsert, and head update into **one atomic SQL statement** using binary `bytea[]` arrays (`aput` and `aput_writes`), where upstream pipelines one statement per blob or write. Against upstream **3.2.0**: **1.5×–1.7×** higher turns/s and **0.21×–0.53×** `put` p50 at 8–32 concurrent threads. Most of upstream's `put` time in those runs was the wait for its lock, so they do not carry over to 3.3.0 on a pool.
+2. **Lock-free concurrency & single-statement atomic writes** — Each call checks out its own pooled autocommit connection, with no saver-wide lock, on the async and the sync saver. Upstream's async saver does the same on a pool since 3.3.0; up to 3.2.0 it held one `asyncio.Lock` around every operation, and in 3.3.0 its sync `PostgresSaver` (on a pool too) and an async saver on a single connection, which is what `AsyncPostgresSaver.from_conn_string` opens, still hold one. We fuse fence check, blob inserts, patch side rows, checkpoint upsert, and head update into **one atomic SQL statement** using binary `bytea[]` arrays (`aput` and `aput_writes`), where upstream pipelines one statement per blob or write. Against upstream **3.2.0**: **1.5×–1.7×** higher turns/s and **0.21×–0.53×** `put` p50 at 8–32 concurrent threads. Most of upstream's `put` time in those runs was the wait for its lock. Against **3.3.0** on a pool that lead is gone: **1.02× / 0.92×** the turns/s at 8 / 32 threads on a plain graph and **0.78×** on a `DeltaChannel` graph ([measurements](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/upstream-3-3-0.md)).
 3. **Optimistic concurrency fence (no silent thread forks)** — Two overlapping runs on the same `thread_id` (double-clicks, webhook retries, worker timeouts) silently fork history upstream. Here, every read embeds a generation token checked inside `put`; the stale writer writes nothing and raises `ThreadConflictError`.
 4. **Production retention, `DeltaChannel` pruning, & thread operations** — Ships what upstream leaves to manual SQL: `aprune` / `prune` that **works on `DeltaChannel` threads** (upstream raises `NotImplementedError`), history thinning (`keep_last=N`), batched idle-thread expiry (`asweep_expired` / `sweep_expired`), run-scoped cleanup (`adelete_for_runs` / `delete_for_runs`), single-statement thread cloning (`acopy_thread` / `copy_thread`), indexed metadata-filtered thread listing (`alist_threads` / `list_threads`), and advisory-locked `setup()`.
 5. **Off-event-loop codec & deduplicated reads** — The base saver's checkpoint serialization, zstd compression, patching, and decoding run on a single dedicated codec thread per saver (no event-loop blocking or thread-pool allocator fragmentation), while pending writes serialize on the event loop at any size and compress there up to 64 KiB (never hopping in `full_copies_only` mode; [ADR-0049](docs/adr/0049-small-pending-writes-on-the-event-loop.md)). `alist` deduplicates shared blobs **once per page**, warm `aget_tuple` skips base-blob wire fetches via an LRU `BaseCache`, and `DeltaChannel` history walks the real parent chain.
@@ -26,14 +26,14 @@
 
 ### Side-by-side vs. upstream (`langgraph-checkpoint-postgres` 3.3.0)
 
-The measured ratios are against 3.2.0.
+The measured ratios are against 3.2.0 unless they name 3.3.0.
 
 | Capability | `langgraph-checkpoint-postgres` | `open-postgres-checkpointer` |
 |---|---|---|
 | **Disk on plain graphs** | O(N²) full rewrites every step | **4.0×–12.5× smaller** via flat zstd-prefix patches (no graph changes) |
 | **Pending writes** | Stored uncompressed | zstd-compressed ≥ 256 B when smaller |
-| **Concurrency, async saver on a pool** | No saver-wide lock since 3.3.0 (one `asyncio.Lock` up to 3.2.0) | No saver-wide lock (**1.5×–1.7×** the turns/s of 3.2.0 at 8–32 concurrent threads) |
-| **Concurrency, sync saver** | One `threading.Lock` per saver, on a pool too | No saver-wide lock; calls from many threads share the pool |
+| **Concurrency, async saver on a pool** | No saver-wide lock since 3.3.0 (one `asyncio.Lock` up to 3.2.0) | No saver-wide lock (at 8–32 concurrent threads **1.5×–1.7×** the turns/s of 3.2.0; of 3.3.0, 0.92×–1.02× on a plain graph and 0.78× on a `DeltaChannel` graph) |
+| **Concurrency, sync saver** | One `threading.Lock` per saver, on a pool too | No saver-wide lock; calls from many threads share the pool (**1.47×** the turns/s of 3.3.0 at 8 threads) |
 | **Write path** | One statement per blob or write, plus the checkpoint, in one atomic pipeline | **One atomic statement** with binary `bytea[]` arrays + dedicated codec thread |
 | **Read path** | Re-fetches unchanged blobs per row in `alist` | Deduplicated `alist` per page + wire-skip `BaseCache` |
 | **Racing writers on one thread** | Silently forks history | **Optimistic fence** raises `ThreadConflictError` |
@@ -162,7 +162,7 @@ checkpoint_blobs
 
 ## Benchmarks
 
-Measured before the first release on an uncontended benchmark host with PostgreSQL 16 and 8 pool connections per arm. Disk is bytes above each arm's empty schema after `VACUUM`, including our side tables and indexes. Ratios are against upstream's `AsyncPostgresSaver` from `langgraph-checkpoint-postgres` **3.2.0**, which held one saver-wide lock; 3.3.0 no longer does on a pool, so the concurrent rows do not describe it:
+Measured before the first release on an uncontended benchmark host with PostgreSQL 16 and 8 pool connections per arm. Disk is bytes above each arm's empty schema after `VACUUM`, including our side tables and indexes. Ratios are against upstream's `AsyncPostgresSaver` from `langgraph-checkpoint-postgres` **3.2.0**, which held one saver-wide lock; 3.3.0 no longer does on a pool, so its concurrent rows are separate:
 
 | Workload | Disk vs. upstream | `put` p50 vs. upstream |
 |---|---|---|
@@ -170,8 +170,12 @@ Measured before the first release on an uncontended benchmark host with PostgreS
 | 400-step chat, `DeltaChannel` graph | **0.95×** | **0.65×** |
 | Agent thread growing to 1 / 3 / 10 MB, plain graph | **4.0× / 5.7× / 12.5× smaller** | **0.43× / 0.34× / 0.15×** |
 | Agent thread growing to 1 / 3 / 10 MB, `DeltaChannel` graph | **1.06×** / 0.93× / 0.84× | **1.39× / 1.81× / 1.76×** *(cold pool)* |
-| 8 / 32 concurrent threads, plain graph | — | **0.53× / 0.47×** (**1.7× / 1.6×** turns/s) |
-| 8 / 32 concurrent threads, `DeltaChannel` graph | — | **0.21× / 0.21×** (**1.5× / 1.5×** turns/s) |
+| 8 / 32 concurrent threads, plain graph, against 3.2.0 | — | **0.53× / 0.47×** (**1.7× / 1.6×** turns/s) |
+| 8 / 32 concurrent threads, `DeltaChannel` graph, against 3.2.0 | — | **0.21× / 0.21×** (**1.5× / 1.5×** turns/s) |
+| 8 / 32 concurrent threads, plain graph, against **3.3.0** | — | 0.89× / 0.94× (1.02× / 0.92× turns/s) |
+| 8 / 32 concurrent threads, `DeltaChannel` graph, against **3.3.0** | — | 1.03× / 1.51× (0.78× / 0.78× turns/s) |
+
+The 3.3.0 rows were measured on 2026-12-23 ([runs and tables](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/upstream-3-3-0.md)). Three of those four cells miss our own concurrency bar.
 
 > **Note on the cold-pool `DeltaChannel` cells:** Bold cells exceed the [acceptance bars](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md#acceptance-bars) (`DeltaChannel` disk ≤ 1.05×, `put` p50 ≤ 1.25×) on a brand-new connection pool because the larger `put` statement (which also maintains `opc_thread_head` and the listing index) costs more to plan on first execution ([analysis](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/put-planning-cold-pools.md)). On a warm long-lived pool, the same `DeltaChannel` puts measure **0.72×–1.16×** upstream ([ADR-0030](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adr/0030-large-thread-put-bar-pool.md)).
 

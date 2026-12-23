@@ -87,6 +87,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saver-wide lock on a pool, and say which ratios were measured against 3.2.0, which did. They also
   no longer say that upstream's `aput` is not atomic or takes several round trips: it is one
   pipeline, on both versions.
+- The docs give speed ratios against upstream 3.3.0 under concurrency. On a pool our async saver no
+  longer leads: 0.92×–1.02× its turns/s on a plain graph and 0.78× on a `DeltaChannel` graph, at 8
+  and 32 threads (`docs/design/upstream-3-3-0.md`).
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at
