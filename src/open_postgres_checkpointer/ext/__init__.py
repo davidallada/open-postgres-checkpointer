@@ -13,11 +13,21 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.as_of import (
+        aget_checkpoint_at,
+        get_checkpoint_at,
+    )
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
     from open_postgres_checkpointer.ext.history import (
         ChannelVersion,
         aget_channel_history,
         get_channel_history,
+    )
+    from open_postgres_checkpointer.ext.integrity import (
+        VerifyProblem,
+        VerifyReport,
+        averify,
+        verify,
     )
     from open_postgres_checkpointer.ext.lineage import (
         Branch,
@@ -67,6 +77,14 @@ if TYPE_CHECKING:
         alist_checkpoints,
         list_checkpoints,
     )
+    from open_postgres_checkpointer.ext.usage import (
+        ChannelUsage,
+        StoredSize,
+        ThreadUsage,
+        ValueUsage,
+        aget_thread_usage,
+        get_thread_usage,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "EXPORT_FORMAT_VERSION": (
@@ -74,6 +92,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "EXPORT_FORMAT_VERSION",
     ),
     "Branch": ("open_postgres_checkpointer.ext.lineage", "Branch"),
+    "ChannelUsage": ("open_postgres_checkpointer.ext.usage", "ChannelUsage"),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
     "DatabaseStatus": ("open_postgres_checkpointer.ext.status", "DatabaseStatus"),
     "CheckpointInfo": ("open_postgres_checkpointer.ext.timeline", "CheckpointInfo"),
@@ -86,8 +105,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "NamespaceInfo": ("open_postgres_checkpointer.ext.lineage", "NamespaceInfo"),
     "StatusFinding": ("open_postgres_checkpointer.ext.status", "StatusFinding"),
     "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
+    "StoredSize": ("open_postgres_checkpointer.ext.usage", "StoredSize"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
+    "VerifyProblem": ("open_postgres_checkpointer.ext.integrity", "VerifyProblem"),
+    "VerifyReport": ("open_postgres_checkpointer.ext.integrity", "VerifyReport"),
+    "ThreadUsage": ("open_postgres_checkpointer.ext.usage", "ThreadUsage"),
+    "ValueUsage": ("open_postgres_checkpointer.ext.usage", "ValueUsage"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -103,6 +127,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_channel_values",
     ),
+    "aget_checkpoint_at": (
+        "open_postgres_checkpointer.ext.as_of",
+        "aget_checkpoint_at",
+    ),
     "aget_latest_channel_values": (
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_channel_values",
@@ -112,6 +140,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "aget_latest_tuples",
     ),
     "aget_status": ("open_postgres_checkpointer.ext.status", "aget_status"),
+    "aget_thread_usage": ("open_postgres_checkpointer.ext.usage", "aget_thread_usage"),
     "aimport_thread": ("open_postgres_checkpointer.ext.portability", "aimport_thread"),
     "aimport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -123,6 +152,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "alist_checkpoints",
     ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
+    "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -138,6 +168,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "get_channel_values",
     ),
+    "get_checkpoint_at": ("open_postgres_checkpointer.ext.as_of", "get_checkpoint_at"),
     "get_latest_channel_values": (
         "open_postgres_checkpointer.ext.reads",
         "get_latest_channel_values",
@@ -147,6 +178,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "get_latest_tuples",
     ),
     "get_status": ("open_postgres_checkpointer.ext.status", "get_status"),
+    "get_thread_usage": ("open_postgres_checkpointer.ext.usage", "get_thread_usage"),
     "import_thread": ("open_postgres_checkpointer.ext.portability", "import_thread"),
     "import_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -158,11 +190,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "list_checkpoints",
     ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
+    "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
     "Branch",
+    "ChannelUsage",
     "ChannelVersion",
     "CheckpointInfo",
     "DatabaseStatus",
@@ -171,37 +205,48 @@ __all__ = [
     "ExportedWrite",
     "NamespaceInfo",
     "StatusFinding",
+    "StoredSize",
     "TableStatus",
     "ThinReport",
     "ThreadExport",
+    "ThreadUsage",
+    "ValueUsage",
+    "VerifyProblem",
+    "VerifyReport",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
     "aget_branches",
     "aget_channel_history",
     "aget_channel_values",
+    "aget_checkpoint_at",
     "aget_latest_channel_values",
     "aget_latest_tuples",
     "aget_status",
+    "aget_thread_usage",
     "aimport_thread",
     "aimport_thread_stream",
     "alist_checkpoints",
     "alist_namespaces",
     "asweep_thin",
+    "averify",
     "export_thread",
     "export_thread_stream",
     "fork_thread",
     "get_branches",
     "get_channel_history",
     "get_channel_values",
+    "get_checkpoint_at",
     "get_latest_channel_values",
     "get_latest_tuples",
     "get_status",
+    "get_thread_usage",
     "import_thread",
     "import_thread_stream",
     "list_checkpoints",
     "list_namespaces",
     "sweep_thin",
+    "verify",
 ]
 
 
