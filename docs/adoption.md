@@ -255,22 +255,28 @@ refuses calls in child processes with `CheckpointerError`.
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
 - **Retention by age.** `ext.aprune_older_than(saver, thread_ids, age)` (or `prune_older_than` for
   the sync saver) deletes the checkpoints older than `age`, also in a thread in daily use, and keeps
-  the latest `keep_last` (1 by default) of each namespace. To keep 30 days of history:
+  the latest `keep_last` (1 by default) of each namespace. `ext.asweep_older_than` does it for every
+  thread, or those whose latest root checkpoint's metadata contains `filter`. To keep 30 days of
+  history:
 
   ```python
-  from open_postgres_checkpointer import alist_threads
-  from open_postgres_checkpointer.ext import aprune_older_than
+  from open_postgres_checkpointer.ext import asweep_older_than
 
-  async for thread in alist_threads(saver):
-      thread_id = thread.config["configurable"]["thread_id"]
-      await aprune_older_than(saver, [thread_id], timedelta(days=30))
+  month = timedelta(days=30)
+  report = await asweep_older_than(saver, month)
+  while report.more:
+      report = await asweep_older_than(saver, month, after_thread=report.last_thread_id)
   ```
+
+  A thread `langgraph-checkpoint-postgres` created after `setup()` is not visited until
+  `opc seed-heads` runs. A thread that could not be pruned is counted in `report.failed`; one that ran
+  into a server timeout, or has a `ts` that is not a time, is also logged ([ADR-0070](adr/0070-sweep-by-age.md)).
 
   The age is counted from the time the client stored in the checkpoint: one whose client clock ran
   behind is deleted early by as much, and a copied thread keeps the original times.
 
-  It raises the same retryable errors as `aprune` when a writer changes the thread meanwhile. Some
-  older checkpoints stay because a kept one needs them, so this is not erasure
+  `aprune_older_than` raises the same retryable errors as `aprune` when a writer changes the thread
+  meanwhile. Some older checkpoints stay because a kept one needs them, so this is not erasure
   ([ADR-0068](adr/0068-prune-by-age.md)).
 - **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
@@ -288,8 +294,10 @@ refuses calls in child processes with `CheckpointerError`.
   ```
 - **Archiving idle threads.** `ext.aarchive_expired(saver, idle_for, write, discard=...)` passes each
   idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
-  the export began. `write` must return only once the bundle is durable. `discard` removes the
-  bundle of a thread that was kept because it did change. `opc archive` does this with one file per
+  the export began. `write` must return only once the bundle is durable, and must not swallow an
+  error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
+  change. A thread that cannot be read, or whose bundle an import would refuse, is kept and listed
+  in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
   thread (see [Command-line operations](#command-line-operations)). To write to an object store:
 
   ```python
@@ -394,6 +402,9 @@ refuses calls in child processes with `CheckpointerError`.
 
   await app.ainvoke(new_input, branches[picked].config)
   ```
+
+  If the picked tip was deleted meanwhile, by `aprune` for example, the run raises
+  `ThreadConflictError`: read the branches again.
 - **Subgraph calls.** `ext.alist_namespaces(saver, thread_id)` (or `list_namespaces`) lists the
   thread's checkpoint namespaces, one per subgraph call, each with its latest checkpoint, also
   for calls that have finished. `prefix="node"` lists the calls that node made and what they
@@ -421,6 +432,29 @@ refuses calls in child processes with `CheckpointerError`.
   `durability="exit"` store no `input` checkpoint. If the checkpoint was pruned after it was listed,
   the run raises `ThreadConflictError`
   ([ADR-0061](adr/0061-checkpoint-timeline.md)).
+- **What the agent did.** `ext.alist_steps` (or `list_steps` for the sync saver) lists the same
+  checkpoints with the tasks that ran from each: node, what it wrote, its error, its interrupts. It
+  shows a run's progress after a page reload without loading the state at every step:
+
+  ```python
+  from open_postgres_checkpointer.ext import alist_steps
+
+  thread = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+  latest = [s async for s in alist_steps(saver, thread, limit=20)]
+  for step in reversed(latest):
+      for task in step.tasks:
+          print(task.node, task.writes, task.error, task.interrupts)
+  ```
+
+  Show the writes first: a task keeps its error and its interrupts after it was continued and
+  succeeded. Whether the thread still waits is what `ext.aget_thread_statuses` tells. After a run from
+  an earlier checkpoint the list holds both branches; follow `parent_config`, as above, to show one.
+  With a filter on `run_id`, a node that waited is under the run that asked, not the one that answered.
+
+  A task a `Send` started has `node=None`, because the tables do not hold its name. A `@task` is not
+  listed, its caller is. An edit by `update_state` or `Command(update=...)` is no task's write. Runs with `durability="exit"` store no steps, so there is nothing to show for
+  them but a failure or an open interrupt
+  ([ADR-0072](adr/0072-steps-without-state.md)).
 - **A thread as it was at a time.** `ext.aget_checkpoint_at` (or `get_checkpoint_at` for the sync
   saver) returns the config of the newest checkpoint created at or before a time, or None:
 
@@ -505,13 +539,17 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
   `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
   whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
-  and a key given twice are refused: put every key in one object.
+  and a key given twice are refused: put every key in one object. So are `NaN`, `Infinity` and more
+  than 100 levels of nesting, for every command that takes `--filter`.
 - `opc archive --older-than DURATION --output-dir DIR [CONNINFO]` — writes each idle thread to its own
   bundle file, then deletes the thread (`--filter`, `--max-threads`, `--json`,
   `--prepare-threshold {N|none}`).
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
   `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
+- `opc prune --older-than DURATION [CONNINFO]` — loops `ext.asweep_older_than` over every thread, idle
+  or in use, deleting the checkpoints older than that (`--keep-last`, `--filter` or `--thread-id`,
+  `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
   prints how many rows each thread has, deletes nothing and exits with code 2; with `--dry-run`
@@ -631,6 +669,32 @@ without it takes every idle thread.
 command: ["opc", "sweep", "--older-than", "30d", "--filter", '{"plan": "free"}', "--json"]
 ```
 
+### Keeping a period of history (`opc prune`)
+
+`opc sweep`, `opc thin` and `opc archive` only touch idle threads. To also bound the history of
+threads in daily use, run this from the `CronJob` above:
+
+```yaml
+command: ["opc", "prune", "--older-than", "30d", "--json"]
+```
+
+It deletes as soon as it runs. No thread is deleted whole: each keeps its latest `--keep-last`
+checkpoints (1 by default) and what the kept ones need. `--older-than` needs a unit: a plain number,
+which the other commands read as seconds, is refused. `--thread-id` prunes only the threads you name.
+
+Threads it could not prune are counted in `failed`, leave the exit code at 0, and are tried again by
+the next run. One whose stored `ts` is not a time, or whose prune ran into the server's
+`statement_timeout` or `lock_timeout`, can fail on every run and is named on stderr. Any other error,
+such as a lost connection or a cancel with `pg_cancel_backend`, ends the run with exit code 1 and no
+summary. So does a `statement_timeout` on a server whose `lc_messages` is not English, since only the
+message tells it from a cancel. What the run had pruned stays pruned; running it again is safe and
+starts from the first thread. For the same reason, leave `--max-threads` out of a scheduled job: the
+last threads would never be reached.
+
+Pruning can delete the checkpoint whose metadata names a user, and deleting that account's threads by
+metadata then no longer finds the thread. "Closing an account" in
+[Behaviour that differs](#behaviour-that-differs-from-upstreams-saver) says what to do about it.
+
 ### Thinning and deleting (`opc thin`, `opc delete`)
 
 To thin idle threads on a schedule, use the `CronJob` above with this command:
@@ -707,8 +771,8 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
-- **Failures.** A thread with a value that cannot be read, or whose delete collided with another
-  transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
+- **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB), or
+  whose delete collided with another transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
   run with exit code 1; the threads archived before it stay archived.
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
