@@ -15,11 +15,12 @@ the spike's commit (`measured` below means "by that run"; the appendix is the re
   write on the database's clock. It is the fence's lock and the expiry clock in one row.
 - **Fence:** every read mints an opaque token `[thread_id, generation, checkpoint_id]` into the
   returned `config` and `parent_config`. A root-namespace `put` that carries a token is admitted
-  only if its parent is the current head, or if nothing of ours wrote since the read and the put
-  starts from the checkpoint that was read. The check is a few CTEs inside the existing single
+  only if its parent is the current head and nobody else wrote since the read, or if nothing of ours
+  wrote since the read and the put starts from the checkpoint that was read. The check is a few CTEs inside the existing single
   `PUT_SQL` statement. A refused put writes nothing and raises a new, non-retryable
   `ThreadConflictError`. A put with no token (upstream's conformance suite, direct callers) is
-  admitted as today. Since [ADR-0047](../adr/0047-fence-aput-writes.md), `aget_tuple`'s token
+  admitted, unless it relies on values stored with a parent that is gone
+  ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)). Since [ADR-0047](../adr/0047-fence-aput-writes.md), `aget_tuple`'s token
   also carries a per-read `read_id`, which fences root `aput_writes` with a claim on the same row.
 - **Expiry:** inactivity on the database clock. `asweep_expired(idle_for=…)` deletes whole threads
   idle longer than `idle_for`, one thread per statement, and in that statement re-checks the
@@ -101,13 +102,13 @@ For a root namespace put with parent `P`, new checkpoint `N` and token `(s, A)`:
 | forward | `head_id = P`, `P` still exists, and this run's claim is active (`claim_id = read_id` and `abs(claim_seq) = seq`) or `seq = s` ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)). A put whose token has no `read_id` claims under what the token names | Every put after the run's first (U3), and a first put from the current head |
 | from the read | `seq = s` (or this run's own `aput_writes` claimed the head first: `claim_id = read_id` and `claim_seq = -seq`), `P = A` or there is no `P`, and `A` still exists | A run's first put when nothing of ours wrote since its read: time travel, `__copy__`, and a resume after an upstream saver wrote during a rolling deploy (E2.4) |
 | first write | no row, and either no token, or `s` is 0, `P = A` or there is no `P`, and `A` still exists | An adopted thread, a new thread |
-| no token | unless the put names versions it does not store and `P` is gone ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)) | Conformance (U7), direct `aput` callers, a run's first put on a new thread (its read returned nothing) |
+| no token | unless the put names versions that are not among its new ones and `P` is gone ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)) | Conformance (U7), direct `aput` callers, a run's first put on a new thread (its read returned nothing) |
 
 Unlike attempt 1, the rule never looks at `metadata["source"]`: the "from the read" arm covers
 every deliberate branch, because a branch is exactly a first put whose parent is the checkpoint the
 run read. Admitting moves `head_id` to `N`, sets `seq = nextval('opc_head_seq')` and
 `touched_at = now()`, and records the run's claim (`claim_id = read_id`, `claim_seq` the new
-`seq`; both NULL for a token without a `read_id`); an idempotent retry leaves `seq` and the claim
+`seq`; both NULL for a put without a token); an idempotent retry leaves `seq` and the claim
 as they are.
 
 It runs inside `PUT_SQL`, in the same statement and round trip, as an `UPDATE … RETURNING` CTE plus
@@ -178,8 +179,9 @@ before the change (`measured`).
 waits on the head row a sweep holds; once the sweep has deleted the thread, `moved` finds no row
 and `created`'s "no row yet" check, read in the statement's snapshot, still sees the deleted one.
 The put was admitted with no head row, and its checkpoint was never swept. `created` now also
-inserts for a tokenless put that `moved` did not admit: `moved` admits every tokenless put whose row
-exists, so admitting none means the row is gone. Test:
+inserts for a tokenless put that `moved` did not admit: `moved` admits every such put whose row
+exists, so admitting none means the row is gone. (Since ADR-0074 a put that needs its parent is
+refused there instead.) Test:
 `test_a_put_without_a_token_that_waited_on_the_sweep_still_expires`, failing before the change
 (`measured`).
 
@@ -316,7 +318,7 @@ leaves it so, and so do puts of ours: the head is the last admitted put, not the
 tokenless puts committing out of id order (two first runs on a new thread, an import copying
 `alist()` newest first) or a fenced put from a host whose clock is behind leave it on an older id.
 The refresh now also moves `head_id` to the newest root checkpoint, by the same collation as
-"latest" (U8), so the thread is swept one `idle_for` after the last write. It keeps `seq`: a
+"latest" (U8), so the thread is swept one `idle_for` after the last write. It keeps `seq` and the claim: a
 token read before the refresh still matches the from-the-read arm, and only the forward arm of a
 run idle longer than `idle_for` loses its parent, which ADR-0023 already accepts. Keeping a
 tokenless put from moving the head back in `PUT_SQL` was rejected: it covers neither the upstream

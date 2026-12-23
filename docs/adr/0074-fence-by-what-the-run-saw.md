@@ -33,16 +33,16 @@ Four cases got past the fence, or were refused by mistake. Each has a test that 
   head's generation is still the token's. A `put` whose token has no `read_id`, as `alist` hands out,
   claims under the generation and checkpoint that the token names.
 - A sweep that keeps a thread because upstream wrote to it leaves the claim, as it leaves the generation.
-- A root `put` without a token is refused with `ThreadConflictError` when it names channel versions it does
-  not store and its parent checkpoint is gone.
+- A root `put` without a token is refused with `ThreadConflictError` when it names channel versions that are
+  not among its new ones, so that it relies on values stored before, and its parent checkpoint is gone.
 - From the read, a `put` without a parent counts as going on from the checkpoint its token names.
 
 ## Alternatives considered
 
 - **Document the first run's loss** — rejected: the thread reads back without values and nothing says so.
 - **Refuse every tokenless `put` whose parent is missing** — rejected: a script that copies checkpoints
-  newest first, or from a pruned history, puts each before its parent. It stores all of a checkpoint's
-  values with it, so nothing is lost.
+  newest first, or from a pruned history, puts each before its parent. It passes all of a checkpoint's
+  versions as new and so stores all its values: nothing is lost.
 - **Let the later run overwrite the task's rows** — rejected: a task of the first run that wrote more rows
   than the second one's leaves the surplus behind.
 - **Fence the writes of a thread's first run too** — rejected: without a token nothing tells that run from
@@ -54,12 +54,15 @@ Four cases got past the fence, or were refused by mistake. Each has a test that 
   does not hold for a takeover of a thread's very first run, which has no token.
 - An `update_state` on a thread is also refused when a running run stored a task's writes between its read
   and its `put`. Before, it was admitted and the run was refused at its next `put`.
-- On a `DeltaChannel` graph a first run's `put` right after its input is still admitted when the thread is
-  deleted between the two, and the input is lost. No node of the graph has run by then.
+- One loss stays, as before this change: on a `DeltaChannel` graph a first run's second `put` names only
+  new versions, but the input is in the first one's writes. A delete that lands in the milliseconds between
+  the two is not noticed: the run returns normally, and the thread lacks the input or, under `async` and
+  `exit` durability, every message of that run.
 - A thread's first run costs one more primary-key probe per `put`, as other runs already pay. A write draws
   one sequence value more.
 - During a rolling deploy an older replica's writes still keep their generation, so it can be taken over as
-  before.
+  before. Its sweep still clears the claim on a thread that upstream wrote to last, so a run of this version
+  that holds it is refused at its next `put`.
 
 ## References
 

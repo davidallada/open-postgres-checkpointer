@@ -732,8 +732,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         All but the retry also need the parent checkpoint to still exist. A put without a
         token, or in a subgraph's namespace, is admitted, as upstream's is. The exception is
-        a root put without a token, as a thread's first run sends, that names values it does
-        not store and whose parent is gone: the thread was deleted or expired under the run.
+        a root put without a token, as a thread's first run sends, that names versions not
+        in `new_versions` and whose parent is gone: it was deleted under the run.
 
         Raises:
             ThreadConflictError: the fence refused the put; nothing was written and the
@@ -881,9 +881,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "versions": [v.version for v in values],
             "checkpoint_id": checkpoint["id"],
             "parent_checkpoint_id": parent_id,
-            # Admitted whatever the thread holds: no token, and every value it names comes
-            # with it, as from a caller copying checkpoints one by one. A run's put relies
-            # on values stored before, so it needs its parent to still be there.
+            # Admitted whatever the thread holds: no token, and every version it names is
+            # new, as from a caller copying checkpoints one by one. Any other put relies on
+            # values stored before, so it needs its parent to still be there. (So does a
+            # DeltaChannel whose value is in the parent's writes, which this cannot see.)
             "unfenced": token is None
             and (
                 parent_id is None
@@ -1047,12 +1048,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if refusal == "fenced":
             if params["token_seq"] is None:
                 msg = (
-                    f"thread {params['thread_id']!r}: the thread was deleted or expired "
-                    "while this run was going on; the put from "
-                    f"{params['parent_checkpoint_id']!r}, which no longer exists, was "
-                    "refused and wrote nothing. Run the turn again from its input. If a "
-                    "sweep deleted the thread, its idle period is shorter than the run's "
-                    "longest node."
+                    f"thread {params['thread_id']!r}: the put goes on from checkpoint "
+                    f"{params['parent_checkpoint_id']!r}, which no longer exists: it was "
+                    "deleted while this run was going on, by a delete, a sweep or a rewind. "
+                    "The put was refused and wrote nothing. Run the turn again from its "
+                    "input. If a sweep deleted the thread, its idle period is shorter than "
+                    "the run's longest node."
                 )
             else:
                 head = await self._fetch(

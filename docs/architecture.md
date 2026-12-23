@@ -194,8 +194,8 @@ database's clock ([fence and expiry design](design/fence-and-expiry.md)).
   returned configs ([ADR-0018](adr/0018-fence-token.md)); `aget_tuple` appends a per-read
   `read_id`, while `alist` keeps the three-element shape, which does not fence `aput_writes`
   ([ADR-0047](adr/0047-fence-aput-writes.md)). A root `put` that carries a token is admitted only
-  forward from the head, from the read when nothing of ours wrote since (both only onto a parent
-  that still exists), idempotently, or as a thread's first write; a `put` without a token is
+  forward from the head when nobody else wrote since the read, from the read when nothing of ours
+  wrote since (both only onto a parent that still exists), idempotently, or as a thread's first write; a `put` without a token is
   admitted, unless it relies on values stored with a parent that is gone
   ([ADR-0074](adr/0074-fence-by-what-the-run-saw.md)). A refused `put` writes nothing and
   raises `ThreadConflictError` ([ADR-0017](adr/0017-fence-scope.md)). The check runs inside the

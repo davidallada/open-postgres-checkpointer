@@ -815,7 +815,7 @@ async def test_a_put_that_needs_the_checkpoint_the_sweep_deleted_is_refused(
                 )
             )
         await sweep.commit()
-        with pytest.raises(ThreadConflictError, match="deleted or expired"):
+        with pytest.raises(ThreadConflictError, match="no longer exists"):
             await put
 
     assert await counts(db, "t") == dict.fromkeys(TABLES, 0)

@@ -537,6 +537,22 @@ async def test_a_run_that_read_before_its_thread_was_deleted_and_restored_is_ref
     assert await root_ids(db, "t") == ["01"]
 
 
+async def test_a_second_put_from_a_read_is_refused_after_the_runs_put_and_write(
+    racing: Racing, db: str
+) -> None:
+    """The write must keep the claim's sign: a negative one says that the run has not put
+    yet, and would admit a second branch from the checkpoint it read."""
+    await put_checkpoint(racing, config("t"), "01")
+    run = await read_config(racing, "t")
+    await put_checkpoint(racing, run, "02")
+    await racing.aput_writes(continuing_config(run, "02"), [("m", "v")], "task")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, run, "03")
+
+    assert await root_ids(db, "t") == ["01", "02"]
+
+
 async def test_a_config_from_alist_is_refused_once_its_thread_was_restored(
     racing: Racing, db: str
 ) -> None:
@@ -620,7 +636,7 @@ async def test_a_put_without_a_token_is_refused_when_its_thread_was_deleted(
     await racing.adelete_thread("t")
     second = {**id_versioned_checkpoint("02"), "channel_versions": {"m": "01"}}
 
-    with pytest.raises(ThreadConflictError, match="deleted or expired"):
+    with pytest.raises(ThreadConflictError, match="no longer exists"):
         await racing.aput(config("t", "01"), second, META, {})  # pyright: ignore[reportArgumentType]
 
     assert await root_ids(db, "t") == []
