@@ -77,12 +77,15 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "StatusFinding",
         "TableStatus",
         "StoredSize",
+        "SeedReport",
+        "ArchiveReport",
         "ThinReport",
         "ThreadExport",
         "VerifyProblem",
         "VerifyReport",
         "ThreadUsage",
         "ValueUsage",
+        "aarchive_expired",
         "aexport_thread",
         "aexport_thread_stream",
         "afork_thread",
@@ -98,6 +101,8 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aimport_thread_stream",
         "alist_namespaces",
         "alist_checkpoints",
+        "aseed_thread_heads",
+        "archive_expired",
         "asweep_thin",
         "averify",
         "export_thread",
@@ -115,6 +120,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "import_thread_stream",
         "list_namespaces",
         "list_checkpoints",
+        "seed_thread_heads",
         "sweep_thin",
         "verify",
     }
@@ -279,8 +285,10 @@ _GZIPPED_JSON = gzip.compress(b'{"format_version": 1}')
         + b"\xff"
         + _GZIPPED_JSON[11:],  # deflate's reserved block type
         b"xx" + _GZIPPED_JSON[2:],
+        # json raises RecursionError, no ValueError either
+        gzip.compress(b"[" * 200_000 + b"]" * 200_000),
     ],
-    ids=["truncated", "corrupt-deflate", "bad-magic"],
+    ids=["truncated", "corrupt-deflate", "bad-magic", "nested-too-deep"],
 )
 def test_thread_export_from_bytes_damaged_bundle_raises_value_error(
     data: bytes,

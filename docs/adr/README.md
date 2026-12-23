@@ -118,3 +118,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0061](0061-checkpoint-timeline.md) | Listing a thread's checkpoints without their values | Proposed |
 | [0063](0063-namespaces-and-branches.md) | Reads for a thread's namespaces and branches | Proposed |
 | [0064](0064-checkpoint-at-a-time.md) | The checkpoint a thread had at a time is found by `ts`, not by id | Proposed |
+| [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Proposed |
+| [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |

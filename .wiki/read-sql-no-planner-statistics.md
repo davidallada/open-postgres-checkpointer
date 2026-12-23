@@ -1,9 +1,9 @@
 ---
 type: convention
 title: Read SQL must not bet on planner statistics
-description: "Read SQL in _sql.py: keep LIMIT 1 or OFFSET 0 on primary-key probes; without planner statistics, LIMIT 1 alone can still make opc_blob_patch's probe read a whole channel."
+description: "Read SQL in _sql.py: keep LIMIT 1 or OFFSET 0 on primary-key probes, and put a NOT EXISTS over the same table in a lateral with OFFSET 0; without planner statistics, LIMIT 1 alone can still make opc_blob_patch's probe read a whole channel."
 tags: [sql, testing]
-generated: {by: okf-wiki/unknown, at: 2026-12-22T01:31:08Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-23T17:12:49Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:02Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:16Z, commit: c10cfc9e06e1}
@@ -33,6 +33,21 @@ On `opc_blob_patch`, `LIMIT 1` is necessary but not enough when the table has no
 A fresh or CI database has no optimizer statistics, and a pre-18 `pg_upgrade` drops them
 too. [^s3] Without the `LIMIT`, the planner flattens the lateral into a hash join and scans
 the whole side table on every page. [^s1] [^s4]
+
+## `NOT EXISTS` over the same table is a trap too
+
+observed: on PostgreSQL 15, 16 and 18, with `checkpoints` never analysed, the planner expected a
+few dozen root checkpoints whatever their number. It turned thread listing's `NOT EXISTS (a newer
+root checkpoint)` into a join and compared every row with every other: a page of 20 threads over
+40,000 root checkpoints made about 8.8 million row reads and comparisons. [^s1] [^s2]
+
+observed: `OFFSET 0` inside the `NOT EXISTS` stops the join but halves the expected rows, so some
+pages change from an index walk to reading and sorting every row (1,962 rows became 99,960).
+Putting the whole check in `CROSS JOIN LATERAL (SELECT WHERE NOT EXISTS (...) OFFSET 0)` stops the
+join and keeps the estimate; it read no more than the plain form in any case measured. [^s1]
+
+How to apply: count rows read plus `Rows Removed by Join Filter`. A materialized scan is read once
+and compared many times, so rows read alone hide the problem.
 
 ## Limit: the patch probe can read a whole channel
 
@@ -73,5 +88,6 @@ this: at about 100 rows the table fits one page and a scan is legitimate.
 ## Verify
 
 - `src/open_postgres_checkpointer/_sql.py` :: `without the LIMIT 1 the planner flattens the lateral`
+- `src/open_postgres_checkpointer/_sql.py` :: `That check is a lateral with OFFSET 0`
 - `tests/integration/test_query_plans.py` :: `Seq Scan on opc_blob_patch`
 - `src/open_postgres_checkpointer/_migrations.py` :: `CREATE INDEX IF NOT EXISTS opc_blob_patch_base`

@@ -13,11 +13,21 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.archive import (
+        ArchiveReport,
+        aarchive_expired,
+        archive_expired,
+    )
     from open_postgres_checkpointer.ext.as_of import (
         aget_checkpoint_at,
         get_checkpoint_at,
     )
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
+    from open_postgres_checkpointer.ext.heads import (
+        SeedReport,
+        aseed_thread_heads,
+        seed_thread_heads,
+    )
     from open_postgres_checkpointer.ext.history import (
         ChannelVersion,
         aget_channel_history,
@@ -93,6 +103,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "Branch": ("open_postgres_checkpointer.ext.lineage", "Branch"),
     "ChannelUsage": ("open_postgres_checkpointer.ext.usage", "ChannelUsage"),
+    "ArchiveReport": ("open_postgres_checkpointer.ext.archive", "ArchiveReport"),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
     "DatabaseStatus": ("open_postgres_checkpointer.ext.status", "DatabaseStatus"),
     "CheckpointInfo": ("open_postgres_checkpointer.ext.timeline", "CheckpointInfo"),
@@ -106,12 +117,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "StatusFinding": ("open_postgres_checkpointer.ext.status", "StatusFinding"),
     "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
     "StoredSize": ("open_postgres_checkpointer.ext.usage", "StoredSize"),
+    "SeedReport": ("open_postgres_checkpointer.ext.heads", "SeedReport"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "VerifyProblem": ("open_postgres_checkpointer.ext.integrity", "VerifyProblem"),
     "VerifyReport": ("open_postgres_checkpointer.ext.integrity", "VerifyReport"),
     "ThreadUsage": ("open_postgres_checkpointer.ext.usage", "ThreadUsage"),
     "ValueUsage": ("open_postgres_checkpointer.ext.usage", "ValueUsage"),
+    "aarchive_expired": ("open_postgres_checkpointer.ext.archive", "aarchive_expired"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -151,8 +164,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "alist_checkpoints",
     ),
+    "aseed_thread_heads": (
+        "open_postgres_checkpointer.ext.heads",
+        "aseed_thread_heads",
+    ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
+    "archive_expired": ("open_postgres_checkpointer.ext.archive", "archive_expired"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -189,12 +207,14 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "list_checkpoints",
     ),
+    "seed_thread_heads": ("open_postgres_checkpointer.ext.heads", "seed_thread_heads"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
     "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
+    "ArchiveReport",
     "Branch",
     "ChannelUsage",
     "ChannelVersion",
@@ -204,6 +224,7 @@ __all__ = [
     "ExportedCheckpoint",
     "ExportedWrite",
     "NamespaceInfo",
+    "SeedReport",
     "StatusFinding",
     "StoredSize",
     "TableStatus",
@@ -213,6 +234,7 @@ __all__ = [
     "ValueUsage",
     "VerifyProblem",
     "VerifyReport",
+    "aarchive_expired",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -228,6 +250,8 @@ __all__ = [
     "aimport_thread_stream",
     "alist_checkpoints",
     "alist_namespaces",
+    "archive_expired",
+    "aseed_thread_heads",
     "asweep_thin",
     "averify",
     "export_thread",
@@ -245,6 +269,7 @@ __all__ = [
     "import_thread_stream",
     "list_checkpoints",
     "list_namespaces",
+    "seed_thread_heads",
     "sweep_thin",
     "verify",
 ]

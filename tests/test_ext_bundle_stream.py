@@ -6,6 +6,7 @@ exporter, so a change to either side's reading of the format fails a test.
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import struct
@@ -23,7 +24,7 @@ else:
     from backports import zstd
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable
+    from collections.abc import AsyncIterator, Iterable, Iterator
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
@@ -157,9 +158,26 @@ async def _import(chunks: Iterable[bytes] | AsyncIterator[bytes]) -> str:
             id="header-not-json",
         ),
         pytest.param(
+            frame(
+                THREAD + struct.pack(">I", 400_000) + b"[" * 200_000 + b"]" * 200_000
+            ),
+            "invalid export bundle",
+            id="header-nested-too-deep",
+        ),
+        pytest.param(
             frame(THREAD + record({**BLOB_FIELDS, "size": -1}) + end(0, 1, 0)),
             "'size'",
             id="negative-size",
+        ),
+        pytest.param(
+            frame(THREAD + record({**WRITE_FIELDS, "size": 1 << 40})),
+            rf"write \(.*\) holds a value of {1 << 40} bytes",
+            id="write-too-large",
+        ),
+        pytest.param(
+            frame(THREAD + record({**CHECKPOINT_FIELDS, "size": 1 << 40})),
+            f"a 'checkpoint' record has a value of {1 << 40} bytes",
+            id="checkpoint-with-a-value",
         ),
         pytest.param(
             frame(THREAD + record({**WRITE_FIELDS, "size": None}) + end(0, 0, 1)),
@@ -225,3 +243,47 @@ async def test_a_version_1_bundle_is_named_as_one() -> None:
 async def test_one_bytes_value_is_refused_as_the_chunks(data: Any) -> None:
     with pytest.raises(TypeError, match="iterable of bytes chunks"):
         await _import(data)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        pytest.param(record({**BLOB_FIELDS, "size": 1 << 40}), id="value"),
+        pytest.param(struct.pack(">I", 0xFFFF_FFFF), id="header"),
+    ],
+)
+async def test_a_record_larger_than_an_import_takes_is_refused_at_its_length(
+    start: bytes,
+) -> None:
+    """Zeros compress to almost nothing, so a small file that announces a huge record would
+    otherwise be held in memory for as long as it goes on."""
+    taken = 0
+
+    def chunks() -> Iterator[bytes]:
+        nonlocal taken
+        packer = zstd.ZstdCompressor()
+        yield packer.compress(THREAD + start) + packer.flush(packer.FLUSH_BLOCK)
+        for _ in range(4):
+            taken += 1
+            yield packer.compress(bytes(1 << 24)) + packer.flush(packer.FLUSH_BLOCK)
+
+    with pytest.raises(ValueError, match="export bundle"):
+        await _import(chunks())
+    assert taken == 0, f"{taken * 16} MiB of one record were read before it was refused"
+
+
+async def test_an_iterable_may_block_on_the_loop_when_its_iteration_starts() -> None:
+    """``aimport_thread_stream``: "A plain iterable is read on a worker thread, since it may
+    block". So may its ``__iter__``: a call on a sync saver waits for this loop."""
+    loop = asyncio.get_running_loop()
+
+    async def read() -> bytes:
+        return b"not a bundle"
+
+    class Bundle:
+        def __iter__(self) -> Iterator[bytes]:
+            reading = asyncio.run_coroutine_threadsafe(read(), loop)
+            return iter([reading.result(timeout=10)])  # on the loop it never ends
+
+    with pytest.raises(ValueError, match="invalid export bundle"):
+        await _import(Bundle())
