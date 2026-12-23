@@ -1,7 +1,7 @@
 # Open Postgres Checkpointer
 
 A drop-in LangGraph PostgreSQL checkpointer that stores changed channel values as small zstd-prefix
-patches on upstream's own tables — with lock-free connection pooling, concurrent-run fencing,
+patches on upstream's own tables — with concurrent-run fencing,
 `DeltaChannel` pruning, thread listing, and idle-thread expiry.
 
 **Status:** stable since `1.0.0`; see the [Quickstart](quickstart.md) to install it.
@@ -12,12 +12,11 @@ patches on upstream's own tables — with lock-free connection pooling, concurre
   `messages`) in full at every step (O(N²)), values ≥ 1 KiB are stored as flat zstd-prefix
   patches against an earlier full copy — **6.9× smaller** on a 400-step chat and **10.1× smaller**
   on a 5,000-step thread.
-- **No saver-wide lock, async or sync:** Every operation checks out its own pooled autocommit
-  connection. Upstream's async saver does so on a pool since 3.3.0; its sync saver, and an
-  async one from `from_conn_string` (a single connection), still hold one lock. Against 3.2.0, which locked both: **1.5×–1.7×** higher turns/sec at 8–32 threads, and
-  **3.9×** lower tail latency when a 50 MB thread runs beside small threads.
-  Against 3.3.0 on a pool there is no such lead: **0.78×–1.02×** the turns/sec
-  ([measurements](design/upstream-3-3-0.md)).
+- **No saver-wide lock, async or sync:** Every operation takes its own pooled connection. Upstream
+  3.3.0's sync saver still holds one lock (ours does **1.47×** its turns/sec with 8 threads at once),
+  and so does its async saver on a single connection, which is what `from_conn_string` opens. On a
+  pool its async saver takes none since 3.3.0, and there we have no lead: **0.78×–1.02×** its
+  turns/sec at 8–32 threads ([measurements](design/upstream-3-3-0.md)).
 - **Optimistic concurrent-run fencing:** Two overlapping runs on the same `thread_id` cannot
   silently fork history — the losing writer writes nothing and raises `ThreadConflictError`.
 - **Production lifecycle primitives:** Thinning (`keep_last=N`), `aprune` that actually works on

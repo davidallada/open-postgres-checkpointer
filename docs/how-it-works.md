@@ -2,9 +2,8 @@
 
 Open Postgres Checkpointer is a drop-in `BaseCheckpointSaver` for LangGraph on PostgreSQL. It runs
 directly on the four tables created by upstream's `langgraph-checkpoint-postgres`, adopts existing
-databases without migrating data, and replaces full-value rewriting, saver-wide locking, and missing
-lifecycle primitives with flat zstd-prefix patch storage, lock-free pooled execution, optimistic
-concurrency fencing, and production-grade retention.
+databases without migrating data, and replaces full-value rewriting and missing lifecycle primitives
+with flat zstd-prefix patch storage, optimistic concurrency fencing, and production-grade retention.
 
 This guide explains:
 
@@ -574,7 +573,7 @@ to application-level hope.
 
 ## 4. Inside the main optimizations
 
-Beyond the architectural shift to flat patches and lock-free pooling, six targeted engineering
+Beyond the architectural shift to flat patches, six targeted engineering
 optimizations drive the latency, memory, and disk profile.
 
 > **Note on measurement provenance:** Four-arm numbers come from uncontended PostgreSQL 16 release
