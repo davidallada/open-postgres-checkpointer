@@ -168,7 +168,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   another call.
 - The same hang no longer happens when that thread was handing a task to a thread pool, as
   LangGraph does for each node, nor when the collector found a `from_conn_string` block that was
-  never left. Importing the sync saver adds one small function to `gc.callbacks` for this.
+  never left. Importing the sync saver adds one callback to `gc.callbacks` for this.
 - `SystemExit` or `KeyboardInterrupt` raised by the caller's code inside a call of the sync saver,
   such as the iterator given to `ext.import_thread_stream`, reaches the caller. It ended the
   saver's own thread instead, and every call then waited forever.

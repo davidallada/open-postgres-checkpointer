@@ -136,3 +136,34 @@ def test_an_iterator_collected_while_a_task_is_handed_to_an_executor_does_not_wa
         out, err = child.communicate()
         pytest.fail(f"both threads wait for good; stdout={out!r} stderr={err!r}")
     assert (child.returncode, out) == (0, "done\n"), err
+
+
+#: Ctrl-C while a collection runs. Python handles it in the first Python code after that,
+#: and drops what the handler raises when that code is a callback of the collector's.
+_INTERRUPT_A_COLLECTION = """
+import gc, signal, time
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+assert gc.callbacks
+signal.signal(signal.SIGALRM, signal.default_int_handler)
+heap = [[i] for i in range(1_000_000)]  # some ten milliseconds to collect
+try:
+    signal.setitimer(signal.ITIMER_REAL, 0.001)
+    gc.collect()
+    time.sleep(1)
+    print("lost", flush=True)
+except KeyboardInterrupt:
+    print("delivered", flush=True)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX timers required")
+def test_an_interrupt_during_a_garbage_collection_is_not_lost() -> None:
+    child = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", _INTERRUPT_A_COLLECTION],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (child.returncode, child.stdout, child.stderr) == (0, "delivered\n", "")

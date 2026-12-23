@@ -16,6 +16,7 @@ import gc
 import os
 import sys
 import threading
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from concurrent.futures import CancelledError
 from contextlib import AsyncExitStack, contextmanager, suppress
@@ -66,18 +67,20 @@ _DONE: Final = object()
 #: server to cancel a statement as long: cancelled again before that, it drops the request
 #: and the statement may still commit.
 _CLOSE_WAIT_S: Final = 5.0
-#: The thread that garbage collection runs on now; Python runs one collection at a time.
-_collecting: int | None = None
+#: The phases of Python's garbage collection, the latest one last.
+_gc_phases: Final[OrderedDict[str, None]] = OrderedDict(start=None, stop=None)
+# Any allocation can start a collection, so a finalizer runs with whatever locks its thread
+# holds, and nothing else tells it that it is in one. The hook is for the whole process and
+# must not run Python code: Python would handle a waiting signal in it, then print and drop
+# what the handler raises, such as KeyboardInterrupt. So it is a method written in C, which
+# Python calls as move_to_end("start" or "stop", info): info is never empty, a true ``last``.
+gc.callbacks.append(cast("Any", _gc_phases.move_to_end))
 
 
-def _note_collection(phase: str, _info: dict[str, int]) -> None:
-    global _collecting
-    _collecting = threading.get_ident() if phase == "start" else None
-
-
-# For the whole process: any allocation can start a collection, so a finalizer runs with
-# whatever locks its thread holds, and nothing else tells a finalizer that it is in one.
-gc.callbacks.append(_note_collection)
+def _collecting() -> bool:
+    """Whether a garbage collection is running, on any thread."""
+    # One call in C: a collection between two steps would change the dict under the second.
+    return list(_gc_phases)[-1] == "start"
 
 
 class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
@@ -185,7 +188,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         except GeneratorExit:
             # The block was never left, or is inside a generator that was not. A signal
             # handler that leaves it during a collection does not come here.
-            collected = _collecting == threading.get_ident()
+            collected = _collecting()
             raise
         finally:
             # A forked child has neither the loop's thread nor the parent's pool to tear
@@ -364,8 +367,7 @@ class _Exit(Exception):
 def _must_not_wait(loop: asyncio.AbstractEventLoop, gate: _LoopGate) -> bool:
     """Whether waiting for ``loop`` on this thread could deadlock: it is the loop's own, or
     in the middle of a garbage collection or a call, and so may hold a lock the loop needs."""
-    thread = threading.get_ident()
-    if thread == _collecting or thread in gate.in_call:
+    if _collecting() or threading.get_ident() in gate.in_call:
         return True
     try:
         return asyncio.get_running_loop() is loop
