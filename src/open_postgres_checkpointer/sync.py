@@ -12,9 +12,11 @@ orders them: the fence in the database refuses a stale put, as it does for async
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import sys
 import threading
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from concurrent.futures import CancelledError
 from contextlib import AsyncExitStack, contextmanager, suppress
@@ -65,6 +67,20 @@ _DONE: Final = object()
 #: server to cancel a statement as long: cancelled again before that, it drops the request
 #: and the statement may still commit.
 _CLOSE_WAIT_S: Final = 5.0
+#: The phases of Python's garbage collection, the latest one last.
+_gc_phases: Final[OrderedDict[str, None]] = OrderedDict(start=None, stop=None)
+# Any allocation can start a collection, so a finalizer runs with whatever locks its thread
+# holds, and nothing else tells it that it is in one. The hook is for the whole process and
+# must not run Python code: Python would handle a waiting signal in it, then print and drop
+# what the handler raises, such as KeyboardInterrupt. So it is a method written in C, which
+# Python calls as move_to_end("start" or "stop", info): info is never empty, a true ``last``.
+gc.callbacks.append(cast("Any", _gc_phases.move_to_end))
+
+
+def _collecting() -> bool:
+    """Whether a garbage collection is running, on any thread."""
+    # One call in C: a collection between two steps would change the dict under the second.
+    return list(_gc_phases)[-1] == "start"
 
 
 class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
@@ -154,6 +170,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             daemon=True,
         )
         thread.start()
+        collected = False
         try:
             async_block = AsyncOpenPostgresCheckpointer.from_conn_string(
                 conn_string,
@@ -168,11 +185,16 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             )
             saver = _run_on(loop, stack.enter_async_context(async_block), gate)
             yield cls(saver, loop, gate)
+        except GeneratorExit:
+            # The block was never left, or is inside a generator that was not. A signal
+            # handler that leaves it during a collection does not come here.
+            collected = _collecting()
+            raise
         finally:
             # A forked child has neither the loop's thread nor the parent's pool to tear
             # down. In an exiting interpreter that thread no longer runs.
             if os.getpid() == creator_pid and not sys.is_finalizing():
-                _leave(loop, gate, stack, thread)
+                _leave(loop, gate, stack, thread, collected=collected)
 
     def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Run ``coro`` on the saver's loop and wait for its result; refuse in a forked child."""
@@ -191,9 +213,8 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     def _iterate(self, agen: AsyncIterator[_T]) -> Iterator[_T]:
         """Pull ``agen`` from the loop a page at a time (one cross-thread hop per page).
         An iterator the caller stops early closes ``agen`` before returning, so its
-        connection is back in the pool. When cyclic GC finalizes it on the loop's own
-        thread, or in the middle of a call, which can hold a lock the loop needs, waiting
-        would deadlock, so the close is only scheduled there."""
+        connection is back in the pool. Where waiting could deadlock, the close is only
+        scheduled."""
         exhausted = False
         try:
             while not exhausted:
@@ -215,13 +236,8 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 and not sys.is_finalizing()  # else the loop's thread has stopped
                 and self._loop.is_running()
             ):
-                try:
-                    on_loop = asyncio.get_running_loop() is self._loop
-                except RuntimeError:  # no loop running on this thread
-                    on_loop = False
-                in_call = threading.get_ident() in self._gate.in_call
                 with suppress(CheckpointerError, RuntimeError):
-                    if on_loop or in_call:
+                    if _must_not_wait(self._loop, self._gate):
                         _submit(self._loop, _closed(agen.aclose), self._gate)
                     else:
                         self._run(_closed(agen.aclose))
@@ -338,6 +354,27 @@ class _LoopGate:
         self.calls: set[asyncio.Task[Any]] = set()  # used on the loop's thread only
 
 
+class _Exit(Exception):
+    """Brings the ``SystemExit`` or ``KeyboardInterrupt`` of the caller's own code, such as
+    an iterator it passed in, to the caller. Raised in a task, either would end the loop's
+    thread, and no call would ever return."""
+
+    def __init__(self, exit_: BaseException) -> None:
+        super().__init__()
+        self.exit = exit_
+
+
+def _must_not_wait(loop: asyncio.AbstractEventLoop, gate: _LoopGate) -> bool:
+    """Whether waiting for ``loop`` on this thread could deadlock: it is the loop's own, or
+    in the middle of a garbage collection or a call, and so may hold a lock the loop needs."""
+    if _collecting() or threading.get_ident() in gate.in_call:
+        return True
+    try:
+        return asyncio.get_running_loop() is loop
+    except RuntimeError:  # no loop running on this thread
+        return False
+
+
 def _submit(
     loop: asyncio.AbstractEventLoop,
     coro: Coroutine[Any, Any, _T],
@@ -375,6 +412,8 @@ def _run_on(
             "was left while the call was still running"
         )
         raise CheckpointerError(msg) from e
+    except _Exit as e:
+        raise e.exit from None
     except BaseException:
         # an interrupted caller (Ctrl-C) must not leave its statement running to commit
         future.cancel()
@@ -387,6 +426,8 @@ async def _tracked(coro: Coroutine[Any, Any, _T], calls: set[asyncio.Task[Any]])
     calls.add(task)
     try:
         return await coro
+    except (SystemExit, KeyboardInterrupt) as e:
+        raise _Exit(e) from None
     finally:
         calls.discard(task)
 
@@ -399,12 +440,15 @@ def _run_loop(
     keeps garbage collection from closing the pool's parts on their own, in any order."""
 
     async def leave() -> None:
+        await asyncio.sleep(0)  # a call submitted before ``closing`` joins gate.calls
         await _end(gate.calls)
         await stack.aclose()
         await _shutdown_asyncgens()
 
     try:
         loop.run_forever()
+        with gate.lock:
+            gate.closing = True
         loop.run_until_complete(leave())
     finally:
         loop.close()
@@ -415,14 +459,14 @@ def _leave(
     gate: _LoopGate,
     stack: AsyncExitStack,
     thread: threading.Thread,
+    *,
+    collected: bool,
 ) -> None:
-    """End the calls still running, exit the async block and end the loop's ``thread``."""
-    if threading.current_thread() is thread:
-        # Garbage collection closes a block that was never left, and waiting for the loop
-        # here would deadlock: _run_loop does the rest.
-        with gate.lock:
-            gate.closing = True
-        loop.call_soon(loop.stop)  # by then a call just submitted is in gate.calls
+    """End the calls still running, exit the async block and end the loop's ``thread``.
+    A block that garbage collection ``collected`` is closed without waiting, since this
+    thread may hold a lock the loop needs: ``_run_loop`` does the rest."""
+    if collected or threading.current_thread() is thread:
+        loop.call_soon_threadsafe(loop.stop)
         return
     closer = _LoopGate()  # the saver's own refuses calls from here on
     try:

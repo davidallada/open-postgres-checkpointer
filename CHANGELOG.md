@@ -8,6 +8,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The sync saver could still hang when Python's garbage collector closed one of its iterators while
+  the same thread was handing a task to a thread pool, as LangGraph does for each node, or when the
+  collector found a `from_conn_string` block that was never left. Importing the sync saver adds one
+  callback to `gc.callbacks` for this.
+- `SystemExit` or `KeyboardInterrupt` raised by the caller's code inside a call of the sync saver,
+  such as the iterator given to `ext.import_thread_stream`, reaches the caller. It ended the
+  saver's own thread instead, and every call then waited forever.
 - When a second run took a thread over while the first one's tasks still ran, as when a job queue
   delivers a turn twice, the thread could keep the first run's data where the second one had returned
   its own. The second run now gets `ThreadConflictError`
