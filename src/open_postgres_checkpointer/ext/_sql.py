@@ -937,9 +937,10 @@ ORDER BY {_core_sql.ORDER}
 def _threads_walk(name: LiteralString, table: LiteralString) -> LiteralString:
     """A recursive CTE of ``table``'s thread ids where ``{after}``, in order: one
     primary-key probe per thread, however many rows each has. It runs only as far as the
-    select that reads it asks."""
+    select that reads it asks. ``table`` may be a subquery, which needs its alias before
+    PostgreSQL 16."""
     return f"""{name}(thread_id) AS (
-    (SELECT thread_id FROM {table} WHERE {{after}}
+    (SELECT thread_id FROM {table} t WHERE {{after}}
      ORDER BY thread_id LIMIT 1)
     UNION ALL
     SELECT n.thread_id FROM {name} CROSS JOIN LATERAL (
