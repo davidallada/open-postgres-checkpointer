@@ -679,14 +679,22 @@ def list_threads_sql(where: LiteralString) -> LiteralString:
     the order and stops the scan at the cursor). It keeps a checkpoint only if no newer
     root checkpoint of its thread exists, which costs one primary-key probe. It reads
     metadata only, no value.
+
+    That check is a lateral with OFFSET 0, so the planner cannot turn it into a join. On a
+    table without statistics it expects a few dozen root checkpoints, and compared every one
+    with every other. OFFSET 0 inside a plain NOT EXISTS stops that too, but halves the
+    expected rows, and more pages then read and sort every root checkpoint.
     """
     return f"""
 SELECT c.thread_id, c.checkpoint_id, c.metadata, c.checkpoint ->> 'ts' AS created_at
 FROM checkpoints c
+CROSS JOIN LATERAL (
+    SELECT WHERE NOT EXISTS (SELECT 1 FROM checkpoints n
+                             WHERE n.thread_id = c.thread_id AND n.checkpoint_ns = ''
+                               AND n.checkpoint_id > c.checkpoint_id)
+    OFFSET 0
+) newest
 WHERE c.checkpoint_ns = '' AND {where}
-  AND NOT EXISTS (SELECT 1 FROM checkpoints n
-                  WHERE n.thread_id = c.thread_id AND n.checkpoint_ns = ''
-                    AND n.checkpoint_id > c.checkpoint_id)
 ORDER BY c.checkpoint_id DESC, c.thread_id DESC
 LIMIT %(limit)s
 """  # noqa: S608 -- interpolates only fixed predicates
