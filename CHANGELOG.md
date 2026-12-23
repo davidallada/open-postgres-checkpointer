@@ -73,7 +73,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
   call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
   the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
-  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)).
+  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)). A run started
+  from a config of either whose root checkpoint was deleted meanwhile is refused
+  ([ADR-0069](docs/adr/0069-branch-configs-carry-the-token.md)).
 - `opc threads` lists threads newest first, with the time and ID of each one's latest root checkpoint
   and its metadata, so an operator can find the thread IDs `opc export` and `opc delete` need. It
   lists 50 by default, takes `--filter`, and prints the `--before` argument for the next page.
@@ -93,7 +95,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the kept ones need ([ADR-0068](docs/adr/0068-prune-by-age.md)).
 - `opc sweep --filter JSON`, `opc thin` and `opc delete`: expiry by metadata, thinning idle threads
   and deleting named threads from the command line, so a scheduled job can run them. `--filter`
-  refuses `{}`, and `opc delete` without `--yes` only prints row counts and exits with code 2
+  refuses `{}`, `NaN`, `Infinity` and more than 100 levels of nesting, and `opc delete` without
+  `--yes` only prints row counts and exits with code 2
   ([ADR-0059](docs/adr/0059-destructive-commands.md)).
 
 ### Changed

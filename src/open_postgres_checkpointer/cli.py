@@ -30,6 +30,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -238,11 +239,43 @@ def _conn_kwargs_from_args(
     return {"prepare_threshold": threshold}
 
 
+# Far more than metadata needs. The depth Python's parser and Postgres each give up at depends
+# on the Python version and on ``max_stack_depth``.
+_MAX_FILTER_DEPTH = 100
+
+
+def _check_jsonb_can_hold(value: Any) -> None:
+    """Raise ``ValueError`` for what ``json.loads`` takes and ``jsonb`` may not: ``NaN``, an
+    infinity (also a number too large for a float), U+0000, half a surrogate pair, and deep
+    nesting."""
+    level = [value]
+    for _ in range(_MAX_FILTER_DEPTH + 1):
+        if any(isinstance(v, float) and not math.isfinite(v) for v in level):
+            msg = "NaN, Infinity and numbers too large for a float are not allowed"
+            raise ValueError(msg)
+        if any(isinstance(v, str) and re.search("[\0\ud800-\udfff]", v) for v in level):
+            msg = "U+0000 and half a surrogate pair are not allowed in a string"
+            raise ValueError(msg)
+        inner: list[Any] = []
+        for v in level:
+            if isinstance(v, dict):
+                inner += [x for item in cast("dict[str, Any]", v).items() for x in item]
+            elif isinstance(v, list):
+                inner += cast("list[Any]", v)
+        if not inner:
+            return
+        level = inner
+    msg = f"nested more than {_MAX_FILTER_DEPTH} levels deep"
+    raise ValueError(msg)
+
+
 def _filter_from_args(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> dict[str, Any] | None:
     """``--filter``, or None without it. Refused, since each would match more threads than
-    the user meant: ``{}``, a second ``--filter``, and a key given twice."""
+    the user meant: ``{}``, a second ``--filter``, and a key given twice. Refused too, since
+    Postgres cannot hold them: numbers and characters ``jsonb`` does not have, and objects
+    nested too deep."""
     if args.filter is None:
         return None
     if len(args.filter) > 1:
@@ -258,7 +291,8 @@ def _filter_from_args(
 
     try:
         value = json.loads(raw, object_pairs_hook=unique_keys)
-    except ValueError as e:
+        _check_jsonb_can_hold(value)
+    except (ValueError, RecursionError) as e:
         parser.error(f"--filter is not usable JSON: {e}")
     if not isinstance(value, dict) or not value:
         parser.error(f"--filter must be a non-empty JSON object; got {raw!r}")
