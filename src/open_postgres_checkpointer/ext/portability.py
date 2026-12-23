@@ -46,6 +46,7 @@ from psycopg.types.numeric import Int4
 
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -398,6 +399,22 @@ def _build_export(
     )
 
 
+async def _refuse_transcripts(conn: AsyncConnection[Any], thread_id: str) -> None:
+    """Raise when ``thread_id`` holds a `TranscriptChannel`: a bundle has no place for its
+    messages yet (ADR-0067)."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM opc_transcript WHERE thread_id = %s)",
+            (thread_id,),
+        )
+        if await cur.fetchone() == (True,):
+            msg = (
+                f"thread {thread_id!r} holds a TranscriptChannel, whose messages an "
+                "export does not carry yet; nothing was exported"
+            )
+            raise CheckpointerError(msg)
+
+
 async def aexport_thread(
     saver: AsyncOpenPostgresCheckpointer,
     thread_id: str,
@@ -419,6 +436,7 @@ async def aexport_thread(
         conn.cursor(binary=True, row_factory=dict_row) as cur,
     ):
         await cur.execute(_core_sql.SNAPSHOT_SQL)
+        await _refuse_transcripts(conn, tid)
         await cur.execute(_ext_sql.EXPORT_CHECKPOINTS_SQL, params)
         cp_rows = await cur.fetchall()
         await cur.execute(_ext_sql.EXPORT_BLOBS_SQL, params)
@@ -937,6 +955,7 @@ async def aexport_thread_stream(
         conn.cursor(binary=True, row_factory=dict_row) as cur,
     ):
         await cur.execute(_core_sql.SNAPSHOT_SQL)
+        await _refuse_transcripts(conn, tid)
         for table in _STREAM_TABLES:
             # closed here, not by the garbage collector: its cursor must be gone before
             # the connection is back in the pool

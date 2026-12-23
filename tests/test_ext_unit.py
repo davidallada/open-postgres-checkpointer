@@ -13,6 +13,7 @@ import pytest
 
 import open_postgres_checkpointer
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, ext
+from open_postgres_checkpointer import _sql as core_sql
 from open_postgres_checkpointer.ext import (
     EXPORT_FORMAT_VERSION,
     ExportedBlob,
@@ -228,8 +229,11 @@ async def test_aget_latest_channel_values_validates_and_short_circuits_empty() -
 
 def test_the_default_fork_statement_is_the_one_released_in_1_4_0() -> None:
     """`include_history=False` sends a statement of its own; the default sends the same
-    text as before it existed."""
-    digest = hashlib.sha256(ext_sql.FORK_THREAD_SQL.encode()).hexdigest()
+    text as before it existed, and only the copy of transcripts (ADR-0067) after it."""
+    transcripts = core_sql.copy_transcripts_sql("selected_blobs", "TRUE")
+    assert ext_sql.FORK_THREAD_SQL.count(transcripts) == 1
+    released = ext_sql.FORK_THREAD_SQL.replace(transcripts, "")
+    digest = hashlib.sha256(released.encode()).hexdigest()
     assert digest == "a86dac88a2c5c3405d21a954995653a78610c7da3a6b1e129a18b790f601e2f5"
 
 

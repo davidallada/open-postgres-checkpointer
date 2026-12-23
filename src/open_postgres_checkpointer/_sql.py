@@ -258,7 +258,8 @@ def copy_rows_sql(
     head_id: LiteralString,
 ) -> LiteralString:
     """The CTEs that write a copy: ``copied_checkpoints``, ``copied_blobs``,
-    ``copied_writes``, ``copied_patches`` and ``copied_head``.
+    ``copied_writes``, ``copied_patches``, ``copied_head`` and the transcripts the copied
+    pointers read. The statement must be ``WITH RECURSIVE``.
 
     Each of the first four arguments names a table or CTE with the columns of the table
     it fills. Its rows matching ``where`` go in under ``%(target)s`` when the statement's
@@ -305,6 +306,68 @@ copied_head AS (
     ON CONFLICT (thread_id) DO UPDATE
     SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq,
         claim_id = NULL, claim_seq = NULL, touched_at = now()
+){copy_transcripts_sql(blobs, where)}"""  # noqa: S608 -- interpolates only callers' fixed fragments
+
+
+def read_transcripts_sql(thread: LiteralString) -> LiteralString:
+    """The recursive CTE ``read_transcripts``: each transcript of ``thread`` that the rows of
+    the CTE ``pointers`` read, and how far. One read in several ways can have a row for each,
+    so the highest ``head`` counts."""
+    return f"""read_transcripts(checkpoint_ns, transcript_id, head) AS (
+    SELECT checkpoint_ns, transcript_id, max(head) FROM pointers
+    GROUP BY checkpoint_ns, transcript_id
+  UNION
+    -- a fork reads its parent up to its fork point
+    SELECT t.checkpoint_ns, t.parent_transcript_id, least(r.head, t.fork_seq)
+    FROM read_transcripts r
+    JOIN opc_transcript t
+      ON t.thread_id = {thread} AND t.checkpoint_ns = r.checkpoint_ns
+     AND t.transcript_id = r.transcript_id
+    WHERE t.parent_transcript_id IS NOT NULL
+)"""  # noqa: S608 -- interpolates only callers' fixed fragments
+
+
+def copy_transcripts_sql(blobs: LiteralString, where: LiteralString) -> LiteralString:
+    """The last CTEs of :func:`copy_rows_sql`, with its ``blobs`` and ``where``: the
+    pointers among the copied values, and the transcripts they read (ADR-0067)."""
+    return f""",
+pointers AS MATERIALIZED (
+    SELECT r.checkpoint_ns, r.channel, r.version, r.transcript_id, r.head
+    FROM opc_transcript_ref r
+    WHERE r.thread_id = %(source)s
+      AND EXISTS (SELECT 1 FROM (SELECT * FROM {blobs} WHERE {where}) b
+                  WHERE b.checkpoint_ns = r.checkpoint_ns AND b.channel = r.channel
+                    AND b.version = r.version)
+),
+{read_transcripts_sql("%(source)s")},
+needed_transcripts AS MATERIALIZED (
+    SELECT checkpoint_ns, transcript_id, max(head) AS head FROM read_transcripts
+    WHERE (SELECT go FROM go)
+    GROUP BY checkpoint_ns, transcript_id
+),
+copied_transcripts AS (
+    INSERT INTO opc_transcript
+        (thread_id, checkpoint_ns, transcript_id, parent_transcript_id, fork_seq)
+    SELECT %(target)s, t.checkpoint_ns, t.transcript_id, t.parent_transcript_id, t.fork_seq
+    FROM needed_transcripts n
+    JOIN opc_transcript t
+      ON t.thread_id = %(source)s AND t.checkpoint_ns = n.checkpoint_ns
+     AND t.transcript_id = n.transcript_id
+),
+copied_entries AS (
+    INSERT INTO opc_transcript_entry
+        (thread_id, checkpoint_ns, transcript_id, seq, message_id, type, blob)
+    SELECT %(target)s, e.checkpoint_ns, e.transcript_id, e.seq, e.message_id, e.type, e.blob
+    FROM needed_transcripts n
+    JOIN opc_transcript_entry e
+      ON e.thread_id = %(source)s AND e.checkpoint_ns = n.checkpoint_ns
+     AND e.transcript_id = n.transcript_id AND e.seq <= n.head
+),
+copied_pointers AS (
+    INSERT INTO opc_transcript_ref
+        (thread_id, checkpoint_ns, channel, version, transcript_id, head)
+    SELECT %(target)s, checkpoint_ns, channel, version, transcript_id, head
+    FROM pointers WHERE (SELECT go FROM go)
 )"""  # noqa: S608 -- interpolates only callers' fixed fragments
 
 
@@ -332,7 +395,7 @@ _COPY_WRITES = copy_rows_sql(
 # the total of checkpoint, blob and write rows it copied (compared with
 # COPY_TARGET_ROWS_SQL's total).
 COPY_THREAD_SQL: LiteralString = f"""
-WITH state AS (
+WITH RECURSIVE state AS (
     SELECT {TARGET_OCCUPIED},
            EXISTS (SELECT 1 FROM opc_patching_off)
            AND (EXISTS (SELECT 1 FROM checkpoint_blobs
@@ -888,7 +951,10 @@ ORDER BY thread_id FOR UPDATE
 DELETE_THREADS_SQL: LiteralString = """
 WITH c AS (DELETE FROM checkpoints WHERE thread_id = ANY (%(thread_ids)s)),
      b AS (DELETE FROM checkpoint_blobs WHERE thread_id = ANY (%(thread_ids)s)),
-     h AS (DELETE FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s))
+     h AS (DELETE FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s)),
+     entries AS (DELETE FROM opc_transcript_entry WHERE thread_id = ANY (%(thread_ids)s)),
+     refs AS (DELETE FROM opc_transcript_ref WHERE thread_id = ANY (%(thread_ids)s)),
+     transcripts AS (DELETE FROM opc_transcript WHERE thread_id = ANY (%(thread_ids)s))
 DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 """
 
@@ -1005,6 +1071,15 @@ del_blobs AS (
 ),
 del_writes AS (
     DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM gone)
+),
+del_entries AS (
+    DELETE FROM opc_transcript_entry WHERE thread_id IN (SELECT thread_id FROM gone)
+),
+del_refs AS (
+    DELETE FROM opc_transcript_ref WHERE thread_id IN (SELECT thread_id FROM gone)
+),
+del_transcripts AS (
+    DELETE FROM opc_transcript WHERE thread_id IN (SELECT thread_id FROM gone)
 )
 SELECT EXISTS (SELECT 1 FROM gone) AS swept
 """
@@ -1097,7 +1172,7 @@ RETAIN_CHAINS_SQL = (
 # loses its parent, as in upstream's prune; a dropped subgraph call's namespace loses its
 # writes too, as upstream's does. Returns the checkpoints deleted.
 RETAIN_DELETE_SQL: LiteralString = """
-WITH kept AS MATERIALIZED (
+WITH RECURSIVE kept AS MATERIALIZED (
     SELECT * FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[])
         AS k(checkpoint_ns, checkpoint_id)
 ),
@@ -1153,6 +1228,44 @@ blobs AS (
       AND NOT EXISTS (SELECT 1 FROM needed n
                       WHERE n.checkpoint_ns = b.checkpoint_ns AND n.channel = b.channel
                         AND n.version = b.version)
+),
+-- Transcripts (ADR-0067): the pointers whose value goes, and then every transcript that no
+-- pointer left reads, itself or through a fork. One still read stays whole, entries past its
+-- last pointer included: a prune takes no lock that a put appending after them would wait for.
+read_transcripts(checkpoint_ns, transcript_id) AS (
+    SELECT r.checkpoint_ns, r.transcript_id
+    FROM opc_transcript_ref r
+    JOIN needed n ON n.checkpoint_ns = r.checkpoint_ns AND n.channel = r.channel
+                 AND n.version = r.version
+    WHERE r.thread_id = %(thread_id)s
+    UNION
+    SELECT t.checkpoint_ns, t.parent_transcript_id
+    FROM read_transcripts r
+    JOIN opc_transcript t
+      ON t.thread_id = %(thread_id)s AND t.checkpoint_ns = r.checkpoint_ns
+     AND t.transcript_id = r.transcript_id
+    WHERE t.parent_transcript_id IS NOT NULL
+),
+transcript_refs AS (
+    DELETE FROM opc_transcript_ref r
+    WHERE r.thread_id = %(thread_id)s
+      AND NOT EXISTS (SELECT 1 FROM needed n
+                      WHERE n.checkpoint_ns = r.checkpoint_ns AND n.channel = r.channel
+                        AND n.version = r.version)
+),
+transcript_entries AS (
+    DELETE FROM opc_transcript_entry e
+    WHERE e.thread_id = %(thread_id)s
+      AND NOT EXISTS (SELECT 1 FROM read_transcripts r
+                      WHERE r.checkpoint_ns = e.checkpoint_ns
+                        AND r.transcript_id = e.transcript_id)
+),
+transcripts AS (
+    DELETE FROM opc_transcript t
+    WHERE t.thread_id = %(thread_id)s
+      AND NOT EXISTS (SELECT 1 FROM read_transcripts r
+                      WHERE r.checkpoint_ns = t.checkpoint_ns
+                        AND r.transcript_id = t.transcript_id)
 )
 SELECT count(*) AS deleted FROM gone
 """
@@ -1281,6 +1394,12 @@ WHERE w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
   AND w.checkpoint_id = n.checkpoint_id AND w.task_id = n.task_id AND w.idx = n.idx
   AND w.type = n.old_type
 """
+
+# Held while rehydrate looks for a transcript and sets its switch. It waits for every put
+# storing one and every copy, delete and prune under way, which hold ROW EXCLUSIVE. A
+# transcript put starts by taking that (`_transcripts.py`), so a later one waits here before
+# its snapshot, and then sees the switch.
+TRANSCRIPTS_LOCK_SQL: LiteralString = "LOCK TABLE opc_transcript IN SHARE MODE"
 
 # rehydrate's switch: from its commit on, every put writes only upstream's rows
 PATCHING_OFF_SQL: LiteralString = (

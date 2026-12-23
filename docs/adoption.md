@@ -59,11 +59,15 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
 
 1. **Run `setup()` once, from one process** (or from a release job / init container with
    `opc setup`). It applies upstream's migrations and ours (our
-   tables are `opc_migrations`, `opc_blob_patch`, `opc_patching_off` and `opc_thread_head`, the
+   tables are `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head`,
+   `opc_transcript`, `opc_transcript_entry` and `opc_transcript_ref`, the
    sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
    row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
    `UniqueViolation`; ours retries for up to 120 seconds, then raises `MigrationError`. Run
-   `setup()` again on whichever failed.
+   `setup()` again on whichever failed. If the application's role has rights on named tables only,
+   give it `SELECT`, `INSERT`, `UPDATE` and `DELETE` on every new table of ours after an upgrade too.
+   Without them on the three transcript tables, deletes, sweeps, prunes and copies fail with
+   `InsufficientPrivilege`, whether or not a graph uses them.
 2. **Deploy with `full_copies_only=True` everywhere.** In that mode every row the saver writes is
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
@@ -140,7 +144,7 @@ WHERE k.conrelid = 'app.opc_blob_patch'::regclass AND k.contype = 'f';
 
 | | After one start | After a second start |
 | --- | --- | --- |
-| In `app` | `checkpoint_migrations`, `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head` | those, and `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` |
+| In `app` | `checkpoint_migrations`, `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head` | those, and `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`; also `opc_transcript`, `opc_transcript_entry` and `opc_transcript_ref` if `setup()` of a version that has them ran since |
 | In `public` | `checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` | the same |
 | Rows in `app.checkpoint_migrations` | 0: this is the empty ledger | 10 |
 | Schema the last query names | `public` | `public` |
@@ -181,6 +185,9 @@ ALTER TABLE app.opc_migrations SET SCHEMA public;
 ALTER TABLE app.opc_blob_patch SET SCHEMA public;
 ALTER TABLE app.opc_patching_off SET SCHEMA public;
 ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER TABLE IF EXISTS app.opc_transcript SET SCHEMA public;
+ALTER TABLE IF EXISTS app.opc_transcript_entry SET SCHEMA public;
+ALTER TABLE IF EXISTS app.opc_transcript_ref SET SCHEMA public;
 ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
 COMMIT;
 ```
@@ -1142,10 +1149,6 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
-- `TranscriptChannel`, in beta in `langgraph` 1.3.3, is not supported. A put that holds one raises
-  `CheckpointerError` and stores nothing of that checkpoint. A graph compiles without an error,
-  because LangGraph does not tell the saver which channels it has. A thread that already holds a
-  plain message list goes on as one. Use `add_messages` or a `DeltaChannel` for new threads.
 - A value larger than `base_cache_bytes` is stored as compressed full copies: no base over the
   bound is held or fetched (`base_cache_bytes=0` disables patching altogether).
   Raising the bound lets such a value patch up to about 128 MB, past which a value and
@@ -1155,6 +1158,19 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   growth.
 - A subgraph call stores its whole input, and its first value, as full copies each call
   (an open follow-up).
+- A graph with a `TranscriptChannel` (beta, `langgraph` 1.3.3) is a one-way step
+  ([ADR-0067](adr/0067-transcript-storage.md)):
+    - It cannot run in full-copies mode, and its threads cannot be exported.
+    - `rehydrate` refuses the whole database while one thread holds such a channel.
+    - A thread that holds one cannot go back to `add_messages`: `langgraph` raises
+      `NotImplementedError`, on this saver too.
+    - A prune keeps every message of a transcript that a checkpoint left still reads, also messages
+      only a deleted checkpoint read.
+    - `ext.athread_digest` and `opc digest` hash its pointer, not its messages: equal digests do not
+      say that no message was lost. `averify` and `aget_thread_usage` do not look at them either.
+    - Stop every older version of this saver first. One still running deletes or copies a thread
+      without its messages. The messages it leaves behind also stop `rehydrate`, until you call
+      `adelete_thread` for that thread.
 
 The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#numbers)
 and the [design notes](design/README.md).
@@ -1251,10 +1267,12 @@ What the saver stores beside upstream's rows:
 - **Tables.** `opc_blob_patch` names each patch's base, which is always a full copy, so a read
   applies at most one patch (index `opc_blob_patch_base`). `opc_patching_off` holds `rehydrate`'s
   switch. `opc_thread_head` and the sequence `opc_head_seq` hold each thread's head and
-  generation, for `ThreadConflictError` and expiry. The partial index
+  generation, for `ThreadConflictError` and expiry. `opc_transcript`, `opc_transcript_entry` and
+  `opc_transcript_ref` hold the messages of a `TranscriptChannel`, and are empty without one
+  ([ADR-0067](adr/0067-transcript-storage.md)). The partial index
   `opc_checkpoints_root_latest` on `checkpoints` serves thread listing.
 - **Migration ledger.** Our tables come from our own migrations, recorded in `opc_migrations`
-  (version 9 in this release). Upstream's ledger, `checkpoint_migrations`, records only
+  (version 12 in this release). Upstream's ledger, `checkpoint_migrations`, records only
   upstream's migrations.
 
 **What a version promises.** From 1.0.0 on, the stored format (the type tags, the frames and

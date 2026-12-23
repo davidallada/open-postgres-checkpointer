@@ -99,5 +99,10 @@ class AsAsync(BaseCheckpointSaver[str]):
             )
         )
 
+    async def aget_transcript(self, *, config: RunnableConfig, ref: Any) -> Any:
+        return await asyncio.to_thread(
+            lambda: self.saver.get_transcript(config=config, ref=ref)
+        )
+
     def get_next_version(self, current: str | None, channel: None) -> str:
         return self.saver.get_next_version(current, channel)

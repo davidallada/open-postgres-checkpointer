@@ -60,6 +60,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0060](docs/adr/0060-interrupt-inbox.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
+- `TranscriptChannel`, the beta message channel of `langgraph` 1.3.3, works with both savers: each
+  message is stored once, in three new tables of ours, and a checkpoint holds only a pointer.
+  Needs `setup()`. Exporting a thread that holds one, `rehydrate` while any thread does, and
+  full-copies mode refuse it with `CheckpointerError`
+  ([ADR-0067](docs/adr/0067-transcript-storage.md)). If the application's database role has rights on
+  named tables only, give it rights on `opc_transcript`, `opc_transcript_entry` and
+  `opc_transcript_ref` too, or deletes, sweeps, prunes and copies fail for every graph.
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
   metadata and times, without loading their values, for a history panel or an undo menu
   ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).
@@ -230,10 +237,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
   `ext.sweep_thin` count a deadlocked prune the same way.
-- A put that holds a `TranscriptChannel` (beta in `langgraph` 1.3.3) raises `CheckpointerError`,
-  which names the channel, and stores nothing. This saver does not support that channel. With a
-  custom serde that accepts any value, the first turn used to succeed and store a value that no
-  later turn could read.
 - `asweep_expired`, `ext.asweep_thin`, `ext.aarchive_expired`, their sync twins and `opc sweep`,
   `opc thin` and `opc archive` measure idle time as elapsed time. They counted a day as a calendar
   day in the session's time zone, so after its clocks moved forward they deleted or thinned threads

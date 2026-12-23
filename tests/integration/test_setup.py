@@ -53,7 +53,15 @@ def _upstreams(
     }
 
 
-_OURS = {"opc_blob_patch", "opc_migrations", "opc_patching_off", "opc_thread_head"}
+_OURS = {
+    "opc_blob_patch",
+    "opc_migrations",
+    "opc_patching_off",
+    "opc_thread_head",
+    "opc_transcript",
+    "opc_transcript_entry",
+    "opc_transcript_ref",
+}
 
 
 @pytest.fixture

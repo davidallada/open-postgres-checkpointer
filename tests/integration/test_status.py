@@ -42,6 +42,9 @@ _ALL_TABLES = {
     "opc_blob_patch",
     "opc_patching_off",
     "opc_thread_head",
+    "opc_transcript",
+    "opc_transcript_entry",
+    "opc_transcript_ref",
 }
 
 

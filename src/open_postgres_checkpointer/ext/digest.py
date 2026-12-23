@@ -132,7 +132,8 @@ async def athread_digest(
       Numbers count as Python's `json` reads them, so digits beyond a float's do not.
     - Every row counts, also a stored value that no checkpoint names.
     - The thread's ID and this saver's own tables do not count: a copy under another ID has
-      the same digest, and an import starts a new fence generation.
+      the same digest, and an import starts a new fence generation. The messages of a
+      `TranscriptChannel` are in such a table, so losing one does not change the digest.
 
     Returns `sha256:v1:` and 64 hexadecimal digits, or `None` when the thread has no rows.
     `v1` is the layout of what is hashed; only digests of one layout compare. It finds loss

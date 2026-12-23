@@ -60,7 +60,7 @@ def _foreign_keys(create_table: str) -> Iterator[tuple[str, str]]:
         key = (
             f"FOREIGN KEY ({columns}) REFERENCES {target}({target_columns or columns})"
         )
-        yield columns, f"{key} {options.strip()}"
+        yield columns, f"{key} {options.strip()}".rstrip()
 
 
 _EXPECTED: Final = tuple(_expected())
@@ -74,6 +74,9 @@ _THREAD_TABLES: Final = frozenset(
         "checkpoint_writes",
         "opc_blob_patch",
         "opc_thread_head",
+        "opc_transcript",
+        "opc_transcript_entry",
+        "opc_transcript_ref",
     }
 )
 

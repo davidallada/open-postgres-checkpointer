@@ -47,12 +47,13 @@ _UPSTREAMS = {
     "checkpoint_writes",
     "checkpoints",
 }
-_ALL = _UPSTREAMS | {
+_ALL_IN_1_4_0 = _UPSTREAMS | {
     "opc_blob_patch",
     "opc_migrations",
     "opc_patching_off",
     "opc_thread_head",
 }
+_ALL = _ALL_IN_1_4_0 | {"opc_transcript", "opc_transcript_entry", "opc_transcript_ref"}
 
 
 async def _boot(uri: str) -> None:
@@ -559,7 +560,10 @@ async def _split_by_1_4_0(fresh_db: str, app_uri: str) -> None:
 
 
 async def _assert_repaired(fresh_db: str, app_uri: str, path_uri: str) -> None:
-    """The patched thread reads, takes a patch more, and ``setup()`` has nothing to refuse."""
+    """Nothing is left in ``app``, and after the documented ``setup()``, which adds what came
+    after 1.4.0, the patched thread reads and takes a patch more."""
+    assert set(await _tables(fresh_db)) == {"public"}
+    await _boot(path_uri)
     assert await _tables(fresh_db) == {"public": _ALL}
     async with AsyncOpenPostgresCheckpointer.from_conn_string(path_uri) as saver:
         assert await all_read_back(saver, "ours") == 4
@@ -584,7 +588,7 @@ async def test_the_documented_repair_after_one_start_of_1_4_0(
     with pytest.raises(MigrationError, match="more than one schema"):
         await _boot(app_uri)
     tables, app_ledger, keys_name = await _look(fresh_db)
-    assert {t for s, t in tables if s == "app"} == _ALL - _UPSTREAMS | {
+    assert {t for s, t in tables if s == "app"} == _ALL_IN_1_4_0 - _UPSTREAMS | {
         "checkpoint_migrations"
     }
     assert {t for s, t in tables if s == "public"} == _UPSTREAMS
@@ -602,6 +606,7 @@ async def _second_start_of_1_4_0(app_uri: str, *, goes_on_at: str) -> None:
     there. It served a new thread, and one whose history had disappeared."""
     await _migrate_to(app_uri, _migrations.HEAD + 1, 0)
     async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as served:
+        served._codec_state.migrations_checked = True  # its setup() returned
         assert await served.aget_tuple(config("t")) is None
         await put_values(served, "t", goes_on_at, {"m": ["hello again"]})
         await grow(served, "since", 3)
@@ -614,11 +619,12 @@ async def test_the_documented_repair_after_a_second_start_of_1_4_0(
     await _split_by_1_4_0(fresh_db, app_uri)
     await _second_start_of_1_4_0(app_uri, goes_on_at="c2")
     tables, app_ledger, keys_name = await _look(fresh_db)
-    assert {t for s, t in tables if s == "app"} == _ALL
+    assert {t for s, t in tables if s == "app"} == _ALL_IN_1_4_0
     assert {t for s, t in tables if s == "public"} == _UPSTREAMS
     assert (app_ledger, keys_name) == ([(10,)], [("public",)])
     async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
-        await saver.setup()  # every table is found in app, so this says nothing
+        # every table is found in app, so this says nothing, and adds the newer ones there
+        await saver.setup()
         failures = (await aget_status(saver)).failures
     assert {(f.code, f.name) for f in failures} == {
         ("foreign_key_missing", "opc_blob_patch"),

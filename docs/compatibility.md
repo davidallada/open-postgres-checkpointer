@@ -23,7 +23,9 @@ Two-way compatibility with upstream's `langgraph-checkpoint-postgres` saver is g
   `opc_patching_off` that tells any saver of ours still running to stop writing patches, so a stale
   saver cannot undo the rollback. It leaves the thread head rows, which upstream never reads
   ([ADR-0021](adr/0021-rehydrate-keeps-head-rows.md)). After it finishes, upstream's saver reads the
-  database again.
+  database again. One exception: it cannot rewrite the messages of langgraph's beta
+  `TranscriptChannel` yet, and refuses to start while a thread holds one
+  ([ADR-0067](adr/0067-transcript-storage.md)).
 
 Dropping our tables, and the listing index on `checkpoints` (`opc_checkpoints_root_latest`), is a
 separate manual step, once no saver of ours runs: a saver in full-copies-only mode still writes
