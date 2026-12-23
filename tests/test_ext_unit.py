@@ -64,6 +64,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
     expected = {
         "EXPORT_FORMAT_VERSION",
         "ChannelVersion",
+        "CheckpointInfo",
         "ExportedBlob",
         "ExportedCheckpoint",
         "ExportedWrite",
@@ -78,6 +79,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aget_latest_tuples",
         "aimport_thread",
         "aimport_thread_stream",
+        "alist_checkpoints",
         "asweep_thin",
         "export_thread",
         "export_thread_stream",
@@ -88,6 +90,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "get_latest_tuples",
         "import_thread",
         "import_thread_stream",
+        "list_checkpoints",
         "sweep_thin",
     }
     assert set(ext.__all__) == expected

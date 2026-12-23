@@ -30,6 +30,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   latest checkpoints, in one round trip.
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
+- `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
+  metadata and times, without reading their values, for a history panel or an undo menu
+  ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
   from it (ADR-0054). The default still copies the whole lineage.
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like

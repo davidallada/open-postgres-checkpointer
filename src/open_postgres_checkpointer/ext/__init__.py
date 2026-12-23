@@ -47,6 +47,11 @@ if TYPE_CHECKING:
         asweep_thin,
         sweep_thin,
     )
+    from open_postgres_checkpointer.ext.timeline import (
+        CheckpointInfo,
+        alist_checkpoints,
+        list_checkpoints,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "EXPORT_FORMAT_VERSION": (
@@ -54,6 +59,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "EXPORT_FORMAT_VERSION",
     ),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
+    "CheckpointInfo": ("open_postgres_checkpointer.ext.timeline", "CheckpointInfo"),
     "ExportedBlob": ("open_postgres_checkpointer.ext.portability", "ExportedBlob"),
     "ExportedCheckpoint": (
         "open_postgres_checkpointer.ext.portability",
@@ -89,6 +95,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "aimport_thread_stream",
     ),
+    "alist_checkpoints": (
+        "open_postgres_checkpointer.ext.timeline",
+        "alist_checkpoints",
+    ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
@@ -117,12 +127,17 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "import_thread_stream",
     ),
+    "list_checkpoints": (
+        "open_postgres_checkpointer.ext.timeline",
+        "list_checkpoints",
+    ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
     "ChannelVersion",
+    "CheckpointInfo",
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
@@ -137,6 +152,7 @@ __all__ = [
     "aget_latest_tuples",
     "aimport_thread",
     "aimport_thread_stream",
+    "alist_checkpoints",
     "asweep_thin",
     "export_thread",
     "export_thread_stream",
@@ -147,6 +163,7 @@ __all__ = [
     "get_latest_tuples",
     "import_thread",
     "import_thread_stream",
+    "list_checkpoints",
     "sweep_thin",
 ]
 

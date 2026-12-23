@@ -732,3 +732,42 @@ WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
 ORDER BY h.thread_id
 LIMIT %(limit)s
 """
+
+
+# ── alist_checkpoints ───────────────────────────────────────────────────────────────────
+
+# What an entry is made of: no value, no write. ``head_seq`` is for the fence's token, as in
+# core's ``_read_sql``.
+_TIMELINE_COLUMNS: LiteralString = """
+    c.thread_id, c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.metadata,
+    c.checkpoint ->> 'ts' AS created_at,
+    (SELECT h.seq FROM opc_thread_head h WHERE h.thread_id = c.thread_id) AS head_seq"""
+
+
+def timeline_sql(where: LiteralString) -> LiteralString:
+    """The entries of the first ``%(limit)s`` checkpoints meeting ``where`` (a fixed
+    predicate on ``checkpoints``), in core's ``ORDER``. With the thread and namespace fixed,
+    the primary key read backwards serves the order and stops at the cursor."""
+    return f"""
+SELECT {_TIMELINE_COLUMNS}
+FROM checkpoints c
+WHERE {where}
+ORDER BY {_core_sql.ORDER}
+LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates this module's columns, core's ORDER and fixed predicates
+
+
+# The entries of the checkpoints keyed by the three arrays, one primary-key probe each, as
+# core's ``SELECT_BY_KEYS_SQL`` finds them.
+TIMELINE_BY_KEYS_SQL: LiteralString = f"""
+SELECT {_TIMELINE_COLUMNS}
+FROM unnest(%(threads)s::text[], %(nss)s::text[], %(ids)s::text[])
+     AS k(thread_id, checkpoint_ns, checkpoint_id)
+CROSS JOIN LATERAL (
+    SELECT * FROM checkpoints x
+    WHERE x.thread_id = k.thread_id AND x.checkpoint_ns = k.checkpoint_ns
+      AND x.checkpoint_id = k.checkpoint_id
+    LIMIT 1
+) c
+ORDER BY {_core_sql.ORDER}
+"""  # noqa: S608 -- interpolates this module's columns and core's ORDER
