@@ -86,6 +86,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   until the half-open connection is closed instead of abandoning it.
 - Leaving the sync saver's block also waits for an iterator that the garbage collector closed on
   the saver's own thread.
+- The sync saver's iterators, such as `list()`'s, hand out every entry read before one that cannot
+  be read, and then raise, as the async saver's do. They raised at once and lost up to a page of
+  entries.
 - `opc sweep --older-than` refuses an uppercase `M`. It read `6M` as six minutes, so a sweep meant
   for threads idle for six months deleted nearly every idle thread. Minutes are a lowercase `m`;
   give months in days (`180d`).

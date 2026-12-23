@@ -198,8 +198,15 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         try:
             while not exhausted:
                 # Read _LIST_PAGE_SIZE dynamically so tests monkeypatching it stay aligned.
-                page, exhausted = self._run(_next_page(agen, _aio._LIST_PAGE_SIZE))  # pyright: ignore[reportPrivateUsage]
+                page, exhausted, error = self._run(
+                    _next_page(agen, _aio._LIST_PAGE_SIZE)  # pyright: ignore[reportPrivateUsage]
+                )
                 yield from page
+                if error is not None:
+                    try:
+                        raise error
+                    finally:
+                        del error  # its traceback holds this frame, and so the page
         finally:
             if (
                 not exhausted
@@ -481,13 +488,19 @@ async def _closed(aclose: Callable[[], Coroutine[Any, Any, None]]) -> None:
     await aclose()
 
 
-async def _next_page(agen: AsyncIterator[_T], size: int) -> tuple[list[_T], bool]:
+async def _next_page(
+    agen: AsyncIterator[_T], size: int
+) -> tuple[list[_T], bool, Exception | None]:
     """Pull up to ``size`` items from ``agen`` in one hop to the event loop without
-    prefetching past ``size``."""
+    prefetching past ``size``: the items, whether ``agen`` has ended, and the error that
+    ended it, which the caller gets after the items read before it."""
     page: list[_T] = []
     for _ in range(size):
-        item = await anext(agen, _DONE)
+        try:
+            item = await anext(agen, _DONE)
+        except Exception as e:
+            return page, True, e
         if item is _DONE:
-            return page, True
+            return page, True, None
         page.append(cast("_T", item))
-    return page, False
+    return page, False, None

@@ -1,5 +1,5 @@
 """What the sync saver must survive that only a real process and server show: an exit with
-its block still open, and an interrupt while it opens."""
+its block still open, an interrupt while it opens, and iterators that fail part way."""
 
 from __future__ import annotations
 
@@ -12,10 +12,15 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 
 import pytest
+from langgraph.checkpoint.base import empty_checkpoint
 
 from open_postgres_checkpointer import OpenPostgresCheckpointer
+from open_postgres_checkpointer.ext import get_channel_history
+
+from ._lifecycle import META, config
 
 pytestmark = pytest.mark.integration
 
@@ -154,6 +159,34 @@ def test_an_open_block_collected_on_the_loops_thread_is_closed_there(db: str) ->
         out, err = child.communicate()
         pytest.fail(f"the block was never closed; stdout={out!r} stderr={err!r}")
     assert (child.returncode, out, err) == (0, "closed\nanswered\n", "")
+
+
+def test_a_sync_history_hands_out_the_entries_before_a_value_it_cannot_read(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As ``aget_channel_history`` does, whose first two entries here are ``[4]`` and the
+    error."""
+    with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+        conf = config("t")
+        for step in range(1, 5):
+            cp = empty_checkpoint()
+            cp["id"] = f"0{step}"
+            cp["channel_values"] = {"v": [step]}  # a list: a number is stored inline
+            cp["channel_versions"] = {"v": f"{step:032}.0"}
+            conf = saver.put(conf, cp, META, dict(cp["channel_versions"]))
+        loads_typed = saver.serde.loads_typed
+
+        def loads(data: tuple[str, bytes]) -> Any:
+            if (value := loads_typed(data)) == [3]:
+                msg = "this value cannot be read"
+                raise ValueError(msg)
+            return value
+
+        monkeypatch.setattr(saver.serde, "loads_typed", loads)
+        history = get_channel_history(saver, config("t"), "v")
+        assert next(history).value == [4]
+        with pytest.raises(ValueError, match="cannot be read"):
+            next(history)
 
 
 @pytest.mark.skipif(

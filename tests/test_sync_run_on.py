@@ -145,6 +145,25 @@ def test_the_exit_waits_for_an_iterator_collected_on_the_loops_thread(
         assert closed.is_set()
 
 
+def test_an_iterator_hands_out_what_it_read_before_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As the async iterator does, whatever the size of a page."""
+
+    async def rows() -> AsyncGenerator[int]:
+        yield 1
+        yield 2
+        msg = "the third row cannot be read"
+        raise ValueError(msg)
+
+    with _saver_on_a_loop(monkeypatch) as saver:
+        monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 10)
+        iterator = saver._iterate(rows())
+        assert [next(iterator), next(iterator)] == [1, 2]
+        with pytest.raises(ValueError, match="third row"):
+            next(iterator)
+
+
 def test_an_iterator_collected_during_a_call_does_not_wait_for_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
