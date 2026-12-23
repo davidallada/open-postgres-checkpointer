@@ -255,22 +255,28 @@ refuses calls in child processes with `CheckpointerError`.
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
 - **Retention by age.** `ext.aprune_older_than(saver, thread_ids, age)` (or `prune_older_than` for
   the sync saver) deletes the checkpoints older than `age`, also in a thread in daily use, and keeps
-  the latest `keep_last` (1 by default) of each namespace. To keep 30 days of history:
+  the latest `keep_last` (1 by default) of each namespace. `ext.asweep_older_than` does it for every
+  thread, or those whose latest root checkpoint's metadata contains `filter`. To keep 30 days of
+  history:
 
   ```python
-  from open_postgres_checkpointer import alist_threads
-  from open_postgres_checkpointer.ext import aprune_older_than
+  from open_postgres_checkpointer.ext import asweep_older_than
 
-  async for thread in alist_threads(saver):
-      thread_id = thread.config["configurable"]["thread_id"]
-      await aprune_older_than(saver, [thread_id], timedelta(days=30))
+  month = timedelta(days=30)
+  report = await asweep_older_than(saver, month)
+  while report.more:
+      report = await asweep_older_than(saver, month, after_thread=report.last_thread_id)
   ```
+
+  A thread `langgraph-checkpoint-postgres` created after `setup()` is not visited until
+  `opc seed-heads` runs. A thread that could not be pruned is counted in `report.failed`, and one with
+  a `ts` that is not a time is also logged ([ADR-0070](adr/0070-sweep-by-age.md)).
 
   The age is counted from the time the client stored in the checkpoint: one whose client clock ran
   behind is deleted early by as much, and a copied thread keeps the original times.
 
-  It raises the same retryable errors as `aprune` when a writer changes the thread meanwhile. Some
-  older checkpoints stay because a kept one needs them, so this is not erasure
+  `aprune_older_than` raises the same retryable errors as `aprune` when a writer changes the thread
+  meanwhile. Some older checkpoints stay because a kept one needs them, so this is not erasure
   ([ADR-0068](adr/0068-prune-by-age.md)).
 - **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
@@ -461,6 +467,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
   `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
+- `opc prune --older-than DURATION [CONNINFO]` — loops `ext.asweep_older_than` over every thread, idle
+  or in use, deleting the checkpoints older than that (`--keep-last`, `--filter` or `--thread-id`,
+  `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
   prints how many rows each thread has, deletes nothing and exits with code 2.
@@ -576,6 +585,22 @@ without it takes every idle thread.
 ```yaml
 command: ["opc", "sweep", "--older-than", "30d", "--filter", '{"plan": "free"}', "--json"]
 ```
+
+### Keeping a period of history (`opc prune`)
+
+`opc sweep`, `opc thin` and `opc archive` only touch idle threads. To also bound the history of
+threads in daily use, run this from the `CronJob` above:
+
+```yaml
+command: ["opc", "prune", "--older-than", "30d", "--json"]
+```
+
+It deletes as soon as it runs. No thread is deleted whole: each keeps its latest `--keep-last`
+checkpoints (1 by default) and what the kept ones need. Threads it could not prune are counted in
+`failed`, leave the exit code at 0, and are tried again by the next run. One whose stored `ts` is not a
+time fails on every run and is named on stderr. Leave `--max-threads` out of a scheduled job: every run
+starts from the first thread, so the last ones would never be reached. `--thread-id` prunes only the
+threads you name.
 
 ### Thinning and deleting (`opc thin`, `opc delete`)
 

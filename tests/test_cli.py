@@ -435,7 +435,9 @@ def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("no_connection")
-@pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
+@pytest.mark.parametrize(
+    "command", [["sweep"], ["prune"], ["thin", "--keep-last", "1"]]
+)
 @pytest.mark.parametrize(
     "bad",
     [
@@ -454,7 +456,9 @@ def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
 
 
 @pytest.mark.usefixtures("no_connection")
-@pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
+@pytest.mark.parametrize(
+    "command", [["sweep"], ["prune"], ["thin", "--keep-last", "1"]]
+)
 def test_cli_refuses_a_second_filter(
     command: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -477,6 +481,14 @@ def test_cli_refuses_a_second_filter(
         ["thin", "--older-than", "1d", "--keep-last", "0"],
         ["thin", "--older-than", "1d", "--keep-last", "1", "--max-threads", "0"],
         ["thin", "--older-than", "1d", "--keep-last", "1", "--dry-run"],
+        ["prune"],
+        ["prune", "--older-than", "0s"],
+        ["prune", "--older-than", "1d", "--keep-last", "0"],
+        ["prune", "--older-than", "1d", "--max-threads", "0"],
+        ["prune", "--older-than", "1d", "--thread-id", "t", "--max-threads", "1"],
+        ["prune", "--older-than", "1d", "--thread-id", "t", "--after-thread", ""],
+        ["prune", "--older-than", "1d", "--thread-id", "t", "--filter", '{"a": 1}'],
+        ["prune", "--older-than", "1d", "--dry-run"],
         ["delete"],
         ["delete", "--yes"],
         ["threads", "--limit", "0"],
@@ -487,7 +499,9 @@ def test_cli_refuses_a_second_filter(
         ["threads", "--before", '["01", 1]'],
     ],
 )
-def test_cli_thin_delete_and_threads_validate_arguments(bad_args: list[str]) -> None:
+def test_cli_thin_prune_delete_and_threads_validate_arguments(
+    bad_args: list[str],
+) -> None:
     with pytest.raises(SystemExit) as exited:
         cli_module.main(bad_args)
     assert exited.value.code == 2
@@ -682,6 +696,7 @@ _DATABASE_COMMANDS = {
     "seed-heads": [],
     "threads": [],
     "thin": ["--older-than=1d", "--keep-last=1"],
+    "prune": ["--older-than=1d"],
     "delete": ["--thread-id=t"],
     "usage": ["--top=1"],
     "verify": [],
