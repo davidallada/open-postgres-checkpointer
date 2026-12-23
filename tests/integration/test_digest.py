@@ -418,6 +418,26 @@ async def test_opc_digest_prints_a_line_per_thread(
     assert (named.returncode, named.stdout) == (0, lines[-1] + lines[0])
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1", "ascii"])
+async def test_a_line_does_not_depend_on_the_terminals_encoding(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    encoding: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last ID is a character Python 3.11 takes for unprintable and 3.13 does not."""
+    ids = ["caf\u00e9", "\u65e5", "\U0001fae8"]
+    for thread in ids:
+        await grow(ours, thread, 1)
+    monkeypatch.setenv("PYTHONIOENCODING", encoding)
+
+    done = _opc(db, *(f"--thread-id={t}" for t in ids))
+
+    assert (done.returncode, done.stderr) == (0, "")
+    quoted = [r"'caf\xe9'", r"'\u65e5'", r"'\U0001fae8'"]
+    assert [line.split("  ")[1] for line in done.stdout.splitlines()] == quoted
+
+
 async def test_opc_digest_goes_on_past_a_thread_it_cannot_read(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

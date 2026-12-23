@@ -760,15 +760,16 @@ while report.more:
 
 ```bash
 # Before and after a restore, a move, a failover, compact or rehydrate; PG* name the database
-opc digest > before.txt
-opc digest > after.txt
+opc digest > before.txt || exit 1
+opc digest > after.txt || exit 1
 diff <(sort before.txt) <(sort after.txt) && echo "nothing was lost"
 ```
 
 `opc digest` ([ADR-0071](adr/0071-thread-digest.md)) prints one line per thread, `sha256:v1:…` and the
-quoted thread ID. The hash covers every checkpoint, stored value, pending write and metadata of the
+quoted thread ID, with non-ASCII characters escaped. The hash covers every checkpoint, stored value, pending write and metadata of the
 thread, so a missing or changed row changes its line, and a missing thread has none. It changes nothing in
-the database, and also runs on a hot standby and on a database where `opc setup` never ran.
+the database, and also runs on a hot standby and on a database where `opc setup` never ran, unless its upstream
+tables are so old that `checkpoint_writes` has no `task_path` column.
 
 - **The same thread has the same line** before and after `opc compact` and `opc rehydrate`, after an
   export and import, and on another Postgres version. Values count as the bytes the serializer made,
@@ -777,9 +778,14 @@ the database, and also runs on a hot standby and on a database where `opc setup`
   not share.
 - **Stop the writers first**, or compare idle threads only: each thread is read in a snapshot of its own,
   and any put, prune or expiry changes its line.
-- **Exit code 1** means that a thread could not be read, or that one named with `--thread-id` has no rows.
-  Each is reported on stderr and has no line; the others are still printed. `opc verify` says what is
-  damaged. Check the exit code of `opc digest` itself: a pipe into `sort` hides it.
+- **Exit code 1** means that a value of a thread does not decode, or that a thread named with
+  `--thread-id` has no rows. Each is reported on stderr and has no line; the others are still printed.
+  `opc verify` says what is damaged. Any other error, such as a lost connection, also exits 1, and stops
+  the run.
+- **A thread without a line is not compared.** One that is unreadable in both databases makes no
+  difference to `diff`, and two failed runs leave two equal files. So check the exit code of `opc digest`
+  itself, as above; a pipe into `sort` hides it.
+- **On Windows** lines end in CRLF: compare with a file from another system by `diff --strip-trailing-cr`.
 - **`--max-threads N`** stops after `N` threads and prints the `--after-thread` option that continues, on
   stderr.
 - **Not a signature.** It finds loss and damage. Whoever can write to the tables can compute a new hash.

@@ -140,8 +140,9 @@ async def athread_digest(
 
     It only reads, one `REPEATABLE READ, READ ONLY` snapshot, so it also runs on a hot
     standby and beside live savers, whose next put changes the digest. It needs no `setup()`
-    of ours on a database upstream's saver made. Memory holds about 8 MiB of rows, the
-    largest value with its patch base, and about 90 bytes for each row's hash.
+    of ours on a database upstream's saver made, unless that is so old that
+    `checkpoint_writes` has no `task_path`. Memory holds about 8 MiB of rows, the largest
+    value with its patch base, and about 90 bytes for each row's hash.
 
     Args:
         saver: Checkpointer whose database to read.

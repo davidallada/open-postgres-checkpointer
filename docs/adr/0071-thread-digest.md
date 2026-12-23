@@ -28,11 +28,11 @@ Text is UTF-8 and `idx` is decimal text. `checkpoint` and `metadata` are JSON wi
 
 - **Values are the serializer's bytes**, decompressed and with patches applied, under the serializer's own type tag. `compact` and `rehydrate` keep both, so a value upstream wrote and we rewrote counts the same. Nothing is deserialized, so no class is imported and an encrypted value needs no key.
 - **Sorted in Python.** The export's order is the database's collation, which a move or a library upgrade can change.
-- **JSON is compared as parsed values.** Its numbers are what Python's `json` makes of them, whatever parser the application gave psycopg. An export rounds them the same way, so a number with more digits than a float holds does not differ after an import, and a change in those digits alone is not seen.
+- **JSON is compared as parsed values.** Its numbers are what Python's `json` makes of them, whatever parser the application gave psycopg. A change only in digits beyond a float's is not seen. An export rounds the same way, so most such numbers keep the digest after an import. One of 10^16 or more with a decimal point does not: `10000000000000000.5` is exported as `1e+16`, Postgres stores that as an integer, and the digest differs.
 - **Orphans count.** A stored value no checkpoint names, and a pending write of no checkpoint, are rows a restore can lose. `compact`, `rehydrate`, a copy, an export and an import all keep them.
 - **Left out:** the thread's ID, so that a copy or an import under another ID can be compared, and this saver's own tables, which say how values are stored and who may write next.
 - **`None`** when the thread has no rows.
-- **A value that does not decode raises** `PatchError`. `opc digest` reports that thread on stderr, prints no line for it, goes on, and exits 1.
+- **A value that does not decode raises** `PatchError`. `opc digest` reports that thread on stderr, prints no line for it, goes on, and exits 1. Any other error stops it.
 - **`opc digest` lists threads as `opc verify` does**, by page and with its probes, but over `checkpoints` too: a thread whose values are all kept inside its checkpoints has rows nowhere else.
 - **`v1` names the layout.** Any change to it needs `v2`. A test holds the digest of fixed rows.
 
@@ -48,11 +48,11 @@ Text is UTF-8 and `idx` is decimal text. `checkpoint` and `metadata` are JSON wi
 
 ## Consequences
 
-- Equal digests mean equal rows. Two threads that ran the same turns still differ, in their ids and times.
+- Equal digests mean equal rows, as long as the tables have their primary keys: a duplicated row counts once. Two threads that ran the same turns still differ, in their ids and times.
 - A live run changes the digest. To compare two databases, stop the writers, or compare threads that are idle.
 - A prune, a rewind or an expiry changes it, as it should: rows are gone.
 - Memory holds a page of rows, about 8 MiB, the largest value with its patch base, and about 90 bytes for the hash of each row of the thread. Only the last grows with the thread.
-- The lines come in the order of the database's collation, so `diff` needs `sort` first when the two differ.
+- The lines come in the order of the database's collation, so `diff` needs `sort` first when the two differ. The thread ID is printed as Python's `ascii()` gives it, so that a line does not depend on the terminal's encoding or the Python version.
 - It is not a signature. Whoever can write to the tables can compute a new digest.
 
 ## References

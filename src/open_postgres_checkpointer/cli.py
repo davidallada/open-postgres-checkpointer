@@ -1011,7 +1011,9 @@ async def _digest(
                     missed(thread_id, e)
                     continue
                 if line is not None:
-                    sys.stdout.write(f"{line}  {thread_id!r}\n")
+                    # not repr: what it escapes varies with the Python version, and what
+                    # stdout then escapes with its encoding
+                    sys.stdout.write(f"{line}  {thread_id!a}\n")
                 elif thread_ids is not None:  # a listed one was deleted since
                     missed(thread_id, "it has no rows")
             done += len(page)
@@ -1307,8 +1309,9 @@ def _add_digest_parser(
             + "and metadata, and its ID. A thread that lost nothing has the same line after "
             + "a restore, a move to another database, compact and rehydrate. Compare two "
             + "databases with diff, after sort: threads are listed in the order of the "
-            + "database's collation. Changes nothing. Exits 1 when a thread cannot be read, "
-            + "or one named by --thread-id has no rows; the others are still printed."
+            + "database's collation. Changes nothing. Exits 1 when a thread's value does not "
+            + "decode, or one named by --thread-id has no rows; the others are still "
+            + "printed. Any other error stops the run."
         ),
     )
     parser.add_argument("conninfo", nargs="?", default="", help=_CONNINFO_HELP)
