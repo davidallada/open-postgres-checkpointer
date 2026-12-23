@@ -144,7 +144,7 @@ WHERE k.conrelid = 'app.opc_blob_patch'::regclass AND k.contype = 'f';
 
 | | After one start | After a second start |
 | --- | --- | --- |
-| In `app` | `checkpoint_migrations`, `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head` | those, and `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` |
+| In `app` | `checkpoint_migrations`, `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head` | those, and `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`; also `opc_transcript`, `opc_transcript_entry` and `opc_transcript_ref` if `setup()` of a version that has them ran since |
 | In `public` | `checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` | the same |
 | Rows in `app.checkpoint_migrations` | 0: this is the empty ledger | 10 |
 | Schema the last query names | `public` | `public` |
@@ -185,6 +185,9 @@ ALTER TABLE app.opc_migrations SET SCHEMA public;
 ALTER TABLE app.opc_blob_patch SET SCHEMA public;
 ALTER TABLE app.opc_patching_off SET SCHEMA public;
 ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER TABLE IF EXISTS app.opc_transcript SET SCHEMA public;
+ALTER TABLE IF EXISTS app.opc_transcript_entry SET SCHEMA public;
+ALTER TABLE IF EXISTS app.opc_transcript_ref SET SCHEMA public;
 ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
 COMMIT;
 ```
@@ -1163,6 +1166,8 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
       `NotImplementedError`, on this saver too.
     - A prune keeps every message of a transcript that a checkpoint left still reads, also messages
       only a deleted checkpoint read.
+    - `ext.athread_digest` and `opc digest` hash its pointer, not its messages: equal digests do not
+      say that no message was lost. `averify` and `aget_thread_usage` do not look at them either.
     - Stop every older version of this saver first. One still running deletes or copies a thread
       without its messages. The messages it leaves behind also stop `rehydrate`, until you call
       `adelete_thread` for that thread.

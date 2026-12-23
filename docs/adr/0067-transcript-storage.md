@@ -65,8 +65,8 @@ What each operation does with a transcript:
 
 ## Alternatives considered
 
-- **Refuse `TranscriptChannel` clearly, and store nothing** — a small change of its own that can
-  ship first. This decision replaces it.
+- **Refuse `TranscriptChannel` clearly, and store nothing** — what the saver did before this
+  decision, which replaces it.
 - **Store the whole message list as the channel's value** — rejected: the put gets only the new
   messages, so each put would have to read the list back, and the channel restores itself only
   from a pointer or a plain list, not from entries.
@@ -115,8 +115,9 @@ What each operation does with a transcript:
 1. `rehydrate`: write each pointer as a plain message list, which `TranscriptChannel` accepts as a
    starting value. It needs the application's serializer, which `rehydrate` does not take today.
 2. Export and import: a place for transcripts in the bundle format, and so a new format version.
-3. `ext` reads that check or count stored values (integrity check, thread usage): they do not look
-   at the transcript tables yet, and do not say so in their results.
+3. `ext` reads that check or count stored values (`averify`, `aget_thread_usage`, `athread_digest`):
+   they do not look at the transcript tables yet, and do not say so in their results. A digest covers
+   the pointers but not the messages, so a lost or changed message does not change it.
 4. Decide whether a prune must erase the entries only deleted checkpoints read.
 5. The four-arm benchmark for `put`, and timings of delete, sweep, prune and copy on a graph
    without the channel.
