@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import io
 import json
@@ -451,6 +452,56 @@ def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
         cli_module.main([*command, "--older-than", "1d", "--filter", bad])
     assert exited.value.code == 2
     assert "--filter" in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["sweep", "--older-than", "1d"],
+        ["thin", "--older-than", "1d", "--keep-last", "1"],
+        ["archive", "--older-than", "1d", "--output-dir", "unused"],
+        ["threads"],
+    ],
+    ids=lambda c: c[0],
+)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"score": NaN}',
+        '{"score": Infinity}',
+        '{"score": 1e999}',
+        '{"a": [{"b": -Infinity}]}',
+        '{"a": ' * 101 + "1" + "}" * 101,
+        '{"a": ' * 20_000 + "1" + "}" * 20_000,
+        '{"a": ' * 200_000 + "1" + "}" * 200_000,
+    ],
+    ids=[
+        "nan",
+        "infinity",
+        "too-large",
+        "nested",
+        "101-deep",
+        "too-deep",
+        "unparsable",
+    ],
+)
+def test_cli_refuses_a_filter_postgres_cannot_hold(
+    command: list[str], bad: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Python's JSON parser takes NaN and Infinity, which are not JSON; the mistake is the
+    operator's, so it exits with 2 before connecting (ADR-0059), and with no traceback."""
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([*command, "--filter", bad])
+    assert exited.value.code == 2
+    assert "--filter" in capsys.readouterr().err.splitlines()[-1]
+
+
+def test_a_filter_may_be_nested_a_hundred_levels_deep() -> None:
+    raw = '{"a": ' * 100 + "1" + "}" * 100
+    parser = argparse.ArgumentParser()
+    args = argparse.Namespace(filter=[raw])
+    assert cli_module._filter_from_args(args, parser) == json.loads(raw)
 
 
 @pytest.mark.usefixtures("no_connection")

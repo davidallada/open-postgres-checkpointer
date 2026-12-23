@@ -438,7 +438,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
   `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
   whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
-  and a key given twice are refused: put every key in one object.
+  and a key given twice are refused: put every key in one object. So are `NaN`, `Infinity` and more
+  than 100 levels of nesting, for every command that takes `--filter`.
 - `opc archive --older-than DURATION --output-dir DIR [CONNINFO]` — writes each idle thread to its own
   bundle file, then deletes the thread (`--filter`, `--max-threads`, `--json`,
   `--prepare-threshold {N|none}`).
