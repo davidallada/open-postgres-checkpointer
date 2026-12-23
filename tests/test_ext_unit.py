@@ -69,6 +69,8 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "ExportedWrite",
         "ThinReport",
         "ThreadExport",
+        "VerifyProblem",
+        "VerifyReport",
         "aexport_thread",
         "aexport_thread_stream",
         "afork_thread",
@@ -79,6 +81,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aimport_thread",
         "aimport_thread_stream",
         "asweep_thin",
+        "averify",
         "export_thread",
         "export_thread_stream",
         "fork_thread",
@@ -89,6 +92,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "import_thread",
         "import_thread_stream",
         "sweep_thin",
+        "verify",
     }
     assert set(ext.__all__) == expected
     assert expected <= set(dir(ext))

@@ -19,6 +19,12 @@ if TYPE_CHECKING:
         aget_channel_history,
         get_channel_history,
     )
+    from open_postgres_checkpointer.ext.integrity import (
+        VerifyProblem,
+        VerifyReport,
+        averify,
+        verify,
+    )
     from open_postgres_checkpointer.ext.portability import (
         EXPORT_FORMAT_VERSION,
         ExportedBlob,
@@ -62,6 +68,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
+    "VerifyProblem": ("open_postgres_checkpointer.ext.integrity", "VerifyProblem"),
+    "VerifyReport": ("open_postgres_checkpointer.ext.integrity", "VerifyReport"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -90,6 +98,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "aimport_thread_stream",
     ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
+    "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -118,6 +127,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "import_thread_stream",
     ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
+    "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
 
 __all__ = [
@@ -128,6 +138,8 @@ __all__ = [
     "ExportedWrite",
     "ThinReport",
     "ThreadExport",
+    "VerifyProblem",
+    "VerifyReport",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -138,6 +150,7 @@ __all__ = [
     "aimport_thread",
     "aimport_thread_stream",
     "asweep_thin",
+    "averify",
     "export_thread",
     "export_thread_stream",
     "fork_thread",
@@ -148,6 +161,7 @@ __all__ = [
     "import_thread",
     "import_thread_stream",
     "sweep_thin",
+    "verify",
 ]
 
 

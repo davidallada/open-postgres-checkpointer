@@ -20,7 +20,11 @@ from open_postgres_checkpointer import (
     ThreadConflictError,
     alist_threads,
 )
-from open_postgres_checkpointer.ext import aget_channel_values, aget_latest_tuples
+from open_postgres_checkpointer.ext import (
+    aget_channel_values,
+    aget_latest_tuples,
+    averify,
+)
 
 from ._lifecycle import (
     META,
@@ -179,6 +183,10 @@ async def test_a_saver_on_a_hot_standby_serves_every_read(
     assert await aget_channel_values(replica, config("reads"), ["m"]) == {
         "m": step_value(12)
     }
+    verified = await averify(replica, thread_ids=["reads", "reads-delta"])
+    assert verified.problems == ()
+    assert verified.values >= 12
+    assert (await averify(replica)).threads >= 2
 
 
 async def test_every_write_on_a_hot_standby_fails(

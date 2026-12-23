@@ -302,6 +302,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc import --input FILE [CONNINFO]` — reads a bundle into a thread that has no rows
   (`--target-thread-id`, `--json`, `--prepare-threshold {N|none}`).
 - `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
+- `opc verify [CONNINFO]` — checks that every value this saver stored still decodes (`--thread-id`,
+  `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`).
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.
@@ -388,6 +390,52 @@ opc export "$DB_URI" --thread-id t1 --output - | opc import "$DB_URI" --input - 
   source: the values are stored as given and reach the application's serializer on the next read.
 - **Inspect** reads the bundle to its end, so it also finds a truncated or damaged one (exit code 1). It
   never deserializes a value.
+
+### Checking stored values (`opc verify`)
+
+```bash
+# After a restore, or on a standby: check everything; exit code 1 means a problem was found
+opc verify
+
+# One thread, as JSON
+opc verify --thread-id t1 --json
+```
+
+`opc verify` ([ADR-0056](adr/0056-verify-stored-values.md)) decompresses every compressed value, patch
+and pending write, which checks the checksum stored with each, and compares `opc_blob_patch` with the
+values it names. It changes nothing, so savers can keep running, and it also runs on a hot standby and on
+a database where `opc setup` never ran. It lists each problem with its thread, namespace, channel, version
+or pending write, and a kind:
+
+| Kind | What is wrong |
+|---|---|
+| `damaged` | The stored bytes do not decode, or a patch does not fit its base's bytes |
+| `damaged-base` | A patch whose base does not decode |
+| `missing-base` | A patch whose base has no row |
+| `base-is-patch` | A patch whose base is itself a patch |
+| `no-side-row` | A patch for which `opc_blob_patch` names no base |
+| `side-row-not-patch` | An `opc_blob_patch` row for a value that is not a patch |
+| `side-row-no-value` | An `opc_blob_patch` row for a value that has no row |
+
+- **Not checked:** upstream's plain rows, which carry no checksum, and a value that is missing whole:
+  a checkpoint may name a version that never had a stored value.
+- **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
+  threads and prints the `--after-thread` option that continues.
+- **Exit code 1** also means that the check itself failed, for example to connect; then the reason is on
+  stderr and no report is printed.
+- **Repair.** There is none: restore the thread from a backup or a bundle, or delete it.
+
+From Python, `ext.averify` (or `verify` for the sync saver) checks up to `max_threads` threads per call:
+
+```python
+from open_postgres_checkpointer.ext import averify
+
+report = await averify(saver)
+problems = [*report.problems]
+while report.more:
+    report = await averify(saver, after_thread=report.last_thread_id)
+    problems += report.problems
+```
 
 ## Calibrating configuration from existing data
 
