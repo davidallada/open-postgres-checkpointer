@@ -19,6 +19,12 @@ if TYPE_CHECKING:
         aget_channel_history,
         get_channel_history,
     )
+    from open_postgres_checkpointer.ext.integrity import (
+        VerifyProblem,
+        VerifyReport,
+        averify,
+        verify,
+    )
     from open_postgres_checkpointer.ext.lineage import (
         Branch,
         NamespaceInfo,
@@ -88,6 +94,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
+    "VerifyProblem": ("open_postgres_checkpointer.ext.integrity", "VerifyProblem"),
+    "VerifyReport": ("open_postgres_checkpointer.ext.integrity", "VerifyReport"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -123,6 +131,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "alist_checkpoints",
     ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
+    "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -158,6 +167,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "list_checkpoints",
     ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
+    "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
 
 __all__ = [
@@ -174,6 +184,8 @@ __all__ = [
     "TableStatus",
     "ThinReport",
     "ThreadExport",
+    "VerifyProblem",
+    "VerifyReport",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -188,6 +200,7 @@ __all__ = [
     "alist_checkpoints",
     "alist_namespaces",
     "asweep_thin",
+    "averify",
     "export_thread",
     "export_thread_stream",
     "fork_thread",
@@ -202,6 +215,7 @@ __all__ = [
     "list_checkpoints",
     "list_namespaces",
     "sweep_thin",
+    "verify",
 ]
 
 

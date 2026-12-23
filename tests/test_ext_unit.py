@@ -75,6 +75,8 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "TableStatus",
         "ThinReport",
         "ThreadExport",
+        "VerifyProblem",
+        "VerifyReport",
         "aexport_thread",
         "aexport_thread_stream",
         "afork_thread",
@@ -89,6 +91,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "alist_namespaces",
         "alist_checkpoints",
         "asweep_thin",
+        "averify",
         "export_thread",
         "export_thread_stream",
         "fork_thread",
@@ -103,6 +106,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "list_namespaces",
         "list_checkpoints",
         "sweep_thin",
+        "verify",
     }
     assert set(ext.__all__) == expected
     assert expected <= set(dir(ext))

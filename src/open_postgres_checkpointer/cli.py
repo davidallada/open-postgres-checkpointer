@@ -13,6 +13,7 @@ Subcommands:
 - ``opc export [CONNINFO] --thread-id ID --output FILE`` — write one thread to a bundle.
 - ``opc import [CONNINFO] --input FILE`` — read a bundle into an unoccupied thread.
 - ``opc inspect FILE`` — say what a bundle holds, without a database.
+- ``opc verify [CONNINFO]`` — check that every value this saver stored still decodes.
 
 Also runnable via ``python -m open_postgres_checkpointer``.
 """
@@ -672,6 +673,77 @@ def _format_inspection(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_VERIFY_PAGE: Final = 100
+"""Threads per ``averify`` call."""
+
+
+async def _verify(
+    conn_string: str,
+    *,
+    thread_ids: Sequence[str] | None,
+    after_thread: str | None,
+    max_threads: int | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import integrity
+
+    threads = values = writes = 0
+    problems: list[dict[str, Any]] = []
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while True:
+            left = _VERIFY_PAGE if max_threads is None else max_threads - threads
+            report = await integrity.averify(
+                saver,
+                thread_ids=thread_ids,
+                after_thread=after_thread,
+                max_threads=min(_VERIFY_PAGE, left),
+            )
+            threads += report.threads
+            values += report.values
+            writes += report.writes
+            problems += map(asdict, report.problems)
+            after_thread = report.last_thread_id
+            if not report.more or threads == max_threads:
+                break
+    return {
+        "threads": threads,
+        "values": values,
+        "writes": writes,
+        "problems": problems,
+        "more": report.more,
+        "last_thread_id": after_thread,
+    }
+
+
+def _format_verification(report: Mapping[str, Any]) -> str:
+    """``opc verify``'s text; names from the database are quoted, as in ``opc inspect``."""
+
+    def line(p: Mapping[str, Any]) -> str:
+        where = (
+            f"version {p['version']!r}"
+            if p["checkpoint_id"] is None
+            else f"pending write {p['idx']} of task {p['task_id']!r}, "
+            + f"checkpoint {p['checkpoint_id']!r}"
+        )
+        return (
+            f"  {p['kind']}: thread {p['thread_id']!r}, "
+            + f"namespace {p['checkpoint_ns']!r}, channel {p['channel']!r}, {where}"
+        )
+
+    lines = [
+        f"Checked {report['values']} value(s) and {report['writes']} pending write(s) "
+        + f"in {report['threads']} thread(s): {len(report['problems'])} problem(s).",
+        *map(line, report["problems"]),
+    ]
+    if report["more"]:
+        after = shlex.quote(f"--after-thread={report['last_thread_id']}")
+        lines.append(f"More threads remain; pass {after} to continue.")
+    return "\n".join(lines)
+
+
 def _prog_name() -> str | None:
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0.endswith("__main__.py"):
@@ -787,6 +859,7 @@ def _build_parser() -> tuple[
         help="compress existing upstream rows in place",
     )
     _add_bundle_parsers(subparsers)
+    _add_verify_parser(subparsers)
     _add_thin_parser(subparsers)
     _add_delete_parser(subparsers)
     _add_status_parser(subparsers)
@@ -865,6 +938,44 @@ def _add_bundle_parsers(
         "--json", action="store_true", dest="as_json", help="emit the report as JSON"
     )
     inspect_parser.set_defaults(run=_run_inspect)
+
+
+def _add_verify_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    parser = subparsers.add_parser(
+        "verify",
+        help="check that every value this saver stored still decodes",
+        description=(
+            "Decompress every compressed value, patch and pending write and check the "
+            + "patches' side rows, without changing anything. Exits 1 when it finds a "
+            + "problem. Not checked: upstream's plain rows, which carry no checksum. Not "
+            + "reported: a value whose row is missing altogether, though a run then goes on "
+            + "silently with that channel missing."
+        ),
+    )
+    _add_common_args(parser, json_help="emit the report as JSON")
+    parser.add_argument(
+        "--thread-id",
+        action="append",
+        dest="thread_ids",
+        metavar="ID",
+        help="check this thread instead of every thread (repeatable)",
+    )
+    parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="most threads to check in this run (default: all)",
+    )
+    parser.add_argument(
+        "--after-thread",
+        default=None,
+        metavar="ID",
+        help="start after this thread (pass a prior run's last_thread_id)",
+    )
+    parser.set_defaults(run=_run_verify, parser=parser)
 
 
 def _add_thin_parser(
@@ -1073,6 +1184,33 @@ def _run_inspect(args: argparse.Namespace) -> None:
     report = _run_async("inspect", _inspect(args.file))
     text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
     sys.stdout.write(f"{text}\n")
+
+
+def _run_verify(args: argparse.Namespace) -> None:
+    if args.max_threads is not None and args.max_threads < 1:
+        args.parser.error("--max-threads must be at least 1")
+    if args.thread_ids is not None and not (
+        args.max_threads is None and args.after_thread is None
+    ):
+        args.parser.error(
+            "--thread-id cannot be combined with --max-threads or --after-thread"
+        )
+    report = _run_async(
+        "verify",
+        _verify(
+            args.conninfo,
+            thread_ids=args.thread_ids,
+            after_thread=args.after_thread,
+            max_threads=args.max_threads,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    text = (
+        json.dumps(report, indent=2) if args.as_json else _format_verification(report)
+    )
+    sys.stdout.write(f"{text}\n")
+    if report["problems"]:
+        sys.exit(1)
 
 
 def _run_thin(args: argparse.Namespace) -> None:

@@ -23,6 +23,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bundle of either version into an unoccupied thread, and what a bundle holds, read without a
   database. A failed export leaves no file under its final name, and an existing one is replaced only
   with `--force` (#56).
+- `ext.averify` / `ext.verify` and `opc verify`: a read-only check, after a restore for example, that
+  every value and pending write this saver stored still decodes and that `opc_blob_patch` agrees with
+  the values it names. Each problem is reported with its row's key and a kind; the command exits 1
+  when there is one ([ADR-0056](docs/adr/0056-verify-stored-values.md)).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.

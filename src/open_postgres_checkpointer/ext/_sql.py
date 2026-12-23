@@ -779,3 +779,86 @@ CROSS JOIN LATERAL (
 ) c
 ORDER BY {_core_sql.ORDER}
 """  # noqa: S608 -- interpolates this module's columns and core's ORDER
+# ── averify ─────────────────────────────────────────────────────────────────────────────
+
+
+def _threads_walk(name: LiteralString, table: LiteralString) -> LiteralString:
+    """A recursive CTE of ``table``'s thread ids where ``{after}``, in order: one
+    primary-key probe per thread, however many rows each has. It runs only as far as the
+    select that reads it asks."""
+    return f"""{name}(thread_id) AS (
+    (SELECT thread_id FROM {table} WHERE {{after}}
+     ORDER BY thread_id LIMIT 1)
+    UNION ALL
+    SELECT n.thread_id FROM {name} CROSS JOIN LATERAL (
+        SELECT t.thread_id FROM {table} t WHERE t.thread_id > {name}.thread_id
+        ORDER BY t.thread_id LIMIT 1
+    ) n
+)"""  # noqa: S608 -- interpolates only the fixed names below
+
+
+# The next threads with a stored value, a pending write or a side row: `{after}` is TRUE at
+# first (a thread id may be empty), then `VERIFY_THREADS_AFTER`. `{patches}`, here
+# and in VERIFY_BLOB_KEYS_SQL, is `opc_blob_patch`, or `VERIFY_NO_PATCHES` in a database
+# without that table.
+VERIFY_THREADS_SQL: LiteralString = f"""
+WITH RECURSIVE {_threads_walk("b", "checkpoint_blobs")},
+{_threads_walk("w", "checkpoint_writes")},
+{_threads_walk("p", "{patches}")}
+SELECT thread_id FROM (
+    (SELECT thread_id FROM b LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM p LIMIT %(limit)s)
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
+# Asked of the table, not of our ledger: a restore can lose either one alone.
+VERIFY_HAS_PATCHES_SQL: LiteralString = (
+    "SELECT to_regclass('opc_blob_patch') IS NOT NULL"
+)
+VERIFY_THREADS_AFTER: LiteralString = "thread_id > %(after_thread)s"
+VERIFY_NO_PATCHES: LiteralString = """(
+    SELECT NULL::text AS thread_id, NULL::text AS checkpoint_ns, NULL::text AS channel,
+           NULL::text AS version, NULL::text AS base_version
+    WHERE false
+)"""
+
+VERIFY_SNAPSHOT_SQL: LiteralString = (
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+)
+
+# One thread's values in our encoding, and every side row, whether or not its value and its
+# base exist: `type` is NULL for a side row without a value, `base_type` for a base that is
+# not there. Side rows are grouped in, and bases probed for, as in STREAM_BLOB_KEYS_SQL.
+VERIFY_BLOB_KEYS_SQL: LiteralString = """
+SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.stored, b.base_version,
+       f.type AS base_type, coalesce(octet_length(f.blob), 0) AS base_stored
+FROM (
+    SELECT checkpoint_ns, channel, version, max(type) AS type, max(stored) AS stored,
+           max(base_version) AS base_version
+    FROM (
+        SELECT checkpoint_ns, channel, version, type,
+               coalesce(octet_length(blob), 0) AS stored, NULL::text AS base_version
+        FROM checkpoint_blobs WHERE thread_id = %(thread_id)s
+        UNION ALL
+        SELECT checkpoint_ns, channel, version, NULL, 0, base_version
+        FROM {patches} s WHERE thread_id = %(thread_id)s
+    ) r
+    GROUP BY checkpoint_ns, channel, version
+    HAVING max(type) LIKE 'opc:%%' OR max(base_version) IS NOT NULL
+) b
+LEFT JOIN LATERAL (
+    SELECT type, blob FROM checkpoint_blobs
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = b.checkpoint_ns
+      AND channel = b.channel AND version = b.base_version
+    LIMIT 1
+) f ON TRUE
+ORDER BY b.checkpoint_ns, b.channel, b.version
+"""
+
+VERIFY_WRITE_KEYS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored
+FROM checkpoint_writes
+WHERE thread_id = %(thread_id)s AND type LIKE 'opc:%%'
+ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
+"""
