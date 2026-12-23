@@ -32,6 +32,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entry's `config` to get the next one.
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
   from it (ADR-0054). The default still copies the whole lineage.
+- `ext.arewind_thread` / `ext.rewind_thread`: undo turns in place. An earlier root checkpoint becomes
+  the thread's latest again, and everything saved after it is deleted: newer checkpoints on any
+  branch, their subgraphs' checkpoints, stored values and pending writes. A run that read the thread
+  before is refused at its next root put. `dry_run=True` reports what would go
+  ([ADR-0062](docs/adr/0062-rewind-thread.md)).
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each

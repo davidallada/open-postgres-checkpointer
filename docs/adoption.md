@@ -263,6 +263,21 @@ refuses calls in child processes with `CheckpointerError`.
           saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
       )
   ```
+- **Undoing turns.** `ext.arewind_thread(saver, config)` makes the root checkpoint `config` names
+  the thread's latest again and deletes everything saved after it, on the same `thread_id`. Pass a
+  config from the thread's history, such as the one a turn ended on. Stop the thread's run first: a
+  run still going is refused at its next root put, but its subgraphs can still store rows, which a
+  second rewind deletes. There is no redo, so fork the thread first to keep the undone turns. A
+  thread's first turn has no checkpoint before it: undo that one with `adelete_thread`.
+
+  ```python
+  from open_postgres_checkpointer.ext import arewind_thread
+
+  before = (await graph.aget_state(config)).config
+  await graph.ainvoke({"messages": [("user", "a question")]}, config)
+  await arewind_thread(saver, before)  # the turn is gone
+  await graph.ainvoke({"messages": [("user", "a better one")]}, config)
+  ```
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.

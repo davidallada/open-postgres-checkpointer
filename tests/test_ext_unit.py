@@ -67,6 +67,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "ExportedBlob",
         "ExportedCheckpoint",
         "ExportedWrite",
+        "RewindReport",
         "ThinReport",
         "ThreadExport",
         "aexport_thread",
@@ -78,6 +79,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aget_latest_tuples",
         "aimport_thread",
         "aimport_thread_stream",
+        "arewind_thread",
         "asweep_thin",
         "export_thread",
         "export_thread_stream",
@@ -88,6 +90,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "get_latest_tuples",
         "import_thread",
         "import_thread_stream",
+        "rewind_thread",
         "sweep_thin",
     }
     assert set(ext.__all__) == expected

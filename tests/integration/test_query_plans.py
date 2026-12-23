@@ -440,6 +440,18 @@ async def _long_thread_among_many(
             "checkpoints",
             id="FORK_THREAD_SHALLOW_SQL",
         ),
+        *(
+            pytest.param(
+                statement,
+                {"thread_id": "t", "checkpoint_id": f"{_CHAIN - 1:06d}"},
+                "checkpoints",
+                id=name,
+            )
+            for name, statement in {
+                "REWIND_HOLD_SQL": ext_sql.REWIND_HOLD_SQL,
+                "REWIND_DELETE_SQL": ext_sql.REWIND_DELETE_SQL,
+            }.items()
+        ),
         pytest.param(
             ext_sql.CHANNEL_VALUES_LATEST_OF_THREADS_SQL,
             {

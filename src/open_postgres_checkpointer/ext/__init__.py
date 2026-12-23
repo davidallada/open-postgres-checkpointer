@@ -47,6 +47,11 @@ if TYPE_CHECKING:
         asweep_thin,
         sweep_thin,
     )
+    from open_postgres_checkpointer.ext.rewind import (
+        RewindReport,
+        arewind_thread,
+        rewind_thread,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "EXPORT_FORMAT_VERSION": (
@@ -60,6 +65,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ExportedCheckpoint",
     ),
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
+    "RewindReport": ("open_postgres_checkpointer.ext.rewind", "RewindReport"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
@@ -89,6 +95,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "aimport_thread_stream",
     ),
+    "arewind_thread": ("open_postgres_checkpointer.ext.rewind", "arewind_thread"),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
@@ -117,6 +124,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "import_thread_stream",
     ),
+    "rewind_thread": ("open_postgres_checkpointer.ext.rewind", "rewind_thread"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
@@ -126,6 +134,7 @@ __all__ = [
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
+    "RewindReport",
     "ThinReport",
     "ThreadExport",
     "aexport_thread",
@@ -137,6 +146,7 @@ __all__ = [
     "aget_latest_tuples",
     "aimport_thread",
     "aimport_thread_stream",
+    "arewind_thread",
     "asweep_thin",
     "export_thread",
     "export_thread_stream",
@@ -147,6 +157,7 @@ __all__ = [
     "get_latest_tuples",
     "import_thread",
     "import_thread_stream",
+    "rewind_thread",
     "sweep_thin",
 ]
 

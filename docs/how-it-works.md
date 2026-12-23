@@ -553,6 +553,12 @@ to application-level hope.
   `ext.afork_thread` copies one checkpoint's lineage the same way, or with `include_history=False`
   only what a run needs to go on from it
   ([ADR-0054](adr/0054-fork-without-history.md)).
+- **Rewinding in place (`ext.arewind_thread`):** Locks the head row, deletes every checkpoint saved
+  after the target in every namespace, the pending writes that came after it and the stored values
+  nothing left reads, and moves the head to the target under a fresh generation claimed by no run,
+  all in one transaction. It also rewrites, unchanged, the checkpoints the next run reads, so a
+  concurrent prune that would delete them fails instead
+  ([ADR-0062](adr/0062-rewind-thread.md)).
 
 ---
 
