@@ -48,6 +48,21 @@ def _expected() -> Iterator[_Expected]:
                 yield _Expected(ledger, version, match[1], match[2], match[3], one_line)
 
 
+def _foreign_keys(create_table: str) -> Iterator[tuple[str, str]]:
+    """Each foreign key in a migration's ``CREATE TABLE``: its columns, and the whole key as
+    ``pg_get_constraintdef`` writes one that is validated and points at the table the
+    ``search_path`` finds."""
+    for columns, target, target_columns, options in re.findall(
+        r"FOREIGN KEY \(([^)]*)\) REFERENCES (\w+)(?: \(([^)]*)\))?([^,)]*)",
+        create_table,
+    ):
+        # a target without columns means its primary key, which has the same names here
+        key = (
+            f"FOREIGN KEY ({columns}) REFERENCES {target}({target_columns or columns})"
+        )
+        yield columns, f"{key} {options.strip()}"
+
+
 _EXPECTED: Final = tuple(_expected())
 _TABLES: Final = [e.name for e in _EXPECTED if e.kind == "TABLE"]
 # The tables whose size grows with the threads. The others hold a handful of rows, too few
@@ -97,6 +112,14 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 ORDER BY r.name, c.relname
 """
 
+_FOREIGN_KEYS_SQL: Final[LiteralString] = """
+SELECT r.name AS table_name, format('%%I', k.conname) AS quoted_name,
+       pg_get_constraintdef(k.oid) AS definition
+FROM unnest(%(names)s::text[]) AS r(name)
+JOIN pg_constraint k ON k.conrelid = to_regclass(r.name) AND k.contype = 'f'
+ORDER BY r.name, k.conname
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class StatusFinding:
@@ -109,12 +132,13 @@ class StatusFinding:
         "relation_missing",
         "index_missing",
         "index_invalid",
+        "foreign_key_missing",
         "patching_off",
         "no_statistics",
     ]
     """What was found; stable, for programs to match on."""
     name: str
-    """The ledger, table, sequence or index it is about."""
+    """The ledger, table, sequence or index it is about; for a foreign key, its table."""
     message: str
     """What it means and what to do, for people; its wording may change."""
 
@@ -202,12 +226,14 @@ def _ledger_finding(ledger: str, version: int | None, head: int) -> StatusFindin
 
 def _object_findings(
     recorded: Mapping[_Ledger, int],
-    existing: set[str],
+    existing: Mapping[str, str],
     indexes: Sequence[DictRow],
+    foreign_keys: Sequence[DictRow],
 ) -> Iterator[tuple[bool, StatusFinding]]:
     """What is missing or invalid, and whether that is a failure.
 
     Only what a recorded version made can be missing: ``setup()`` makes the rest.
+    ``existing`` maps each table and sequence found to its name with the schema.
     """
     by_name = {(i["table_name"], i["name"]): i for i in indexes}
     with_primary_key = {i["table_name"] for i in indexes if i["is_primary"]}
@@ -226,17 +252,29 @@ def _object_findings(
                         + "it from a backup",
                     ),
                 )
-            elif e.kind == "TABLE" and e.name not in with_primary_key:
+                continue
+            if e.kind == "TABLE" and e.name not in with_primary_key:
                 yield (
                     True,
                     StatusFinding(
                         "index_missing", e.name, f"table {e.name} has no primary key"
                     ),
                 )
-        elif e.table in existing and (e.table, e.name) not in by_name:
+            present = [k for k in foreign_keys if k["table_name"] == e.name]
+            for columns, key in _foreign_keys(e.statement):
+                if key not in {k["definition"] for k in present}:
+                    yield (
+                        True,
+                        _foreign_key_finding(e.name, columns, key, present, existing),
+                    )
+        elif (
+            e.table is not None
+            and e.table in existing
+            and (e.table, e.name) not in by_name
+        ):
             create = re.sub(
                 "INDEX (?:CONCURRENTLY )?", "INDEX CONCURRENTLY ", e.statement
-            )
+            ).replace(f" ON {e.table}", f" ON {existing[e.table]}")
             yield (
                 _is_needed(e),
                 StatusFinding(
@@ -270,6 +308,29 @@ def _object_findings(
         )
 
 
+def _foreign_key_finding(
+    table: str,
+    columns: str,
+    key: str,
+    present: Sequence[DictRow],
+    existing: Mapping[str, str],
+) -> StatusFinding:
+    # one on the same columns that differs, such as one not validated or not deferred
+    drops = "".join(
+        f"DROP CONSTRAINT {k['quoted_name']}, "
+        for k in present
+        if k["definition"].startswith(f"FOREIGN KEY ({columns}) ")
+    )
+    qualified = re.sub(r"(?<= REFERENCES )\w+", lambda m: existing.get(m[0], m[0]), key)
+    return StatusFinding(
+        "foreign_key_missing",
+        table,
+        f"table {table} {'has another key than' if drops else 'lacks'} {key}, so deletes can "
+        + "fail or leave rows behind, and a patch can lose its base: run ALTER TABLE "
+        + f"{existing[table]} {drops}ADD {qualified}",
+    )
+
+
 def _is_needed(index: _Expected) -> bool:
     # upstream's three are on thread_id alone, which each table's primary key starts with
     return index.ledger == "opc_migrations"
@@ -287,7 +348,7 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
 
     The role needs `SELECT` on `checkpoint_migrations`, `opc_migrations` and
     `opc_patching_off` where they exist. Without it on the other tables, their
-    `has_statistics` is `None`.
+    `has_statistics` is `None`. Whether the role may do what the saver does is not checked.
 
     Args:
         saver: Checkpointer whose database to read.
@@ -311,6 +372,8 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
             relations = {row["name"]: row for row in await cur.fetchall()}
             await cur.execute(_INDEXES_SQL, {"names": _TABLES})
             indexes = await cur.fetchall()
+            await cur.execute(_FOREIGN_KEYS_SQL, {"names": _TABLES})
+            foreign_keys = await cur.fetchall()
             switch: list[DictRow] = []
             if "opc_patching_off" in relations:
                 await cur.execute("SELECT since FROM opc_patching_off")
@@ -328,7 +391,8 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
             failures.append(_ledger_finding(ledger, version, head))
         # a newer release may have dropped what this one expects
         recorded[ledger] = -1 if version is None or version > head else version
-    for failed, finding in _object_findings(recorded, set(relations), indexes):
+    existing = {name: row["qualified"] for name, row in relations.items()}
+    for failed, finding in _object_findings(recorded, existing, indexes, foreign_keys):
         (failures if failed else notes).append(finding)
 
     since = switch[0]["since"] if switch else None

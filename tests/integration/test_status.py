@@ -155,6 +155,7 @@ async def test_missing_objects_and_the_statement_that_makes_an_index_again(
         _, found, statement = finding.message.partition(": run ")
         if found:
             assert statement.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS")
+            assert " ON public." in statement
             await execute(db, statement)  # pyright: ignore[reportArgumentType]
     status = await _status(db)
     assert {code for code, _ in _found(status.failures)} == {
@@ -164,6 +165,93 @@ async def test_missing_objects_and_the_statement_that_makes_an_index_again(
     assert ("index_missing", "checkpoint_writes") in _found(status.failures)
     assert len(status.failures) == 3
     assert status.notes == ()
+
+
+async def _repair(uri: str, finding: StatusFinding) -> None:
+    await execute(uri, finding.message.rpartition(": run ")[2])  # pyright: ignore[reportArgumentType]
+
+
+async def test_a_restored_table_lost_the_foreign_keys_that_pointed_at_it(
+    db: str,
+) -> None:
+    """``DROP TABLE ... CASCADE`` drops the keys of the table that stays, and restoring the
+    dropped one does not bring them back."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 5)
+    for statement in (
+        "CREATE TABLE backup (LIKE checkpoint_blobs INCLUDING ALL)",
+        "INSERT INTO backup SELECT * FROM checkpoint_blobs",
+        "DROP TABLE checkpoint_blobs CASCADE",
+        "ALTER TABLE backup RENAME TO checkpoint_blobs",
+        "ALTER INDEX backup_thread_id_idx RENAME TO checkpoint_blobs_thread_id_idx",
+        "ANALYZE",
+    ):
+        await execute(db, statement)
+    status = await _status(db)
+    assert _found(status.failures) == [("foreign_key_missing", "opc_blob_patch")] * 2, (
+        status.failures
+    )
+    assert status.notes == ()
+
+    for finding in status.failures:
+        await _repair(db, finding)
+    assert (await _status(db)).ok
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await saver.adelete_thread("t")
+    assert await fetch(db, "SELECT count(*) FROM opc_blob_patch") == [(0,)]
+
+
+_BASE_KEY = (
+    "FOREIGN KEY (thread_id, checkpoint_ns, channel, base_version) REFERENCES "
+    + "{}checkpoint_blobs (thread_id, checkpoint_ns, channel, version)"
+)
+_ROW_KEY = "FOREIGN KEY (thread_id, checkpoint_ns, channel, version) REFERENCES checkpoint_blobs"
+
+
+@pytest.mark.parametrize(
+    ("columns", "changed"),
+    [
+        ("base_version", _BASE_KEY.format("")),
+        ("base_version", _BASE_KEY.format("") + " DEFERRABLE"),
+        (
+            "base_version",
+            _BASE_KEY.format("") + " DEFERRABLE INITIALLY DEFERRED NOT VALID",
+        ),
+        (
+            "base_version",
+            _BASE_KEY.format("elsewhere.") + " DEFERRABLE INITIALLY DEFERRED",
+        ),
+        ("version", _ROW_KEY),
+    ],
+    ids=["immediate", "initially-immediate", "not-valid", "other-table", "no-cascade"],
+)
+async def test_a_changed_foreign_key_fails_and_its_repair_replaces_it(
+    db: str, columns: str, changed: str
+) -> None:
+    await execute(db, "CREATE SCHEMA elsewhere")
+    await execute(
+        db,
+        "CREATE TABLE elsewhere.checkpoint_blobs (LIKE checkpoint_blobs INCLUDING ALL)",
+    )
+    ((name,),) = await fetch(
+        db,
+        """SELECT conname FROM pg_constraint
+           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'
+             AND pg_get_constraintdef(oid) LIKE %s""",
+        (f"%channel, {columns}) REFERENCES%",),
+    )
+    statement = f'ALTER TABLE opc_blob_patch DROP CONSTRAINT {name}, ADD CONSTRAINT "My Key" {changed}'
+    await execute(db, statement)  # pyright: ignore[reportArgumentType]
+    status = await _status(db)
+    (finding,) = status.failures
+    assert (finding.code, finding.name) == ("foreign_key_missing", "opc_blob_patch")
+    await _repair(db, finding)
+    assert (await _status(db)).ok
+    assert await fetch(
+        db,
+        """SELECT count(*) FROM pg_constraint
+           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'""",
+    ) == [(2,)]
 
 
 async def test_invalid_indexes_and_the_statements_that_repair_them(db: str) -> None:

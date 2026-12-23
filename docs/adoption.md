@@ -316,10 +316,15 @@ threads, and exits with 1 when a check fails:
 
 | Reported as | What | Exit status |
 |---|---|---|
-| `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid | 1 |
+| `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; a foreign key of `opc_blob_patch` gone or changed; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid | 1 |
 | `note` | patching switched off by `rehydrate`; a table with rows and no planner statistics; one of upstream's `*_thread_id_idx` indexes missing or invalid, or another invalid index | 0 |
 
-Where one statement repairs a finding, its message gives it. The rest of the output is each table's
+Where one statement repairs a finding, its message gives it. Adding a foreign key back blocks writes
+while Postgres checks the rows, and is refused while a patch names a value that is gone. Restoring
+`checkpoint_blobs` after a `DROP TABLE ... CASCADE` does not bring these keys back, so run
+`opc status` again after a restore.
+
+`opc status` does not check that the role has the privileges the saver needs. The rest of the output is each table's
 estimated and dead rows, and the bytes in its rows, indexes and TOAST. A `?` is a number the server
 does not have: an estimate before the first `ANALYZE`, or dead rows on a standby, which keeps its own
 counters.

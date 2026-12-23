@@ -28,7 +28,10 @@ ready for this release:
 - a ledger that is missing, behind or ahead;
 - a table or sequence that a recorded version made and that is gone, or a table without its primary
   key;
-- one of this package's own indexes, missing or invalid.
+- one of this package's own indexes, missing or invalid;
+- a foreign key of `opc_blob_patch` that is missing, not validated, or not as the migration made it.
+  They keep a patch's base from being deleted, and delete a patch's side row with the patch. The base
+  key must stay `DEFERRABLE INITIALLY DEFERRED` ([ADR-0008](0008-patch-placement.md)).
 
 Everything else is a **note** and leaves the exit status at 0:
 
@@ -51,8 +54,10 @@ checked: a newer release may have dropped them.
   rows the planner uses.
 - **Repair what it finds** — rejected: a check must be safe to run anywhere. Where one statement
   repairs a finding, its message gives it.
-- **Compare every column and constraint with the migrations** — rejected: no known way to lose one
-  while the ledger stays, unlike an index.
+- **Compare every column, default and `CHECK` with the migrations** — rejected for now: these go
+  only when someone alters the table by hand. A foreign key goes without that: `DROP TABLE
+  checkpoint_blobs CASCADE` drops those of `opc_blob_patch`, and restoring `checkpoint_blobs` does
+  not bring them back.
 
 ## Consequences
 
@@ -64,6 +69,7 @@ checked: a newer release may have dropped them.
 - Exit status 1 also means the database could not be read; the reason is then on stderr and stdout is
   empty.
 - An index with an expected name and other columns passes.
+- Whether the role may read and write the tables is not checked.
 
 ## References
 
