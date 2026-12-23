@@ -2,8 +2,8 @@
 
 - **Status:** Proposed
 - **Date:** 2026-12-23
-- **Supersedes:** the point of [ADR-0063](0063-namespaces-and-branches.md) that a branch's configs carry
-  no fence token
+- **Supersedes:** the point of [ADR-0063](0063-namespaces-and-branches.md) that the configs of
+  both reads carry no fence token
 - **Authors:** project maintainers
 
 ## Context
@@ -17,7 +17,8 @@ refuses its first `put`, so the empty state becomes the thread's latest checkpoi
 
 We will give `Branch.config` and `Branch.forked_from` the token `alist` gives the same checkpoint: in the
 root namespace only, minted from the head generation that the statement reading the branches also reads.
-The rest of ADR-0063 stands: the configs of `alist_namespaces` carry none.
+`alist_namespaces` gives the config of the root namespace the same token, for the same reason. The rest of
+ADR-0063 stands.
 
 ## Alternatives considered
 

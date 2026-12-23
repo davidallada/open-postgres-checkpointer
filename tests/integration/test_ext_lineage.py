@@ -24,7 +24,6 @@ from open_postgres_checkpointer import (
     ThreadConflictError,
     aio,
 )
-from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 from open_postgres_checkpointer.ext import (
     Branch,
     NamespaceInfo,
@@ -193,12 +192,11 @@ async def _check_namespaces(
     assert set(names) == set(await _by_namespace(saver, thread))
     for info in infos:
         ns = _conf(info.config)["checkpoint_ns"]
-        latest = await saver.aget_tuple(config(thread, checkpoint_ns=ns))
-        assert latest is not None
-        expected = {
-            k: v for k, v in _conf(latest.config).items() if k != HEAD_TOKEN_KEY
-        }
-        assert _conf(info.config) == expected
+        # alist's config, not aget_tuple's, whose token also names the read
+        (latest,) = [
+            t async for t in saver.alist(config(thread, checkpoint_ns=ns), limit=1)
+        ]
+        assert info.config == latest.config
         assert info.metadata == latest.metadata
         assert info.created_at == latest.checkpoint["ts"]
     return names
@@ -442,6 +440,25 @@ async def test_a_run_from_a_branch_whose_tip_was_pruned_is_refused(
 
     with pytest.raises(ThreadConflictError):
         await app.ainvoke({"log": ["again"]}, picked.config)
+    assert await _history_ids(app, "t") == left
+
+
+@pytest.mark.parametrize("gone", ["pruned", "deleted"])
+async def test_a_run_from_a_listed_root_namespace_whose_checkpoint_is_gone_is_refused(
+    ours: AsyncOpenPostgresCheckpointer, gone: str
+) -> None:
+    app = _steps_graph().compile(checkpointer=ours)
+    await app.ainvoke({"log": ["first"]}, config("t"))
+    (root,) = [i async for i in alist_namespaces(ours, "t")]
+    if gone == "pruned":
+        await app.ainvoke({"log": ["second"]}, config("t"))
+        await ours.aprune(["t"], keep_last=1)
+    else:
+        await ours.adelete_thread("t")
+    left = await _history_ids(app, "t")
+
+    with pytest.raises(ThreadConflictError):
+        await app.ainvoke({"log": ["again"]}, root.config)
     assert await _history_ids(app, "t") == left
 
 

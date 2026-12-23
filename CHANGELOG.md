@@ -71,7 +71,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
   the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
   Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)). A run started
-  from a branch whose tip was deleted meanwhile is refused
+  from a config of either whose root checkpoint was deleted meanwhile is refused
   ([ADR-0069](docs/adr/0069-branch-configs-carry-the-token.md)).
 - `opc threads` lists threads newest first, with the time and ID of each one's latest root checkpoint
   and its metadata, so an operator can find the thread IDs `opc export` and `opc delete` need. It
