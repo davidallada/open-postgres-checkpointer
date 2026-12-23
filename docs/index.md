@@ -13,8 +13,8 @@ patches on upstream's own tables — with lock-free connection pooling, concurre
   patches against an earlier full copy — **6.9× smaller** on a 400-step chat and **10.1× smaller**
   on a 5,000-step thread.
 - **No saver-wide lock, async or sync:** Every operation checks out its own pooled autocommit
-  connection. Upstream's async saver does so on a pool since 3.3.0; its sync saver still holds one
-  lock. Against 3.2.0, which locked both: **1.5×–1.7×** higher turns/sec at 8–32 threads, and
+  connection. Upstream's async saver does so on a pool since 3.3.0; its sync saver, and an
+  async one from `from_conn_string` (a single connection), still hold one lock. Against 3.2.0, which locked both: **1.5×–1.7×** higher turns/sec at 8–32 threads, and
   **3.9×** lower tail latency when a 50 MB thread runs beside small threads.
 - **Optimistic concurrent-run fencing:** Two overlapping runs on the same `thread_id` cannot
   silently fork history — the losing writer writes nothing and raises `ThreadConflictError`.

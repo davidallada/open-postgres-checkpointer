@@ -56,8 +56,11 @@ and indexes; full results in [core-set-results.md](design/core-set-results.md)):
 | Supervisor + 50 `Send` workers (plain / `DeltaChannel`) | **0.50× / 0.77×** (with compressed writes) | Plain `put` p50 **25.2 ms vs. 143.8 ms** (**5.7×** faster) |
 
 > **These latencies include 3.2.0's lock.** Wherever calls overlapped (concurrent threads, mice and
-> elephant, `Send` workers), upstream's time includes the wait for its saver-wide lock (nearly
-> all of its `put` time at 8 and 32 threads). 3.3.0 no longer takes it on a pool, so do not read those rows as ratios against 3.3.0.
+> elephant, `Send` workers), upstream's time includes the wait for its saver-wide lock (nearly all
+> of its `put` time at 8 and 32 threads). Single-thread p95 can include it too: LangGraph runs
+> `aput_writes` in the background, so one can hold the lock when an `aput` starts. 3.3.0 no longer
+> takes the lock on a pool, so do not read these latencies as ratios against 3.3.0. A saver from
+> `AsyncPostgresSaver.from_conn_string` still locks on 3.3.0: it opens a single connection.
 
 > **Honest trade-off:** On a `DeltaChannel` graph with a *brand-new* connection pool, our larger
 > `PUT_SQL` statement pays ~1–1.5 ms more Postgres planning time on the first few puts; on a
@@ -467,7 +470,7 @@ to application-level hope.
 - **What upstream locks, and why we don't need to:** Up to 3.2.0, `AsyncPostgresSaver` wrapped
   every cursor in `async with self.lock:` (`langgraph/checkpoint/postgres/aio.py:428`), serializing
   all threads on a saver. 3.3.0 takes that lock only when the saver is on a single connection
-  (`aio.py:430-433`); its sync `PostgresSaver` still takes one on every cursor, on a pool too
+  (`aio.py:430-433`), which is what `from_conn_string` opens; its sync `PostgresSaver` still takes one on every cursor, on a pool too
   (`__init__.py:487`). A comprehensive trace of 6 real LangGraph topologies across `sync`,
   `async`, and `exit` durabilities ([write-ordering.md](design/write-ordering.md)) proved two
   structural facts:
@@ -607,7 +610,7 @@ Not every value benefits from patching:
 - **Patch floor (`MIN_PATCH_BYTES = 1024`):** An `opc_blob_patch` side row plus its two indexes
   costs ~360 B on disk. Benchmark 9 showed that patching 256–512 B values used **1.03–1.31×**
   upstream's value storage and slowed wide 50-channel reads. Separating the patch floor at 1 KiB
-  brought value storage down to **0.79–1.02×** upstream and made 50-channel `aget_tuple` reads
+  brought value storage down to **0.79–1.02×** upstream 3.2.0 and made 50-channel `aget_tuple` reads
   **2.9× faster** (10.06 ms → 3.50 ms; [ADR-0031](adr/0031-patch-floor.md)).
 - **Bidirectional `PATCH_FRACTION = 0.25`:**
   1. Rejects patches larger than `0.25 * base.stored_len` → triggers automatic rebasing to a fresh
@@ -709,7 +712,7 @@ query plans:
   fetching all pending writes and seeds (resolving patched snapshots too) in one SQL round trip.
   Uses a fast `depth < 256` cycle guard (falling back to a single uncorrelated count only past depth
   256) instead of SQL `CYCLE` path arrays. On forked threads, this makes `DeltaChannel` reads
-  **6–7× faster** than upstream's 1,024-row paged scan.
+  **6–7× faster** than upstream 3.2.0's 1,024-row paged scan.
 - **HOT (Heap-Only Tuple) updates on `opc_thread_head`:** `opc_thread_head` is created with
   `WITH (fillfactor = 70)` and **no secondary indexes** (not even on `touched_at`,
   [ADR-0024](adr/0024-no-head-time-index.md)). Because no indexed column changes on `head_id` / `seq`
