@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-23
+
 ### Fixed
 
 - The sync saver could still hang when Python's garbage collector closed one of its iterators while
