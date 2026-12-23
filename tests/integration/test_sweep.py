@@ -10,14 +10,22 @@ deterministic, not timed: a barrier or a paused cursor holds a statement.
 from __future__ import annotations
 
 import asyncio
+import random
+import sys
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import AsyncConnection, AsyncCursor, sql
-from psycopg.conninfo import make_conninfo
+from psycopg import (
+    AsyncConnection,
+    AsyncCursor,
+    IsolationLevel,
+    OperationalError,
+    sql,
+)
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import (
@@ -26,6 +34,13 @@ from open_postgres_checkpointer import (
     SweepReport,
     ThreadConflictError,
     _sql,
+    aio,
+)
+from open_postgres_checkpointer.ext import (
+    aarchive_expired,
+    aexport_thread_stream,
+    aimport_thread_stream,
+    asweep_thin,
 )
 
 from ._lifecycle import (
@@ -33,15 +48,18 @@ from ._lifecycle import (
     META,
     TABLES,
     Barrier,
+    all_read_back,
     backdate,
     barrier,
     big_graph,
+    clocks_moved,
     config,
     continuing_config,
     counts,
     execute,
     fail_checkpoint_deletes,
     fetch,
+    grow,
     head_row,
     id_versioned_checkpoint,
     install_barrier,
@@ -59,7 +77,13 @@ from ._lifecycle import (
 from .conftest import _Chat, _chat_graph, _subgraph_graph, saver_with_cursor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Coroutine,
+    )
 
     from psycopg.abc import Query
 
@@ -73,9 +97,11 @@ async def _delete_ours(saver: AsyncOpenPostgresCheckpointer, _db: str) -> None:
     await saver.adelete_thread("t")
 
 
-async def _delete_upstream(_saver: AsyncOpenPostgresCheckpointer, db: str) -> None:
+async def _delete_upstream(
+    _saver: AsyncOpenPostgresCheckpointer, db: str, thread: str = "t"
+) -> None:
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        await upstream.adelete_thread("t")  # leaves our head row
+        await upstream.adelete_thread(thread)  # leaves our head row
 
 
 @pytest.mark.parametrize(
@@ -244,6 +270,67 @@ async def test_e2_10_only_a_thread_idle_past_the_threshold_is_swept_then_its_run
         await put_checkpoint(ours, running, "02")
     assert await root_ids(db, "t") == []
     assert await head_row(db, "t") is None
+
+
+@pytest.mark.parametrize(
+    ("forward", "idle", "swept"), [(True, "23:30", 0), (False, "24:30", 1)]
+)
+async def test_a_day_is_24_hours_across_a_clock_change(
+    ours: AsyncOpenPostgresCheckpointer, db: str, forward: bool, idle: str, swept: int
+) -> None:
+    await put_checkpoint(ours, config("t"), "01")
+    await execute(
+        db, "UPDATE opc_thread_head SET touched_at = now() - %s::interval", (idle,)
+    )
+    uri = clocks_moved(db, forward=forward)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        report = await saver.asweep_expired(timedelta(days=1))
+
+    assert report == SweepReport(swept=swept, skipped=0, failed=0, more=False)
+
+
+@pytest.mark.parametrize("row_left", [False, True], ids=["new-row", "row-left"])
+async def test_an_imported_thread_is_idle_from_the_end_of_its_import(
+    ours: AsyncOpenPostgresCheckpointer, db: str, row_left: bool
+) -> None:
+    """The import is one transaction, open while its bundle arrives, and ``now()`` is that
+    transaction's start: after a slow import the next sweep would delete the new thread.
+    Upstream's delete of an earlier thread leaves a head row, which the import updates."""
+    if row_left:
+        await put_checkpoint(ours, config("dst"), "01")
+        await _delete_upstream(ours, db, "dst")
+    random_bytes = random.Random(0).randbytes
+    last = config("src")
+    for step in range(25):  # past the 8 MiB an import reads before its first insert
+        last = await put_checkpoint(
+            ours, last, f"{step:02}", [random_bytes(200_000).hex()]
+        )
+    bundle = b"".join([part async for part in aexport_thread_stream(ours, "src")])
+
+    last_bytes_at: list[tuple[Any, ...]] = []
+
+    async def arriving() -> AsyncGenerator[bytes]:
+        yield bundle[:-20]
+        last_bytes_at.extend(await fetch(db, "SELECT clock_timestamp()"))
+        yield bundle[-20:]
+
+    await aimport_thread_stream(ours, arriving(), target_thread_id="dst")
+
+    touched_at = await fetch(
+        db, "SELECT touched_at FROM opc_thread_head WHERE thread_id = 'dst'"
+    )
+    assert touched_at > last_bytes_at
+
+
+async def test_a_period_longer_than_the_calendar_expires_nothing(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """``timedelta.max`` is how a tenant that never expires is written."""
+    await put_checkpoint(ours, config("t"), "01")
+
+    report = await ours.asweep_expired(timedelta.max)
+
+    assert report == SweepReport(swept=0, skipped=0, failed=0, more=False)
 
 
 async def test_a_thread_written_after_the_sweep_picked_it_is_not_swept(
@@ -441,6 +528,51 @@ async def test_a_write_committing_after_the_sweeps_snapshot_but_before_its_lock_
     assert await head_row(db, "t") is None
 
 
+async def _repeatable_read_by_default(db: str) -> None:
+    await execute(
+        db,
+        sql.SQL(
+            "ALTER DATABASE {} SET default_transaction_isolation = 'repeatable read'"
+        ).format(sql.Identifier(conninfo_to_dict(db)["dbname"])),  # pyright: ignore[reportArgumentType]
+    )
+
+
+async def _archive(saver: AsyncOpenPostgresCheckpointer) -> None:
+    async def write(_thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        async for _ in chunks:
+            pass
+
+    async def discard(_thread_id: str, /) -> None:
+        pass
+
+    await aarchive_expired(saver, timedelta(0), write, discard=discard)
+
+
+async def _sweep(saver: AsyncOpenPostgresCheckpointer) -> None:
+    await saver.asweep_expired(timedelta(0))
+
+
+@pytest.mark.parametrize("expire", [_sweep, _archive], ids=["sweep", "archive"])
+async def test_expiry_on_a_repeatable_read_database_leaves_no_rows_without_a_head_row(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    expire: Callable[[AsyncOpenPostgresCheckpointer], Coroutine[Any, Any, None]],
+) -> None:
+    """The delete needs a snapshot newer than its lock's, which only READ COMMITTED gives;
+    a database may default to another level, and the delete must not inherit it."""
+    await put_checkpoint(ours, config("t"), "01")
+    await _repeatable_read_by_default(db)
+    async with _sweeper_held_before_its_lock(db) as (sweeper, held):
+        expiring = asyncio.create_task(expire(sweeper))
+        await held.reached()  # past its snapshot, the head row not yet locked
+        await _writes(ours, "t")  # commits
+        await held.release()
+        await expiring
+
+    left = await counts(db, "t")
+    assert (await head_row(db, "t") is not None) or left == dict.fromkeys(TABLES, 0)
+
+
 @_KEY_SHARE_WRITERS
 async def test_a_write_arriving_while_the_sweep_holds_the_head_row_waits_then_still_expires(
     ours: AsyncOpenPostgresCheckpointer,
@@ -531,6 +663,53 @@ async def test_writes_racing_the_delete_of_their_thread_are_deleted_too(
     assert await head_row(db, "t") is None
 
 
+async def test_writes_racing_a_delete_on_a_repeatable_read_database_are_deleted_too(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The delete must not read the snapshot its lock's statement took while the writes
+    were uncommitted."""
+    await put_checkpoint(ours, config("t"), "01")
+    await install_barrier(db, "checkpoint_writes", "t")
+    await _repeatable_read_by_default(db)
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as deleter,
+        barrier(db) as held,
+    ):
+        writes = asyncio.create_task(_writes(ours, "t"))
+        await held.reached()
+        deleting = asyncio.create_task(deleter.adelete_thread("t"))
+        await held.reached(2)  # the delete waits on the head row the writes hold
+        await held.release()
+        await writes
+        await deleting
+
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+
+
+async def test_a_delete_and_a_sweep_give_the_connection_its_isolation_level_back(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The pool can be the application's, whose own transactions rely on its level."""
+
+    async def configure(conn: AsyncConnection[Any]) -> None:
+        await conn.set_isolation_level(IsolationLevel.SERIALIZABLE)
+
+    for thread in ("bad", "good", "t"):
+        await put_checkpoint(ours, config(thread), "01")
+    await fail_checkpoint_deletes(db, "bad", "40001")
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db, min_size=1, kwargs={"autocommit": True}, configure=configure, open=False
+    )
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        await saver.adelete_thread("t")
+        report = await saver.asweep_expired(timedelta(0))
+        async with pool.connection() as conn:
+            level = conn.isolation_level
+
+    assert report == SweepReport(swept=1, skipped=0, failed=1, more=False)
+    assert level == IsolationLevel.SERIALIZABLE
+
+
 async def test_a_subgraph_put_after_its_thread_was_swept_still_expires(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
@@ -605,6 +784,16 @@ async def test_a_sweep_takes_at_most_max_threads_and_says_more_are_waiting(
     assert second == SweepReport(swept=1, skipped=0, failed=0, more=False)
 
 
+async def test_a_sweep_with_the_largest_max_threads_takes_every_thread(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await put_checkpoint(ours, config("t"), "01")
+
+    report = await ours.asweep_expired(timedelta(0), max_threads=sys.maxsize)
+
+    assert report == SweepReport(swept=1, skipped=0, failed=0, more=False)
+
+
 @pytest.mark.parametrize("n", [1, 2])
 async def test_a_sweep_taking_exactly_max_threads_says_none_are_waiting(
     ours: AsyncOpenPostgresCheckpointer, n: int
@@ -667,6 +856,91 @@ async def test_a_sweep_hands_its_connection_to_a_waiting_client_between_threads(
 
     assert sweep.result() == SweepReport(swept=3, skipped=0, failed=0, more=False)
     assert sent == ["sweep", "read", "sweep", "sweep"]
+
+
+async def test_a_sweep_that_gets_no_connection_back_still_names_what_it_deleted(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The client it gave its connection to keeps it past the pool's timeout. ``t0`` is
+    gone by then, and no later call can name it, so what the application keeps beside the
+    thread would never be deleted."""
+    for i in range(3):
+        await put_checkpoint(ours, config(f"t{i}"), "01")
+    async with (
+        paused_before(db, _sql.SWEEP_DELETE_SQL, pool_size=1) as (saver, arrived, go),
+        asyncio.timeout(30),
+    ):
+        saver.pool.timeout = 0.2
+
+        async def keep_the_connection() -> None:
+            async with saver.pool.connection(timeout=30):
+                await asyncio.wait([sweep])
+
+        sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
+        await arrived.wait()
+        client = asyncio.create_task(keep_the_connection())
+        while not saver.pool.get_stats()["requests_waiting"]:
+            await asyncio.sleep(0.01)
+        go.set()
+        await client
+        report = await sweep
+        rest = await saver.asweep_expired(timedelta(0))
+
+    assert (report.thread_ids, report.more) == (("t0",), True)
+    assert (rest.thread_ids, rest.more) == (("t1", "t2"), False)
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+async def test_a_sweep_that_loses_its_connection_names_what_it_deleted_or_raises(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    nth: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Killed before the ``nth`` thread's delete. With nothing deleted there is nothing to
+    name, and the error must not look like a pass that found no work."""
+    for i in range(3):
+        await put_checkpoint(ours, config(f"t{i}"), "01")
+    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, nth) as (saver, arrived, go):
+        sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()
+        await execute(
+            db,
+            """SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+               WHERE datname = current_database() AND state = 'idle in transaction'""",
+        )
+        go.set()
+        if nth == 1:
+            with pytest.raises(OperationalError):
+                await sweep
+        else:
+            report = await sweep
+            assert report == SweepReport(swept=1, skipped=0, failed=0, more=True)
+            assert report.thread_ids == ("t0",)
+            (record,) = [r for r in caplog.records if r.name == aio.__name__]
+            assert record.exc_info is not None
+            assert isinstance(record.exc_info[1], OperationalError)
+        rest = await saver.asweep_expired(timedelta(0))
+
+    assert rest.thread_ids == ("t0", "t1", "t2")[nth - 1 :]
+
+
+async def test_a_thread_someone_pinned_at_infinity_is_never_idle(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread in ("pinned", "t"):
+        await grow(ours, thread, 2)
+    await execute(
+        db,
+        "UPDATE opc_thread_head SET touched_at = 'infinity' WHERE thread_id = 'pinned'",
+    )
+
+    thinned = await asweep_thin(ours, timedelta(0), keep_last=1)
+    swept = await ours.asweep_expired(timedelta(0))
+
+    assert (thinned.thread_ids, swept.thread_ids) == (("t",), ("t",))
+    assert await all_read_back(ours, "pinned") == 2
 
 
 async def test_a_saver_closed_during_a_sweep_stops_it_before_the_next_thread(
@@ -751,10 +1025,10 @@ async def test_two_sweeps_at_once_sweep_each_thread_exactly_once(
 @asynccontextmanager
 async def _paused_at(
     uri: str, statement: str, nth: int
-) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event]]:
-    """A saver that, about to send ``statement`` for the ``nth`` time, sets the event
-    and waits until cancelled."""
-    arrived = asyncio.Event()
+) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
+    """A saver that, about to send ``statement`` for the ``nth`` time, sets the first event
+    and waits for the second."""
+    arrived, go = asyncio.Event(), asyncio.Event()
     sent = 0
 
     class Pausing(AsyncCursor[Any]):
@@ -764,11 +1038,11 @@ async def _paused_at(
                 sent += 1
                 if sent == nth:
                     arrived.set()
-                    await asyncio.Event().wait()
+                    await go.wait()
             return await super().execute(query, *args, **kwargs)
 
     async with saver_with_cursor(uri, Pausing) as saver:
-        yield saver, arrived
+        yield saver, arrived, go
 
 
 async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_or_gone(
@@ -779,7 +1053,7 @@ async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_o
     gone with the cancelled transaction."""
     for thread in ("t0", "t1", "t2"):
         await put_checkpoint(ours, config(thread), "01")
-    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived):
+    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived, _go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
             await arrived.wait()

@@ -1,16 +1,18 @@
 ---
 type: gotcha
 title: A/B runs on a Coder workspace can still be contended; check each run before quoting
-description: "just bench-ab on a Coder workspace can table contended runs: it neither stops nor repeats them, so check each run's contended before quoting."
+description: "just bench-ab on a Coder workspace can table contended runs, and contended ignores CPU steal: check each run's contended, the steal and the upstream arm before quoting."
 tags: [benchmarks]
 triggers:
   commands: [just bench-ab, benchmarks/_ab.py]
-generated: {by: okf-wiki/unknown, at: 2026-12-22T10:01:43Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-22T10:01:43Z, commit: a66c4c01b395}
+  - {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z, commit: 600679e023c8}
 sources:
   - {id: s1, resource: benchmarks/_ab.py, title: "bench-ab runs base, fix, base, fix and tables every run it is given"}
   - {id: s2, resource: https://github.com/davidallada/open-postgres-checkpointer/pull/138, title: "PR 138 branch feat/compression-level, _ab.md of deac8ae against 19522ce"}
+  - {id: s3, resource: benchmarks/_facts.py, title: contended is computed from the load average and PSI io full only}
 ---
 
 # A/B runs on a Coder workspace can still be contended; check each run before quoting
@@ -30,6 +32,9 @@ the `HOST_SAMPLE_S` interval during a run.
 
 - `bench-ab` neither stops nor repeats a contended run[^s1].
 - `summarize` tables every directory it is given, whatever its `contended` verdict[^s1].
+- `contended: false` does not mean a quiet host. It looks at the load average and at IO stalls, not at
+  CPU time the hypervisor gave to others (steal)[^s3]. Reported from an A/B of 2026-12-23, not committed
+  and not measured again: with 3 to 26 % steal the upstream arm moved by -22 to +61 %.
 
 ## What works
 
@@ -40,6 +45,8 @@ the `HOST_SAMPLE_S` interval during a run.
 - Then run `_ab.py --summarize <base dirs> <fix dirs>`. It writes `_ab.md` into the last directory
   named, so name a fix directory last, and do not commit the `_ab.md` of the first try. The four
   clean runs tabled with any tags[^s1].
+- Sample steal during a run (the eighth number of the `cpu` line in `/proc/stat`), and compare base with
+  base in alternating blocks. If those two differ, the host does not give a verdict.
 - Use the upstream arm to tell host drift from a real change. Upstream runs none of our code.
   For the threshold and sampling, see [dev-host-benchmarks-io-contended](./dev-host-benchmarks-io-contended.md).
 
@@ -48,9 +55,9 @@ the `HOST_SAMPLE_S` interval during a run.
 - observed: in the uncontended run table[^s2], ours `put_mean` on `W-graph N=400` read +22.7%
   against the base. The upstream arm, which runs none of our code, read +19.2% on the same row.
   Comparing with the upstream arm showed the shift was the host.
-- The evidence is committed on the PR branch, not on main yet: see
-  https://github.com/davidallada/open-postgres-checkpointer/pull/138.
+- The table is in `benchmarks/results/2026-12-22-deac8ae-r2/_ab.md`.
 
 ## Verify
 
 - `benchmarks/_ab.py` :: `summarize`
+- `benchmarks/_facts.py` :: `"contended": (io_peak is not None and io_peak >= IO_FULL_LIMIT)`

@@ -154,6 +154,23 @@ async def test_only_idle_matching_threads_go_up_to_max_threads(
     assert left == [("b1",), ("busy",)]
 
 
+async def test_the_largest_max_threads_takes_every_thread(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await grow(ours, "t", 1)
+    store = Store()
+
+    report = await aarchive_expired(
+        ours,
+        timedelta(0),
+        store.write,
+        discard=store.discard,
+        max_threads=sys.maxsize,
+    )
+
+    assert (report.thread_ids, report.more) == (("t",), False)
+
+
 async def test_a_frozen_thread_is_archived(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

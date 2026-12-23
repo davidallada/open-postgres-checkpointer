@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 import re
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -776,6 +777,21 @@ def test_encode_respects_custom_patch_config() -> None:
         "msgpack",
         mid_raw,
     )
+
+
+@pytest.mark.parametrize("fraction", [5e-324, sys.float_info.min])
+def test_the_smallest_patch_fraction_stores_a_full_copy(fraction: float) -> None:
+    """``PatchConfig`` accepts any fraction above 0. One this small keeps no patch, so the
+    value is stored whole; dividing a length by it must not overflow."""
+    config = PatchConfig(patch_fraction=fraction)
+    base_raw = _text(8000)
+    base = Base.from_raw("1", base_raw, len(compress(base_raw)))
+    grown = base_raw + b" one more word"
+
+    stored = encode("msgpack", grown, base, version="2", config=config)
+
+    assert stored.typ == FULL_PREFIX + "msgpack"
+    assert decode(stored.typ, stored.blob, None, "grown") == ("msgpack", grown)
 
 
 def test_compression_level_sets_full_copies_and_leaves_patches_alone() -> None:

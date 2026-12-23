@@ -9,11 +9,42 @@ from typing import TYPE_CHECKING, Any
 from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
+
+    from psycopg import Error
+
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
+
+
+#: What a prune raises when another transaction changed the thread meanwhile.
+CONFLICTS: tuple[type[Error], ...] = (
+    ForeignKeyViolation,
+    SerializationFailure,
+    DeadlockDetected,
+)
+
+
+async def prune_each(
+    thread_ids: Sequence[str],
+    prune: Callable[[str], Awaitable[object]],
+    *,
+    failures: tuple[type[Error], ...] = CONFLICTS,
+) -> list[str]:
+    """``prune`` each thread, going on past one that raises one of ``failures``. Returns the
+    threads that did not. One per call: a prune of several stops at the first that fails."""
+    pruned: list[str] = []
+    for thread_id in thread_ids:
+        try:
+            await prune(thread_id)
+        except failures:
+            continue
+        pruned.append(thread_id)
+    return pruned
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,24 +123,22 @@ async def asweep_thin(
             raise ValueError(msg)
     # 1. Pick the threads. One extra tells whether more wait.
     rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-        _ext_sql.THIN_CANDIDATES_SQL,
+        _ext_sql.THIN_CANDIDATES_FIRST_SQL
+        if after_thread is None
+        else _ext_sql.THIN_CANDIDATES_SQL,
         {
             "idle_for": idle_for,
             "keep_last": keep_last,
             "filter": Jsonb(filter or {}),  # every metadata object contains {}
-            "after_thread": after_thread or "",
-            "limit": max_threads + 1,
+            "after_thread": after_thread,
+            "limit": _core_sql.one_more(max_threads),
         },
     )
     picked = [row["thread_id"] for row in rows[:max_threads]]
-    # 2. Prune one per call: aprune stops at the first thread that fails.
-    pruned: list[str] = []
-    for thread_id in picked:
-        try:
-            await saver.aprune([thread_id], keep_last=keep_last)
-        except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
-            continue
-        pruned.append(thread_id)
+    # 2. Prune them.
+    pruned = await prune_each(
+        picked, lambda thread_id: saver.aprune([thread_id], keep_last=keep_last)
+    )
     return ThinReport(
         thread_ids=tuple(pruned),
         failed=len(picked) - len(pruned),

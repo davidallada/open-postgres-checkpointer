@@ -17,6 +17,7 @@ import operator
 import random
 import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
@@ -25,6 +26,7 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, AsyncCursor, sql
+from psycopg.conninfo import make_conninfo
 
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
@@ -405,6 +407,16 @@ async def backdate(uri: str, thread: str) -> None:
     )
 
 
+def clocks_moved(uri: str, *, forward: bool) -> str:
+    """``uri`` for sessions in a time zone that moved its clocks by an hour 12 hours ago:
+    the same local time yesterday is 23 hours back if ``forward``, else 25."""
+    now = datetime.now(UTC)
+    moved, month = now - timedelta(hours=12), timedelta(days=30)
+    summer = (moved, now + month) if forward else (now - month, moved)
+    rule = ",".join(f"{d.timetuple().tm_yday - 1}/{d.hour}" for d in summer)
+    return make_conninfo(uri, options=f"-c timezone=STD0DST-1,{rule}")
+
+
 async def fail_checkpoint_deletes(uri: str, thread: str, sqlstate: str) -> None:
     """Make every delete of ``thread``'s checkpoints fail with ``sqlstate``, where a
     patching writer or a concurrent transaction would raise it."""
@@ -665,7 +677,7 @@ async def barrier(uri: str) -> AsyncGenerator[Barrier]:
 
 @asynccontextmanager
 async def paused_before(
-    uri: str, statement: str
+    uri: str, statement: str, *, pool_size: int = 4
 ) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
     """A saver that, about to send ``statement``, sets the first event and waits for the
     second: a seam between two statements of one transaction, which a trigger cannot
@@ -679,7 +691,7 @@ async def paused_before(
                 await go.wait()
             return await super().execute(query, *args, **kwargs)
 
-    async with saver_with_cursor(uri, Pausing) as saver:
+    async with saver_with_cursor(uri, Pausing, pool_size=pool_size) as saver:
         yield saver, arrived, go
 
 

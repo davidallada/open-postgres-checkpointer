@@ -328,16 +328,42 @@ async def test_statistics_sizes_and_dead_rows(db: str) -> None:
         ) == [(table.table_bytes + table.index_bytes + table.toast_bytes,)]
 
 
+async def test_no_statistics_are_asked_for_a_table_whose_rows_are_all_deleted(
+    db: str,
+) -> None:
+    """``rehydrate`` empties ``opc_blob_patch``, and its pages stay until ``VACUUM``. The
+    ``ANALYZE`` the note asks for stores no statistics for a table without rows, so the note
+    would never go away."""
+    await execute(db, "ALTER TABLE opc_blob_patch SET (autovacuum_enabled = false)")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 5)
+    assert ("no_statistics", "opc_blob_patch") in _found((await _status(db)).notes)
+    await execute(db, "DELETE FROM opc_blob_patch")
+    await execute(db, "ANALYZE")
+    assert _found((await _status(db)).notes) == []
+
+
+async def test_statistics_are_asked_for_a_table_that_was_empty_when_analyzed(
+    db: str,
+) -> None:
+    """A new database that was analyzed before its first thread needs the note all the same."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await execute(db, "ALTER TABLE checkpoints SET (autovacuum_enabled = false)")
+        await execute(db, "ANALYZE")
+        assert _found((await _status(db)).notes) == []
+        await grow(saver, "t", 5)
+    assert ("no_statistics", "checkpoints") in _found((await _status(db)).notes)
+
+
 async def test_tables_are_found_through_the_search_path(db: str) -> None:
     """The saver's tables in a schema of their own, beside a set in ``public`` that is
     broken: only the connection's ``search_path`` says which one it uses."""
     await execute(db, 'CREATE SCHEMA "My App"')
+    alone = make_conninfo(db, options='-csearch_path="My\\ App"')
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(alone) as saver:
+        await saver.setup()  # with public in the path it would use the tables there
     uri = make_conninfo(db, options='-csearch_path="My\\ App",public')
     async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
-        # an unqualified name finds public's ledgers, so the copy has to be made first
-        for ledger in sorted(_LEDGERS):
-            await execute(uri, f'CREATE TABLE "My App".{ledger} (v int PRIMARY KEY)')  # pyright: ignore[reportArgumentType]
-        await saver.setup()
         await grow(saver, "t", 1)
         await execute(db, "DROP TABLE public.opc_blob_patch")
         await _invalidate(db, "public.checkpoints_thread_id_idx")

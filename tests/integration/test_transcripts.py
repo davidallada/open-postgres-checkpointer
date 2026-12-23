@@ -289,6 +289,20 @@ async def test_a_put_without_a_transcript_is_one_statement_and_stores_none(
     assert (await _dump(db))["opc_transcript"] == []
 
 
+async def test_an_entry_that_grows_during_its_put_is_stored_as_it_was(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """LangGraph's serde returns a ``bytearray`` itself, not a copy."""
+    live = bytearray(b"before")
+    async with paused_before(db, _sql.PUT_SQL) as (writer, paused, go):
+        putting = asyncio.create_task(_put(writer, "t", [cast("Any", live)]))
+        await paused.wait()
+        live += b" and after"
+        go.set()
+        turn = await putting
+    assert await _texts(ours, turn) == [b"before"]
+
+
 async def test_a_put_the_fence_refuses_stores_no_entry(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:

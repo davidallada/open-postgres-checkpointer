@@ -32,7 +32,7 @@ from psycopg.types.numeric import Int4
 from open_postgres_checkpointer import _connection, _patch, _sql
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from langgraph.checkpoint.serde.base import SerializerProtocol
     from psycopg import AsyncConnection
@@ -239,15 +239,15 @@ def as_write(value: WriteShape | RefShape) -> WriteShape:
 def serialize(
     writes: Mapping[str, WriteShape],
     versions: Mapping[str, str],
-    serde: SerializerProtocol,
+    dump: Callable[[Any], tuple[str, bytes]],
     config: _patch.PatchConfig,
 ) -> Pending:
-    """Serialize and compress the entries of ``writes`` (call on the codec thread)."""
+    """Serialize the entries of ``writes`` with ``dump``, the saver's ``_dump``, and compress
+    them (call on the codec thread)."""
     entries: list[_StoredEntry] = []
     for w in writes.values():
         for e in w.entries:
-            typ, raw = serde.dumps_typed(e.value)
-            _patch.refuse_reserved_type(typ)
+            typ, raw = dump(e.value)
             encoded = _patch.encode(typ, raw, None, version="", config=config)
             entries.append(_StoredEntry(w.transcript_id, e.seq, e.message_id, encoded))
     return Pending(writes, versions, entries)

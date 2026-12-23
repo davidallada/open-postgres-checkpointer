@@ -83,11 +83,15 @@ _THREAD_TABLES: Final = frozenset(
 # to_regclass resolves a name through the connection's search_path, as the saver's own
 # statements do. pg_stats shows a role only the tables it can SELECT from, and none whose
 # row security applies to it, so for those "no row" is no answer: NULL.
+#
+# A table without rows can have pages: those of deleted rows, until VACUUM truncates them. One
+# that VACUUM or ANALYZE found empty (``reltuples`` 0) may have rows again once it has grown.
 _RELATIONS_SQL: Final[LiteralString] = """
 SELECT r.name, n.nspname AS schema, format('%%I.%%I', n.nspname, c.relname) AS qualified,
        CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint END AS estimated_rows,
        CASE WHEN NOT pg_is_in_recovery() THEN pg_stat_get_dead_tuples(c.oid) END AS dead_rows,
-       pg_relation_size(c.oid) > 0 AS has_pages,
+       pg_relation_size(c.oid) > CASE WHEN c.reltuples = 0
+           THEN c.relpages * current_setting('block_size')::bigint ELSE 0 END AS may_have_rows,
        pg_table_size(c.oid) - t.bytes AS table_bytes,
        pg_indexes_size(c.oid) AS index_bytes,
        t.bytes AS toast_bytes,
@@ -418,7 +422,7 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
         )
         for name, row in relations.items()
         if name in _THREAD_TABLES
-        and row["has_pages"]
+        and row["may_have_rows"]
         and row["has_statistics"] is False
     ]
     return DatabaseStatus(
