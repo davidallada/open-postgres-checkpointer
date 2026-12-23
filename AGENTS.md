@@ -87,7 +87,7 @@ Issues are tracked on GitHub: <https://github.com/davidallada/open-postgres-chec
 ## Upstream reference
 
 There is no `langgraph/` clone in this repository. Cite upstream by installed package version and path inside it (for example
-`langgraph/checkpoint/postgres/base.py` in `langgraph-checkpoint-postgres` 3.2.0).
+`langgraph/checkpoint/postgres/base.py` in `langgraph-checkpoint-postgres` 3.3.0).
 
 ## Dependency holds
 
@@ -95,7 +95,7 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
   `asyncio.iscoroutinefunction` (deprecated on Python 3.14; it turns into a test-collection failure).
   Re-apply with `uv lock --upgrade-package pytest==9.1.1`, never by editing the lock. Why:
   [`.wiki/langsmith-plugin-masks-py314-deprecation.md`](.wiki/langsmith-plugin-masks-py314-deprecation.md).
-- `langgraph-checkpoint-postgres` is pinned to 3.2.0 in the test group; the weekly `upstream-drift`
+- `langgraph-checkpoint-postgres` is pinned to 3.3.0 in the test group; the weekly `upstream-drift`
   workflow upgrades langgraph, the checkpoint packages, psycopg, psycopg-pool and
   backports.zstd, then runs the
   vendored-migrations, contract and write-ordering checks, the corpus (and its regeneration),

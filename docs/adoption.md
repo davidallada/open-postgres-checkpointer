@@ -6,7 +6,7 @@ the same database, without migrating data. The way back is [Rolling back](rollba
 ## What you need
 
 - The Python, PostgreSQL and `psycopg` versions in [Supported versions](#supported-versions).
-- A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0,
+- A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0 or 3.3.0 (the same list),
   or an empty one. The saver checks upstream's migration ledger on its first operation and raises
   `MigrationError` unless `setup()` has brought it to the head this saver knows.
 - Every pooled connection in autocommit mode. `from_conn_string` sets that up; a pool you build
@@ -562,13 +562,13 @@ while True:
 
 Figures below come from the benchmark cases in
 [benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md)
-on PostgreSQL 16, run before the first release.
+on PostgreSQL 16, run before the first release against upstream 3.2.0.
 
 - On a `DeltaChannel` graph, where upstream's `put` is already cheap, ours pays about 1–1.5 ms
   more per `put` on a new connection, planning its larger statement; on a pool that stays open it
   is 0.72–1.16× upstream's. Keep the saver's pool open across runs, not one per request.
 - At 8 concurrent threads on one saver, the plain graph's `put` p50 is 3.6–5.2× its
-  single-thread p50, below upstream's at the same concurrency. The time is spent
+  single-thread p50, below upstream 3.2.0's at the same concurrency. The time is spent
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
@@ -657,7 +657,7 @@ the saver does not retry it. Not tested.
 | Python | 3.11, 3.12, 3.13, 3.14 (CI runs the unit suite on each; the integration suite runs on 3.13 and 3.14) |
 | PostgreSQL | 15 and 16, required in the weekly integration matrix; 17 and 18 run in that matrix as early warning, without failing it |
 | `langgraph-checkpoint` | 4.3.1 up to, not including, 5 |
-| `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 (not a dependency: the saver carries its migrations) |
+| `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 and 3.3.0, which are the same (not a dependency: the saver carries its migrations) |
 | `psycopg` | 3.3.6 or newer (older versions can hang when a task is cancelled on Python 3.11) |
 | `psycopg-pool` | 3.2 or newer |
 
@@ -753,7 +753,7 @@ duplicate row.
 
 ## When upstream adds a migration
 
-The saver carries upstream's migrations as of `langgraph-checkpoint-postgres` 3.2.0 (version 9 in
+The saver carries upstream's migrations as of `langgraph-checkpoint-postgres` 3.3.0 (version 9 in
 `checkpoint_migrations`) and refuses a database whose ledger records a newer version, raising
 `MigrationError`: a newer upstream's tables may differ from the ones this saver writes. So:
 

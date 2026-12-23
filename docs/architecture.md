@@ -59,7 +59,7 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
 ## 3. Tables
 
 - **Upstream's four tables, created by upstream's own migration list run verbatim** under
-  upstream's version numbers (head is 9 in `langgraph-checkpoint-postgres` 3.2.0). At start-up the
+  upstream's version numbers (head is 9 in `langgraph-checkpoint-postgres` 3.2.0 and 3.3.0). At start-up the
   saver checks the recorded head and refuses a head it does not know.
 - **Our tables**, tracked in a migration ledger of our own: `opc_blob_patch` (which stored value is
   a patch, and against which full copy), `opc_thread_head` (fence generation, head checkpoint and
@@ -121,8 +121,9 @@ Pending writes of `MIN_COMPRESS_BYTES` and up are compressed when that makes the
 
 ## 6. Concurrency
 
-Upstream holds one lock for the whole saver. We hold none across threads, and no per-thread gate
-either: a trace ([write ordering without a lock](design/write-ordering.md)) showed that within one run
+Upstream's savers hold one lock for the whole saver, except its async saver on a pool since 3.3.0.
+`AsyncPostgresSaver.from_conn_string` opens a single connection, so it still locks. We hold none
+across threads, and no per-thread gate either: a trace ([write ordering without a lock](design/write-ordering.md)) showed that within one run
 LangGraph already submits checkpoint writes in order, and that two concurrent runs on one thread
 fork it whatever the saver does — that is the fence's job (§8).
 `tests/ordering/test_write_ordering_trace.py` and `tests/integration/test_write_ordering_postgres.py`
@@ -223,7 +224,7 @@ saver.
 2. **Upstream changes its storage between minor releases.** 3.2.0 changed write ordering and added
    `prune`. The migration-head check and the weekly `upstream-drift` workflow are the guards.
 3. **Against `DeltaChannel`, we roughly tie on disk.** On a 400-step `DeltaChannel` graph this
-   saver uses ~0.95× upstream's disk (and ~0.83× at 10 MB). The main gain on `DeltaChannel`
+   saver uses ~0.95× upstream 3.2.0's disk (and ~0.83× at 10 MB). The main gain on `DeltaChannel`
    threads is that `prune` and deletion work.
 4. **Memory in workers that hold many large threads.** The base cache bounds the bytes it accounts
    for, not the process's RSS; the allocator may keep freed buffers
