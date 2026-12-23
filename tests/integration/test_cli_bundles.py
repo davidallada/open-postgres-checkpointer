@@ -96,6 +96,21 @@ async def test_import_takes_a_version_1_bundle(
     assert await read_back(ours, "copy") == await read_back(ours, "t")
 
 
+async def test_an_import_succeeds_when_the_console_cannot_encode_its_thread_id(
+    ours: AsyncOpenPostgresCheckpointer, db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exit code 1 says nothing was written, so it must not follow a committed import."""
+    await run_turns(big_graph().compile(checkpointer=ours), "t", 1)
+    bundle = _opc("export", db, "--thread-id", "t", "--output", "-").stdout
+
+    monkeypatch.setenv("PYTHONIOENCODING", "latin-1")
+    args = ("import", db, "--input", "-", "--target-thread-id", "\u65e5\u672c")
+    done = _opc(*args, stdin=bundle)
+
+    assert await read_back(ours, "\u65e5\u672c") == await read_back(ours, "t")
+    assert done.returncode == 0, done.stderr.decode()[-200:]
+
+
 async def test_failures_exit_1_and_write_nothing(
     ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
 ) -> None:

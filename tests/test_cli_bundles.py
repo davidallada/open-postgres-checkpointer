@@ -138,6 +138,24 @@ def test_inspect_escapes_control_characters_from_the_bundle(
     assert "\x1b" not in capsys.readouterr().out
 
 
+def test_inspect_prints_a_name_the_console_cannot_encode(tmp_path: Path) -> None:
+    bundle = tmp_path / "t.bundle"
+    bundle.write_bytes(
+        frame(
+            record({"kind": "thread", "format_version": 2, "thread_id": "\u65e5\u672c"})
+            + end(checkpoints=0, blobs=0, writes=0)
+        )
+    )
+    done = subprocess.run(
+        [sys.executable, "-m", "open_postgres_checkpointer", "inspect", str(bundle)],
+        env={**os.environ, "PYTHONIOENCODING": "latin-1"},
+        capture_output=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith(b"Bundle format version 2, thread ")
+
+
 @pytest.mark.parametrize(
     ("data", "message"),
     [
