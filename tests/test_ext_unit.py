@@ -114,6 +114,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "alist_interrupted_threads",
         "aprune_older_than",
         "asweep_thin",
+        "athread_digest",
         "averify",
         "export_thread",
         "export_thread_stream",
@@ -136,6 +137,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "list_interrupted_threads",
         "prune_older_than",
         "sweep_thin",
+        "thread_digest",
         "verify",
     }
     assert set(ext.__all__) == expected

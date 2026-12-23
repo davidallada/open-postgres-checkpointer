@@ -18,6 +18,7 @@ Subcommands:
 - ``opc import [CONNINFO] --input FILE`` — read a bundle into an unoccupied thread.
 - ``opc inspect FILE`` — say what a bundle holds, without a database.
 - ``opc verify [CONNINFO]`` — check that every value this saver stored still decodes.
+- ``opc digest [CONNINFO]`` — print a hash of each thread's content, to compare two databases.
 - ``opc seed-heads [CONNINFO]`` — let sweeps find threads upstream created after setup.
 
 Also runnable via ``python -m open_postgres_checkpointer``.
@@ -49,7 +50,7 @@ import psycopg
 
 from open_postgres_checkpointer import _connection, _console, _migrations
 from open_postgres_checkpointer.__version__ import __version__
-from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -966,6 +967,62 @@ def _format_verification(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_DIGEST_PAGE: Final = 100
+"""Threads per listing."""
+
+
+async def _digest(
+    conn_string: str,
+    *,
+    thread_ids: Sequence[str] | None,
+    after_thread: str | None,
+    max_threads: int | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> bool:
+    """Print each thread's line as it is known; whether every thread asked for has one."""
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import digest
+
+    complete = True
+
+    def missed(thread_id: str, why: object) -> None:
+        nonlocal complete
+        complete = False
+        sys.stderr.write(f"opc digest: thread {thread_id!r}: {why}\n")
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        done = 0
+        more = True
+        while more and done != max_threads:
+            if thread_ids is not None:
+                page, more = list(dict.fromkeys(thread_ids)), False
+            else:
+                size = min(_DIGEST_PAGE, (max_threads or sys.maxsize) - done)
+                # one extra tells whether more wait
+                page = await digest.threads_page(saver, after_thread, size + 1)
+                more = len(page) > size
+                page = page[:size]
+            for thread_id in page:
+                try:
+                    line = await digest.athread_digest(saver, thread_id)
+                except PatchError as e:
+                    missed(thread_id, e)
+                    continue
+                if line is not None:
+                    sys.stdout.write(f"{line}  {thread_id!r}\n")
+                elif thread_ids is not None:  # a listed one was deleted since
+                    missed(thread_id, "it has no rows")
+            done += len(page)
+            after_thread = page[-1] if page else after_thread
+    if more:
+        # not on stdout, which holds only lines to compare
+        after = shlex.quote(f"--after-thread={after_thread}")
+        sys.stderr.write(f"More threads remain; pass {after} to continue.\n")
+    return complete
+
+
 def _prog_name() -> str | None:
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0.endswith("__main__.py"):
@@ -1083,6 +1140,7 @@ def _build_parser() -> tuple[
     _add_usage_parser(subparsers)
     _add_bundle_parsers(subparsers)
     _add_verify_parser(subparsers)
+    _add_digest_parser(subparsers)
     _add_archive_parser(subparsers)
     _add_thin_parser(subparsers)
     _add_delete_parser(subparsers)
@@ -1236,6 +1294,51 @@ def _add_verify_parser(
         help="start after this thread (pass a prior run's last_thread_id)",
     )
     parser.set_defaults(run=_run_verify, parser=parser)
+
+
+def _add_digest_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    parser = subparsers.add_parser(
+        "digest",
+        help="print a hash of each thread's content, to compare two databases",
+        description=(
+            "Print one line per thread: a hash of its checkpoints, values, pending writes "
+            + "and metadata, and its ID. A thread that lost nothing has the same line after "
+            + "a restore, a move to another database, compact and rehydrate. Compare two "
+            + "databases with diff, after sort: threads are listed in the order of the "
+            + "database's collation. Changes nothing. Exits 1 when a thread cannot be read, "
+            + "or one named by --thread-id has no rows; the others are still printed."
+        ),
+    )
+    parser.add_argument("conninfo", nargs="?", default="", help=_CONNINFO_HELP)
+    parser.add_argument(
+        "--prepare-threshold",
+        default=None,
+        metavar="{N|none}",
+        help=_PREPARE_THRESHOLD_HELP,
+    )
+    parser.add_argument(
+        "--thread-id",
+        action="append",
+        dest="thread_ids",
+        metavar="ID",
+        help="digest this thread instead of every thread (repeatable)",
+    )
+    parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="most threads to digest in this run (default: all)",
+    )
+    parser.add_argument(
+        "--after-thread",
+        default=None,
+        metavar="ID",
+        help="start after this thread (a prior run prints it on stderr)",
+    )
+    parser.set_defaults(run=_run_digest, parser=parser)
 
 
 def _add_archive_parser(
@@ -1683,6 +1786,29 @@ def _run_verify(args: argparse.Namespace) -> None:
     )
     sys.stdout.write(f"{text}\n")
     if report["problems"]:
+        sys.exit(1)
+
+
+def _run_digest(args: argparse.Namespace) -> None:
+    if args.max_threads is not None and args.max_threads < 1:
+        args.parser.error("--max-threads must be at least 1")
+    if args.thread_ids is not None and not (
+        args.max_threads is None and args.after_thread is None
+    ):
+        args.parser.error(
+            "--thread-id cannot be combined with --max-threads or --after-thread"
+        )
+    complete = _run_async(
+        "digest",
+        _digest(
+            args.conninfo,
+            thread_ids=args.thread_ids,
+            after_thread=args.after_thread,
+            max_threads=args.max_threads,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    if not complete:
         sys.exit(1)
 
 

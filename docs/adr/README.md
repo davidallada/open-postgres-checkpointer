@@ -123,3 +123,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Proposed |
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |
 | [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Proposed |
+| [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |

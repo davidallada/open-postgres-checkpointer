@@ -114,7 +114,8 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
   import in `portability.py`, thinning idle threads in `retention.py`, archiving them before
   deletion in `archive.py`, deleting checkpoints by age in `age.py`,
   database status in `status.py`, checking stored values in
-  `integrity.py`, the checkpoint at a given time in `as_of.py`, bytes per thread in `usage.py`, head
+  `integrity.py`, hashing a thread's content in `digest.py`, the checkpoint at a given time in
+  `as_of.py`, bytes per thread in `usage.py`, head
   rows for threads upstream created after `setup()` in `heads.py`, rewinding a thread in
   `rewind.py`, threads waiting on an interrupt in `interrupts.py`; their SQL in `ext/_sql.py`,
   except `lineage.py`, `status.py`, `usage.py` and `heads.py`, which hold their own;

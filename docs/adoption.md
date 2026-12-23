@@ -478,6 +478,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
 - `opc verify [CONNINFO]` — checks that every value this saver stored still decodes (`--thread-id`,
   `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`).
+- `opc digest [CONNINFO]` — prints a hash of each thread's content, to compare two databases
+  (`--thread-id`, `--max-threads`, `--after-thread`, `--prepare-threshold {N|none}`; see
+  [below](#comparing-two-databases-opc-digest)).
 - `opc seed-heads [CONNINFO]` — gives a head row to each thread that has checkpoints and none, so
   `opc sweep` finds it (`--dry-run`, `--max-threads`, `--after-thread ID`, `--json`,
   `--prepare-threshold {N|none}`). Needed once, after [rolling out](#rolling-out). It is safe while
@@ -729,7 +732,8 @@ or pending write, and a kind:
 - **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
   nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
   checkpoints that name a version with no stored value, so the two cannot be told apart. A clean report
-  therefore does not prove that a restore brought every row back.
+  therefore does not prove that a restore brought every row back;
+  [`opc digest`](#comparing-two-databases-opc-digest) can, if you ran it before.
 - **Not checked:** upstream's plain rows, which carry no checksum, and the serializer's own type tag:
   nothing is deserialized, so a tag the serializer does not know passes here and fails the read.
 - **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
@@ -750,6 +754,43 @@ problems = [*report.problems]
 while report.more:
     report = await averify(saver, after_thread=report.last_thread_id)
     problems += report.problems
+```
+
+### Comparing two databases (`opc digest`)
+
+```bash
+# Before and after a restore, a move, a failover, compact or rehydrate; PG* name the database
+opc digest > before.txt
+opc digest > after.txt
+diff <(sort before.txt) <(sort after.txt) && echo "nothing was lost"
+```
+
+`opc digest` ([ADR-0071](adr/0071-thread-digest.md)) prints one line per thread, `sha256:v1:…` and the
+quoted thread ID. The hash covers every checkpoint, stored value, pending write and metadata of the
+thread, so a missing or changed row changes its line, and a missing thread has none. It changes nothing in
+the database, and also runs on a hot standby and on a database where `opc setup` never ran.
+
+- **The same thread has the same line** before and after `opc compact` and `opc rehydrate`, after an
+  export and import, and on another Postgres version. Values count as the bytes the serializer made,
+  however they are stored. Nothing is deserialized.
+- **Sort before `diff`.** Threads come in the order of the database's collation, which two databases need
+  not share.
+- **Stop the writers first**, or compare idle threads only: each thread is read in a snapshot of its own,
+  and any put, prune or expiry changes its line.
+- **Exit code 1** means that a thread could not be read, or that one named with `--thread-id` has no rows.
+  Each is reported on stderr and has no line; the others are still printed. `opc verify` says what is
+  damaged. Check the exit code of `opc digest` itself: a pipe into `sort` hides it.
+- **`--max-threads N`** stops after `N` threads and prints the `--after-thread` option that continues, on
+  stderr.
+- **Not a signature.** It finds loss and damage. Whoever can write to the tables can compute a new hash.
+
+From Python, `ext.athread_digest` (or `thread_digest` for the sync saver) returns one thread's hash, or
+`None` when the thread has no rows:
+
+```python
+from open_postgres_checkpointer.ext import athread_digest
+
+assert await athread_digest(restored, "t1") == await athread_digest(original, "t1")
 ```
 
 ## Calibrating configuration from existing data
