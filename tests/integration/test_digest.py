@@ -426,7 +426,7 @@ async def test_a_line_does_not_depend_on_the_terminals_encoding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The last ID is a character Python 3.11 takes for unprintable and 3.13 does not."""
-    ids = ["caf\u00e9", "\u65e5", "\U0001fae8"]
+    ids = ["\u00e9", "\u65e5", "\U0001fae8"]
     for thread in ids:
         await grow(ours, thread, 1)
     monkeypatch.setenv("PYTHONIOENCODING", encoding)
@@ -434,7 +434,7 @@ async def test_a_line_does_not_depend_on_the_terminals_encoding(
     done = _opc(db, *(f"--thread-id={t}" for t in ids))
 
     assert (done.returncode, done.stderr) == (0, "")
-    quoted = [r"'caf\xe9'", r"'\u65e5'", r"'\U0001fae8'"]
+    quoted = [r"'\xe9'", r"'\u65e5'", r"'\U0001fae8'"]
     assert [line.split("  ")[1] for line in done.stdout.splitlines()] == quoted
 
 
