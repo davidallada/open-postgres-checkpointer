@@ -98,6 +98,7 @@ from langgraph.checkpoint.base import (
     get_serializable_checkpoint_metadata,
     writes_sort_key,
 )
+from langgraph.checkpoint.serde import types as _serde_types
 from langgraph.checkpoint.serde.types import (
     TASKS,
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
@@ -144,6 +145,14 @@ if TYPE_CHECKING:
     )
     from langgraph.checkpoint.serde.base import SerializerProtocol
     from psycopg.rows import DictRow
+
+# What a `TranscriptChannel` puts in a checkpoint. Looked up by name: langgraph-checkpoint
+# has them from 4.4.0 on, and this package also runs on 4.3.
+_TRANSCRIPT_TYPES: Final[tuple[type[Any], ...]] = tuple(
+    getattr(_serde_types, name)
+    for name in ("_TranscriptWrite", "_TranscriptRef")
+    if hasattr(_serde_types, name)
+)
 
 _T = TypeVar("_T")
 _Row = TypeVar("_Row")
@@ -724,6 +733,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         Raises:
             ThreadConflictError: the fence refused the put; nothing was written and the
                 saver does not retry it.
+            CheckpointerError: a channel is a `TranscriptChannel`, which this saver does not
+                support; nothing was written.
         """
         configurable = config.get("configurable", {})
         thread_id = configurable["thread_id"]
@@ -741,6 +752,15 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     blob_values[k] = v
             elif v is None or isinstance(v, (str, int, float, bool)):
                 inline_values[k] = v
+            elif isinstance(v, _TRANSCRIPT_TYPES):
+                # It carries only the entries this checkpoint adds, so stored as a value
+                # it could never be read back. Upstream's serde refuses it; others may not.
+                msg = (
+                    f"channel {k!r} is a TranscriptChannel, which this saver does not "
+                    "support: nothing of this checkpoint was stored. Use `add_messages` or "
+                    "a DeltaChannel for it"
+                )
+                raise CheckpointerError(msg)
             elif k in new_versions:
                 blob_values[k] = v
         row_checkpoint = checkpoint.copy()

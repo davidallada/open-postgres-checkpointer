@@ -218,6 +218,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
   `ext.sweep_thin` count a deadlocked prune the same way.
+- A put that holds a `TranscriptChannel` (beta in `langgraph` 1.3.3) raises `CheckpointerError`,
+  which names the channel, and stores nothing. This saver does not support that channel. With a
+  custom serde that accepts any value, the first turn used to succeed and store a value that no
+  later turn could read.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.

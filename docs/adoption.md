@@ -1047,6 +1047,10 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
+- `TranscriptChannel`, in beta in `langgraph` 1.3.3, is not supported. A put that holds one raises
+  `CheckpointerError` and stores nothing of that checkpoint. A graph compiles without an error,
+  because LangGraph does not tell the saver which channels it has. A thread that already holds a
+  plain message list goes on as one. Use `add_messages` or a `DeltaChannel` for new threads.
 - A value larger than `base_cache_bytes` is stored as compressed full copies: no base over the
   bound is held or fetched (`base_cache_bytes=0` disables patching altogether).
   Raising the bound lets such a value patch up to about 128 MB, past which a value and
