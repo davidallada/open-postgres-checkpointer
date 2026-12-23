@@ -231,6 +231,8 @@ async def test_a_stream_stopped_early_gives_its_connection_back(
     ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
     monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 1)
+    # until min_size connections are available: `_idle` compares counts
+    await ours.pool.wait()
     await _big_thread(ours, "t", 4, 300_000)
 
     if how == "aclosing":
