@@ -45,15 +45,19 @@ upstream on disk by construction.
 | Thread expiry and a sweeper method the application calls | Ships |
 | Expiry by metadata filter; thinning idle threads (`open_postgres_checkpointer.ext.asweep_thin`) | Ships ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)) |
 | Head rows for threads upstream created after `setup()` (`open_postgres_checkpointer.ext.aseed_thread_heads`, `opc seed-heads`) | Ships ([ADR-0066](adr/0066-seed-thread-heads.md)) |
+| Deleting every thread with matching metadata (`open_postgres_checkpointer.ext.adelete_threads_matching`) | Ships ([ADR-0073](adr/0073-delete-threads-by-metadata.md)) |
 | Archiving idle threads before their deletion (`open_postgres_checkpointer.ext.aarchive_expired`) | Ships ([ADR-0065](adr/0065-archive-then-delete.md)) |
 | Delete a thread's checkpoints older than an age (`open_postgres_checkpointer.ext.aprune_older_than`) | Ships ([ADR-0068](adr/0068-prune-by-age.md)) |
+| Delete every thread's checkpoints older than an age (`open_postgres_checkpointer.ext.asweep_older_than`, `opc prune`) | Ships ([ADR-0070](adr/0070-sweep-by-age.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Threads waiting on an interrupt; status of given threads (`open_postgres_checkpointer.ext`: `alist_interrupted_threads`, `aget_thread_statuses`) | Ships ([ADR-0060](adr/0060-interrupt-inbox.md)) |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | List a thread's checkpoints without their values (`open_postgres_checkpointer.ext.alist_checkpoints`) | Ships ([ADR-0061](adr/0061-checkpoint-timeline.md)) |
+| What each node wrote, step by step, without the state (`open_postgres_checkpointer.ext.alist_steps`) | Ships ([ADR-0072](adr/0072-steps-without-state.md)) |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
 | Export and import of a thread as a stream, in memory that does not grow with it (`open_postgres_checkpointer.ext`: `aexport_thread_stream`, `aimport_thread_stream`) | Ships ([ADR-0052](adr/0052-streamed-export-bundle.md)) |
 | A read-only check that every stored value decodes (`open_postgres_checkpointer.ext.averify`, `opc verify`) | Ships ([ADR-0056](adr/0056-verify-stored-values.md)) |
+| A hash of everything a thread stores, to compare two databases (`open_postgres_checkpointer.ext.athread_digest`, `opc digest`) | Ships ([ADR-0071](adr/0071-thread-digest.md)) |
 | Rows and stored bytes per thread and channel (`open_postgres_checkpointer.ext.aget_thread_usage`, `opc usage`) | Ships ([ADR-0058](adr/0058-thread-usage.md)) |
 | Extended reads, thread forking, and portable export/import (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `aget_latest_channel_values`, `afork_thread`, `aexport_thread`, `aimport_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md), [ADR-0054](adr/0054-fork-without-history.md)) |
 | Checkpoint namespaces of a thread, and its branches (`open_postgres_checkpointer.ext`: `alist_namespaces`, `aget_branches`) | Ships ([ADR-0063](adr/0063-namespaces-and-branches.md)) |

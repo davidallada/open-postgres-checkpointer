@@ -11,6 +11,8 @@ once (``prepare_threshold=0``) and Postgres moves to the generic plan after five
 
 from __future__ import annotations
 
+import itertools
+import random
 from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
@@ -615,6 +617,308 @@ async def test_a_streamed_export_reads_a_never_analysed_thread_once(
     assert rows_read(rows, "checkpoint_blobs") == len(batch)
 
 
+async def _never_analyse(conn: AsyncConnection[Any]) -> None:
+    """Keep autovacuum from giving the tables the reads join any planner statistics."""
+    for table in (
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "opc_blob_patch",
+    ):
+        await conn.execute(
+            sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
+                sql.Identifier(table)
+            )
+        )
+
+
+async def test_reads_find_a_patch_row_by_its_key_on_never_analysed_tables(
+    db: str,
+) -> None:
+    """A read looks up one patch row per stored value. Without statistics the planner
+    preferred ``opc_blob_patch_base``, which finds the channel's every patch (#151)."""
+    steps, page = 60, 20
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, max_size=1) as saver:
+
+        async def index_rows_read() -> int:
+            async with saver.pool.connection() as conn:
+                await conn.execute("SELECT pg_stat_force_next_flush()")
+                cur = await conn.execute(
+                    """
+                    SELECT sum(idx_tup_read)::int FROM pg_stat_user_indexes
+                    WHERE relname = 'opc_blob_patch'
+                    """
+                )
+                row: Any = await cur.fetchone()
+            return row[0]
+
+        async with saver.pool.connection() as conn:
+            await _never_analyse(conn)
+        items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(400)]
+        config: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        last = config
+        for step in range(1, steps + 1):
+            cp = empty_checkpoint()
+            cp["id"] = f"{step:04d}"
+            cp["channel_values"] = {"m": [*items, *(f"new-{j}" for j in range(step))]}
+            cp["channel_versions"] = {"m": f"{step:04d}"}
+            last = await saver.aput(last, cp, {}, {"m": f"{step:04d}"})
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute("SELECT count(*) FROM opc_blob_patch")
+            row: Any = await cur.fetchone()
+        assert row[0] > page  # else a read of every patch would pass
+
+        start = await index_rows_read()
+        await saver.aget_tuple(config)
+        after_get = await index_rows_read()
+        listed = [t async for t in saver.alist(config, limit=page)]
+        after_list = await index_rows_read()
+
+    assert len(listed) == page
+    assert after_get - start <= 1
+    assert after_list - after_get <= page
+
+
+async def _patched_and_plain_channels(conn: AsyncConnection[Any], steps: int) -> None:
+    """Thread ``t``: ``steps`` checkpoints, each with its own version of two channels. ``m``
+    holds patches against its first value. ``a`` holds only full copies, so none has a patch
+    row, and it sorts before every patch row of the thread."""
+    n = {"n": steps}
+    await conn.execute(
+        """
+        INSERT INTO checkpoints
+            (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint)
+        SELECT 't', '', lpad(i::text, 6, '0'),
+               CASE WHEN i > 1 THEN lpad((i - 1)::text, 6, '0') END,
+               jsonb_build_object('v', 4, 'channel_values', '{}'::jsonb,
+                   'channel_versions', jsonb_build_object(
+                       'a', lpad(i::text, 6, '0'), 'm', lpad(i::text, 6, '0')))
+        FROM generate_series(1, %(n)s) i
+        """,
+        n,
+    )
+    await conn.execute(
+        """
+        INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+        SELECT 't', '', ch, lpad(i::text, 6, '0'),
+               CASE WHEN ch = 'm' AND i > 1 THEN 'opc:x' ELSE 'msgpack' END, '\\x00'
+        FROM generate_series(1, %(n)s) i CROSS JOIN (VALUES ('a'), ('m')) v(ch)
+        """,
+        n,
+    )
+    await conn.execute(
+        """
+        INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
+        SELECT 't', '', 'm', lpad(i::text, 6, '0'), '000001'
+        FROM generate_series(2, %(n)s) i
+        """,
+        n,
+    )
+
+
+def _scans(plan: dict[str, Any], relation: str) -> list[dict[str, Any]]:
+    """The plan's scan nodes of ``relation``."""
+    own = [plan] if plan.get("Relation Name") == relation else []
+    return own + [s for p in plan.get("Plans", []) for s in _scans(p, relation)]
+
+
+@pytest.mark.parametrize("analyse", [False, True], ids=["never-analysed", "analysed"])
+@pytest.mark.parametrize("steps", [400, 10_000])
+async def test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row(
+    db: str, steps: int, analyse: bool
+) -> None:
+    """Each lookup reads at most its own row and a key probe's few blocks, however long the
+    thread is (#151). Blocks, because entries a scan drops inside the index are in no row
+    count: Postgres before 18 walked the rest of the thread for a value with no patch row.
+    Two lengths, because the planner's costs depend on how deep each index is."""
+    one: dict[LiteralString, Any] = {"thread_id": "t", "checkpoint_ns": ""}
+    ids = [f"{i:06d}" for i in (1, steps // 2, steps)]
+    history: dict[LiteralString, Any] = {
+        **one,
+        "before": None,
+        "limit": 10,
+        "held_version": None,
+    }
+    page = _sql.select_sql(
+        "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
+    )
+    # the statement, its arguments and how many values it looks up
+    reads: dict[str, tuple[LiteralString, dict[LiteralString, Any], int]] = {
+        "latest": (_sql.GET_LATEST_SQL, one, 2),
+        "by id, bases held": (
+            _sql.GET_BY_ID_SKIP_SQL,
+            {
+                **one,
+                "checkpoint_id": ids[1],
+                "limit": 1,
+                "skip_channels": ["m"],
+                "skip_versions": ["000001"],
+            },
+            2,
+        ),
+        "page": (page, {**one, "limit": 20}, 40),
+        "by keys": (
+            _sql.SELECT_BY_KEYS_SQL,
+            {"threads": ["t"] * 3, "nss": [""] * 3, "ids": ids},
+            6,
+        ),
+        "channel values": (
+            ext_sql.CHANNEL_VALUES_LATEST_SQL,
+            {
+                **one,
+                "channels": ["a", "m"],
+                "held_threads": ["t"],
+                "held_channels": ["m"],
+                "held_versions": ["000001"],
+            },
+            2,
+        ),
+        "history, patched": (
+            ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {**history, "channel": "m"},
+            10,
+        ),
+        "history, plain": (
+            ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {**history, "channel": "a"},
+            10,
+        ),
+    }
+    wrong: list[str] = []
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _never_analyse(conn)
+        await _patched_and_plain_channels(conn, steps)
+        if analyse:
+            await conn.execute("VACUUM ANALYZE")
+        for name, (text, args, lookups) in reads.items():
+            await conn.execute("PREPARE probe AS " + _positional(text, args))
+            for mode in ("force_generic_plan", "force_custom_plan"):
+                await conn.execute(
+                    sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+                )
+                cur = await conn.execute(
+                    sql.SQL(
+                        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE probe ({})"
+                    ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
+                )
+                row = await cur.fetchone()
+                assert row is not None
+                plan = row[0][0]["Plan"]
+                scans = _scans(plan, "opc_blob_patch")
+                loops = sum(s["Actual Loops"] for s in scans)
+                rows = rows_read(plan, "opc_blob_patch")
+                blocks = sum(
+                    s["Shared Hit Blocks"] + s["Shared Read Blocks"] for s in scans
+                )
+                assert loops == lookups, name
+                # three index levels, the row, and a leaf's neighbour
+                if rows > lookups or blocks > 5 * lookups:
+                    wrong.append(
+                        f"{name}, {mode}: {rows} rows, {blocks} blocks, {lookups} lookups"
+                    )
+            await conn.execute("DEALLOCATE probe")
+    assert not wrong, "\n".join(wrong)
+
+
+# Text that some collation ignores a part of, or takes for other text of the list.
+_LOOK_ALIKES = [
+    *("", " ", "0", "1", "01", "1 ", " 1", "1.0", "1.00", "1.0.5", "1-0", "10", "1_0"),
+    *("a", "A", "b", "B", "ab", "a b", "a-b", "a.b", "aB", "\\", "%", "a%"),
+    *("\u00e9", "e\u0301", "\u00c9", "e", "\u00df", "ss", "\ufb01", "fi", "\uff11"),
+    *("i", "I", "\u0131", "\u0130", "\u200b1", "1\u200b", "\U0001f600"),
+    *(
+        "00000000000000000000000000000001.0.12",
+        "00000000000000000000000000000001.0.120",
+    ),
+]
+# What follows CREATE COLLATION, and whether it takes different text for equal.
+_COLLATIONS: dict[str, tuple[LiteralString, bool]] = {
+    "C": ('FROM "C"', False),
+    "en_US": ('FROM "en_US.utf8"', False),
+    "icu, punctuation last": (
+        "(provider = icu, locale = 'en-US-u-ka-shifted')",
+        False,
+    ),
+    "icu, base letters only": (
+        "(provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("collation", _COLLATIONS)
+async def test_a_patch_row_lookup_finds_the_row_with_an_equal_key(
+    db: str, collation: str
+) -> None:
+    """The lookup asks for a range of one version (#151). It finds what plain equality on
+    the whole key finds, whatever the key columns' collation: an order may place different
+    texts together, but only a nondeterministic collation makes them equal."""
+    definition, equates = _COLLATIONS[collation]
+    rng = random.Random(151)
+    texts = {
+        "".join(rng.choices("aAbB01 .-_\u00e9\u0301", k=rng.randint(1, 5)))
+        for _ in range(400)
+    }
+    versions = [*_LOOK_ALIKES, *sorted(texts - set(_LOOK_ALIKES))]
+    keys = [
+        key
+        for key in itertools.product(("t", "T"), ("", "t"), ("m", "m ", "M"), versions)
+        if rng.random() < 0.5
+    ]
+    rows = [(*key, f"base-{i}") for i, key in enumerate(keys) if rng.random() < 0.5]
+    lookup = sql.SQL(", {} SELECT * FROM vals").format(
+        sql.SQL(_sql._with_bases(skip=False))
+    )
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute("CREATE SCHEMA other")
+        await conn.execute(
+            sql.SQL("CREATE COLLATION other.c {}").format(sql.SQL(definition))
+        )
+        # the real table's indexes without its foreign keys
+        await conn.execute(
+            "CREATE TABLE other.opc_blob_patch (LIKE opc_blob_patch INCLUDING ALL)"
+        )
+        for column in ("thread_id", "checkpoint_ns", "channel", "version"):
+            await conn.execute(
+                sql.SQL(
+                    "ALTER TABLE other.opc_blob_patch ALTER {} TYPE text COLLATE other.c"
+                ).format(sql.Identifier(column))
+            )
+        await conn.execute("SET search_path = other, public")
+        async with conn.cursor() as cur:
+            await cur.executemany(
+                "INSERT INTO opc_blob_patch VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                rows,
+            )
+        cur = await conn.execute("SELECT * FROM opc_blob_patch")
+        stored: dict[Any, str] = {row[:4]: row[4] for row in await cur.fetchall()}
+        asked = [list(column) for column in zip(*keys, strict=True)]
+        named = sql.SQL("""
+            WITH keys AS (
+                SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[])
+                    AS k(thread_id, checkpoint_ns, channel, version)
+            )""")
+        cur = await conn.execute(named + lookup, asked)
+        found = {row[:4]: row[4] for row in await cur.fetchall()}
+        cur = await conn.execute(
+            named
+            + sql.SQL("""
+            SELECT k.*, p.base_version FROM keys k LEFT JOIN opc_blob_patch p
+                USING (thread_id, checkpoint_ns, channel, version)
+            """),
+            asked,
+        )
+        equal = {row[:4]: row[4] for row in await cur.fetchall()}
+
+    assert found == equal
+    assert len(found) == len(keys)
+    if equates:  # else this collation tests nothing the others do not
+        assert any(base and key not in stored for key, base in found.items())
+    else:
+        assert found == {key: stored.get(key) for key in keys}
+    assert None in found.values()
+
+
 def _join_filter_removed(plan: dict[str, Any]) -> int:
     """Rows the plan's join filters compared and dropped, over all their loops."""
     own = plan.get("Rows Removed by Join Filter", 0) * plan.get("Actual Loops", 1)
@@ -904,6 +1208,35 @@ _IDLE, _HISTORY = 200, 50
             1,
             _IDLE + _HISTORY,  # the same, and the match's own checkpoints
             id="thin-rare",
+        ),
+        pytest.param(
+            ext_sql.THIN_CANDIDATES_FIRST_SQL,
+            "interval, jsonb, bigint, bigint",
+            {
+                "idle_for": "0",
+                "filter": '{"k": "rare"}',
+                "keep_last": 1,
+                "limit": 11,
+            },
+            1,
+            _IDLE + _HISTORY,
+            id="thin-rare-first",
+        ),
+        pytest.param(
+            ext_sql.AGE_SWEEP_THREADS_SQL,
+            "text, jsonb, bigint",
+            {"after_thread": "", "filter": '{"k": "rare"}', "limit": 11},
+            1,
+            _IDLE,
+            id="age-rare",
+        ),
+        pytest.param(
+            ext_sql.AGE_SWEEP_THREADS_SQL,
+            "text, jsonb, bigint",
+            {"after_thread": "t5", "filter": "{}", "limit": 11},
+            11,
+            11,
+            id="age-page",
         ),
     ],
 )

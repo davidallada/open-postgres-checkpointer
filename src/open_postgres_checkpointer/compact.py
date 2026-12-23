@@ -698,7 +698,7 @@ async def compact(
                 conn,
                 min_compress_bytes=cfg.min_compress_bytes,
                 after_thread=after_thread,
-                limit=max_threads + 1,
+                limit=_sql.one_more(max_threads),
             )
             has_more = len(candidates) > max_threads
             last_thread_id = await run_threads(candidates[:max_threads])

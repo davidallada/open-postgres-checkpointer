@@ -625,10 +625,11 @@ vers AS MATERIALIZED (
 blob_keys AS MATERIALIZED (
     SELECT v.version, p.base_version
     FROM vers v
-    LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
+    LEFT JOIN LATERAL (  -- one primary-key probe, written as core's `_with_bases` explains
+        SELECT base_version FROM opc_blob_patch CROSS JOIN (VALUES (1), (1)) twice (n)
         WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
-          AND channel = %(channel)s AND version = v.version
+          AND channel = %(channel)s AND version >= v.version AND version <= v.version
+        ORDER BY version
         LIMIT 1
     ) p ON TRUE
 ),
@@ -837,25 +838,28 @@ FROM unnest(
 """
 
 # The head as COPY_THREAD_SQL picks it: max() in the database's collation, over the rows
-# the statements before this one inserted.
+# the statements before this one inserted. now() is when the transaction began, which can be
+# long ago for a bundle that arrived slowly.
 IMPORT_HEAD_SQL: LiteralString = """
-INSERT INTO opc_thread_head (thread_id, head_id, seq)
+INSERT INTO opc_thread_head (thread_id, head_id, seq, touched_at)
 SELECT %(target)s,
        (SELECT max(checkpoint_id) FROM checkpoints
         WHERE thread_id = %(target)s AND checkpoint_ns = ''),
-       nextval('opc_head_seq')
+       nextval('opc_head_seq'), clock_timestamp()
 ON CONFLICT (thread_id) DO UPDATE
-SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
+SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = EXCLUDED.touched_at
 """
 
 
 # ── asweep_thin ─────────────────────────────────────────────────────────────────────────
 
+
 # The idle threads with more than `keep_last` checkpoints in some namespace. A latest root
 # checkpoint newer than the head is upstream's, as in the core's `SWEEP_DELETE_SQL`. The
 # CASE orders the work: outside one, Postgres counts first, reading the whole history of
 # every idle thread and not only of the ones that match.
-THIN_CANDIDATES_SQL: LiteralString = """
+def _thin_candidates_sql(after: LiteralString) -> LiteralString:
+    return f"""
 SELECT h.thread_id
 FROM opc_thread_head h
 CROSS JOIN LATERAL (
@@ -863,7 +867,7 @@ CROSS JOIN LATERAL (
     WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
     ORDER BY k.checkpoint_id DESC LIMIT 1
 ) latest
-WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
+WHERE now() - nullif(h.touched_at, 'infinity') > %(idle_for)s AND {after}
   AND CASE WHEN latest.checkpoint_id <= coalesce(h.head_id, '')
                 AND latest.metadata @> %(filter)s
            THEN EXISTS (SELECT 1 FROM checkpoints k WHERE k.thread_id = h.thread_id
@@ -871,7 +875,14 @@ WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
            ELSE FALSE END
 ORDER BY h.thread_id
 LIMIT %(limit)s
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed predicates
+
+
+# The first call has no thread to start after: a thread id may be empty.
+THIN_CANDIDATES_FIRST_SQL: LiteralString = _thin_candidates_sql("TRUE")
+THIN_CANDIDATES_SQL: LiteralString = _thin_candidates_sql(
+    "h.thread_id > %(after_thread)s"
+)
 
 
 # ── alist_checkpoints ───────────────────────────────────────────────────────────────────
@@ -927,9 +938,10 @@ ORDER BY {_core_sql.ORDER}
 def _threads_walk(name: LiteralString, table: LiteralString) -> LiteralString:
     """A recursive CTE of ``table``'s thread ids where ``{after}``, in order: one
     primary-key probe per thread, however many rows each has. It runs only as far as the
-    select that reads it asks."""
+    select that reads it asks. ``table`` may be a subquery, which needs its alias before
+    PostgreSQL 16."""
     return f"""{name}(thread_id) AS (
-    (SELECT thread_id FROM {table} WHERE {{after}}
+    (SELECT thread_id FROM {table} t WHERE {{after}}
      ORDER BY thread_id LIMIT 1)
     UNION ALL
     SELECT n.thread_id FROM {name} CROSS JOIN LATERAL (
@@ -1004,6 +1016,23 @@ FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type LIKE 'opc:%%'
 ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 """
+
+
+# ── opc digest ──────────────────────────────────────────────────────────────────────────
+
+# VERIFY_THREADS_SQL for the tables a digest covers: it leaves out ``checkpoints``, and a
+# thread can have rows there alone, when its values are all kept inside the checkpoint.
+DIGEST_THREADS_SQL: LiteralString = f"""
+WITH RECURSIVE {_threads_walk("c", "checkpoints")},
+{_threads_walk("b", "checkpoint_blobs")},
+{_threads_walk("w", "checkpoint_writes")}
+SELECT thread_id FROM (
+    (SELECT thread_id FROM c LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM b LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
 
 
 # ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────
@@ -1156,4 +1185,37 @@ OLD_CHECKPOINTS_SQL: LiteralString = """
 SELECT checkpoint_ns, checkpoint_id FROM checkpoints
 WHERE thread_id = %(thread_id)s
   AND now() - (checkpoint ->> 'ts')::timestamptz > %(age)s
+"""
+
+# One page of the threads with a head row, matched as THIN_CANDIDATES_SQL matches them. It
+# does not say which have old checkpoints: a ``ts`` it cannot read would fail the whole page.
+# ``>=`` and the inequality are ``>`` for a cursor, and let the primary key start at it; with
+# none, ``''`` sorts before every id and is one itself. The CASE keeps the planner from taking
+# the filter to match almost nothing, as in TIMELINE_FILTER.
+AGE_SWEEP_THREADS_SQL: LiteralString = """
+SELECT h.thread_id
+FROM opc_thread_head h
+CROSS JOIN LATERAL (
+    SELECT k.metadata FROM checkpoints k
+    WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
+    ORDER BY k.checkpoint_id DESC LIMIT 1
+) latest
+WHERE h.thread_id >= coalesce(%(after_thread)s::text, '')
+  AND h.thread_id IS DISTINCT FROM %(after_thread)s::text
+  AND CASE WHEN latest.metadata @> %(filter)s THEN 1 ELSE 0 END <> 0
+ORDER BY h.thread_id
+LIMIT %(limit)s
+"""
+
+# ── adelete_threads_matching ────────────────────────────────────────────────────────────
+
+# The threads any of whose checkpoints, in any namespace, has metadata containing the
+# filter. No index serves `@>`, so a page reads `checkpoints` once: whole, or in key order
+# until it is full. A NULL `after_thread` starts before every id, "" included.
+MATCHING_THREADS_SQL: LiteralString = """
+SELECT DISTINCT thread_id FROM checkpoints
+WHERE metadata @> %(filter)s
+  AND (%(after_thread)s::text IS NULL OR thread_id > %(after_thread)s::text)
+ORDER BY thread_id
+LIMIT %(limit)s
 """

@@ -120,22 +120,11 @@ docs = [
 ]
 
 [tool.uv]
-# Floor uv so every environment resolves the same uv.lock, understands [tool.uv.audit],
-# and can install CPython 3.14.
+# Floor uv so every environment resolves the same uv.lock and can install CPython 3.14.
 required-version = ">=0.11.3"
 # Resolver-side 7-day release cooldown matching .github/dependabot.yml (UVP-075).
 # Use exclude-newer-package = { pkg = false } temporarily for urgent security fixes.
 exclude-newer = "7 days"
-
-[tool.uv.audit]
-# Transitive dep (orjson 3.13.0 via langgraph-checkpoint) with no upstream fix yet;
-# ignore-until-fixed expires automatically once a patched release is published (UVP-028).
-ignore-until-fixed = [
-    "PYSEC-2026-4403",  # orjson 3.13.0 (CVE-2026-111182); reviewed 2026-12-12
-    "PYSEC-2026-4404",  # orjson 3.13.0 (CVE-2026-111186); reviewed 2026-12-12
-    "PYSEC-2026-4405",  # orjson 3.13.0 (CVE-2026-111189); reviewed 2026-12-12
-    "PYSEC-2026-4406",  # orjson 3.13.0 (CVE-2026-120506); reviewed 2026-12-12
-]
 
 [tool.ruff]
 target-version = "py311"

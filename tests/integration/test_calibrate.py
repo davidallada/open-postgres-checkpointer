@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import sys
 import uuid
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
@@ -102,6 +103,8 @@ async def test_calibrate_on_opc_database_and_apply_recommended_config(
     capped_threads = await calibrate(db, max_threads=1)
     assert capped_threads.corpus.threads_sampled == 1
     assert capped_threads.corpus.has_more_threads is True
+    whole = await calibrate(db, max_threads=sys.maxsize)
+    assert whole.corpus.threads_sampled == 3
 
     capped_bytes = await calibrate(db, max_bytes=1)
     assert capped_bytes.corpus.threads_sampled == 1
@@ -803,6 +806,7 @@ async def test_calibrate_empty_db(db: str) -> None:
     assert report.corpus.source_format == "opc"
     assert report.corpus.threads_sampled == 0
     assert report.recommended_config == _patch.DEFAULT_PATCH_CONFIG
+    assert await calibrate(db, max_threads=sys.maxsize) == report
 
 
 def test_calibrate_cli_end_to_end_against_postgres(

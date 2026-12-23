@@ -10,9 +10,10 @@ import time
 from contextlib import asynccontextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING, Any, Final
 
-from psycopg import AsyncConnection, AsyncPipeline, capabilities
+from psycopg import AsyncConnection, AsyncPipeline, IsolationLevel, capabilities
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import ProgrammingError
+from psycopg.pq import TransactionStatus
 from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer._errors import PoolConfigError
@@ -156,17 +157,37 @@ async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
         raise cancelled
 
 
+@asynccontextmanager
+async def read_committed(conn: AsyncConnection[Any]) -> AsyncGenerator[None]:
+    """A transaction each of whose statements sees what was committed before it, for one
+    that locks a thread's head row and then deletes what the lock's last holder wrote.
+
+    A database or role can default to ``repeatable read``, where the delete would read the
+    snapshot of the lock's statement. The level goes with ``BEGIN``, not in a statement of
+    its own, and the connection, which can be from the application's pool, gets its own back.
+    """
+    level = conn.isolation_level
+    await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
+    try:
+        async with conn.transaction():
+            yield
+    finally:
+        # psycopg refuses it on any other connection, such as a lost one
+        if conn.info.transaction_status == TransactionStatus.IDLE:
+            await conn.set_isolation_level(level)
+
+
 def one_round_trip(
     conn: AsyncConnection[Any],
 ) -> AbstractAsyncContextManager[object]:
     """A block whose statements reach the server together; their results are there once it
     ends, and the first one to fail raises then.
 
-    Only inside ``conn.transaction()``. On its own the block would be one implicit
-    transaction that commits even when Python raises in it, and where a deferred foreign
-    key that fails at the commit raises a bare ``OperationalError`` on a connection left
-    unusable. libpq before 14 has no pipeline mode: each statement is then its own round
-    trip, as without the block.
+    Only inside ``conn.transaction()`` or ``read_committed(conn)``. On its own the block
+    would be one implicit transaction that commits even when Python raises in it, and where
+    a deferred foreign key that fails at the commit raises a bare ``OperationalError`` on a
+    connection left unusable. libpq before 14 has no pipeline mode: each statement is then
+    its own round trip, as without the block.
     """
     return conn.pipeline() if AsyncPipeline.is_supported() else nullcontext()
 

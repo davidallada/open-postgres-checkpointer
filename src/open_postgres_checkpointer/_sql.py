@@ -510,14 +510,20 @@ def _with_bases(*, skip: bool) -> LiteralString:
     named: LiteralString = ", FALSE AS is_base_only" if skip else ""
     base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
     return f"""-- each named value with its base's version when it is a patch (NULL for a full copy).
--- LIMIT 1 for the reason the blobs lateral below gives.
+-- One primary-key probe each, whatever the statistics. A plain `version = k.version` costs
+-- the same or a little less through `opc_blob_patch_base`, which finds the channel's every
+-- patch (#151). A range has an order, and only the primary key returns it presorted. `twice`
+-- makes the planner expect two rows, not one: LIMIT 1 then halves the presorted plan's cost
+-- but not a sort's. The bounds are per column because Postgres before 18 reads on past the
+-- upper bound of a row comparison.
 vals AS MATERIALIZED (
     SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
     FROM keys k
     LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
+        SELECT base_version FROM opc_blob_patch CROSS JOIN (VALUES (1), (1)) twice (n)
         WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
-          AND channel = k.channel AND version = k.version
+          AND channel = k.channel AND version >= k.version AND version <= k.version
+        ORDER BY version
         LIMIT 1
     ) s ON TRUE
 ),
@@ -896,10 +902,19 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # One READ COMMITTED transaction per thread: lock its head row, then decide and delete.
 
 
+def one_more(max_threads: int) -> int:
+    """The LIMIT that also tells whether more than ``max_threads`` wait, within a bigint."""
+    return min(max_threads, 2**63 - 2) + 1
+
+
+# The time elapsed is compared, as `now() - idle_for` counts a day as a calendar day of the
+# session's time zone, which has 23 or 25 hours when its clocks change. A thread pinned by
+# hand at `infinity` is never idle; without the nullif, Postgres 16 cannot subtract it.
 # `left_alone`: threads an earlier pass of the same run could not delete, so none is tried
 # twice. Empty from `asweep_expired`.
 _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
-    WHERE touched_at < now() - %(idle_for)s AND thread_id <> ALL (%(left_alone)s::text[])
+    WHERE now() - nullif(touched_at, 'infinity') > %(idle_for)s
+      AND thread_id <> ALL (%(left_alone)s::text[])
     ORDER BY touched_at"""
 
 
@@ -952,7 +967,7 @@ SWEEP_CANDIDATES_MATCHING_SQL = _sweep_candidates_sql(f"""SELECT i.* FROM (
 SWEEP_LOCK_SQL: LiteralString = """
 SELECT 1 FROM opc_thread_head
 WHERE thread_id = %(thread_id)s AND seq = %(seq)s AND touched_at = %(touched_at)s
-  AND touched_at < now() - %(idle_for)s
+  AND now() - touched_at > %(idle_for)s
 FOR UPDATE SKIP LOCKED
 """
 

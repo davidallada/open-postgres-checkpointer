@@ -451,6 +451,8 @@ async def test_pages_cover_every_thread_once(
     named = await averify(ours, thread_ids=["b", "b", "absent"], max_threads=1)
     assert named == VerifyReport(2, 2, 0, (), more=False, last_thread_id=None)
     assert (await averify(ours, after_thread="w")).last_thread_id is None
+    whole = await averify(ours, max_threads=sys.maxsize)
+    assert (whole.threads, whole.more) == (5, False)
 
 
 async def test_the_threads_are_found_by_one_probe_each(db: str) -> None:

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _migrations, _patch
+from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext import portability
@@ -315,7 +316,10 @@ async def averify(
                     "{after}",
                     "TRUE" if after_thread is None else _ext_sql.VERIFY_THREADS_AFTER,
                 ),
-                {"after_thread": after_thread, "limit": max_threads + 1},
+                {
+                    "after_thread": after_thread,
+                    "limit": _core_sql.one_more(max_threads),
+                },
             )
             found = [row["thread_id"] for row in await cur.fetchall()]
             picked, more = found[:max_threads], len(found) > max_threads
