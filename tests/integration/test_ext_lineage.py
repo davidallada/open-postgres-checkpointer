@@ -590,7 +590,8 @@ def _indexes(plan: dict[str, Any]) -> set[str]:
     own: set[str] = set()
     if plan.get("Relation Name") == "checkpoints":
         own = {plan.get("Index Name", plan["Node Type"])}
-    elif "Index Name" in plan and "Relation Name" not in plan:  # a bitmap index scan
+    elif "Index Name" in plan and plan.get("Relation Name") != "opc_thread_head":
+        # a bitmap index scan names no relation; the head row is read for the fence's token
         own = {plan["Index Name"]}
     return own.union(*(_indexes(p) for p in plan.get("Plans", [])))
 

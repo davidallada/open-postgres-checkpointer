@@ -27,7 +27,10 @@ ADR-0063 stands.
 
 ## Consequences
 
-- A run from a branch whose tip is gone raises `ThreadConflictError` and changes nothing.
+- A run from a branch whose tip is gone raises `ThreadConflictError`. It adds no checkpoint and leaves the
+  thread's history and values alone. As with a config from `alist`, its nodes can run before the refusal
+  arrives, and except with `durability="exit"` the pending writes it stored stay in `checkpoint_writes`,
+  also under the id of a thread that was deleted.
 - A run from a tip that still exists goes ahead, also when another run moved the thread on since: LangGraph
   reads the checkpoint first, and the run gets that read's token.
 - A subgraph's branches have no token: only root checkpoints are fenced.
