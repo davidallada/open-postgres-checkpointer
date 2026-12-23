@@ -851,11 +851,13 @@ SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
 
 # ── asweep_thin ─────────────────────────────────────────────────────────────────────────
 
+
 # The idle threads with more than `keep_last` checkpoints in some namespace. A latest root
 # checkpoint newer than the head is upstream's, as in the core's `SWEEP_DELETE_SQL`. The
 # CASE orders the work: outside one, Postgres counts first, reading the whole history of
 # every idle thread and not only of the ones that match.
-THIN_CANDIDATES_SQL: LiteralString = """
+def _thin_candidates_sql(after: LiteralString) -> LiteralString:
+    return f"""
 SELECT h.thread_id
 FROM opc_thread_head h
 CROSS JOIN LATERAL (
@@ -863,7 +865,7 @@ CROSS JOIN LATERAL (
     WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
     ORDER BY k.checkpoint_id DESC LIMIT 1
 ) latest
-WHERE now() - h.touched_at > %(idle_for)s AND h.thread_id > %(after_thread)s
+WHERE now() - h.touched_at > %(idle_for)s AND {after}
   AND CASE WHEN latest.checkpoint_id <= coalesce(h.head_id, '')
                 AND latest.metadata @> %(filter)s
            THEN EXISTS (SELECT 1 FROM checkpoints k WHERE k.thread_id = h.thread_id
@@ -871,7 +873,14 @@ WHERE now() - h.touched_at > %(idle_for)s AND h.thread_id > %(after_thread)s
            ELSE FALSE END
 ORDER BY h.thread_id
 LIMIT %(limit)s
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed predicates
+
+
+# The first call has no thread to start after: a thread id may be empty.
+THIN_CANDIDATES_FIRST_SQL: LiteralString = _thin_candidates_sql("TRUE")
+THIN_CANDIDATES_SQL: LiteralString = _thin_candidates_sql(
+    "h.thread_id > %(after_thread)s"
+)
 
 
 # ── alist_checkpoints ───────────────────────────────────────────────────────────────────

@@ -444,7 +444,7 @@ async def _thin(
     from open_postgres_checkpointer.ext import asweep_thin
 
     thinned = failed = batches = 0
-    last_thread_id: str | None = None
+    last_thread_id = None  # a thread id may be empty, so never tested as a boolean
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
     ) as saver:
@@ -461,12 +461,13 @@ async def _thin(
                 keep_last=keep_last,
                 filter=metadata_filter,
                 max_threads=min(DEFAULT_SWEEP_BATCH_SIZE, left),
-                after_thread=last_thread_id or after_thread,
+                after_thread=after_thread if last_thread_id is None else last_thread_id,
             )
             thinned += len(report.thread_ids)
             failed += report.failed
             batches += 1
-            last_thread_id = report.last_thread_id or last_thread_id
+            if report.last_thread_id is not None:
+                last_thread_id = report.last_thread_id
             if not report.more or thinned + failed == max_threads:
                 return _ThinSummary(
                     thinned=thinned,

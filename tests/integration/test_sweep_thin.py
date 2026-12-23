@@ -116,6 +116,23 @@ async def test_a_loop_visits_every_thread_once_and_the_next_pass_finds_no_work(
     )
 
 
+async def test_a_thread_whose_id_is_empty_is_thinned(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Its id sorts before every other, so nothing comes before it to start after."""
+    for thread in ("", "a"):
+        await grow(ours, thread, 3)
+
+    first = await asweep_thin(ours, timedelta(0), keep_last=1, max_threads=1)
+    rest = await asweep_thin(
+        ours, timedelta(0), keep_last=1, after_thread=first.last_thread_id
+    )
+
+    assert first == ThinReport(thread_ids=("",), failed=0, more=True, last_thread_id="")
+    assert rest.thread_ids == ("a",)
+    assert await all_read_back(ours, "") == 1
+
+
 async def test_the_largest_max_threads_takes_every_thread(
     ours: AsyncOpenPostgresCheckpointer,
 ) -> None:

@@ -93,12 +93,14 @@ async def asweep_thin(
             raise ValueError(msg)
     # 1. Pick the threads. One extra tells whether more wait.
     rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-        _ext_sql.THIN_CANDIDATES_SQL,
+        _ext_sql.THIN_CANDIDATES_FIRST_SQL
+        if after_thread is None
+        else _ext_sql.THIN_CANDIDATES_SQL,
         {
             "idle_for": idle_for,
             "keep_last": keep_last,
             "filter": Jsonb(filter or {}),  # every metadata object contains {}
-            "after_thread": after_thread or "",
+            "after_thread": after_thread,
             "limit": _core_sql.one_more(max_threads),
         },
     )

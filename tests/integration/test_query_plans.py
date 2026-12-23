@@ -905,6 +905,19 @@ _IDLE, _HISTORY = 200, 50
             _IDLE + _HISTORY,  # the same, and the match's own checkpoints
             id="thin-rare",
         ),
+        pytest.param(
+            ext_sql.THIN_CANDIDATES_FIRST_SQL,
+            "interval, jsonb, bigint, bigint",
+            {
+                "idle_for": "0",
+                "filter": '{"k": "rare"}',
+                "keep_last": 1,
+                "limit": 11,
+            },
+            1,
+            _IDLE + _HISTORY,
+            id="thin-rare-first",
+        ),
     ],
 )
 async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_checkpoint(

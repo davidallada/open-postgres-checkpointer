@@ -200,6 +200,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no thread instead of raising `DatetimeFieldOverflow`.
 - The same functions accept any `max_threads`. `sys.maxsize`, for "no limit", raised
   `NumericValueOutOfRange`.
+- `ext.asweep_thin`, `ext.sweep_thin` and `opc thin` thin a thread whose id is the empty string.
+  They passed over it.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.
