@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from datetime import timedelta
 from typing import Any, NamedTuple
 
 import pytest
@@ -15,6 +16,7 @@ from psycopg import AsyncCursor
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     OpenPostgresCheckpointer,
+    ThreadConflictError,
 )
 from open_postgres_checkpointer.ext import (
     EXPORT_FORMAT_VERSION,
@@ -33,16 +35,22 @@ from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
     META,
+    backdate,
     barrier,
     big_graph,
     config,
     counts,
     execute,
     fetch,
+    head_row,
     install_barrier,
     messages,
     new_checkpoint,
+    paused_before,
+    put_checkpoint,
     read_back,
+    read_config,
+    root_ids,
     run_turns,
 )
 from .conftest import (
@@ -245,6 +253,50 @@ async def test_import_takes_the_sparse_threads_the_saver_writes(
     assert await fetch(
         db, "SELECT head_id FROM opc_thread_head WHERE thread_id = 'dst'"
     ) == [("c2",)]
+
+
+async def test_an_import_over_a_stale_head_row_is_a_new_thread_at_its_newest_root_checkpoint(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Upstream's delete leaves the target's head row, last touched long ago. The import
+    must not expire with it, nor admit a run that read the deleted thread; and its head is
+    a root checkpoint although a subgraph's is newer."""
+    await put_checkpoint(saver, config("dst"), "01")
+    stale = await read_config(saver, "dst")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.adelete_thread("dst")
+    await backdate(db, "dst")
+    await put_checkpoint(saver, config("src"), "01")
+    await put_checkpoint(saver, config("src", "01"), "02")
+    await put_checkpoint(saver, config("src", checkpoint_ns="child:1"), "03")
+    bundle = await aexport_thread(saver, "src")
+    assert bundle is not None
+
+    await aimport_thread(saver, bundle, target_thread_id="dst")
+
+    assert (await head_row(db, "dst") or (None,))[0] == "02"
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(saver, stale, "04")
+    await saver.asweep_expired(timedelta(hours=1))
+    assert await root_ids(db, "dst") == ["01", "02"]
+
+
+async def test_an_export_reads_one_snapshot(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A put committing between the export's reads is in the bundle whole or not at all."""
+    await put_checkpoint(ours, config("t"), "01", ["old"])
+    async with paused_before(db, ext_sql.EXPORT_BLOBS_SQL) as (exporter, arrived, go):
+        export = asyncio.create_task(aexport_thread(exporter, "t"))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()  # the checkpoints are read
+        await put_checkpoint(ours, config("t", "01"), "02", ["new"])
+        go.set()
+        bundle = await export
+
+    assert bundle is not None
+    assert [c.checkpoint_id for c in bundle.checkpoints] == ["01"]
+    assert [b.version for b in bundle.blobs] == ["01"]
 
 
 async def test_import_refuses_a_repeated_row_key(

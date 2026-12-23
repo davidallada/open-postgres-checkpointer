@@ -38,6 +38,7 @@ from ._lifecycle import (
     TYPED_METADATA,
     big_graph,
     config,
+    execute,
     fetch,
     messages,
     new_checkpoint,
@@ -493,6 +494,33 @@ async def test_an_inline_value_without_a_version_stops_the_walk_but_seeds_nothin
     )
 
 
+async def test_delta_history_walks_past_an_empty_stored_value_like_upstream(
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver, db: str
+) -> None:
+    """Older upstream versions stored an ``empty`` row for a channel with a version and no
+    value; it is no seed, so the walk goes on to the value behind it."""
+    c1 = await _put(ours_full, config("t"), "01", {"a": ["seed"]}, {"a": "1"})
+    await ours_full.aput_writes(c1, [("a", "w1")], "t1")
+    c2 = await _put(ours_full, c1, "02", {}, {"a": "2"})
+    await execute(
+        db,
+        """INSERT INTO checkpoint_blobs
+           (thread_id, checkpoint_ns, channel, version, type)
+           VALUES ('t', '', 'a', '2', 'empty')""",
+    )
+    await ours_full.aput_writes(c2, [("a", "w2")], "t2")
+    c3 = await _put(ours_full, c2, "03", {}, {"a": "3"})
+
+    history = await ours_full.aget_delta_channel_history(config=c3, channels=["a"])
+
+    assert history == {
+        "a": {"writes": [("t1", "a", "w1"), ("t2", "a", "w2")], "seed": ["seed"]}
+    }
+    assert history == await upstream.aget_delta_channel_history(
+        config=c3, channels=["a"]
+    )
+
+
 async def test_a_forked_delta_channel_graph_reads_back_as_through_upstream(
     ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
@@ -526,13 +554,31 @@ async def test_a_forked_delta_channel_graph_reads_back_as_through_upstream(
 # ── reads of rows only older upstream versions wrote ─────────────────────────
 
 
+async def test_a_v4_checkpoint_does_not_read_its_parents_sends_as_its_own(
+    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+) -> None:
+    """Since format v4 the sends are a stored channel; the parent's writes are done."""
+    parent = await _put(ours_full, config("t"), "01", {"m": ["a"]}, {"m": "1"})
+    await ours_full.aput_writes(parent, [(TASKS, "send")], "task")
+    child = await _put(ours_full, parent, "02", {}, {"m": "1"})
+
+    got, theirs = await ours_full.aget_tuple(child), await upstream.aget_tuple(child)
+
+    assert got is not None
+    assert theirs is not None
+    assert got.checkpoint == theirs.checkpoint
+    assert TASKS not in got.checkpoint["channel_values"]
+
+
 async def test_a_pre_v4_checkpoint_reads_its_parents_pending_sends_like_upstream(
     ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:
     parent = await _put(ours_full, config("t"), "01", {"m": ["a"]}, {"m": "1"})
-    await ours_full.aput_writes(parent, [(TASKS, "send-b")], "tb", "~1")
-    await ours_full.aput_writes(parent, [(TASKS, "send-a")], "ta", "~0")
-    old = new_checkpoint("02", {}, {"m": "1"})
+    # by task path, which here is not the order of the task ids
+    await ours_full.aput_writes(parent, [(TASKS, "send-b")], "ta", "~1")
+    await ours_full.aput_writes(parent, [(TASKS, "send-a")], "tb", "~0")
+    # `__pregel_tasks` gets the highest version, so two channels with different ones
+    old = new_checkpoint("02", {}, {"m": "1", "n": "2"})
     old["v"] = 3
     child = await ours_full.aput(parent, old, META, {})
 

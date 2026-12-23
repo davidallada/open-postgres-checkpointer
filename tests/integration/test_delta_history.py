@@ -34,7 +34,7 @@ from langgraph.checkpoint.serde.types import _DeltaSnapshot
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 
-from ._lifecycle import config, fetch, messages
+from ._lifecycle import config, fetch, long_chain, messages
 from .conftest import _chat_graph, _DeltaChat
 
 if TYPE_CHECKING:
@@ -277,3 +277,16 @@ async def test_time_travel_more_than_a_page_behind_the_head(
     assert await time_travel(_DEEP_UNSEEDED) == (True, False, True)
     assert await time_travel(_DEEP_SEEDED) == (True, True, True)
     assert await time_travel(_CONTROL) == (False, True, True)
+
+
+async def test_history_reaches_a_seed_hundreds_of_checkpoints_back(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Past 256 hops the walk checks for a loop; a long chain is none, so it goes on."""
+    await long_chain(db, "t", 300)
+
+    history = await ours.aget_delta_channel_history(
+        config=config("t"), channels=["log"]
+    )
+
+    assert history == {"log": {"writes": [], "seed": "seed"}}

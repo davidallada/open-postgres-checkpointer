@@ -215,6 +215,20 @@ async def test_a_stream_pipes_into_another_database_which_upstream_reads(
         await run_turns(big_graph().compile(checkpointer=dst), "src", 1)
 
 
+async def test_import_stream_takes_an_empty_target_id_as_given(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """Only ``None`` means the exported thread's own id."""
+    await run_turns(big_graph().compile(checkpointer=ours), "src", 1)
+
+    dest = await aimport_thread_stream(
+        ours, aexport_thread_stream(ours, "src"), target_thread_id=""
+    )
+
+    assert dest == ""
+    assert await read_back(ours, "") == await read_back(ours, "src")
+
+
 async def test_a_missing_thread_streams_nothing(
     ours: AsyncOpenPostgresCheckpointer,
 ) -> None:
