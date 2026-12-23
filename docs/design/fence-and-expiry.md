@@ -355,8 +355,8 @@ row a put (its head move) or a write (`FOR KEY SHARE`) held, then deleted that r
 other rows only as its snapshot, taken before the writer committed, saw them. The writer's
 checkpoint and values, or its writes, were left with no head row, so no sweep ever found them, and
 `aget_tuple` on the deleted thread could return that checkpoint with its unchanged channels' values
-gone. `adelete_thread` and `aprune(strategy="delete")` now run one transaction: `SELECT … FOR
-UPDATE` on the head rows, ordered by `thread_id` so two deletes cannot deadlock, then
+gone. `adelete_thread` and `aprune(strategy="delete")` now run one transaction: `DELETE_LOCK_SQL`
+locks the head rows, ordered by `thread_id` so two deletes cannot deadlock, then
 `DELETE_THREADS_SQL`, whose `READ COMMITTED` snapshot is taken after the lock and holds what those
 writers committed. A writer arriving later waits on the lock and finds the row gone: a fenced put
 or fenced root write is refused, an unfenced write or a tokenless put creates a new row, which
@@ -365,6 +365,15 @@ waits: the user asked for this thread to go. Tests:
 `test_a_put_racing_the_delete_of_its_thread_is_deleted_too` and
 `test_writes_racing_the_delete_of_their_thread_are_deleted_too`, each for both callers, all failing
 before the change (`measured`).
+
+The lock was a `SELECT … FOR UPDATE`, which finds nothing to wait on when only upstream wrote the
+thread and our first put or write to it has inserted its head row but not committed. It is now an
+insert of the row with `ON CONFLICT DO UPDATE`, which waits for that commit
+(`test_a_first_write_racing_the_delete_of_an_upstream_thread_is_deleted_too`, failing before the
+change, `measured`). One case is left open, before and after this change: such a first put that
+starts while the delete runs. Its snapshot still shows its parent checkpoint and its token is of
+generation 0, so `PUT_SQL` admits it after the delete commits, and its checkpoint lacks the values
+it did not change (`measured`). Closing it needs a change to `PUT_SQL`.
 
 **A write committing inside the sweep's statement.** The
 sweep ran one statement per thread: its snapshot was taken when it started, then it locked the

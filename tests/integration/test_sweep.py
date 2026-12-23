@@ -60,6 +60,7 @@ from ._lifecycle import (
     id_versioned_checkpoint,
     install_barrier,
     messages,
+    new_checkpoint,
     newest_root_id,
     paused_before,
     put_checkpoint,
@@ -704,6 +705,45 @@ async def test_a_delete_and_a_sweep_give_the_connection_its_isolation_level_back
 
     assert report == SweepReport(swept=1, skipped=0, failed=1, more=False)
     assert level == IsolationLevel.SERIALIZABLE
+
+
+async def _put_after_upstream(
+    saver: AsyncOpenPostgresCheckpointer, thread: str
+) -> None:
+    """Names a value it did not change: were its checkpoint to outlive a delete, it would
+    read back without that value."""
+    second = new_checkpoint("02", {}, {"m": "01"})
+    await saver.aput(await read_config(saver, thread), second, META, {})
+
+
+@pytest.mark.parametrize(
+    "write",
+    [_put_after_upstream, _writes, _subgraph_put],
+    ids=["put", "writes", "subgraph-put"],
+)
+async def test_a_first_write_racing_the_delete_of_an_upstream_thread_is_deleted_too(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    write: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
+) -> None:
+    """Upstream created the thread after our ``setup()``, so it has no head row until our
+    first write to it commits one, which the delete must wait for."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        first = id_versioned_checkpoint("01", ["v"])
+        await upstream.aput(config("t"), first, META, dict(first["channel_versions"]))
+    for table in ("checkpoints", "checkpoint_writes"):
+        await install_barrier(db, table, "t")
+    async with barrier(db) as held:
+        writing = asyncio.create_task(write(ours, "t"))
+        await held.reached()
+        deleting = asyncio.create_task(ours.adelete_thread("t"))
+        await held.reached(2)  # the delete waits on the head row the write inserted
+        await held.release()
+        await writing
+        await deleting
+
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+    assert await head_row(db, "t") is None
 
 
 async def test_a_subgraph_put_after_its_thread_was_swept_still_expires(

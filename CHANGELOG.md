@@ -211,6 +211,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A thread imported by `ext.aimport_thread_stream`, `ext.aimport_thread`, their sync twins or
   `opc import` is idle from the end of the import. It counted from the start, so after an import that
   took longer than a sweep's period the next sweep could delete the new thread.
+- `adelete_thread` and `aprune(strategy="delete")` (and their sync twins) wait for this saver's
+  first put or write to a thread that only `langgraph-checkpoint-postgres` had written. What it
+  stored could outlive the delete, and a put's checkpoint then read back without the values it had
+  not changed.
 - `ext.asweep_thin`, `ext.sweep_thin` and `opc thin` thin a thread whose id is the empty string.
   They passed over it.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's

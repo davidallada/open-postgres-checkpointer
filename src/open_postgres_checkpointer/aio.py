@@ -1148,7 +1148,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
         between their two commits does not wait for the second. What that one stored stays,
         and `asweep_expired` does not find it until something writes to the thread again.
-        Deleting the thread once more removes it.
+        And when only `langgraph-checkpoint-postgres` had written the thread, this saver's
+        first put to it, sent while the delete runs, is not refused: its checkpoint stays,
+        without the values it had not changed. Deleting the thread once more removes either.
 
         Raises:
             psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
