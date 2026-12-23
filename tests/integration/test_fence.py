@@ -537,6 +537,34 @@ async def test_a_run_that_read_before_its_thread_was_deleted_and_restored_is_ref
     assert await root_ids(db, "t") == ["01"]
 
 
+async def test_a_config_from_alist_is_refused_once_its_thread_was_restored(
+    racing: Racing, db: str
+) -> None:
+    """`alist`'s tokens have no read id: what the token names stands in for it."""
+    await put_checkpoint(racing, config("t"), "01")
+    [listed] = [t async for t in racing.alist(config("t"))]
+    await racing.acopy_thread("t", "backup")
+    await racing.adelete_thread("t")
+    await racing.acopy_thread("backup", "t")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, listed.config, "02")
+
+    assert await root_ids(db, "t") == ["01"]
+
+
+async def test_puts_that_go_on_from_a_config_from_alist_are_admitted(
+    racing: Racing, db: str
+) -> None:
+    await put_checkpoint(racing, config("t"), "01")
+    [listed] = [t async for t in racing.alist(config("t"))]
+
+    await put_checkpoint(racing, listed.config, "02")
+    await put_checkpoint(racing, continuing_config(listed.config, "02"), "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
 async def test_a_run_that_read_before_a_running_runs_later_writes_is_refused(
     racing: Racing,
 ) -> None:

@@ -98,7 +98,7 @@ For a root namespace put with parent `P`, new checkpoint `N` and token `(s, A)`:
 | Arm | Admit when | Covers |
 |---|---|---|
 | idempotent | `head_id = N` | A retried put whose first attempt committed (one round trip per `put`, safe to retry: a retry is a no-op). Head unchanged |
-| forward | `head_id = P`, `P` still exists, and this run's claim is active (`claim_id = read_id` and `abs(claim_seq) = seq`) or `seq = s` ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)). A token without a `read_id` needs only that no claim is active | Every put after the run's first (U3), and a first put from the current head |
+| forward | `head_id = P`, `P` still exists, and this run's claim is active (`claim_id = read_id` and `abs(claim_seq) = seq`) or `seq = s` ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)). A put whose token has no `read_id` claims under what the token names | Every put after the run's first (U3), and a first put from the current head |
 | from the read | `seq = s` (or this run's own `aput_writes` claimed the head first: `claim_id = read_id` and `claim_seq = -seq`), `P = A` or there is no `P`, and `A` still exists | A run's first put when nothing of ours wrote since its read: time travel, `__copy__`, and a resume after an upstream saver wrote during a rolling deploy (E2.4) |
 | first write | no row, and either no token, or `s` is 0, `P = A` or there is no `P`, and `A` still exists | An adopted thread, a new thread |
 | no token | unless the put names versions it does not store and `P` is gone ([ADR-0074](../adr/0074-fence-by-what-the-run-saw.md)) | Conformance (U7), direct `aput` callers, a run's first put on a new thread (its read returned nothing) |

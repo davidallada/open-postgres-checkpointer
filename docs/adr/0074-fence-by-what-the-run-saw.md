@@ -30,7 +30,9 @@ Four cases got past the fence, or were refused by mistake. Each has a test that 
 
 - Every fenced `aput_writes` takes a new generation, not only a run's first. The run keeps its claim.
 - The forward arm needs, besides the parent being the head, that this run's claim is active or that the
-  head's generation is still the token's. A token without a `read_id` keeps the old rule.
+  head's generation is still the token's. A `put` whose token has no `read_id`, as `alist` hands out,
+  claims under the generation and checkpoint that the token names.
+- A sweep that keeps a thread because upstream wrote to it leaves the claim, as it leaves the generation.
 - A root `put` without a token is refused with `ThreadConflictError` when it names channel versions it does
   not store and its parent checkpoint is gone.
 - From the read, a `put` without a parent counts as going on from the checkpoint its token names.
@@ -52,6 +54,8 @@ Four cases got past the fence, or were refused by mistake. Each has a test that 
   does not hold for a takeover of a thread's very first run, which has no token.
 - An `update_state` on a thread is also refused when a running run stored a task's writes between its read
   and its `put`. Before, it was admitted and the run was refused at its next `put`.
+- On a `DeltaChannel` graph a first run's `put` right after its input is still admitted when the thread is
+  deleted between the two, and the input is lost. No node of the graph has run by then.
 - A thread's first run costs one more primary-key probe per `put`, as other runs already pay. A write draws
   one sequence value more.
 - During a rolling deploy an older replica's writes still keep their generation, so it can be taken over as

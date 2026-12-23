@@ -870,7 +870,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # PUT_SQL once instead of splitting across int2/int4/int8/NULL variants.
             "token_seq": None if token is None else str(token.seq),
             "token_at": None if token is None else token.checkpoint_id,
-            "read_id": None if token is None else token.read_id,
+            # `alist`'s tokens have no read id. What such a token names stands in for it, so
+            # the fence can tell the puts that go on from this one.
+            "read_id": None
+            if token is None
+            else token.read_id or f"{token.seq}:{token.checkpoint_id}",
             "thread_id": thread_id,
             "checkpoint_ns": checkpoint_ns,
             "channels": [v.channel for v in values],

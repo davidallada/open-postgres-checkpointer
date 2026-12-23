@@ -56,6 +56,16 @@ _CLAIM_SIGN: LiteralString = f"CASE WHEN {_OWN} AND h.claim_seq > 0 THEN 1 ELSE 
 # one, the checkpoint its token names.
 _FROM: LiteralString = "coalesce(%(parent_checkpoint_id)s, %(token_at)s)"
 
+# Whether head row `h` admits a root put; the rule is explained above PUT_SQL.
+_ADMITS: LiteralString = f"""(%(unfenced)s
+           OR h.head_id = %(checkpoint_id)s
+           OR ((SELECT parent_exists FROM parent)
+               AND (%(token_seq)s::bigint IS NULL
+                    OR ((h.seq = %(token_seq)s OR {_OWN})
+                        AND (h.head_id = %(parent_checkpoint_id)s
+                             OR ({_FROM} = %(token_at)s
+                                 AND (h.seq = %(token_seq)s OR h.claim_seq < 0)))))))"""  # noqa: S608 -- interpolates only the fragments above
+
 
 # One put. Upstream's two statements (blobs, then the checkpoint) as one, plus each patch's
 # side row and the thread's head row. One statement is one round trip and one transaction,
@@ -71,18 +81,17 @@ _FROM: LiteralString = "coalesce(%(parent_checkpoint_id)s, %(token_at)s)"
 #
 # The fence. A read's token is `token_seq`, the head
 # row's generation when it read (0 when it found no row; an adopted thread's backfilled row
-# is generation 0 too), `token_at`, the checkpoint it returned, and (from `aget_tuple`,
-# ADR-0047) `read_id`, a per-read claim id shared across all writes and puts of one run.
-# A root-namespace put carrying a token is admitted by one of four arms:
+# is generation 0 too), `token_at`, the checkpoint it returned, and `read_id`, a claim id
+# shared across all writes and puts of one run (ADR-0047; `aput` derives one for a token
+# without it). A root-namespace put carrying a token is admitted by one of four arms:
 # - retry: the head is already this checkpoint;
-# - forward: the head is the put's parent, and the run moved it there or claimed it (`_OWN`)
-#   or the head's generation is still the token's. The parent's id alone would also match a
-#   thread deleted and restored since the read (ADR-0018). A token without a `read_id`
-#   cannot tell, and needs only that no other run's claim is active;
-# - from-the-read: the head's generation is still the token's — or this run claimed it
-#   with `aput_writes` before its first `aput` (`claim_id = read_id AND claim_seq = -seq`) —
-#   and the put's parent is `token_at` (time travel, a fork), or it has none (a `__copy__`
-#   of a checkpoint without a parent, which carries that checkpoint's own token);
+# - forward: the head is the put's parent, and nobody else wrote since the read: the head's
+#   generation is still the token's, or this run holds the claim (`_OWN`). The parent's id
+#   alone would also match a thread deleted and restored since the read (ADR-0018);
+# - from-the-read: the head's generation is still the token's, or this run claimed it with
+#   `aput_writes` before its first `aput` (`_OWN`, with a negative `claim_seq`), and the
+#   put's parent is `token_at` (time travel, a fork), or it has none (a `__copy__` of a
+#   checkpoint without a parent, which carries that checkpoint's own token);
 # - token-0: the thread has no head row (`created`), the token's generation is 0, and the
 #   put's parent is `token_at`, or it has none.
 # All but retry also need the checkpoint the put goes on from to exist (`parent`). A put
@@ -132,17 +141,7 @@ moved AS (
         touched_at = now()
     WHERE h.thread_id = %(thread_id)s AND %(checkpoint_ns)s = ''
       AND NOT (SELECT refused FROM refused)
-      AND (%(unfenced)s
-           OR h.head_id = %(checkpoint_id)s
-           OR ((%(token_seq)s::bigint IS NULL
-                OR (h.head_id = %(parent_checkpoint_id)s
-                    AND (h.seq = %(token_seq)s OR {_OWN}
-                         OR (%(read_id)s::text IS NULL
-                             AND (h.claim_id IS NULL OR abs(h.claim_seq) <> h.seq))))
-                OR ((h.seq = %(token_seq)s
-                     OR (h.claim_id = %(read_id)s::text AND h.claim_seq = -h.seq))
-                    AND {_FROM} = %(token_at)s))
-               AND (SELECT parent_exists FROM parent)))
+      AND {_ADMITS}
     RETURNING 1
 ),
 created AS (
@@ -153,8 +152,7 @@ created AS (
     WHERE %(checkpoint_ns)s = '' AND NOT (SELECT refused FROM refused)
       AND (%(unfenced)s
            OR ((%(token_seq)s::bigint IS NULL
-                OR (%(token_seq)s = 0
-                    AND {_FROM} = %(token_at)s))
+                OR (%(token_seq)s = 0 AND {_FROM} = %(token_at)s))
                AND (SELECT parent_exists FROM parent)))
       AND (NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)
            -- moved admits every unfenced put, so moving nothing means the row this
@@ -162,8 +160,8 @@ created AS (
            -- tokenless put that needs its parent lost it there, and is refused
            OR (%(unfenced)s AND NOT EXISTS (SELECT 1 FROM moved)))
     -- A row committed after this statement's snapshot (`moved` cannot see it): the run's
-    -- own writes made it, or a racing put. `moved`'s rule, on its newest version
-    -- under its row lock; the WHERE above already holds the token-0 arm's other terms.
+    -- own writes made it, or a racing put. The rule meets its newest version under its
+    -- row lock.
     ON CONFLICT (thread_id) DO UPDATE
     SET head_id = EXCLUDED.head_id,
         seq = CASE WHEN h.head_id = EXCLUDED.head_id THEN h.seq ELSE EXCLUDED.seq END,
@@ -172,10 +170,7 @@ created AS (
         claim_seq = CASE WHEN h.head_id = EXCLUDED.head_id THEN h.claim_seq
                          ELSE EXCLUDED.claim_seq END,
         touched_at = now()
-    WHERE %(token_seq)s::bigint IS NULL
-       OR h.head_id = %(checkpoint_id)s
-       OR (h.claim_id = %(read_id)s::text AND h.claim_seq = -h.seq)
-       OR h.seq = 0
+    WHERE {_ADMITS}
     RETURNING 1
 ),
 -- A subgraph put is not fenced, but gives its thread a head row as a write does
@@ -997,11 +992,11 @@ WITH candidate AS (
 ),
 -- a newer root checkpoint is activity: refresh the clock, or the thread is picked first
 -- on every pass and enough of them starve the other candidates; and move the head to it,
--- or every later pass finds it again and the thread never expires. The generation stays,
--- so a token read before still matches.
+-- or every later pass finds it again and the thread never expires. The generation and the
+-- claim stay, so a token read before still matches, and so does the run that holds the claim.
 refreshed AS (
     UPDATE opc_thread_head h
-    SET touched_at = now(), head_id = c.newer_root, claim_id = NULL, claim_seq = NULL
+    SET touched_at = now(), head_id = c.newer_root
     FROM candidate c WHERE h.thread_id = c.thread_id AND c.newer_root IS NOT NULL
 ),
 gone AS (

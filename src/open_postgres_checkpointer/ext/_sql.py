@@ -450,9 +450,9 @@ SELECT EXISTS (SELECT 1 FROM needed
 # the deleted checkpoints, of ones never stored, of the target, and of another tip that a
 # deleted checkpoint went on from. A tip's own children are all deleted, so none left reads
 # its writes. Moves the head to the target under a new generation, claimed by an id no read
-# is ever given: PUT_SQL's forward arm would otherwise admit a stale token without a
-# `read_id` whose put's parent is the target. A read from here on carries the new generation,
-# which the other arms admit. The head moves with `touched_at`, as with a put. Returns every
+# is ever given: the forward arm of a replica older than ADR-0074 would otherwise admit a
+# stale run whose parent is the target. A read from here on carries the new generation, which
+# the other arms admit. The head moves with `touched_at`, as with a put. Returns every
 # checkpoint the thread had, newest first per namespace, and whether it was deleted.
 REWIND_DELETE_SQL: LiteralString = f"""
 WITH tips AS MATERIALIZED ({_REWIND_TIPS}
@@ -1083,7 +1083,7 @@ WITH candidate AS (
 ),
 refreshed AS (
     UPDATE opc_thread_head h
-    SET touched_at = now(), head_id = c.newer_root, claim_id = NULL, claim_seq = NULL
+    SET touched_at = now(), head_id = c.newer_root
     FROM candidate c WHERE h.thread_id = c.thread_id AND c.newer_root IS NOT NULL
 ),
 gone AS (

@@ -398,6 +398,23 @@ async def test_a_thread_whose_head_row_a_runs_writes_made_expires_after_one_idle
     assert await root_ids(db, "t") == []
 
 
+async def test_a_run_goes_on_after_a_sweep_that_kept_its_thread(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The sweep moves the head to the checkpoint upstream wrote. A run that read it and
+    claimed the thread with a task's writes has missed nothing, so its put is admitted."""
+    await put_checkpoint(ours, config("t"), "01")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("02"), META, {})
+    run = await read_config(ours, "t")
+    await ours.aput_writes(run, [("m", "v")], "task")
+    assert await _idle_pass(ours, db, "t") == SweepReport(0, 1, 0, False)
+
+    await put_checkpoint(ours, run, "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
 async def test_a_checkpoint_upstream_put_after_unfenced_writes_made_the_head_row_counts(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

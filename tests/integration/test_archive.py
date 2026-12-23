@@ -43,6 +43,7 @@ from ._lifecycle import (
     id_versioned_checkpoint,
     put_checkpoint,
     read_back,
+    read_config,
     root_ids,
     run_turns,
     tagged,
@@ -379,6 +380,27 @@ async def test_a_thread_upstream_went_on_with_is_kept_and_counted_idle_from_now(
     assert again == ArchiveReport((), (), (), more=False)
     assert (store.bundles, store.discarded) == ({}, [])
     assert len(await root_ids(db, "t")) == 3
+
+
+async def test_a_run_goes_on_after_an_archive_pass_that_kept_its_thread(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """As in a sweep: the pass moves the head to upstream's checkpoint, which the run read
+    before it claimed the thread with a task's writes."""
+    await grow(ours, "t", 2)
+    await _upstream(
+        db, lambda u: u.aput(config("t"), id_versioned_checkpoint("zy"), META, {})
+    )
+    run = await read_config(ours, "t")
+    await ours.aput_writes(run, [("m", "v")], "task")
+    await backdate(db, "t")
+    store = Store()
+    kept = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+    assert kept == ArchiveReport((), ("t",), (), more=False)
+
+    await put_checkpoint(ours, run, "zz")
+
+    assert (await root_ids(db, "t"))[-2:] == ["zy", "zz"]
 
 
 # ── failures ────────────────────────────────────────────────────────────────────────────
