@@ -4,7 +4,7 @@
 [![PyPI](https://img.shields.io/pypi/v/open-postgres-checkpointer)](https://pypi.org/project/open-postgres-checkpointer/)
 [![Python 3.11–3.14](https://img.shields.io/pypi/pyversions/open-postgres-checkpointer)](https://pypi.org/project/open-postgres-checkpointer/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/davidallada/open-postgres-checkpointer/blob/main/LICENSE)
-[![Typed](https://img.shields.io/badge/typing-typed-blue.svg)](https://packaging.python.org/en/latest/specifications/py-typed-data/)
+[![Typed](https://img.shields.io/badge/typing-typed-blue.svg)](https://typing.python.org/en/latest/spec/distributing.html#packaging-type-information)
 [![Docs](https://img.shields.io/badge/docs-mkdocs-blue.svg)](https://davidallada.github.io/open-postgres-checkpointer/)
 
 **A drop-in LangGraph PostgreSQL checkpointer on upstream's own tables — with 4×–12.5× smaller disk on plain graphs, a fence against two runs forking one thread, and production thread & retention primitives.**
