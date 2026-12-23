@@ -10,7 +10,7 @@ import signal
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -21,12 +21,15 @@ from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer.sync import (
     _end_calls,
     _LoopGate,
+    _run_loop,
     _run_on,
     _shutdown_asyncgens,
+    _submit,
 )
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Iterator
+    from concurrent.futures import Future
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
@@ -269,6 +272,51 @@ def test_two_cancellations_of_a_call_are_never_closer_than_the_wait(
 
     first, second = cancelled_at
     assert second - first >= wait_s
+
+
+def test_a_call_submitted_as_the_loop_stops_is_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A block that was collected stops the loop without refusing calls first."""
+    loop = new_event_loop()
+    gate = _LoopGate()
+    run_forever = loop.run_forever
+    answers: list[Future[str]] = []
+
+    async def call() -> str:
+        await asyncio.sleep(0.05)
+        return "answered"
+
+    def run_then_submit() -> None:
+        run_forever()
+        if not answers:  # run_until_complete() comes here too
+            answers.append(_submit(loop, call(), gate))
+
+    monkeypatch.setattr(loop, "run_forever", run_then_submit)
+    loop.call_soon(loop.stop)
+    _run_loop(loop, gate, AsyncExitStack())
+    assert answers[0].result(timeout=0) == "answered"
+
+
+def test_a_call_made_while_the_loops_thread_closes_the_pool_is_refused() -> None:
+    """Accepted, it would never return: the loop is closed next."""
+    loop = new_event_loop()
+    gate = _LoopGate()
+    stack = AsyncExitStack()
+    refused: list[bool] = []
+
+    async def call() -> None:  # pragma: no cover - never awaited
+        pass
+
+    async def close_the_pool() -> None:
+        with pytest.raises(CheckpointerError, match="is closed"):
+            _submit(loop, call(), gate)
+        refused.append(True)
+
+    stack.push_async_callback(close_the_pool)
+    loop.call_soon(loop.stop)
+    _run_loop(loop, gate, stack)
+    assert refused == [True]
 
 
 def test_closing_a_generator_that_does_not_end_has_a_limit(
