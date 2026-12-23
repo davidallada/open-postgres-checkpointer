@@ -31,6 +31,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every value and pending write this saver stored still decodes and that `opc_blob_patch` agrees with
   the values it names. Each problem is reported with its row's key and a kind; the command exits 1
   when there is one ([ADR-0056](docs/adr/0056-verify-stored-values.md)).
+- `ext.athread_digest` / `thread_digest` and `opc digest`: a hash of everything a thread stores, one
+  line per thread for `diff`, to show that a restore, a move, a failover, `compact` or `rehydrate`
+  lost nothing. It is the same however a value is stored and on any server, and changes when a
+  checkpoint, value, pending write or metadata is missing or different
+  ([ADR-0071](docs/adr/0071-thread-digest.md)).
 - `ext.aseed_thread_heads` / `seed_thread_heads` and `opc seed-heads`: give a head row to threads
   `langgraph-checkpoint-postgres` created after `setup()`, for example during a rolling deploy, so
   `asweep_expired` finds and expires them ([ADR-0066](docs/adr/0066-seed-thread-heads.md)).

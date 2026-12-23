@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         aget_checkpoint_at,
         get_checkpoint_at,
     )
+    from open_postgres_checkpointer.ext.digest import athread_digest, thread_digest
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
     from open_postgres_checkpointer.ext.heads import (
         SeedReport,
@@ -226,6 +227,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.matching",
         "adelete_threads_matching",
     ),
+    "athread_digest": ("open_postgres_checkpointer.ext.digest", "athread_digest"),
     "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "archive_expired": ("open_postgres_checkpointer.ext.archive", "archive_expired"),
     "delete_threads_matching": (
@@ -282,6 +284,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "prune_older_than": ("open_postgres_checkpointer.ext.age", "prune_older_than"),
     "sweep_older_than": ("open_postgres_checkpointer.ext.age", "sweep_older_than"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
+    "thread_digest": ("open_postgres_checkpointer.ext.digest", "thread_digest"),
     "verify": ("open_postgres_checkpointer.ext.integrity", "verify"),
 }
 
@@ -340,6 +343,7 @@ __all__ = [
     "aseed_thread_heads",
     "asweep_older_than",
     "asweep_thin",
+    "athread_digest",
     "averify",
     "delete_threads_matching",
     "export_thread",
@@ -365,6 +369,7 @@ __all__ = [
     "seed_thread_heads",
     "sweep_older_than",
     "sweep_thin",
+    "thread_digest",
     "verify",
 ]
 

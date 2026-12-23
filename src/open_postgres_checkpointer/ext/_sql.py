@@ -1006,6 +1006,23 @@ ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 """
 
 
+# ── opc digest ──────────────────────────────────────────────────────────────────────────
+
+# VERIFY_THREADS_SQL for the tables a digest covers: it leaves out ``checkpoints``, and a
+# thread can have rows there alone, when its values are all kept inside the checkpoint.
+DIGEST_THREADS_SQL: LiteralString = f"""
+WITH RECURSIVE {_threads_walk("c", "checkpoints")},
+{_threads_walk("b", "checkpoint_blobs")},
+{_threads_walk("w", "checkpoint_writes")}
+SELECT thread_id FROM (
+    (SELECT thread_id FROM c LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM b LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
+
+
 # ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────
 
 # The first checkpoint at or before the time, walking the primary key backwards from the

@@ -785,6 +785,7 @@ _DATABASE_COMMANDS = {
     "delete": ["--thread-id=t"],
     "usage": ["--top=1"],
     "verify": [],
+    "digest": [],
     "export": ["--thread-id=t", "--output=-"],
     "import": ["--input=-"],
     "calibrate": [],

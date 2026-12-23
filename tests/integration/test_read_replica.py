@@ -24,6 +24,7 @@ from open_postgres_checkpointer.ext import (
     aget_channel_values,
     aget_latest_tuples,
     aget_status,
+    athread_digest,
     averify,
 )
 
@@ -188,6 +189,8 @@ async def test_a_saver_on_a_hot_standby_serves_every_read(
     assert verified.problems == ()
     assert verified.values >= 12
     assert (await averify(replica)).threads >= 2
+    digest = await athread_digest(replica, "reads-delta")
+    assert digest == await athread_digest(primary, "reads-delta") is not None
 
 
 async def test_a_hot_standbys_status(
