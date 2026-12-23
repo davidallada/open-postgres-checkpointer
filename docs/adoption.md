@@ -238,7 +238,7 @@ refuses calls in child processes with `CheckpointerError`.
 
   `report.thread_ids` names the threads the call deleted, so you can delete what you keep beside
   them. A call that loses its connection after it deleted some threads returns the report for them,
-  with `more` true, instead of raising.
+  with `more` true, and logs the error instead of raising it.
 
   **A period per tenant.** Pass `filter` to sweep only threads whose latest root checkpoint's
   metadata contains it, as `alist_threads` matches. The key must be in config `metadata` on every

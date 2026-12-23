@@ -34,6 +34,7 @@ from open_postgres_checkpointer import (
     SweepReport,
     ThreadConflictError,
     _sql,
+    aio,
 )
 from open_postgres_checkpointer.ext import (
     aarchive_expired,
@@ -888,7 +889,10 @@ async def test_a_sweep_that_gets_no_connection_back_still_names_what_it_deleted(
 
 @pytest.mark.parametrize("nth", [1, 2])
 async def test_a_sweep_that_loses_its_connection_names_what_it_deleted_or_raises(
-    ours: AsyncOpenPostgresCheckpointer, db: str, nth: int
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    nth: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Killed before the ``nth`` thread's delete. With nothing deleted there is nothing to
     name, and the error must not look like a pass that found no work."""
@@ -911,6 +915,9 @@ async def test_a_sweep_that_loses_its_connection_names_what_it_deleted_or_raises
             report = await sweep
             assert report == SweepReport(swept=1, skipped=0, failed=0, more=True)
             assert report.thread_ids == ("t0",)
+            (record,) = [r for r in caplog.records if r.name == aio.__name__]
+            assert record.exc_info is not None
+            assert isinstance(record.exc_info[1], OperationalError)
         rest = await saver.asweep_expired(timedelta(0))
 
     assert rest.thread_ids == ("t0", "t1", "t2")[nth - 1 :]

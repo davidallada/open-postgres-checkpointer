@@ -1534,9 +1534,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         A database error, such as a lost connection or a pool with none to give back, is
         raised only while no thread is deleted yet. Later it ends the call, which returns its
-        report with `more` true, as no other call can name the threads that are gone; an
-        error that lasts is raised by the next call. When a connection is lost while a delete
-        commits, that thread may be gone and not named.
+        report with `more` true and logs the error, as no other call can name the threads that
+        are gone; an error that lasts is raised by the next call. When a connection is lost
+        while a delete commits, that thread may be gone and not named.
 
         Cancelling a call leaves every thread swept or untouched. A thread swept under a
         running run is gone; that run's next put raises
@@ -1636,6 +1636,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # the report is the only thing that ever names the threads already deleted
             if not swept:
                 raise
+            _log.warning(
+                "asweep_expired stopped after it deleted %d threads",
+                len(swept),
+                exc_info=True,
+            )
             more = True
         # 3. Drop the swept threads' cached bases, in one scan of the cache. A base of
         # a swept thread held meanwhile is safe, as aput retries a patch whose base is
