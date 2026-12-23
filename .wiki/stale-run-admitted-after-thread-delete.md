@@ -1,14 +1,15 @@
 ---
 type: gotcha
 title: A run that read a deleted thread can still write to it
-description: "A run that read a thread before adelete_thread still writes into it: its surviving head row matches the token. Keep PUT_SQL's parent check and copy_thread's row recount, or the delete is undone."
+description: A run that read a deleted thread, or a first run with no token, can still write into it. Keep the parent checks (_ADMITS, copy_thread's recount) or the delete is undone.
 tags: [lifecycle, concurrency, data-loss]
-generated: {by: okf-wiki/unknown, at: 2026-12-23T19:31:23Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-23T21:17:26Z}
 verified:
-  - {by: okf-wiki/unknown, at: 2026-12-02T23:31:04Z, commit: 64a390cebd3b}
-  - {by: okf-wiki/unknown, at: 2026-12-02T23:45:20Z, commit: c10cfc9e06e1}
   - {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z, commit: 600679e023c8}
   - {by: okf-wiki/unknown, at: 2026-12-23T19:31:23Z, commit: 73900323968d}
+  - {by: okf-wiki/unknown, at: 2026-12-23T21:16:55Z, commit: 8fb58fdc3ba4}
+  - {by: okf-wiki/unknown, at: 2026-12-23T21:17:15Z, commit: 8fb58fdc3ba4}
+  - {by: okf-wiki/unknown, at: 2026-12-23T21:17:26Z, commit: 8fb58fdc3ba4}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "PUT_SQL fence: token arms, parent_exists, created ON CONFLICT DO UPDATE WHERE"}
   - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: COPY_TARGET_ROWS_SQL recount in copy_thread's transaction}
@@ -16,6 +17,10 @@ sources:
   - {id: s4, resource: docs/architecture.md, title: "section 7 (lifecycle, a put committing during a delete) and section 8 (fence and expiry)"}
   - {id: s5, resource: docs/adr/0047-fence-aput-writes.md, title: Only the 4-element token of aget_tuple fences aput_writes; alist keeps the 3-element one}
   - {id: s6, resource: "Probe on langgraph 1.2.25 and Postgres 16, 2026-12-23, not committed", title: "Rows left by a refused run of a three-node graph, by durability"}
+  - {id: s7, resource: tests/integration/test_sweep.py, title: "test_a_first_run_swept_under_is_refused_or_keeps_its_state; fails on main 3671346, passes on this branch (observed)"}
+  - {id: s8, resource: tests/integration/test_fence.py, title: test_checkpoints_copied_newest_first_need_no_parent}
+  - {id: s9, resource: docs/adr/0074-fence-by-what-the-run-saw.md, title: "ADR-0074: a first run's tokenless root put, and a restored thread's head id"}
+  - {id: s10, resource: src/open_postgres_checkpointer/aio.py, title: "aput's unfenced parameter: no token, and no parent or only versions in new_versions"}
 ---
 
 # A run that read a deleted thread can still write to it
@@ -32,18 +37,24 @@ A head row cannot tell a live thread from one deleted under a run. A run's read 
 generation it saw, or 0 when there was no row. A surviving row whose generation still matches the
 token admits a forward or from-the-read put, and a generation-0 token admits a `created` insert[^s1].
 
+A thread's first run has no token, because `aget_tuple` returned None. Before ADR-0074 its puts were
+admitted after a sweep or delete and stored a checkpoint naming values the delete had removed.
+Observed: `test_a_first_run_swept_under_is_refused_or_keeps_its_state` fails on main 3671346 and
+passes on this branch[^s7]. Comparing only the head id is not enough either: a thread deleted and
+copied back has its old head id again, so a run that read it before the delete went on[^s9].
+
 ## What works
 
-The put fence also requires the put's parent checkpoint to exist. A deleted thread has no parent,
-so the put is refused[^s1]. The `created` head insert uses `ON CONFLICT ... DO UPDATE WHERE`, so
-its admission rule is re-checked on the newest row under lock[^s1]. `copy_thread` recounts the
-target's rows in a newer snapshot and raises `ValueError` if a put landed while it ran[^s2][^s3].
+Every fenced put except a retry needs its parent checkpoint, so a deleted thread refuses it[^s1]. A
+tokenless put is admitted unless it names versions not in its `new_versions` and its parent is gone
+(`_ADMITS`)[^s10][^s9].
+Refusing every tokenless put with no parent would break callers that copy newest first[^s8]. The
+`created` insert re-checks its rule on the newest row under lock, and `copy_thread` recounts the
+target's rows, raising `ValueError` if a put landed[^s1][^s2][^s3].
 
-A refused run is not a clean one. Started from an `alist` config whose thread was deleted, a
-three-node graph raised `ThreadConflictError` and left pending writes and a head row under the deleted
-id: 2 writes with `durability="sync"`, 7 with `"async"`, none with `"exit"`[^s6]. That config's token
-fences puts but not writes[^s5]. A run that had read the latest checkpoint before the delete left
-nothing[^s6]. So a test or a cleanup must not take "no checkpoints" for "no rows".
+A refused run is not clean. From an `alist` config on a deleted thread, a three-node graph raised
+`ThreadConflictError` and left 2 writes (`durability="sync"`), 7 (`"async"`) or none (`"exit"`)
+under the deleted id[^s6]. That token fences puts, not writes[^s5].
 
 ## Why
 
@@ -59,3 +70,4 @@ See also [the other way a run is treated as re-entry, by run_id](./repeated-run-
 ## Verify
 
 - `src/open_postgres_checkpointer/_sql.py` :: `PUT_SQL`
+- `src/open_postgres_checkpointer/_sql.py` :: `_ADMITS`
