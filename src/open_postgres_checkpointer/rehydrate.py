@@ -45,7 +45,7 @@ import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer import _connection, _console, _patch, _sql
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_head
 
@@ -477,10 +477,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     handler.setFormatter(logging.Formatter("rehydrate: %(message)s"))
     _log.addHandler(handler)
     try:
+        _console.check_conninfo(args.conninfo)
         report = rehydrate_sync(
             args.conninfo, batch_bytes=args.batch_bytes, dry_run=args.dry_run
         )
-    except (CheckpointerError, psycopg.Error) as e:
+    except (CheckpointerError, psycopg.Error, ValueError) as e:
         sys.stderr.write(f"rehydrate: {e}\n")
         sys.exit(1)
     except KeyboardInterrupt:

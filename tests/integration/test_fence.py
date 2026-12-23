@@ -224,6 +224,24 @@ async def test_a_run_whose_parent_delete_for_runs_removed_is_refused_at_its_next
     assert await root_ids(db, "t") == []
 
 
+async def test_a_runs_pending_writes_are_refused_once_the_checkpoint_it_read_is_deleted(
+    racing: Racing, db: str
+) -> None:
+    """The head row keeps its generation when ``adelete_for_runs`` deletes the head, so the
+    claim also needs the checkpoint the run read; stored, its writes would have none."""
+    cp = id_versioned_checkpoint("01")
+    await racing.aput(
+        config("t"), cp, {**META, "run_id": "A"}, dict(cp["channel_versions"])
+    )
+    read = await read_config(racing, "t")
+    await racing.adelete_for_runs(["A"])
+
+    with pytest.raises(ThreadConflictError):
+        await racing.aput_writes(read, [("m", "orphan")], "task")
+
+    assert await fetch(db, "SELECT 1 FROM checkpoint_writes") == []
+
+
 async def test_a_run_on_an_adopted_thread_deleted_mid_run_is_refused_at_its_next_put(
     racing: Racing, db: str
 ) -> None:
@@ -316,6 +334,22 @@ async def test_a_time_travel_put_from_the_checkpoint_read_is_admitted(
     read = await read_config(racing, "t", "01")
 
     await put_checkpoint(racing, read, "03")
+
+    assert await root_ids(db, "t") == ["01", "02", "03"]
+
+
+async def test_a_put_from_neither_the_head_nor_the_checkpoint_read_is_refused(
+    racing: Racing, db: str
+) -> None:
+    """The head has not moved since the read, but the read returned ``02``: only a read of
+    ``01`` lets a run branch off it."""
+    await put_checkpoint(racing, config("t"), "01")
+    await put_checkpoint(racing, config("t", "01"), "02")
+    await put_checkpoint(racing, config("t", "02"), "03")
+    read = await read_config(racing, "t", "02")
+
+    with pytest.raises(ThreadConflictError):
+        await put_checkpoint(racing, continuing_config(read, "01"), "04")
 
     assert await root_ids(db, "t") == ["01", "02", "03"]
 

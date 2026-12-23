@@ -247,6 +247,62 @@ async def test_list_threads_uses_two_column_listing_index_without_sort(db: str) 
                 assert "Sort" not in plan, f"{mode}, {page}:\n{plan}"
 
 
+def _rows_compared(plan: dict[str, Any]) -> int:
+    """Rows of ``checkpoints`` a plan read, plus the pairs of them its joins compared and
+    threw away: a materialized scan is read once and compared many times."""
+
+    def rejected(node: dict[str, Any]) -> int:
+        own = node.get("Rows Removed by Join Filter", 0) * node["Actual Loops"]
+        return own + sum(rejected(child) for child in node.get("Plans", []))
+
+    return rows_read(plan, "checkpoints") + rejected(plan)
+
+
+@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+async def test_list_threads_never_compares_checkpoints_pairwise_without_statistics(
+    db: str, mode: str
+) -> None:
+    """On a table never analysed the planner expects a few dozen root checkpoints, whatever
+    their number, and joined all of them to each other to find each thread's newest."""
+    threads, each = 2_000, 20
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute("ALTER TABLE checkpoints SET (autovacuum_enabled = false)")
+        await conn.execute(
+            """
+            INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, checkpoint)
+            SELECT 't' || t, '', lpad((t * 100 + i)::text, 10, '0'), '{"v": 4}'
+            FROM generate_series(1, %(threads)s) t, generate_series(1, %(each)s) i
+            """,
+            {"threads": threads, "each": each},
+        )
+        first = _positional(_sql.list_threads_sql("TRUE"), ["limit"])
+        await conn.execute("PREPARE list_first (bigint) AS " + first)
+        rest = _positional(
+            _sql.list_threads_sql(_sql.LIST_THREADS_AFTER),
+            ["after_id", "after_thread", "limit"],
+        )
+        await conn.execute("PREPARE list_rest (text, text, bigint) AS " + rest)
+        await conn.execute(
+            sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+        )
+        compared: dict[str, int] = {}
+        for limit in (5, 20, _LIST_PAGE_SIZE):
+            for call in (
+                f"list_first ({limit})",
+                f"list_rest ('0000100000', 't1000', {limit})",
+            ):
+                cur = await conn.execute(
+                    sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE {}").format(
+                        sql.SQL(call)  # pyright: ignore[reportArgumentType] -- built above
+                    )
+                )
+                row = await cur.fetchone()
+                assert row is not None
+                compared[call] = _rows_compared(row[0][0]["Plan"])
+    # at worst each root checkpoint is read once and its thread probed once
+    assert max(compared.values()) <= 2 * threads * each, compared
+
+
 async def test_skip_read_probes_the_key(db: str) -> None:
     """GET_LATEST_SKIP_SQL must probe opc_blob_patch and checkpoint_blobs by PK under both
     plan_cache_mode values."""
@@ -439,6 +495,18 @@ async def _long_thread_among_many(
             },
             "checkpoints",
             id="FORK_THREAD_SHALLOW_SQL",
+        ),
+        *(
+            pytest.param(
+                statement,
+                {"thread_id": "t", "checkpoint_id": f"{_CHAIN - 1:06d}"},
+                "checkpoints",
+                id=name,
+            )
+            for name, statement in {
+                "REWIND_HOLD_SQL": ext_sql.REWIND_HOLD_SQL,
+                "REWIND_DELETE_SQL": ext_sql.REWIND_DELETE_SQL,
+            }.items()
         ),
         pytest.param(
             ext_sql.CHANNEL_VALUES_LATEST_OF_THREADS_SQL,

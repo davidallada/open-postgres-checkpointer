@@ -46,6 +46,7 @@ from .conftest import (
     _Chat,
     _chat_graph,
     _DeltaChat,
+    _new_database,
     _subgraph_graph,
     checkpoint_key,
     without_token,
@@ -488,6 +489,19 @@ async def test_rehydrate_waits_for_a_put_that_started_before_patching_was_off(
     assert await _ours_left(db) == (0, 0)
 
 
+async def test_rehydrate_does_not_wait_for_a_transaction_in_another_database(
+    db: str, postgres_uri: str
+) -> None:
+    """A long transaction elsewhere on the server holds no row of this database."""
+    async with (
+        _new_database(postgres_uri, "other") as other,
+        await AsyncConnection.connect(other) as elsewhere,
+    ):
+        await elsewhere.execute("SELECT 1")  # left idle in a transaction
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await rehydrate(db)
+
+
 async def test_the_command_line_runs_a_dry_run(
     db: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -507,13 +521,20 @@ async def test_the_command_line_reports_rows_it_left_without_a_traceback(
         """INSERT INTO checkpoint_blobs VALUES ('t', '', 'm', '01', 'opc:zstd-patch:msgpack', 'x')
            RETURNING 1""",
     )
+    # nor a pending write under such a tag
+    await execute(
+        db,
+        """INSERT INTO checkpoint_writes
+           VALUES ('t', '', '01', 'task', 0, 'm', 'opc:zstd-patch:msgpack', 'x')
+           RETURNING 1""",
+    )
 
     with pytest.raises(SystemExit) as exited:
         await asyncio.to_thread(rehydrate_module.main, [db])
 
     assert exited.value.code == 1
     assert capsys.readouterr().err.startswith(
-        "rehydrate: 0 patch side rows and 1 values or pending writes are still in"
+        "rehydrate: 0 patch side rows and 2 values or pending writes are still in"
     )
 
 
@@ -527,7 +548,7 @@ class _RacingConn:
         self.cursor = conn.cursor
 
     async def execute(self, query: Any, params: Any = None) -> Any:
-        if query is _sql.REHYDRATE_REWRITE_SQL:
+        if query in (_sql.REHYDRATE_REWRITE_SQL, _sql.REHYDRATE_REWRITE_WRITES_SQL):
             await self._race()
         return await self._conn.execute(query, params)
 
@@ -574,6 +595,31 @@ async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
         replaced[0],
     ) == [("msgpack", b"new")]
     assert await _ours_left(db) == (0, 0)
+
+
+async def test_a_pending_write_replaced_meanwhile_keeps_its_new_bytes(
+    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task's ``__error__`` is overwritten by its next one, which may commit between the
+    batch's fetch and its update."""
+    await ours.aput_writes(config("t", "01"), [("__error__", "old" * 1000)], "task")
+    assert await _ours_left(db) == (0, 1)
+    real = rehydrate_module._rewrite_writes
+
+    async def race() -> None:
+        async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+            await upstream.aput_writes(
+                config("t", "01"), [("__error__", "new")], "task"
+            )
+
+    async def racing(conn: Any, batch: Any) -> None:
+        await real(cast("AsyncConnection[Any]", _RacingConn(conn, race)), batch)
+
+    monkeypatch.setattr(rehydrate_module, "_rewrite_writes", racing)
+    await rehydrate(db)
+
+    ((typ, blob),) = await fetch(db, "SELECT type, blob FROM checkpoint_writes")
+    assert ours.serde.loads_typed((typ, blob)) == "new"
 
 
 async def test_a_thread_deleted_during_rehydrate_is_skipped(

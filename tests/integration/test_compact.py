@@ -21,9 +21,12 @@ from open_postgres_checkpointer.compact import compact
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    META,
     config,
     execute,
     fetch,
+    head_row,
+    id_versioned_checkpoint,
     messages,
     put_step,
     rows_read,
@@ -447,6 +450,21 @@ async def test_compact_seeds_missing_head_row_without_breaking_fence_or_listing(
             async for t in alist_threads(ours)
         ]
         assert threads == ["t-late"]
+
+
+async def test_compact_seeds_the_head_at_a_root_checkpoint_though_a_subgraphs_is_newer(
+    fresh_db: str,
+) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
+        await ours.setup()
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await _seed_upstream_steps(upstream, "t-sub", 6, with_writes=False)
+        child = id_versioned_checkpoint("c99")
+        await upstream.aput(config("t-sub", checkpoint_ns="child:1"), child, META, {})
+
+    await compact(fresh_db)
+
+    assert await head_row(fresh_db, "t-sub") == ("c06", 0)
 
 
 async def test_compact_keeps_a_live_patch_and_its_base_readable(

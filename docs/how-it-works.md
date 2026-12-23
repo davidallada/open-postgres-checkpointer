@@ -567,6 +567,12 @@ to application-level hope.
   `ext.afork_thread` copies one checkpoint's lineage the same way, or with `include_history=False`
   only what a run needs to go on from it
   ([ADR-0054](adr/0054-fork-without-history.md)).
+- **Rewinding in place (`ext.arewind_thread`):** Locks the head row, deletes every checkpoint saved
+  after the target in every namespace, the pending writes that came after it and the stored values
+  nothing left reads, and moves the head to the target under a fresh generation claimed by no run,
+  all in one transaction. It also rewrites, unchanged, the checkpoints the next run reads, so a
+  concurrent prune that would delete them fails instead
+  ([ADR-0062](adr/0062-rewind-thread.md)).
 
 ---
 
@@ -688,7 +694,8 @@ query plans:
   so network I/O and concurrent coroutines stay responsive, while confining zstd's short-lived large
   buffers to a **single glibc malloc arena** rather than fragmenting RSS across a multi-thread pool.
 - **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aexport_thread_stream`,
-  `aget_latest_tuples`, `aget_latest_channel_values` and `aget_channel_history` decode with
+  `aget_latest_tuples`, `aget_latest_channel_values`, `aget_channel_history` and
+  `alist_interrupted_threads` decode with
   `asyncio.to_thread` instead, so a long decode does not hold up live puts and reads.
   `aimport_thread_stream` and `averify` decompress there too. `aget_channel_values` and
   `aget_delta_channel_history` stay on the codec thread.
