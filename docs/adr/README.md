@@ -122,4 +122,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0064](0064-checkpoint-at-a-time.md) | The checkpoint a thread had at a time is found by `ts`, not by id | Proposed |
 | [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Proposed |
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |
+| [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Proposed |
 | [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Proposed |
