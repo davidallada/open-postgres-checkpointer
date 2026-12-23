@@ -289,6 +289,22 @@ refuses calls in child processes with `CheckpointerError`.
   report = await aarchive_expired(saver, timedelta(days=90), write, discard=discard)
   # keys now names the bundle of each thread in report.thread_ids
   ```
+- **Undoing turns.** `ext.arewind_thread(saver, config)` makes the root checkpoint `config` names
+  the thread's latest again and deletes everything saved after it, on the same `thread_id`. Pass a
+  config from the thread's history, such as the one a turn ended on. Stop the thread's run first: a
+  run still going is refused at its next root put, but its subgraphs can still store rows. A second
+  rewind deletes them; do it before the next run, or a `checkpointer=True` subgraph goes on from the
+  undone state. There is no redo, so fork the thread first to keep the undone turns. A thread's
+  first turn has no checkpoint before it: undo that one with `adelete_thread`.
+
+  ```python
+  from open_postgres_checkpointer.ext import arewind_thread
+
+  before = (await graph.aget_state(config)).config
+  await graph.ainvoke({"messages": [("user", "a question")]}, config)
+  await arewind_thread(saver, before)  # the turn is gone
+  await graph.ainvoke({"messages": [("user", "a better one")]}, config)
+  ```
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
@@ -352,6 +368,40 @@ refuses calls in child processes with `CheckpointerError`.
   The time is the checkpoint's `ts`, from the clock of the process that ran the graph. A pruned
   checkpoint cannot be found, so on a pruned or thinned thread the answer can be older than what
   the thread held then ([ADR-0064](adr/0064-checkpoint-at-a-time.md)).
+- **An inbox of threads waiting on a human.** `ext.alist_interrupted_threads` pages through the
+  threads waiting on an `interrupt()`, newest first, with the interrupts to answer. It filters and
+  pages as `alist_threads` does:
+
+  ```python
+  from langgraph.types import Command
+  from open_postgres_checkpointer.ext import alist_interrupted_threads
+
+  async for thread in alist_interrupted_threads(saver, filter={"user_id": "u1"}, limit=20):
+      for question in thread.interrupts:
+          print(thread.config["configurable"]["thread_id"], question.id, question.value)
+
+  # answer one of them; name the thread alone, not the checkpoint
+  await app.ainvoke(
+      Command(resume={question_id: answer}), {"configurable": {"thread_id": thread_id}}
+  )
+  ```
+
+  When few threads wait, a call reads every older root checkpoint to find them. To bound the work,
+  mark the waiting ones on a page of threads instead, whether from `alist_threads` or your own table:
+
+  ```python
+  from open_postgres_checkpointer import alist_threads
+  from open_postgres_checkpointer.ext import aget_thread_statuses
+
+  page = [t.config["configurable"]["thread_id"] async for t in alist_threads(saver, limit=50)]
+  statuses = await aget_thread_statuses(saver, page)
+  waiting = [t for t in page if t in statuses and statuses[t].interrupted]
+  ```
+
+  A status also says whether the latest step recorded an error (`errored`). Neither function can
+  tell whether a run is active, so an answered thread still counts as waiting until the node that
+  asked finishes. A thread stopped by `interrupt_before` or `interrupt_after` stores no interrupt and
+  does not count ([ADR-0060](adr/0060-interrupt-inbox.md)).
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
   on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
@@ -395,6 +445,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
   prints how many rows each thread has, deletes nothing and exits with code 2.
+- `opc threads [CONNINFO]` — lists threads, newest first, for the commands that need a thread ID
+  (`--filter`, `--limit`, `--before`, `--json`, `--prepare-threshold {N|none}`). It changes nothing.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
 - `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
@@ -585,6 +637,23 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
 
 `opc import --input FILE` restores a thread. An idle period should exceed the longest run, as for
 `opc sweep`; `opc sweep --dry-run` with the same `--older-than` counts the idle threads first.
+
+### Finding threads (`opc threads`)
+
+```bash
+opc threads "$DB_URI" --filter '{"tenant": "a"}' --limit 20
+opc threads "$DB_URI" --filter '{"tenant": "a"}' --json | jq -r '.threads[].thread_id'
+```
+
+Each line shows when the thread's latest root checkpoint was created, that checkpoint's ID, the thread
+ID in quotes, and the checkpoint's metadata. It is `alist_threads` on the command line, so `--filter`
+matches the latest root checkpoint only, and a thread that has none is not listed.
+
+`--limit` is 50 unless given. When more threads remain, the last line gives the `--before` argument that
+continues the list (`next_before` with `--json`, null on the last page): repeat the command with it, and
+with the same `--filter`. The time is the one stored in the checkpoint by the client that wrote it.
+`opc sweep` and `opc thin` go by the last write on the database's clock instead, so do not work out from
+this list which threads they will pick.
 
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 
