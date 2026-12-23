@@ -17,6 +17,8 @@ ID must not delete more than was meant.
   idle threads.
 - `--filter` takes a JSON object with at least one key. Anything else, `{}` included, is a usage
   error (exit code 2) before a connection is opened. To take every idle thread, leave it out.
+  So are a second `--filter` and a key given twice in one object: keeping only the last would
+  match threads the other leaves out.
 - `opc delete` takes threads whether idle or not, so it needs `--yes`. Without it, the command prints
   each thread's row count, deletes nothing and exits with code 2, the code of a usage error; a
   database error exits with 1.

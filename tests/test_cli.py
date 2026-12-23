@@ -435,7 +435,12 @@ def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.usefixtures("no_connection")
 @pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
 @pytest.mark.parametrize(
-    "bad", ["", "tenant=a", "{}", "[]", '["tenant"]', '"a"', "1", "null"]
+    "bad",
+    [
+        *("", "tenant=a", "{}", "[]", '["tenant"]', '"a"', "1", "null"),
+        '{"tenant": "a", "tenant": "b"}',
+        '{"user": {"id": 1, "id": 2}}',
+    ],
 )
 def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
     command: list[str], bad: str, capsys: pytest.CaptureFixture[str]
@@ -444,6 +449,19 @@ def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
         cli_module.main([*command, "--older-than", "1d", "--filter", bad])
     assert exited.value.code == 2
     assert "--filter" in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
+def test_cli_refuses_a_second_filter(
+    command: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The last one alone would match threads the first one leaves out."""
+    filters = ["--filter", '{"tenant": "a"}', "--filter", '{"plan": "free"}']
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([*command, "--older-than", "1d", *filters])
+    assert exited.value.code == 2
+    assert "--filter can be given only once" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("no_connection")

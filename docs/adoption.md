@@ -295,7 +295,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
   `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
-  whose latest root checkpoint's metadata contains the object; `{}` is refused.
+  whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
+  and a key given twice are refused: put every key in one object.
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
   `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.

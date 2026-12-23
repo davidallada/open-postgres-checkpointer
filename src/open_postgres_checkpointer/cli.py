@@ -224,15 +224,27 @@ def _conn_kwargs_from_args(
 def _filter_from_args(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> dict[str, Any] | None:
-    """``--filter``, or None without it. ``{}`` is refused: every thread matches it."""
+    """``--filter``, or None without it. Refused, since each would match more threads than
+    the user meant: ``{}``, a second ``--filter``, and a key given twice."""
     if args.filter is None:
         return None
+    if len(args.filter) > 1:
+        parser.error("--filter can be given only once; put every key in one object")
+    (raw,) = args.filter
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value = dict(pairs)
+        if len(value) < len(pairs):
+            msg = "a key is given twice in one object"
+            raise ValueError(msg)
+        return value
+
     try:
-        value = json.loads(args.filter)
+        value = json.loads(raw, object_pairs_hook=unique_keys)
     except ValueError as e:
-        parser.error(f"--filter is not valid JSON: {e}")
+        parser.error(f"--filter is not usable JSON: {e}")
     if not isinstance(value, dict) or not value:
-        parser.error(f"--filter must be a non-empty JSON object; got {args.filter!r}")
+        parser.error(f"--filter must be a non-empty JSON object; got {raw!r}")
     return cast("dict[str, Any]", value)
 
 
@@ -610,8 +622,8 @@ def _build_parser() -> tuple[
         prog=_prog_name(),
         description=(
             "Operational CLI for Open Postgres Checkpointer: schema setup, "
-            + "idle-thread sweeping, corpus calibration, rollback, and thread export "
-            + "and import."
+            + "idle-thread sweeping and thinning, thread deletion, corpus calibration, "
+            + "rollback, and thread export and import."
         ),
     )
     parser.add_argument(
@@ -678,7 +690,7 @@ def _build_parser() -> tuple[
         ),
     )
     sweep_parser.add_argument(
-        "--filter", default=None, metavar="JSON", help=_FILTER_HELP
+        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
     )
 
     # Listed in top-level --help; actual invocation is forwarded verbatim before parse_args.
@@ -805,7 +817,7 @@ def _add_thin_parser(
         help="checkpoints to keep per namespace, at least 1",
     )
     thin_parser.add_argument(
-        "--filter", default=None, metavar="JSON", help=_FILTER_HELP
+        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
     )
     thin_parser.add_argument(
         "--max-threads",
