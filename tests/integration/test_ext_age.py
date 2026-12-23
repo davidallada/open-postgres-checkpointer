@@ -365,6 +365,46 @@ async def test_a_checkpoint_without_a_ts_is_kept(
     assert (await _parents(db, "t")).keys() == {("", "01"), ("", "03")}
 
 
+async def test_the_age_is_elapsed_time_in_a_zone_that_changed_its_clocks(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Counted back in calendar days across a change to summer time, the cut comes an hour
+    too late and takes a checkpoint younger than the age. One hemisphere or the other is in
+    summer time on any date, so the database finds such a zone and a number of days."""
+    ((zone, days),) = await fetch(
+        db,
+        """SELECT zone, d FROM unnest(ARRAY['Australia/Sydney', 'America/New_York']) zone,
+                  generate_series(1, 366) d
+           WHERE (now() AT TIME ZONE zone - make_interval(days => d)) AT TIME ZONE zone
+                 = now() - make_interval(hours => 24 * d) + interval '1 hour'
+           ORDER BY d LIMIT 1""",
+        (),
+    )
+    await _chain(ours, 3)
+    for checkpoint_id, minutes in (("00", 30), ("01", -30)):  # older, younger
+        await execute(
+            db,
+            """UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{ts}', to_jsonb(
+                   now() - make_interval(hours => 24 * %s, mins => %s)))
+               WHERE checkpoint_id = %s""",
+            (days, minutes, checkpoint_id),
+        )
+    uri = f"{db} options='-c TimeZone={zone}'"
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        (row,) = await saver._fetch("SELECT current_setting('TimeZone') AS zone", {})
+        assert row["zone"] == zone
+        await aprune_older_than(saver, ["t"], timedelta(days=days))
+    assert (await _parents(db, "t")).keys() == {("", "01"), ("", "02")}
+
+
+async def test_the_longest_age_deletes_nothing(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    t = await _chain(ours, 3)
+    await _age(db, "t", t.versions)
+    assert await aprune_older_than(ours, ["t"], timedelta.max) == 0
+
+
 @pytest.mark.parametrize("keep_last", [1, 3])
 async def test_threads_upstream_wrote(
     upstream_written_db: UpstreamWrittenDb, keep_last: int

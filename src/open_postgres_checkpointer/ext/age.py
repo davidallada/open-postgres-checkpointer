@@ -66,10 +66,11 @@ async def aprune_older_than(
     and return how many were deleted.
 
     A checkpoint's age is its `ts`, which `graph.aget_state` shows as `created_at`, against
-    the database's clock. `ts` comes from the clock of the process that ran the graph: one
-    that is behind makes its checkpoints look older by as much.
+    the database's clock, as elapsed time: a day is 24 hours in every time zone. `ts` comes
+    from the clock of the process that ran the graph, so a checkpoint whose client clock ran
+    behind is deleted early by as much, and a copied thread keeps the original times.
 
-    No checkpoint younger than `age` is deleted. An older one is kept when it is:
+    No checkpoint younger than `age` by that measure is deleted. An older one is kept when it is:
 
     - one of the latest `keep_last` of its namespace, so a thread never loses its state;
     - the root checkpoint a subgraph call started from, while the call has a younger one;

@@ -22,7 +22,9 @@ delete the checkpoints older than `age` and return how many it deleted. It first
 the thread's old checkpoints in a statement of its own, then hands `_retain` a policy that gives up
 only those. No existing statement changes, and the delete is `aprune`'s.
 
-- **Which time counts:** the checkpoint's `ts` against the database's `now()`. A run saved with
+- **Which time counts:** the checkpoint's `ts` against the database's `now()`, as elapsed time.
+  Subtracting an interval of days from `now()` would count calendar days in the session's time zone,
+  and delete an hour early across a change to summer time. A run saved with
   `durability="exit"` keeps an id made before its last node ran and takes a new `ts` when it ends,
   so the time in the id can make a checkpoint look older than it is. A checkpoint with no `ts` is
   kept.

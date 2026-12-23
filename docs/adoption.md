@@ -262,6 +262,9 @@ refuses calls in child processes with `CheckpointerError`.
       await aprune_older_than(saver, [thread_id], timedelta(days=30))
   ```
 
+  The age is counted from the time the client stored in the checkpoint: one whose client clock ran
+  behind is deleted early by as much, and a copied thread keeps the original times.
+
   It raises the same retryable errors as `aprune` when a writer changes the thread meanwhile. Some
   older checkpoints stay because a kept one needs them, so this is not erasure
   ([ADR-0068](adr/0068-prune-by-age.md)).
