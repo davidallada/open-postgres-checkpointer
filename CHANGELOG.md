@@ -19,10 +19,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whole value again. An import commits only after the bundle's end record, counts and checksum were
   read, so a truncated or damaged bundle writes nothing. `ThreadExport` and version 1 bundles are
   unchanged ([ADR-0052](docs/adr/0052-streamed-export-bundle.md), #56).
+- `ext.aarchive_expired` / `archive_expired` and `opc archive`: write each idle thread to a version 2
+  bundle, then delete it, only once the bundle is stored and only if no row of the thread changed
+  since the export began. `opc archive` writes one file per thread and never replaces one
+  ([ADR-0065](docs/adr/0065-archive-then-delete.md)).
 - `opc export`, `opc import` and `opc inspect`: one thread to a version 2 bundle file or stdout, a
   bundle of either version into an unoccupied thread, and what a bundle holds, read without a
   database. A failed export leaves no file under its final name, and an existing one is replaced only
   with `--force` (#56).
+- `ext.averify` / `ext.verify` and `opc verify`: a read-only check, after a restore for example, that
+  every value and pending write this saver stored still decodes and that `opc_blob_patch` agrees with
+  the values it names. Each problem is reported with its row's key and a kind; the command exits 1
+  when there is one ([ADR-0056](docs/adr/0056-verify-stored-values.md)).
+- `ext.aseed_thread_heads` / `seed_thread_heads` and `opc seed-heads`: give a head row to threads
+  `langgraph-checkpoint-postgres` created after `setup()`, for example during a rolling deploy, so
+  `asweep_expired` finds and expires them ([ADR-0066](docs/adr/0066-seed-thread-heads.md)).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.
@@ -33,6 +44,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0057](docs/adr/0057-database-status.md)).
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
+- `ext.aget_thread_usage` / `get_thread_usage` and `opc usage`: how many rows and stored bytes a
+  thread holds, per channel and split into plain values, compressed full copies and patches.
+  `opc usage --top N` finds the largest threads by reading every row of the checkpoint tables
+  ([ADR-0058](docs/adr/0058-thread-usage.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
@@ -51,6 +66,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
   threads a sweep would delete; reports still compare equal by their counts
   ([ADR-0051](docs/adr/0051-retention-by-metadata-and-thinning.md)).
+- `ext.aget_checkpoint_at` / `get_checkpoint_at`: the config of the newest checkpoint a thread had
+  at a given time, to read the thread as it was or to fork it from there
+  ([ADR-0064](docs/adr/0064-checkpoint-at-a-time.md)).
 - `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
   `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
   `last_thread_id` resumes the pass.
@@ -101,6 +119,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   give months in days (`180d`).
 - `ext.aget_channel_history(limit=N)` counted a change that cleared the channel toward `N`, though
   it yields no entry, so it could yield fewer entries than there were.
+- `ext.aget_channel_values`, `ext.aget_latest_channel_values` and `ext.aget_channel_history` (and
+  their sync twins) make the saver forget a cached base when they find it is not the stored one, as `aget_tuple`
+  does when a patch does not fit it. That happens when another process deletes a thread and writes
+  it again under the same versions. They read the right value but kept the old base, so the saver's
+  next put could store a value that no other saver can read.
 - Leaving `open_pool()`, and so `from_conn_string`, no longer waits for as long as Postgres is
   frozen when the pool was checking its idle connections at that moment, and a timeout or
   cancellation around the block is no longer lost there.
@@ -120,6 +143,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connection. Rows now go in about 8 MiB at a time, still in one transaction. One value that alone
   is too large for a statement (more than 1 GiB less 4 KiB) is refused with a `ValueError` that
   names its row.
+- `ext.aget_channel_history` and `ext.get_channel_history` lost entries when a run went on from an
+  older checkpoint between two pages: the next page followed the new branch. A read with `before`
+  and no `checkpoint_id` now starts at the `before` checkpoint when it exists, so for one on an
+  abandoned branch it returns that branch's older entries, not the latest branch's.
+- `ext.aimport_thread_stream`, `ext.import_thread_stream`, `opc import` and `opc inspect` refuse a
+  version 2 bundle's record header or value that is too large for one statement as soon as its
+  length is read. Before, a small file that announced a huge one filled the memory first.
+- Reading a bundle whose JSON is nested too deeply raises the documented `ValueError`, not a
+  `RecursionError`, in both bundle versions.
+- `ext.aget_channel_history` yields the entries it read before an old value that cannot be read, and
+  raises when that value is reached, as documented. It used to drop up to half of them.
+- Copying many threads at once by passing `ext.export_thread_stream` to `ext.import_thread_stream` on
+  one saver no longer hangs. Each import reads a plain iterable on a thread of its own, not on the
+  worker threads the exports need, and now also calls its `__iter__` there, not on the event loop.
 - `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
   quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
   empty or starts with `-`.
