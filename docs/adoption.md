@@ -294,7 +294,15 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
-  `M` is refused: write six months as `180d`.
+  `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
+  whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
+  and a key given twice are refused: put every key in one object.
+- `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
+  idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
+  `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
+- `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
+  idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
+  prints how many rows each thread has, deletes nothing and exits with code 2.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
 - `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
 - `opc export --thread-id ID --output FILE [CONNINFO]` — writes one thread to a bundle file
@@ -364,6 +372,38 @@ Preview what a schedule would delete without mutating anything using
 `opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` runs a single
 preview pass capped at `--max-threads` (or `--batch-size`, default `100`, when `--max-threads`
 is omitted); `more=true` means additional eligible threads remain beyond that count.
+
+For a period per tenant or plan, run one job for each, every one with its own `--filter`: a sweep
+without it takes every idle thread.
+
+```yaml
+command: ["opc", "sweep", "--older-than", "30d", "--filter", '{"plan": "free"}', "--json"]
+```
+
+### Thinning and deleting (`opc thin`, `opc delete`)
+
+To thin idle threads on a schedule, use the `CronJob` above with this command:
+
+```yaml
+command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
+```
+
+`opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
+100 to a batch, and tries each once. Threads whose prune failed are counted in `failed`, leave the
+exit code at 0, and are tried again by the next run. With `--max-threads` it prints the
+`--after-thread` argument that goes on from where it stopped (`last_thread_id` with `--json`).
+Leave `--max-threads` out of a scheduled job: every run starts from the first thread, and a thread
+that keeps more than `N` checkpoints, for its runs or its `DeltaChannel` history, is picked again
+each time, so enough of those would use up the limit before the rest are reached.
+
+```bash
+opc delete --thread-id t1 --thread-id t2        # prints the row counts, exits with code 2
+opc delete --thread-id t1 --thread-id t2 --yes  # deletes them
+```
+
+A thread ID with no rows is reported with 0 rows and is not an error, so a repeated delete
+succeeds. The counts are read just before the delete, which also takes what a run commits in
+between.
 
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 
