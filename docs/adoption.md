@@ -294,8 +294,10 @@ refuses calls in child processes with `CheckpointerError`.
   ```
 - **Archiving idle threads.** `ext.aarchive_expired(saver, idle_for, write, discard=...)` passes each
   idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
-  the export began. `write` must return only once the bundle is durable. `discard` removes the
-  bundle of a thread that was kept because it did change. `opc archive` does this with one file per
+  the export began. `write` must return only once the bundle is durable, and must not swallow an
+  error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
+  change. A thread that cannot be read, or whose bundle an import would refuse, is kept and listed
+  in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
   thread (see [Command-line operations](#command-line-operations)). To write to an object store:
 
   ```python
@@ -769,8 +771,8 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
-- **Failures.** A thread with a value that cannot be read, or whose delete collided with another
-  transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
+- **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB), or
+  whose delete collided with another transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
   run with exit code 1; the threads archived before it stay archived.
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.

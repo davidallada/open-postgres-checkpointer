@@ -560,7 +560,8 @@ to application-level hope.
   not, by its primary key from a cursor, and on each deletes the checkpoints whose `ts` is older than
   the age, with the same transaction as `aprune` ([ADR-0070](adr/0070-sweep-by-age.md)).
 - **Archiving (`ext.aarchive_expired`):** Picks threads as `asweep_expired` does, reads the `xmin`
-  of each of a thread's rows, exports it, and once the bundle is stored deletes it in one
+  of each of a thread's rows, exports it, reading the bundle back as an import does, and once the
+  bundle is stored deletes the thread in one
   transaction under the sweep's lock. The delete returns the `xmin` of every row it removed; unless
   they are the ones read before the export, it rolls back
   ([ADR-0065](adr/0065-archive-then-delete.md)).
