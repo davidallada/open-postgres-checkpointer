@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import LiteralString
 
-from langgraph.checkpoint.serde.types import TASKS
+from langgraph.checkpoint.serde.types import ERROR, INTERRUPT, RESUME, TASKS
 
 from open_postgres_checkpointer import _sql as _core_sql
 
@@ -1080,3 +1080,68 @@ SELECT EXISTS (SELECT 1 FROM gone),
             UNION ALL SELECT x FROM del_blobs
             UNION ALL SELECT x FROM del_writes) r)
 """
+
+
+# ── alist_interrupted_threads / aget_thread_statuses ────────────────────────────────────
+
+# What the pending writes of checkpoint ``c`` say about its tasks, one row per checkpoint.
+# LangGraph's own rule (langgraph 1.2.25, langgraph/pregel/_task_status.py): a task is
+# finished if and only if it has a write to a channel other than these four, and its
+# interrupt waits for an answer only until then. A `__resume__` write does not end the wait:
+# it can answer an earlier question of the same task. Not by ``idx``: LangGraph stores
+# `__error_source_node__` under a non-negative one, as it does a task's output.
+# Only the graph's own tasks count, as in `aget_state`. A task that another one called
+# (`@task`) has a path that starts with its caller's, where a `Send` task's has a number. Its
+# caller stores the question again while it waits for it, and the error unless it catches it.
+# The window over ``task_id`` wants key order, which only the primary key returns presorted.
+_TASKS_OF_CHECKPOINT: LiteralString = f"""
+    SELECT coalesce(bool_or(t.channel = '{INTERRUPT}' AND NOT t.finished), FALSE)
+               AS interrupted,
+           coalesce(bool_or(t.channel = '{ERROR}'), FALSE) AS errored,
+           array_agg(array[convert_to(t.type, 'UTF8'), t.blob])
+               FILTER (WHERE t.channel = '{INTERRUPT}' AND NOT t.finished) AS interrupts
+    FROM (
+        SELECT w.channel, w.type, w.blob,
+               bool_or(w.channel NOT IN ('{ERROR}', '__error_source_node__',
+                                         '{INTERRUPT}', '{RESUME}'))
+                   OVER (PARTITION BY w.task_id) AS finished
+        FROM checkpoint_writes w
+        WHERE w.thread_id = c.thread_id AND w.checkpoint_ns = c.checkpoint_ns
+          AND w.checkpoint_id = c.checkpoint_id
+          AND NOT starts_with(w.task_path, '~__pregel_push, ~')
+    ) t"""  # noqa: S608 -- interpolates only upstream's constant channel names
+
+
+def interrupted_threads_sql(where: LiteralString) -> LiteralString:
+    """One page of `_core_sql.list_threads_sql`'s listing, only the threads waiting on an
+    interrupt, with the stored interrupts. Pending writes are read for each thread's latest
+    root checkpoint only.
+
+    The OFFSET 0 keeps the search for a newer checkpoint one primary-key probe per row. On
+    tables without statistics the planner otherwise compares every root checkpoint with
+    every other."""
+    return f"""
+SELECT c.thread_id, c.checkpoint_id, c.metadata, c.checkpoint ->> 'ts' AS created_at,
+       w.interrupts
+FROM checkpoints c
+CROSS JOIN LATERAL ({_TASKS_OF_CHECKPOINT}
+) w
+WHERE c.checkpoint_ns = '' AND {where}
+  AND NOT EXISTS (SELECT 1 FROM checkpoints n
+                  WHERE n.thread_id = c.thread_id AND n.checkpoint_ns = ''
+                    AND n.checkpoint_id > c.checkpoint_id
+                  OFFSET 0)
+  AND w.interrupted
+ORDER BY c.checkpoint_id DESC, c.thread_id DESC
+LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only fixed predicates
+
+
+THREAD_STATUSES_SQL: LiteralString = f"""
+SELECT c.thread_id, c.checkpoint_id, c.metadata, c.checkpoint ->> 'ts' AS created_at,
+       w.interrupted, w.errored
+FROM ({_LATEST_OF_THREADS}
+) c
+CROSS JOIN LATERAL ({_TASKS_OF_CHECKPOINT}
+) w
+"""  # noqa: S608 -- interpolates only this module's fixed fragments

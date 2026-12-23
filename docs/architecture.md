@@ -47,6 +47,7 @@ upstream on disk by construction.
 | Head rows for threads upstream created after `setup()` (`open_postgres_checkpointer.ext.aseed_thread_heads`, `opc seed-heads`) | Ships ([ADR-0066](adr/0066-seed-thread-heads.md)) |
 | Archiving idle threads before their deletion (`open_postgres_checkpointer.ext.aarchive_expired`) | Ships ([ADR-0065](adr/0065-archive-then-delete.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
+| Threads waiting on an interrupt; status of given threads (`open_postgres_checkpointer.ext`: `alist_interrupted_threads`, `aget_thread_statuses`) | Ships ([ADR-0060](adr/0060-interrupt-inbox.md)) |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | List a thread's checkpoints without their values (`open_postgres_checkpointer.ext.alist_checkpoints`) | Ships ([ADR-0061](adr/0061-checkpoint-timeline.md)) |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |

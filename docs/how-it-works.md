@@ -694,7 +694,8 @@ query plans:
   so network I/O and concurrent coroutines stay responsive, while confining zstd's short-lived large
   buffers to a **single glibc malloc arena** rather than fragmenting RSS across a multi-thread pool.
 - **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aexport_thread_stream`,
-  `aget_latest_tuples`, `aget_latest_channel_values` and `aget_channel_history` decode with
+  `aget_latest_tuples`, `aget_latest_channel_values`, `aget_channel_history` and
+  `alist_interrupted_threads` decode with
   `asyncio.to_thread` instead, so a long decode does not hold up live puts and reads.
   `aimport_thread_stream` and `averify` decompress there too. `aget_channel_values` and
   `aget_delta_channel_history` stay on the codec thread.

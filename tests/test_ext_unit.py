@@ -24,8 +24,10 @@ from open_postgres_checkpointer.ext import (
     aget_checkpoint_at,
     aget_latest_channel_values,
     aget_latest_tuples,
+    aget_thread_statuses,
     aget_thread_usage,
     aimport_thread,
+    alist_interrupted_threads,
     asweep_thin,
     portability,
 )
@@ -80,6 +82,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "StoredSize",
         "SeedReport",
         "ArchiveReport",
+        "InterruptedThread",
         "ThinReport",
         "ThreadExport",
         "VerifyProblem",
@@ -87,6 +90,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "ThreadUsage",
         "ValueUsage",
         "aarchive_expired",
+        "ThreadStatus",
         "aexport_thread",
         "aexport_thread_stream",
         "afork_thread",
@@ -98,6 +102,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aget_latest_tuples",
         "aget_status",
         "aget_thread_usage",
+        "aget_thread_statuses",
         "aimport_thread",
         "aimport_thread_stream",
         "alist_namespaces",
@@ -105,6 +110,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "aseed_thread_heads",
         "archive_expired",
         "arewind_thread",
+        "alist_interrupted_threads",
         "asweep_thin",
         "averify",
         "export_thread",
@@ -118,12 +124,14 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "get_latest_tuples",
         "get_status",
         "get_thread_usage",
+        "get_thread_statuses",
         "import_thread",
         "import_thread_stream",
         "list_namespaces",
         "list_checkpoints",
         "seed_thread_heads",
         "rewind_thread",
+        "list_interrupted_threads",
         "sweep_thin",
         "verify",
     }
@@ -149,6 +157,32 @@ async def test_aget_thread_usage_validates_and_short_circuits_empty() -> None:
         with pytest.raises(TypeError, match="not a str"):
             await aget_thread_usage(saver, "thread-1")
         assert await aget_thread_usage(saver, []) == []
+
+
+async def test_aget_thread_statuses_validates_and_short_circuits_empty() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(TypeError, match="not a str"):
+            await aget_thread_statuses(saver, "thread-1")
+        assert await aget_thread_statuses(saver, []) == {}
+
+
+@pytest.mark.parametrize(
+    "configurable",
+    [{}, {"thread_id": "t"}, {"thread_id": "t", "checkpoint_id": ""}],
+)
+async def test_alist_interrupted_threads_refuses_a_before_that_is_no_cursor(
+    configurable: dict[str, Any],
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="before must be"):
+            _ = [
+                t
+                async for t in alist_interrupted_threads(
+                    saver, before={"configurable": configurable}
+                )
+            ]
 
 
 async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:

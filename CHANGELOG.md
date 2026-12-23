@@ -48,6 +48,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   thread holds, per channel and split into plain values, compressed full copies and patches.
   `opc usage --top N` finds the largest threads by reading every row of the checkpoint tables
   ([ADR-0058](docs/adr/0058-thread-usage.md)).
+- `ext.alist_interrupted_threads` / `list_interrupted_threads`: the threads waiting on an
+  `interrupt()`, newest first, with their interrupts, filtered and paged as `alist_threads` is.
+  `ext.aget_thread_statuses` / `get_thread_statuses`: whether each of the given threads waits on
+  an interrupt or recorded an error, in one round trip
+  ([ADR-0060](docs/adr/0060-interrupt-inbox.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
