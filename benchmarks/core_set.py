@@ -62,7 +62,7 @@ values of each channel are patches, saver-compressed full copies or the serde's 
 6. Elephant and mice, on one saver: ``--mice`` threads of ``--mouse-steps`` steps of one
    ~``TINY_BYTES`` B message, all at once (``mice``); the same plus one thread
    whose first message is ``--elephant-mb`` MB, then ``ELEPHANT_STEPS - 1`` tiny appends
-   (``elephant``: upstream's saver-wide lock, our single codec thread); ``--burst``
+   (``elephant``: upstream's saver-wide lock up to 3.2.0, our single codec thread); ``--burst``
    threads of one step each, all at once (``burst``). Recorded: wall, each mouse step's
    ``ainvoke`` time (and those overlapping the elephant's steps), ``aput`` and, upstream,
    its lock wait; client CPU and VmHWM growth over the whole run, disk. Every thread checked.

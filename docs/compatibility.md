@@ -44,7 +44,8 @@ The promise covers the tables and `from_conn_string`, not upstream's constructor
 
 ## Versions
 
-The saver targets `langgraph-checkpoint-postgres` 3.2.0. It runs upstream's own migration list
+The saver targets `langgraph-checkpoint-postgres` 3.2.0 and 3.3.0, whose tables and migrations are
+the same. It runs upstream's own migration list
 verbatim under upstream's version numbers and refuses a database whose recorded migration head it
 does not know ([architecture.md §3](architecture.md#3-tables)). The supported Python, PostgreSQL
 and dependency versions are listed once, in

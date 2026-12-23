@@ -47,9 +47,12 @@ upstream on disk by construction.
 | Delete a thread's checkpoints older than an age (`open_postgres_checkpointer.ext.aprune_older_than`) | Ships ([ADR-0068](adr/0068-prune-by-age.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
+| List a thread's checkpoints without their values (`open_postgres_checkpointer.ext.alist_checkpoints`) | Ships ([ADR-0061](adr/0061-checkpoint-timeline.md)) |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
 | Export and import of a thread as a stream, in memory that does not grow with it (`open_postgres_checkpointer.ext`: `aexport_thread_stream`, `aimport_thread_stream`) | Ships ([ADR-0052](adr/0052-streamed-export-bundle.md)) |
 | Extended reads, thread forking, and portable export/import (`open_postgres_checkpointer.ext`: `aget_latest_tuples`, `aget_channel_values`, `aget_latest_channel_values`, `afork_thread`, `aexport_thread`, `aimport_thread`) | Ships ([ADR-0044](adr/0044-ext-module.md), [ADR-0054](adr/0054-fork-without-history.md)) |
+| Checkpoint namespaces of a thread, and its branches (`open_postgres_checkpointer.ext`: `alist_namespaces`, `aget_branches`) | Ships ([ADR-0063](adr/0063-namespaces-and-branches.md)) |
+| Database status, read-only (`open_postgres_checkpointer.ext.aget_status`, `opc status`) | Ships ([ADR-0057](adr/0057-database-status.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`
@@ -59,7 +62,7 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
 ## 3. Tables
 
 - **Upstream's four tables, created by upstream's own migration list run verbatim** under
-  upstream's version numbers (head is 9 in `langgraph-checkpoint-postgres` 3.2.0). At start-up the
+  upstream's version numbers (head is 9 in `langgraph-checkpoint-postgres` 3.2.0 and 3.3.0). At start-up the
   saver checks the recorded head and refuses a head it does not know.
 - **Our tables**, tracked in a migration ledger of our own: `opc_blob_patch` (which stored value is
   a patch, and against which full copy), `opc_thread_head` (fence generation, head checkpoint and
@@ -121,8 +124,9 @@ Pending writes of `MIN_COMPRESS_BYTES` and up are compressed when that makes the
 
 ## 6. Concurrency
 
-Upstream holds one lock for the whole saver. We hold none across threads, and no per-thread gate
-either: a trace ([write ordering without a lock](design/write-ordering.md)) showed that within one run
+Upstream's savers hold one lock for the whole saver, except its async saver on a pool since 3.3.0.
+`AsyncPostgresSaver.from_conn_string` opens a single connection, so it still locks. We hold none
+across threads, and no per-thread gate either: a trace ([write ordering without a lock](design/write-ordering.md)) showed that within one run
 LangGraph already submits checkpoint writes in order, and that two concurrent runs on one thread
 fork it whatever the saver does — that is the fence's job (§8).
 `tests/ordering/test_write_ordering_trace.py` and `tests/integration/test_write_ordering_postgres.py`
@@ -223,7 +227,7 @@ saver.
 2. **Upstream changes its storage between minor releases.** 3.2.0 changed write ordering and added
    `prune`. The migration-head check and the weekly `upstream-drift` workflow are the guards.
 3. **Against `DeltaChannel`, we roughly tie on disk.** On a 400-step `DeltaChannel` graph this
-   saver uses ~0.95× upstream's disk (and ~0.83× at 10 MB). The main gain on `DeltaChannel`
+   saver uses ~0.95× upstream 3.2.0's disk (and ~0.83× at 10 MB). The main gain on `DeltaChannel`
    threads is that `prune` and deletion work.
 4. **Memory in workers that hold many large threads.** The base cache bounds the bytes it accounts
    for, not the process's RSS; the allocator may keep freed buffers

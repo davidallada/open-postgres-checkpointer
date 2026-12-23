@@ -5,6 +5,8 @@ on dedicated hosts (4 CPU, 8 GB, Postgres 16, pool of 8 on every arm; `measured`
 each run's `_env.json` and `.out`). Every run below
 records `contended: false`. Disk is bytes above the empty schema after `VACUUM`, all tables,
 our side tables and indexes included. "Ours / up" is ours divided by upstream on the same graph.
+Upstream is `langgraph-checkpoint-postgres` 3.2.0, whose async saver holds one saver-wide lock; 3.3.0
+no longer takes it on a pool, so upstream's times under concurrency here do not describe 3.3.0.
 
 Every run below is `measured` before public release; their ledgers are not in this repository,
 and `just bench-case` reproduces the benchmarks (`benchmarks/README.md`). A run is named here by a

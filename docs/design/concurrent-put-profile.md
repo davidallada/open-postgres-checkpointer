@@ -54,8 +54,8 @@ Plain graph, ours with patches; p50s, the range across the three repetitions:
   for the interpreter lock rather than for other puts.
 - **Ours in full-copies mode shows the same pattern** with less codec work: 7.41 ms at K=8, and
   loop lag 3.1–3.4 ms.
-- **Upstream at K=8 is 22.4 ms p50,** nearly all of it waiting for its saver-wide lock, and it
-  manages 60 turns a second against ours' 181–195.
+- **Upstream at K=8 is 22.4 ms p50,** nearly all of it waiting for its saver-wide lock (3.2.0; 3.3.0
+  takes none on a pool), and it manages 60 turns a second against ours' 181–195.
 - **Between runs the ratio moves:** this run reads 3.62×, stage 8 read 5.17× (`claimed`, from its
   run), and in full-copies mode 2.29× here. The K=1 p50 alone moved from 2.2 to 3.6 ms between
   repetitions. Dividing two small medians amplifies that noise.
