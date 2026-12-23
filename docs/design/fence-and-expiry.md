@@ -270,7 +270,7 @@ async def asweep_expired(
 The application calls it (on a schedule of its choosing); the saver starts no task. One call:
 
 1. Picks up to `max_threads` candidates: `SELECT thread_id, seq FROM opc_thread_head WHERE
-   touched_at < now() - idle_for ORDER BY touched_at LIMIT max_threads`. No index (decision D8): a
+   now() - touched_at > idle_for ORDER BY touched_at LIMIT max_threads`. No index (decision D8): a
    scan of one small row per thread. The query also flags each candidate that has a root
    checkpoint newer than its head; with `dry_run=True` (added 2026-12-07) the call stops here
    and returns counts from that flag, and a real sweep ignores it and decides in step 2.

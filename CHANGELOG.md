@@ -193,6 +193,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
   `ext.sweep_thin` count a deadlocked prune the same way.
+- `asweep_expired`, `ext.asweep_thin`, `ext.aarchive_expired`, their sync twins and `opc sweep`,
+  `opc thin` and `opc archive` measure idle time as elapsed time. They counted a day as a calendar
+  day in the session's time zone, so after its clocks moved forward they deleted or thinned threads
+  up to an hour too early. A period too long for the calendar, such as `timedelta.max`, now matches
+  no thread instead of raising `DatetimeFieldOverflow`.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.

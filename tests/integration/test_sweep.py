@@ -36,6 +36,7 @@ from ._lifecycle import (
     backdate,
     barrier,
     big_graph,
+    clocks_moved,
     config,
     continuing_config,
     counts,
@@ -244,6 +245,34 @@ async def test_e2_10_only_a_thread_idle_past_the_threshold_is_swept_then_its_run
         await put_checkpoint(ours, running, "02")
     assert await root_ids(db, "t") == []
     assert await head_row(db, "t") is None
+
+
+@pytest.mark.parametrize(
+    ("forward", "idle", "swept"), [(True, "23:30", 0), (False, "24:30", 1)]
+)
+async def test_a_day_is_24_hours_across_a_clock_change(
+    ours: AsyncOpenPostgresCheckpointer, db: str, forward: bool, idle: str, swept: int
+) -> None:
+    await put_checkpoint(ours, config("t"), "01")
+    await execute(
+        db, "UPDATE opc_thread_head SET touched_at = now() - %s::interval", (idle,)
+    )
+    uri = clocks_moved(db, forward=forward)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        report = await saver.asweep_expired(timedelta(days=1))
+
+    assert report == SweepReport(swept=swept, skipped=0, failed=0, more=False)
+
+
+async def test_a_period_longer_than_the_calendar_expires_nothing(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """``timedelta.max`` is how a tenant that never expires is written."""
+    await put_checkpoint(ours, config("t"), "01")
+
+    report = await ours.asweep_expired(timedelta.max)
+
+    assert report == SweepReport(swept=0, skipped=0, failed=0, more=False)
 
 
 async def test_a_thread_written_after_the_sweep_picked_it_is_not_swept(

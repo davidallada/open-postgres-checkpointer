@@ -863,7 +863,7 @@ CROSS JOIN LATERAL (
     WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
     ORDER BY k.checkpoint_id DESC LIMIT 1
 ) latest
-WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
+WHERE now() - h.touched_at > %(idle_for)s AND h.thread_id > %(after_thread)s
   AND CASE WHEN latest.checkpoint_id <= coalesce(h.head_id, '')
                 AND latest.metadata @> %(filter)s
            THEN EXISTS (SELECT 1 FROM checkpoints k WHERE k.thread_id = h.thread_id

@@ -20,7 +20,9 @@ from ._lifecycle import (
     META,
     all_read_back,
     backdate,
+    clocks_moved,
     config,
+    execute,
     fail_checkpoint_deletes,
     fetch,
     grow,
@@ -52,6 +54,37 @@ async def test_only_idle_threads_are_thinned_and_what_stays_reads_back(
     assert await all_read_back(ours, "busy") == 5
     # still idle since its last put, so asweep_expired deletes it when it would have
     assert await fetch(db, touched) == before
+
+
+@pytest.mark.parametrize(
+    ("forward", "idle", "thinned"), [(True, "23:30", ()), (False, "24:30", ("t",))]
+)
+async def test_a_day_is_24_hours_across_a_clock_change(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    forward: bool,
+    idle: str,
+    thinned: tuple[str, ...],
+) -> None:
+    await grow(ours, "t", 3)
+    await execute(
+        db, "UPDATE opc_thread_head SET touched_at = now() - %s::interval", (idle,)
+    )
+    uri = clocks_moved(db, forward=forward)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        report = await asweep_thin(saver, timedelta(days=1), keep_last=1)
+
+    assert report.thread_ids == thinned
+
+
+async def test_a_period_longer_than_the_calendar_thins_nothing(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await grow(ours, "t", 3)
+
+    report = await asweep_thin(ours, timedelta.max, keep_last=1)
+
+    assert report.thread_ids == ()
 
 
 async def test_a_loop_visits_every_thread_once_and_the_next_pass_finds_no_work(

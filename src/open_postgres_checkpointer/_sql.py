@@ -896,10 +896,12 @@ DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 # One READ COMMITTED transaction per thread: lock its head row, then decide and delete.
 
 
+# The time elapsed is compared, as `now() - idle_for` counts a day as a calendar day of the
+# session's time zone, which has 23 or 25 hours when its clocks change.
 # `left_alone`: threads an earlier pass of the same run could not delete, so none is tried
 # twice. Empty from `asweep_expired`.
 _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
-    WHERE touched_at < now() - %(idle_for)s AND thread_id <> ALL (%(left_alone)s::text[])
+    WHERE now() - touched_at > %(idle_for)s AND thread_id <> ALL (%(left_alone)s::text[])
     ORDER BY touched_at"""
 
 
@@ -952,7 +954,7 @@ SWEEP_CANDIDATES_MATCHING_SQL = _sweep_candidates_sql(f"""SELECT i.* FROM (
 SWEEP_LOCK_SQL: LiteralString = """
 SELECT 1 FROM opc_thread_head
 WHERE thread_id = %(thread_id)s AND seq = %(seq)s AND touched_at = %(touched_at)s
-  AND touched_at < now() - %(idle_for)s
+  AND now() - touched_at > %(idle_for)s
 FOR UPDATE SKIP LOCKED
 """
 
