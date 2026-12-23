@@ -2,7 +2,7 @@
 
 Open Postgres Checkpointer is a drop-in `BaseCheckpointSaver` for LangGraph on PostgreSQL. It runs
 directly on the four tables created by upstream's `langgraph-checkpoint-postgres`, adopts existing
-databases without migrating data, and replaces full-value rewriting, global locking, and missing
+databases without migrating data, and replaces full-value rewriting, saver-wide locking, and missing
 lifecycle primitives with flat zstd-prefix patch storage, lock-free pooled execution, optimistic
 concurrency fencing, and production-grade retention.
 
@@ -22,16 +22,16 @@ This guide explains:
 
 ## 1. Problems solved: where upstream's saver falls short
 
-Upstream's `langgraph-checkpoint-postgres` (3.2.0) is clean and easy to start with, but running
+Upstream's `langgraph-checkpoint-postgres` (3.3.0) is clean and easy to start with, but running
 long-lived, multi-turn, or high-concurrency LangGraph agents on it exposes nine concrete
 weaknesses.
 
-| Upstream weakness (`langgraph-checkpoint-postgres` 3.2.0) | Production impact | How Open Postgres Checkpointer solves it |
+| Upstream weakness (`langgraph-checkpoint-postgres` 3.3.0) | Production impact | How Open Postgres Checkpointer solves it |
 |---|---|---|
 | **1. O(N²) disk & WAL amplification on plain channels** — every step rewrites every changed channel blob in full. | A 5,000-step conversation takes **1.79 GB** on disk; a 10 MB agent thread rewrites 10 MB on every step. | Stores changed blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy, with automatic rebasing. Cuts plain-graph disk **4.0×–12.5×** with zero graph changes. |
 | **2. `DeltaChannel` is opt-in, changes semantics, and cannot be pruned** — `aprune(keep_latest)` raises `NotImplementedError` on any `DeltaChannel` thread. | Rewriting graphs per channel is invasive; `_messages_delta_reducer` is not `add_messages` (an unknown-id remove passes silently); old history can never be pruned without deleting the whole thread. | Works automatically on plain graphs *and* supports `DeltaChannel` threads fully: patches their snapshots (**0.65×** disk at 5,000 steps), compresses writes, and **prunes them safely** by preserving snapshot ancestor chains. |
-| **3. One saver-wide `asyncio.Lock` serializes all traffic** — `_cursor()` holds a single lock even on an `AsyncConnectionPool`. | Concurrency collapses to 1 DB operation at a time per saver; one 50 MB put stalls tiny threads behind it (**2,968 ms** p95 vs. **764 ms** with ours). | Completely **lock-free** across threads and coroutines, using one pooled autocommit connection per call (**1.5×–1.7×** higher turns/s at 8–32 concurrent threads; **2.0×–2.3×** faster on 100-thread bursts). |
-| **4. Multi-statement, non-atomic writes** — `aput` issues `executemany` for blobs then a separate checkpoint `INSERT`; `AsyncPipeline` is forbidden on pools. | Extra network round trips per step, partial-write windows on failure, and hex-escaped `bytea` overhead. | Fuses fence check, blob inserts, patch side rows, checkpoint upsert, and head update into **one atomic SQL statement** using binary `bytea[]` arrays (`unnest`). Same for `aput_writes`. |
+| **3. One saver-wide lock around every operation** — up to 3.2.0 on every saver. 3.3.0 dropped it from the async saver on an `AsyncConnectionPool`; the sync `PostgresSaver` (on a pool too) and a saver on a single connection still hold it. | Where it is held, one DB operation at a time per saver. On 3.2.0's async saver one 50 MB put stalled tiny threads behind it (**2,968 ms** p95 vs. **764 ms** with ours). | No saver-wide lock on the async or the sync saver: one pooled autocommit connection per call (against 3.2.0, **1.5×–1.7×** higher turns/s at 8–32 concurrent threads and **2.0×–2.3×** faster on 100-thread bursts). |
+| **4. One statement per value** — `aput` sends one `INSERT` per changed blob, then the checkpoint's; `aput_writes` one per write. They share one pipeline, so a call is one round trip and atomic. | Postgres runs each statement on its own, and nothing in them can refuse a stale writer. | Fuses fence check, blob inserts, patch side rows, checkpoint upsert, and head update into **one atomic SQL statement** using binary `bytea[]` arrays (`unnest`). Same for `aput_writes`. |
 | **5. Redundant blob reads in `alist`** — `SELECT_SQL` aggregates `checkpoint_blobs` inside a correlated subquery per checkpoint row. | An unchanged 1 MB channel referenced by 50 checkpoints is transferred and deserialized 50 times. | Deduplicates `(thread_id, checkpoint_ns, channel, version)` across each 100-row page in SQL (`SELECT DISTINCT`) and decodes shared values **once per page**. |
 | **6. No concurrent-run protection (silent thread forks)** — two overlapping `ainvoke` calls on one `thread_id` both commit and interleave. | Double-clicks, webhook retries, or worker timeouts silently fork and corrupt conversation history. | Built-in **optimistic second-writer fence** (`opc_thread_head` + `__opc_head` token) checked inside `PUT_SQL` and, for root pending writes, inside the `aput_writes` statement. The losing run writes nothing and raises `ThreadConflictError`. |
 | **7. Missing operational & lifecycle primitives** — no thinning (`keep_last`), no `delete_for_runs`, no idle-thread expiry, no `copy_thread`, no thread listing, no concurrency-safe `setup()`. | Teams build fragile ad-hoc SQL jobs that race live runs or accidentally break `DeltaChannel` replay. | Ships `aprune(..., keep_last=N)`, `adelete_for_runs`, `asweep_expired`, `acopy_thread`, `alist_threads` (with partial index), and advisory-locked `setup()`. |
@@ -40,11 +40,11 @@ weaknesses.
 
 ### Headline benchmark results
 
-Measured before release on an uncontended benchmark host (PostgreSQL 16, 8 pool connections per
-arm; disk is bytes above each arm's empty schema after `VACUUM`, including all `opc_*` side tables
+Measured before release against upstream **3.2.0** on an uncontended benchmark host (PostgreSQL 16,
+8 pool connections per arm; disk is bytes above each arm's empty schema after `VACUUM`, including all `opc_*` side tables
 and indexes; full results in [core-set-results.md](design/core-set-results.md)):
 
-| Workload | Disk vs. upstream | Latency / throughput vs. upstream |
+| Workload | Disk vs. upstream 3.2.0 | Latency / throughput vs. upstream 3.2.0 |
 |---|---|---|
 | 400-step chat (plain graph) | **6.9× smaller** | `put` p50 **0.41×** (2.4× faster) |
 | 5,000-step thread (plain graph) | **10.1× smaller** (177 MB vs. 1,792 MB) | `put` p95 **0.53×** (36.9 ms vs. 69.9 ms) |
@@ -54,6 +54,13 @@ and indexes; full results in [core-set-results.md](design/core-set-results.md)):
 | 100 concurrent mice + 50 MB elephant (plain) | **2.1× smaller** (43.9 MB vs. 92.2 MB) | Mouse step p95 **764 ms vs. 2,968 ms** (**3.9×** lower) |
 | Deep `DeltaChannel` fork read | **0.45×–1.01×** | Fork head read **6–7× faster** |
 | Supervisor + 50 `Send` workers (plain / `DeltaChannel`) | **0.50× / 0.77×** (with compressed writes) | Plain `put` p50 **25.2 ms vs. 143.8 ms** (**5.7×** faster) |
+
+> **These latencies include 3.2.0's lock.** Wherever calls overlapped (concurrent threads, mice and
+> elephant, `Send` workers), upstream's time includes the wait for its saver-wide lock (nearly all
+> of its `put` time at 8 and 32 threads). Single-thread p95 can include it too: LangGraph runs
+> `aput_writes` in the background, so one can hold the lock when an `aput` starts. 3.3.0 no longer
+> takes the lock on a pool, so do not read these latencies as ratios against 3.3.0. A saver from
+> `AsyncPostgresSaver.from_conn_string` still locks on 3.3.0: it opens a single connection.
 
 > **Honest trade-off:** On a `DeltaChannel` graph with a *brand-new* connection pool, our larger
 > `PUT_SQL` statement pays ~1–1.5 ms more Postgres planning time on the first few puts; on a
@@ -75,7 +82,7 @@ see exactly what `langgraph-checkpoint-postgres` stores at each step.
 Upstream's `setup()` creates four tables:
 
 1. **`checkpoint_migrations`** — tracks applied schema migration versions (`0` through `9` in
-   `langgraph-checkpoint-postgres` 3.2.0).
+   `langgraph-checkpoint-postgres` 3.2.0 and 3.3.0).
 2. **`checkpoints`** — one row per checkpoint `(thread_id, checkpoint_ns, checkpoint_id)` with
    `parent_checkpoint_id`, `checkpoint` (JSONB), and `metadata` (JSONB).
    - `checkpoint -> 'channel_versions'` maps every channel name to a monotonic version string (e.g.,
@@ -161,7 +168,7 @@ the background (so a step's writes can land before or after its checkpoint row):
 sequenceDiagram
     autonumber
     participant App as Application / LangGraph
-    participant Saver as AsyncPostgresSaver (global asyncio.Lock)
+    participant Saver as AsyncPostgresSaver
     participant PG as PostgreSQL
 
     Note over App,PG: User Turn 1 starts: ainvoke({"messages": [U1]})
@@ -198,8 +205,8 @@ sequenceDiagram
 ```
 
 Even a single tool-using turn writes **four checkpoints** and **four progressively larger full
-copies** of `messages`, plus three `checkpoint_writes` batches — all serialized through the saver's
-single `asyncio.Lock`.
+copies** of `messages`, plus three `checkpoint_writes` batches. Up to 3.2.0 all of them went through
+the saver's single `asyncio.Lock`; since 3.3.0 only a saver on a single connection holds it.
 
 ### 2.3 Across multiple user turns: the O(N²) triangle
 
@@ -458,11 +465,13 @@ to application-level hope.
     fails at commit with `ForeignKeyViolation` (writing nothing — not even moving the head), and
     `aput` drops that cached base and retries once with compressed full copies.
 
-#### Problem 4: Removing upstream's global lock safely
+#### Problem 4: Running without a saver-wide lock safely
 
-- **Why upstream has a lock, and why we don't need one:** Upstream's `AsyncPostgresSaver` wraps
+- **What upstream locks, and why we don't need to:** Up to 3.2.0, `AsyncPostgresSaver` wrapped
   every cursor in `async with self.lock:` (`langgraph/checkpoint/postgres/aio.py:428`), serializing
-  all threads on a saver. A comprehensive trace of 6 real LangGraph topologies across `sync`,
+  all threads on a saver. 3.3.0 takes that lock only when the saver is on a single connection
+  (`aio.py:430-433`), which is what `from_conn_string` opens; its sync `PostgresSaver` still takes one on every cursor, on a pool too
+  (`__init__.py:487`). A comprehensive trace of 6 real LangGraph topologies across `sync`,
   `async`, and `exit` durabilities ([write-ordering.md](design/write-ordering.md)) proved two
   structural facts:
   1. Within a single run, LangGraph already chains `aput` calls sequentially and awaits
@@ -607,7 +616,7 @@ Not every value benefits from patching:
 - **Patch floor (`MIN_PATCH_BYTES = 1024`):** An `opc_blob_patch` side row plus its two indexes
   costs ~360 B on disk. Benchmark 9 showed that patching 256–512 B values used **1.03–1.31×**
   upstream's value storage and slowed wide 50-channel reads. Separating the patch floor at 1 KiB
-  brought value storage down to **0.79–1.02×** upstream and made 50-channel `aget_tuple` reads
+  brought value storage down to **0.79–1.02×** upstream 3.2.0 and made 50-channel `aget_tuple` reads
   **2.9× faster** (10.06 ms → 3.50 ms; [ADR-0031](adr/0031-patch-floor.md)).
 - **Bidirectional `PATCH_FRACTION = 0.25`:**
   1. Rejects patches larger than `0.25 * base.stored_len` → triggers automatic rebasing to a fresh
@@ -709,7 +718,7 @@ query plans:
   fetching all pending writes and seeds (resolving patched snapshots too) in one SQL round trip.
   Uses a fast `depth < 256` cycle guard (falling back to a single uncorrelated count only past depth
   256) instead of SQL `CYCLE` path arrays. On forked threads, this makes `DeltaChannel` reads
-  **6–7× faster** than upstream's 1,024-row paged scan.
+  **6–7× faster** than upstream 3.2.0's 1,024-row paged scan.
 - **HOT (Heap-Only Tuple) updates on `opc_thread_head`:** `opc_thread_head` is created with
   `WITH (fillfactor = 70)` and **no secondary indexes** (not even on `touched_at`,
   [ADR-0024](adr/0024-no-head-time-index.md)). Because no indexed column changes on `head_id` / `seq`
