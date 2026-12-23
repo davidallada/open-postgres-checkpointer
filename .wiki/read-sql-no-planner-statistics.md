@@ -59,8 +59,10 @@ patch rows on one channel: `aget_tuple` read 596 rows and `alist(limit=50)` 28,5
 
 observed: the reads' lookup (`_with_bases`, and its copy in `ext.aget_channel_history`) therefore
 gives `version` as a range of one value, orders by it, and joins a two-row constant list, `twice`,
-so that the planner expects two rows and the presorted primary key wins. It used the primary key in
-every case tried on PostgreSQL 15 to 18, from 400 to 60,000 checkpoints. [^s1] [^s2]
+so that the planner expects two rows and the presorted primary key wins. With hundreds of patch rows
+or more it used the primary key in every case tried on PostgreSQL 15 to 18. On an analysed table that
+fits in one page the planner reads that page, as it did for four equalities, and the new form adds a
+sort of at most two rows: 0.1 to 0.5 ms a statement (PostgreSQL 16, 2 and 14 patch rows). [^s1] [^s2]
 
 observed: three simpler forms failed. The key as a row comparison reads past its upper bound before
 PostgreSQL 18, so a value with no patch row costs the rest of the thread. The range without `twice`,
