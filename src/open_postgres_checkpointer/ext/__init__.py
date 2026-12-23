@@ -56,6 +56,11 @@ if TYPE_CHECKING:
         get_branches,
         list_namespaces,
     )
+    from open_postgres_checkpointer.ext.matching import (
+        DeleteReport,
+        adelete_threads_matching,
+        delete_threads_matching,
+    )
     from open_postgres_checkpointer.ext.portability import (
         EXPORT_FORMAT_VERSION,
         ExportedBlob,
@@ -145,6 +150,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.interrupts",
         "InterruptedThread",
     ),
+    "DeleteReport": ("open_postgres_checkpointer.ext.matching", "DeleteReport"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "VerifyProblem": ("open_postgres_checkpointer.ext.integrity", "VerifyProblem"),
@@ -208,8 +214,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "aprune_older_than": ("open_postgres_checkpointer.ext.age", "aprune_older_than"),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
+    "adelete_threads_matching": (
+        "open_postgres_checkpointer.ext.matching",
+        "adelete_threads_matching",
+    ),
     "averify": ("open_postgres_checkpointer.ext.integrity", "averify"),
     "archive_expired": ("open_postgres_checkpointer.ext.archive", "archive_expired"),
+    "delete_threads_matching": (
+        "open_postgres_checkpointer.ext.matching",
+        "delete_threads_matching",
+    ),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -270,6 +284,7 @@ __all__ = [
     "ChannelVersion",
     "CheckpointInfo",
     "DatabaseStatus",
+    "DeleteReport",
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
@@ -290,6 +305,7 @@ __all__ = [
     "VerifyProblem",
     "VerifyReport",
     "aarchive_expired",
+    "adelete_threads_matching",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -314,6 +330,7 @@ __all__ = [
     "aseed_thread_heads",
     "asweep_thin",
     "averify",
+    "delete_threads_matching",
     "export_thread",
     "export_thread_stream",
     "fork_thread",
