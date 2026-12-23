@@ -149,7 +149,8 @@ WHERE k.conrelid = 'app.opc_blob_patch'::regclass AND k.contype = 'f';
 If yours differs in any row, these steps are not for it: change nothing and
 [open an issue](https://github.com/davidallada/open-postgres-checkpointer/issues). Otherwise take a
 backup, stop every saver on this database, upstream's too, and run the steps for your state as the
-owner of the tables. They are one transaction: when a statement fails, nothing has changed.
+owner of the tables. They are one transaction: when a statement fails, nothing has changed. Do not run
+the steps for one start after a second one: they succeed there and leave the threads divided.
 
 After one start:
 
@@ -165,7 +166,9 @@ COMMIT;
 ```
 
 After a second start, the threads in `app` are added to those in `public` first. A thread that went
-on after its history disappeared gets it back, and its newest checkpoint stays the newest:
+on after its history disappeared gets it back, and its newest checkpoint stays the newest. A thread
+you deleted since the second start comes back too, because its rows in `public` were never deleted:
+delete it again after the repair.
 
 ```sql
 BEGIN;
