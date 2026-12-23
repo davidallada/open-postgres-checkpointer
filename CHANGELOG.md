@@ -104,6 +104,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Leaving `OpenPostgresCheckpointer.from_conn_string`'s block while another thread is in a call no
   longer leaves that thread waiting forever. The call has five seconds to finish; after that, or
   on Ctrl-C, it is cancelled and raises `CheckpointerError`.
+- A process that ends with that block still open, such as a worker that exits before its shutdown
+  hook ran, now exits. It used to hang for good. The block can also be left from an `atexit` hook,
+  which raised "cannot schedule new futures after shutdown".
+- The sync saver hung when Python's garbage collector found a block that was never left while the
+  saver's own thread was running. That thread now closes the block.
+- Ctrl-C while the sync saver's block opens, for example on a server that does not answer, waits
+  until the half-open connection is closed instead of abandoning it.
+- Leaving the sync saver's block also waits for an iterator that the garbage collector closed on
+  the saver's own thread.
+- The sync saver's iterators, such as `list()`'s, hand out every entry read before one that cannot
+  be read, and then raise, as the async saver's do. They raised at once and lost up to a page of
+  entries.
 - `opc sweep --older-than` refuses an uppercase `M`. It read `6M` as six minutes, so a sweep meant
   for threads idle for six months deleted nearly every idle thread. Minutes are a lowercase `m`;
   give months in days (`180d`).
