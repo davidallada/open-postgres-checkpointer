@@ -1,6 +1,7 @@
 # ADR-0063 — Reads for a thread's namespaces and branches
 
-- **Status:** Proposed
+- **Status:** Proposed (one point later amended: the configs of `aget_branches` carry the fence token,
+  by ADR-0069)
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

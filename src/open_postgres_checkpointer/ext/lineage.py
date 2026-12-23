@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, LiteralString
 
+from open_postgres_checkpointer import aio
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
 
@@ -76,9 +78,12 @@ NAMESPACES_AFTER_SQL: LiteralString = _namespaces_sql("AND checkpoint_ns > %(aft
 # and unordered, they could read the thread's rows of every namespace, once per tip, or walk the
 # listing index. So ``key`` hides the arguments' values from the planner, and each read asks for
 # the primary key's order: the tip is the first checkpoint not below its own id.
+#
+# ``head_seq`` is for the fence's token, as in core's ``_read_sql``.
 BRANCHES_SQL: LiteralString = """
 WITH key AS MATERIALIZED (
-    SELECT %(thread_id)s::text AS thread_id, %(checkpoint_ns)s::text AS checkpoint_ns
+    SELECT %(thread_id)s::text AS thread_id, %(checkpoint_ns)s::text AS checkpoint_ns,
+           (SELECT h.seq FROM opc_thread_head h WHERE h.thread_id = %(thread_id)s) AS head_seq
 ),
 own AS MATERIALIZED (
     SELECT o.checkpoint_id, o.parent_checkpoint_id
@@ -101,7 +106,7 @@ nodes AS (
     GROUP BY u.checkpoint_id
     HAVING bool_or(u.stored)
 )
-SELECT n.checkpoint_id, n.parent_id, n.children, t.metadata, t.created_at
+SELECT n.checkpoint_id, n.parent_id, n.children, t.metadata, t.created_at, k.head_seq
 FROM nodes n
 CROSS JOIN key k
 LEFT JOIN LATERAL (
@@ -145,10 +150,11 @@ class Branch:
     """One line of checkpoints in a namespace, by its tip: a checkpoint with no child."""
 
     config: RunnableConfig
-    """`thread_id`, `checkpoint_ns`, and `checkpoint_id` of the tip (no fence token)."""
+    """The config `alist` returns for the tip, with the optimistic-concurrency token of a root
+    checkpoint. Pass it to a graph to go on from this branch."""
     forked_from: RunnableConfig | None
     """The nearest ancestor that other branches share, or `None` when the branch shares none:
-    the thread never forked, or `aprune` deleted the fork point."""
+    the thread never forked, or `aprune` deleted the fork point. A config like `config`."""
     length: int
     """How many checkpoints the branch holds of its own: from the tip back to, and not
     counting, `forked_from`."""
@@ -265,6 +271,20 @@ def _branches(
     checkpoint with no parent, or at one whose parent is not stored. So no checkpoint is
     walked twice, and a loop of parent ids ends the walk too: a branch enters it at a
     checkpoint with two children."""
+
+    def config(row: DictRow) -> RunnableConfig:
+        checkpoint_id: str = row["checkpoint_id"]
+        found = {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+        }
+        if checkpoint_ns == "":  # as alist: only root checkpoints are fenced
+            found[aio.HEAD_TOKEN_KEY] = aio._mint_head_token(  # pyright: ignore[reportPrivateUsage]
+                thread_id, row["head_seq"] or 0, checkpoint_id
+            )
+        return {"configurable": found}
+
     by_id = {row["checkpoint_id"]: row for row in rows}
     branches: list[Branch] = []
     for index, tip in enumerate(rows):
@@ -277,10 +297,8 @@ def _branches(
             above = by_id.get(above["parent_id"])
         branches.append(
             Branch(
-                config=_config(thread_id, checkpoint_ns, tip["checkpoint_id"]),
-                forked_from=None
-                if above is None
-                else _config(thread_id, checkpoint_ns, above["checkpoint_id"]),
+                config=config(tip),
+                forked_from=None if above is None else config(above),
                 length=length,
                 metadata=tip["metadata"],
                 created_at=tip["created_at"],

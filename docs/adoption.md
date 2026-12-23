@@ -324,6 +324,9 @@ refuses calls in child processes with `CheckpointerError`.
 
   await app.ainvoke(new_input, branches[picked].config)
   ```
+
+  If the picked tip was deleted meanwhile, by `aprune` for example, the run raises
+  `ThreadConflictError`: read the branches again.
 - **Subgraph calls.** `ext.alist_namespaces(saver, thread_id)` (or `list_namespaces`) lists the
   thread's checkpoint namespaces, one per subgraph call, each with its latest checkpoint, also
   for calls that have finished. `prefix="node"` lists the calls that node made and what they
