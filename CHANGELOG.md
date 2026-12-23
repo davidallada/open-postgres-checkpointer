@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-23
+
 ### Added
 
 - `PatchConfig(compression_level=N)`: the zstd level, 1 to 22, of the full copies a put stores
