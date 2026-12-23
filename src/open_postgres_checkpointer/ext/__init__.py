@@ -62,6 +62,11 @@ if TYPE_CHECKING:
         aget_status,
         get_status,
     )
+    from open_postgres_checkpointer.ext.timeline import (
+        CheckpointInfo,
+        alist_checkpoints,
+        list_checkpoints,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "EXPORT_FORMAT_VERSION": (
@@ -71,6 +76,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "Branch": ("open_postgres_checkpointer.ext.lineage", "Branch"),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
     "DatabaseStatus": ("open_postgres_checkpointer.ext.status", "DatabaseStatus"),
+    "CheckpointInfo": ("open_postgres_checkpointer.ext.timeline", "CheckpointInfo"),
     "ExportedBlob": ("open_postgres_checkpointer.ext.portability", "ExportedBlob"),
     "ExportedCheckpoint": (
         "open_postgres_checkpointer.ext.portability",
@@ -112,6 +118,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "aimport_thread_stream",
     ),
     "alist_namespaces": ("open_postgres_checkpointer.ext.lineage", "alist_namespaces"),
+    "alist_checkpoints": (
+        "open_postgres_checkpointer.ext.timeline",
+        "alist_checkpoints",
+    ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
@@ -143,6 +153,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "import_thread_stream",
     ),
     "list_namespaces": ("open_postgres_checkpointer.ext.lineage", "list_namespaces"),
+    "list_checkpoints": (
+        "open_postgres_checkpointer.ext.timeline",
+        "list_checkpoints",
+    ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
@@ -150,6 +164,7 @@ __all__ = [
     "EXPORT_FORMAT_VERSION",
     "Branch",
     "ChannelVersion",
+    "CheckpointInfo",
     "DatabaseStatus",
     "ExportedBlob",
     "ExportedCheckpoint",
@@ -170,6 +185,7 @@ __all__ = [
     "aget_status",
     "aimport_thread",
     "aimport_thread_stream",
+    "alist_checkpoints",
     "alist_namespaces",
     "asweep_thin",
     "export_thread",
@@ -183,6 +199,7 @@ __all__ = [
     "get_status",
     "import_thread",
     "import_thread_stream",
+    "list_checkpoints",
     "list_namespaces",
     "sweep_thin",
 ]
