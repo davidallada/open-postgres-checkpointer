@@ -131,6 +131,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc compact` prints its "pass `--after-thread=...` to continue" hint with the thread id
   quoted and joined by `=`, so the printed option works when the id holds spaces or quotes, is
   empty or starts with `-`.
+- The `opc` commands and `opc-compact` print a character the console cannot encode as an escape.
+  Before, `opc import`, `opc delete` or `opc compact` could commit and then exit with code 1 over a
+  thread id they could not print.
+- The commands no longer print a malformed connection string's text, which can hold its password.
+- One Ctrl-C stops `opc export`, `opc import` and `opc inspect` also while they wait for a pipe.
+- `opc compact` and `opc rehydrate` report an argument that is not valid UTF-8 as an error, not with
+  a traceback.
 - `asweep_expired`, `sweep_expired` and `opc sweep` count a thread whose delete deadlocks, for
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and

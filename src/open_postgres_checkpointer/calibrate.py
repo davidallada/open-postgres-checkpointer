@@ -31,7 +31,7 @@ import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer import _connection, _console, _patch, _sql
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_calibrate_schema
 
@@ -1691,6 +1691,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--active-threads must be at least 1")
 
     try:
+        _console.check_conninfo(args.conninfo)
         report = calibrate_sync(
             args.conninfo,
             max_threads=args.max_threads,
