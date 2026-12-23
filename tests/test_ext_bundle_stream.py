@@ -157,6 +157,13 @@ async def _import(chunks: Iterable[bytes] | AsyncIterator[bytes]) -> str:
             id="header-not-json",
         ),
         pytest.param(
+            frame(
+                THREAD + struct.pack(">I", 400_000) + b"[" * 200_000 + b"]" * 200_000
+            ),
+            "invalid export bundle",
+            id="header-nested-too-deep",
+        ),
+        pytest.param(
             frame(THREAD + record({**BLOB_FIELDS, "size": -1}) + end(0, 1, 0)),
             "'size'",
             id="negative-size",
