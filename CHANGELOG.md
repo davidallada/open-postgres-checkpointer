@@ -23,6 +23,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bundle of either version into an unoccupied thread, and what a bundle holds, read without a
   database. A failed export leaves no file under its final name, and an existing one is replaced only
   with `--force` (#56).
+- `ext.averify` / `ext.verify` and `opc verify`: a read-only check, after a restore for example, that
+  every value and pending write this saver stored still decodes and that `opc_blob_patch` agrees with
+  the values it names. Each problem is reported with its row's key and a kind; the command exits 1
+  when there is one ([ADR-0056](docs/adr/0056-verify-stored-values.md)).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.
@@ -33,6 +37,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0057](docs/adr/0057-database-status.md)).
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
+- `ext.aget_thread_usage` / `get_thread_usage` and `opc usage`: how many rows and stored bytes a
+  thread holds, per channel and split into plain values, compressed full copies and patches.
+  `opc usage --top N` finds the largest threads by reading every row of the checkpoint tables
+  ([ADR-0058](docs/adr/0058-thread-usage.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
@@ -51,6 +59,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
   threads a sweep would delete; reports still compare equal by their counts
   ([ADR-0051](docs/adr/0051-retention-by-metadata-and-thinning.md)).
+- `ext.aget_checkpoint_at` / `get_checkpoint_at`: the config of the newest checkpoint a thread had
+  at a given time, to read the thread as it was or to fork it from there
+  ([ADR-0064](docs/adr/0064-checkpoint-at-a-time.md)).
 - `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
   `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
   `last_thread_id` resumes the pass.
