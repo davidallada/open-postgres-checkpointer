@@ -1426,8 +1426,9 @@ def _add_prune_parser(
         description=(
             "Delete the checkpoints older than --older-than of every thread, idle or in "
             + "use, except the latest --keep-last per namespace and what the kept ones "
-            + "need. No thread is deleted whole. There is no dry run: the command deletes "
-            + "history as soon as it runs."
+            + "need. No thread is deleted whole. A thread with no head row, one upstream's "
+            + "saver created after 'opc setup', is skipped until 'opc seed-heads' runs. There "
+            + "is no dry run: the command deletes history as soon as it runs."
         ),
     )
     _add_common_args(prune_parser, json_help="emit the pruning summary as JSON")
@@ -1435,14 +1436,15 @@ def _add_prune_parser(
         "--older-than",
         required=True,
         metavar="DURATION",
-        help="minimum age of a checkpoint before it is deleted (e.g. 30d, 12h)",
+        help="minimum age of a checkpoint before it is deleted, with its unit (e.g. 30d, 12h)",
     )
     prune_parser.add_argument(
         "--keep-last",
         type=int,
         default=1,
         metavar="N",
-        help="checkpoints to keep per namespace whatever their age, at least 1 "
+        help="checkpoints to keep per namespace whatever their age, at least 1; a "
+        + "subgraph call still goes with the root checkpoint it started from "
         + "(default: %(default)s)",
     )
     which = prune_parser.add_mutually_exclusive_group()
@@ -1884,6 +1886,9 @@ def _run_prune(args: argparse.Namespace) -> None:
     from open_postgres_checkpointer.ext import age
 
     parser: argparse.ArgumentParser = args.parser
+    if args.older_than.strip().isdecimal():
+        # seconds to the other commands; here a forgotten unit deletes nearly all history
+        parser.error("--older-than needs a unit: write 30d for 30 days")
     try:
         older_than = parse_duration(args.older_than)
     except ValueError as e:

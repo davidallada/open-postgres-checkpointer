@@ -11,6 +11,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from psycopg import DataError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -26,6 +27,10 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
+#: What can fail one thread's prune on every pass, unlike a conflict: a ``ts`` that is not a
+#: time, and a statement or lock timeout that a long history or a held row runs into.
+_LASTING = (DataError, QueryCanceled, LockNotAvailable)
+
 
 @dataclass(frozen=True, slots=True)
 class AgeSweepReport:
@@ -38,8 +43,10 @@ class AgeSweepReport:
     """Checkpoints deleted from them."""
     failed: int
     """Threads left as they were: a writer changed the thread or a delete of it ran meanwhile
-    (see `aprune_older_than`), or a checkpoint's `ts` is not a time Postgres can read, which is
-    also logged as a warning. The next pass tries them again."""
+    (see `aprune_older_than`), the prune ran into the server's `statement_timeout` or
+    `lock_timeout`, or a checkpoint's `ts` is not a time Postgres can read. The last three are
+    also logged as a warning, since they can fail on every pass. The next pass tries them all
+    again."""
     more: bool
     """Whether more threads were found than the call's `max_threads`."""
     last_thread_id: str | None
@@ -194,11 +201,11 @@ async def sweep_threads(
             deleted += await aprune_older_than(
                 saver, [thread_id], age, keep_last=keep_last
             )
-        except DataError as e:  # unlike a conflict, it fails again on every pass
+        except _LASTING as e:
             _log.warning("thread %r was not pruned by age: %s", thread_id, e)
             raise
 
-    pruned = await prune_each(thread_ids, prune, failures=(*CONFLICTS, DataError))
+    pruned = await prune_each(thread_ids, prune, failures=(*CONFLICTS, *_LASTING))
     return AgeSweepReport(
         threads=len(pruned),
         deleted=deleted,
@@ -223,7 +230,11 @@ async def asweep_older_than(
 
     Unlike `asweep_expired` and `asweep_thin`, it does not look at when a thread was last
     written, so it also bounds the history of a thread in daily use. It never deletes a whole
-    thread: the latest `keep_last` checkpoints stay whatever their age.
+    thread: the latest `keep_last` root checkpoints stay whatever their age.
+
+    A thread whose prune fails is counted and the call goes on. An error outside a thread's
+    prune, such as a lost connection, is raised: what was pruned stays pruned, and calling
+    again is safe.
 
     One call visits at most `max_threads` threads, in `thread_id` order, whether or not they
     have anything to delete. To cover them all:

@@ -483,6 +483,8 @@ def test_cli_refuses_a_second_filter(
         ["thin", "--older-than", "1d", "--keep-last", "1", "--dry-run"],
         ["prune"],
         ["prune", "--older-than", "0s"],
+        ["prune", "--older-than", "30"],
+        ["prune", "--older-than", " 30 "],
         ["prune", "--older-than", "1d", "--keep-last", "0"],
         ["prune", "--older-than", "1d", "--max-threads", "0"],
         ["prune", "--older-than", "1d", "--thread-id", "t", "--max-threads", "1"],
@@ -505,6 +507,17 @@ def test_cli_thin_prune_delete_and_threads_validate_arguments(
     with pytest.raises(SystemExit) as exited:
         cli_module.main(bad_args)
     assert exited.value.code == 2
+
+
+@pytest.mark.usefixtures("no_connection")
+def test_cli_prune_says_to_give_the_age_a_unit(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``30`` is seconds to the other commands, and here nearly all of the history."""
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["prune", "--older-than", "30"])
+    assert exited.value.code == 2
+    assert "write 30d for 30 days" in capsys.readouterr().err.splitlines()[-1]
 
 
 def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(

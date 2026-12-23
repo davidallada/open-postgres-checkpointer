@@ -269,8 +269,8 @@ refuses calls in child processes with `CheckpointerError`.
   ```
 
   A thread `langgraph-checkpoint-postgres` created after `setup()` is not visited until
-  `opc seed-heads` runs. A thread that could not be pruned is counted in `report.failed`, and one with
-  a `ts` that is not a time is also logged ([ADR-0070](adr/0070-sweep-by-age.md)).
+  `opc seed-heads` runs. A thread that could not be pruned is counted in `report.failed`; one that ran
+  into a server timeout, or has a `ts` that is not a time, is also logged ([ADR-0070](adr/0070-sweep-by-age.md)).
 
   The age is counted from the time the client stored in the checkpoint: one whose client clock ran
   behind is deleted early by as much, and a copied thread keeps the original times.
@@ -596,11 +596,18 @@ command: ["opc", "prune", "--older-than", "30d", "--json"]
 ```
 
 It deletes as soon as it runs. No thread is deleted whole: each keeps its latest `--keep-last`
-checkpoints (1 by default) and what the kept ones need. Threads it could not prune are counted in
-`failed`, leave the exit code at 0, and are tried again by the next run. One whose stored `ts` is not a
-time fails on every run and is named on stderr. Leave `--max-threads` out of a scheduled job: every run
-starts from the first thread, so the last ones would never be reached. `--thread-id` prunes only the
-threads you name.
+checkpoints (1 by default) and what the kept ones need. `--older-than` needs a unit: a plain number,
+which the other commands read as seconds, is refused. `--thread-id` prunes only the threads you name.
+
+Threads it could not prune are counted in `failed`, leave the exit code at 0, and are tried again by
+the next run. One whose stored `ts` is not a time, or whose prune ran into the server's
+`statement_timeout` or `lock_timeout`, can fail on every run and is named on stderr. Any other error,
+such as a lost connection, ends the run with exit code 1 and no summary. What it had pruned stays
+pruned; running it again is safe and starts from the first thread. For the same reason, leave
+`--max-threads` out of a scheduled job: the last threads would never be reached.
+
+Pruning can delete the checkpoint whose metadata names a user, and deleting that account's threads by
+metadata then no longer finds the thread.
 
 ### Thinning and deleting (`opc thin`, `opc delete`)
 

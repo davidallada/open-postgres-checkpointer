@@ -11,6 +11,9 @@ from datetime import timedelta
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
+from psycopg.conninfo import make_conninfo
+from psycopg.errors import LockNotAvailable, QueryCanceled
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -21,6 +24,7 @@ from open_postgres_checkpointer.ext import (
     AgeSweepReport,
     aseed_thread_heads,
     asweep_older_than,
+    asweep_thin,
     sweep_older_than,
 )
 
@@ -156,6 +160,49 @@ async def test_a_thread_whose_prune_conflicts_is_counted_and_the_pass_goes_on(
         threads=1, deleted=2, failed=1, more=False, last_thread_id="good"
     )
     assert await root_ids(db, "bad") == ["01", "02", "03"]
+
+
+@pytest.mark.parametrize(
+    ("setting", "error"),
+    [("statement_timeout", QueryCanceled), ("lock_timeout", LockNotAvailable)],
+)
+async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    setting: str,
+    error: type[Exception],
+) -> None:
+    """The server's own timeouts, while another session holds the thread's rows."""
+    await _daily(ours, db, "a", "bad", "c")
+    uri = make_conninfo(db, options=f"-c {setting}=1s")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+        await AsyncConnection.connect(db) as holder,
+    ):
+        await holder.execute(
+            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+        )
+        with caplog.at_level(logging.WARNING, "open_postgres_checkpointer.ext.age"):
+            report = await asweep_older_than(saver, _MONTH)
+        assert report == AgeSweepReport(
+            threads=2, deleted=4, failed=1, more=False, last_thread_id="c"
+        )
+        (record,) = caplog.records
+        assert "'bad'" in record.getMessage()
+        # the thinning sweep, which shares the loop, still ends on a timeout
+        with pytest.raises(error):
+            await asweep_thin(saver, timedelta(0), keep_last=1)
+        await holder.rollback()
+
+        # outside a thread's prune, a timeout ends the pass
+        await holder.execute("LOCK TABLE opc_thread_head IN ACCESS EXCLUSIVE MODE")
+        with pytest.raises(error):
+            await asweep_older_than(saver, _MONTH)
+        await holder.rollback()
+
+        assert (await asweep_older_than(saver, _MONTH)).deleted == 2
+    assert await root_ids(db, "bad") == ["03"]
 
 
 async def test_threads_upstream_writes_are_swept_once_they_have_a_head_row(

@@ -25,8 +25,12 @@ returns an `AgeSweepReport`. `opc prune` loops it.
 - **The page does not say which threads have something to delete.** Every thread counts towards
   `max_threads`, and the cursor moves past those with nothing old.
 - **A thread that fails does not stop the pass.** It is left as it was and counted in `failed`. That
-  covers the conflicts `asweep_thin` counts and a `ts` Postgres cannot read. The second fails again
-  on every pass, so it is also logged with its thread ID, and `opc prune` prints that to stderr.
+  covers the conflicts `asweep_thin` counts, a `ts` Postgres cannot read, and the server's
+  `statement_timeout` or `lock_timeout` ending the thread's prune. All but the conflicts can fail on
+  every pass, and would then keep every thread after them from being pruned. They are also logged with
+  the thread ID, and `opc prune` prints that to stderr. `asweep_thin` still ends on a timeout.
+- **An error outside a thread's prune ends the pass:** a lost connection, or a timeout while reading a
+  page of threads. The threads already pruned stay pruned. Running again is safe and starts over.
 - **`after_thread=None` starts at the beginning.** `""` is a thread ID, so as a cursor it means "after
   that thread", and the thread itself is visited.
 - **A thread with a root checkpoint newer than its head is visited.** `asweep_thin` leaves it alone
@@ -34,6 +38,9 @@ returns an `AgeSweepReport`. `opc prune` loops it.
 - **`opc prune` asks for no confirmation and has no dry run,** as `opc thin`. `--older-than` is
   required and every thread keeps its latest state. It takes `--filter` or `--thread-id`, not both.
   Failed threads leave the exit code at 0.
+- **`opc prune --older-than 30` is refused** (exit code 2). The other commands read a number without a
+  unit as seconds. They take idle threads only; here a forgotten `d` would delete nearly all history
+  of the threads in use. The command is new, so no job depends on it.
 
 ## Alternatives considered
 
