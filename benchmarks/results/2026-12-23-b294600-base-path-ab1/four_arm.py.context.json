@@ -1,0 +1,77 @@
+{
+  "commit": {
+    "dirty": false,
+    "sha": "b294600d381ea41eda9eebc4fa8113184c3e28dc",
+    "short_sha": "b294600"
+  },
+  "host": {
+    "contended": false,
+    "io_full_peak": 0.07,
+    "load_per_core_peak": 0.162,
+    "mem_total_kb": 35820132,
+    "note": "",
+    "nproc": 16
+  },
+  "host_samples": {
+    "end": {
+      "loadavg": [
+        2.59,
+        3.6,
+        4.75
+      ],
+      "mem_available_kb": 1771624,
+      "psi": {
+        "cpu": "some avg10=1.42 avg60=1.18 avg300=1.46 total=3041051364 | full avg10=0.00 avg60=0.00 avg300=0.00 total=0",
+        "io": "some avg10=0.10 avg60=0.48 avg300=0.55 total=1077490797 | full avg10=0.05 avg60=0.38 avg300=0.38 total=901174367",
+        "memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=11697008 | full avg10=0.00 avg60=0.00 avg300=0.00 total=11357056"
+      },
+      "ts": "2026-12-23T18:22:03+00:00"
+    },
+    "start": {
+      "loadavg": [
+        2.47,
+        3.59,
+        4.75
+      ],
+      "mem_available_kb": 1733908,
+      "psi": {
+        "cpu": "some avg10=1.29 avg60=1.15 avg300=1.46 total=3040999637 | full avg10=0.00 avg60=0.00 avg300=0.00 total=0",
+        "io": "some avg10=0.12 avg60=0.50 avg300=0.56 total=1077470984 | full avg10=0.07 avg60=0.39 avg300=0.38 total=901157924",
+        "memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=11697008 | full avg10=0.00 avg60=0.00 avg300=0.00 total=11357056"
+      },
+      "ts": "2026-12-23T18:22:01+00:00"
+    }
+  },
+  "server": {
+    "error": "",
+    "image_digest": "postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084",
+    "provenance": "throwaway postgres:16 testcontainer",
+    "settings": {
+      "autovacuum": "on",
+      "checkpoint_timeout": "300",
+      "default_toast_compression": "pglz",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "jit": "on",
+      "max_wal_size": "1024",
+      "random_page_cost": "4",
+      "server_version_num": "160016",
+      "shared_buffers": "16384",
+      "synchronous_commit": "on",
+      "wal_compression": "off"
+    },
+    "settings_missing": []
+  },
+  "ts": "2026-12-23T18:22:03+00:00",
+  "versions": {
+    "backports.zstd": "1.8.0",
+    "langgraph": "1.2.25",
+    "langgraph-checkpoint": "4.3.2",
+    "langgraph-checkpoint-postgres": "3.3.0",
+    "open-postgres-checkpointer": "1.4.0",
+    "ormsgpack": "1.13.1",
+    "psycopg": "3.3.9",
+    "psycopg-pool": "3.3.3",
+    "python": "3.13.18"
+  }
+}
