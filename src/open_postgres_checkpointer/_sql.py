@@ -937,9 +937,9 @@ DELETE_THREADS_SQL: LiteralString = """
 WITH c AS (DELETE FROM checkpoints WHERE thread_id = ANY (%(thread_ids)s)),
      b AS (DELETE FROM checkpoint_blobs WHERE thread_id = ANY (%(thread_ids)s)),
      h AS (DELETE FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s)),
-     te AS (DELETE FROM opc_transcript_entry WHERE thread_id = ANY (%(thread_ids)s)),
-     tr AS (DELETE FROM opc_transcript_ref WHERE thread_id = ANY (%(thread_ids)s)),
-     t AS (DELETE FROM opc_transcript WHERE thread_id = ANY (%(thread_ids)s))
+     entries AS (DELETE FROM opc_transcript_entry WHERE thread_id = ANY (%(thread_ids)s)),
+     refs AS (DELETE FROM opc_transcript_ref WHERE thread_id = ANY (%(thread_ids)s)),
+     transcripts AS (DELETE FROM opc_transcript WHERE thread_id = ANY (%(thread_ids)s))
 DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 """
 
