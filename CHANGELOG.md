@@ -28,6 +28,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   streaming standby.
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
+- `ext.alist_interrupted_threads` / `list_interrupted_threads`: the threads waiting on an
+  `interrupt()`, newest first, with their interrupts, filtered and paged as `alist_threads` is.
+  `ext.aget_thread_statuses` / `get_thread_statuses`: whether each of the given threads waits on
+  an interrupt or recorded an error, in one round trip
+  ([ADR-0060](docs/adr/0060-interrupt-inbox.md)).
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on

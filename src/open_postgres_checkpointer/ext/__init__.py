@@ -19,6 +19,14 @@ if TYPE_CHECKING:
         aget_channel_history,
         get_channel_history,
     )
+    from open_postgres_checkpointer.ext.interrupts import (
+        InterruptedThread,
+        ThreadStatus,
+        aget_thread_statuses,
+        alist_interrupted_threads,
+        get_thread_statuses,
+        list_interrupted_threads,
+    )
     from open_postgres_checkpointer.ext.portability import (
         EXPORT_FORMAT_VERSION,
         ExportedBlob,
@@ -60,8 +68,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ExportedCheckpoint",
     ),
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
+    "InterruptedThread": (
+        "open_postgres_checkpointer.ext.interrupts",
+        "InterruptedThread",
+    ),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
+    "ThreadStatus": ("open_postgres_checkpointer.ext.interrupts", "ThreadStatus"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
     "aexport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
@@ -84,10 +97,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_tuples",
     ),
+    "aget_thread_statuses": (
+        "open_postgres_checkpointer.ext.interrupts",
+        "aget_thread_statuses",
+    ),
     "aimport_thread": ("open_postgres_checkpointer.ext.portability", "aimport_thread"),
     "aimport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
         "aimport_thread_stream",
+    ),
+    "alist_interrupted_threads": (
+        "open_postgres_checkpointer.ext.interrupts",
+        "alist_interrupted_threads",
     ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
@@ -112,10 +133,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "get_latest_tuples",
     ),
+    "get_thread_statuses": (
+        "open_postgres_checkpointer.ext.interrupts",
+        "get_thread_statuses",
+    ),
     "import_thread": ("open_postgres_checkpointer.ext.portability", "import_thread"),
     "import_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
         "import_thread_stream",
+    ),
+    "list_interrupted_threads": (
+        "open_postgres_checkpointer.ext.interrupts",
+        "list_interrupted_threads",
     ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
@@ -126,8 +155,10 @@ __all__ = [
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
+    "InterruptedThread",
     "ThinReport",
     "ThreadExport",
+    "ThreadStatus",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
@@ -135,8 +166,10 @@ __all__ = [
     "aget_channel_values",
     "aget_latest_channel_values",
     "aget_latest_tuples",
+    "aget_thread_statuses",
     "aimport_thread",
     "aimport_thread_stream",
+    "alist_interrupted_threads",
     "asweep_thin",
     "export_thread",
     "export_thread_stream",
@@ -145,8 +178,10 @@ __all__ = [
     "get_channel_values",
     "get_latest_channel_values",
     "get_latest_tuples",
+    "get_thread_statuses",
     "import_thread",
     "import_thread_stream",
+    "list_interrupted_threads",
     "sweep_thin",
 ]
 

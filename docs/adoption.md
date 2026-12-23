@@ -266,6 +266,40 @@ refuses calls in child processes with `CheckpointerError`.
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
+- **An inbox of threads waiting on a human.** `ext.alist_interrupted_threads` pages through the
+  threads waiting on an `interrupt()`, newest first, with the interrupts to answer. It filters and
+  pages as `alist_threads` does:
+
+  ```python
+  from langgraph.types import Command
+  from open_postgres_checkpointer.ext import alist_interrupted_threads
+
+  async for thread in alist_interrupted_threads(saver, filter={"user_id": "u1"}, limit=20):
+      for question in thread.interrupts:
+          print(thread.config["configurable"]["thread_id"], question.id, question.value)
+
+  # answer one of them; name the thread alone, not the checkpoint
+  await app.ainvoke(
+      Command(resume={question_id: answer}), {"configurable": {"thread_id": thread_id}}
+  )
+  ```
+
+  When few threads wait, a call reads every older root checkpoint to find them. To bound the work,
+  mark the waiting ones on a page of threads instead, whether from `alist_threads` or your own table:
+
+  ```python
+  from open_postgres_checkpointer import alist_threads
+  from open_postgres_checkpointer.ext import aget_thread_statuses
+
+  page = [t.config["configurable"]["thread_id"] async for t in alist_threads(saver, limit=50)]
+  statuses = await aget_thread_statuses(saver, page)
+  waiting = [t for t in page if t in statuses and statuses[t].interrupted]
+  ```
+
+  A status also says whether the latest step recorded an error (`errored`). Neither function can
+  tell whether a run is active, so an answered thread still counts as waiting until the node that
+  asked finishes. A thread stopped by `interrupt_before` or `interrupt_after` stores no interrupt and
+  does not count ([ADR-0060](adr/0060-interrupt-inbox.md)).
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
   on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
