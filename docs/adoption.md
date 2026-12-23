@@ -68,6 +68,10 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
    stores changed values as patches, and a thread it writes is ours to read.
+4. **If you expire threads, run `opc seed-heads` once** (or `ext.aseed_thread_heads`). A thread
+   upstream's replicas created after step 1, and that our saver never wrote to, has no head row,
+   so no sweep finds it and it never expires. This gives it one. It counts as idle from then on,
+   not from its last write ([ADR-0066](adr/0066-seed-thread-heads.md)).
 
 The async saver:
 
@@ -263,6 +267,28 @@ refuses calls in child processes with `CheckpointerError`.
           saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
       )
   ```
+- **Archiving idle threads.** `ext.aarchive_expired(saver, idle_for, write, discard=...)` passes each
+  idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
+  the export began. `write` must return only once the bundle is durable. `discard` removes the
+  bundle of a thread that was kept because it did change. `opc archive` does this with one file per
+  thread (see [Command-line operations](#command-line-operations)). To write to an object store:
+
+  ```python
+  import uuid
+  from open_postgres_checkpointer.ext import aarchive_expired
+
+  keys: dict[str, str] = {}
+
+  async def write(thread_id, chunks):
+      keys[thread_id] = f"threads/{uuid.uuid4()}.bundle"  # never replaces an earlier one
+      await upload(keys[thread_id], chunks)  # yours: returns once stored, or raises
+
+  async def discard(thread_id):
+      await delete(keys.pop(thread_id))
+
+  report = await aarchive_expired(saver, timedelta(days=90), write, discard=discard)
+  # keys now names the bundle of each thread in report.thread_ids
+  ```
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
@@ -360,6 +386,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
   whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
   and a key given twice are refused: put every key in one object.
+- `opc archive --older-than DURATION --output-dir DIR [CONNINFO]` — writes each idle thread to its own
+  bundle file, then deletes the thread (`--filter`, `--max-threads`, `--json`,
+  `--prepare-threshold {N|none}`).
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
   `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
@@ -378,6 +407,11 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
 - `opc verify [CONNINFO]` — checks that every value this saver stored still decodes (`--thread-id`,
   `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`).
+- `opc seed-heads [CONNINFO]` — gives a head row to each thread that has checkpoints and none, so
+  `opc sweep` finds it (`--dry-run`, `--max-threads`, `--after-thread ID`, `--json`,
+  `--prepare-threshold {N|none}`). Needed once, after [rolling out](#rolling-out). It is safe while
+  graphs run, and running it again seeds only what is still missing. Each run passes every thread
+  in the database, so do not schedule it with every sweep.
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.
@@ -523,6 +557,34 @@ numbers and strings, count as checkpoint bytes.
 
 It never writes. The database must be migrated, as for the saver
 ([ADR-0058](adr/0058-thread-usage.md)).
+### Archiving before deletion (`opc archive`)
+
+To keep a copy of what a schedule deletes, use the `CronJob` above with this command and a volume
+mounted at the output directory:
+
+```yaml
+command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "--json"]
+```
+
+- **The directory** must exist. It is not created, so a volume that is not mounted is an error and not
+  a copy on the container's own disk.
+- **Each thread** is written to a temporary file, synced to disk, and renamed; the directory is synced
+  too (not on Windows). Only then is the thread deleted, in one transaction, and only if its rows are
+  the ones present before the export began. Otherwise it is kept and its file removed (`kept`).
+- **File names** are lowercase: up to 64 letters, digits and hyphens made from the thread ID, a hash
+  of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
+  thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
+  they hold the messages in the clear.
+- **Failures.** A thread with a value that cannot be read, or whose delete collided with another
+  transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
+  run with exit code 1; the threads archived before it stay archived.
+- **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
+  whose thread still exists. The next run writes that thread another file.
+- `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root
+  checkpoint. `{}`, a second `--filter` and a key given twice are refused.
+
+`opc import --input FILE` restores a thread. An idle period should exceed the longest run, as for
+`opc sweep`; `opc sweep --dry-run` with the same `--older-than` counts the idle threads first.
 
 ### Moving one thread (`opc export`, `opc import`, `opc inspect`)
 
