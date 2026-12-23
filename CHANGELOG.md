@@ -56,6 +56,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
   the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
   cache.
+- The docs compare with `langgraph-checkpoint-postgres` 3.3.0, whose async saver no longer holds a
+  saver-wide lock on a pool, and say which ratios were measured against 3.2.0, which did. They also
+  no longer say that upstream's `aput` is not atomic or takes several round trips: it is one
+  pipeline, on both versions.
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at

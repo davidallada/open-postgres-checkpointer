@@ -105,7 +105,11 @@ harness without it rejects the flag.
 
 Every arm runs on a pool of `POOL_SIZE` connections (`_greenfield.py`), except
 `upstream pipeline`: upstream refuses a pool together with a pipeline
-(`langgraph/checkpoint/postgres/aio.py:57-60` in `langgraph-checkpoint-postgres` 3.2.0).
+(`langgraph/checkpoint/postgres/aio.py:57-60` in `langgraph-checkpoint-postgres` 3.3.0).
+Up to 3.2.0 upstream's async saver took one saver-wide lock around every cursor, so its pool arms used
+one connection at a time. 3.3.0 takes it only on a single connection: its pool arms run their calls at
+once and record a lock wait of 0, and `upstream pipeline` still locks. Its sync saver locks in both.
+A ratio to upstream under concurrency holds only for the version in the run's `_env.json`.
 
 `four_arm.py` runs each graph in three shapes, sequentially: the chat turn (`W-graph`,
 `W-delta`), the reply then `Send`ing to parallel workers (`W-send`, `W-send-delta`), and the
@@ -212,7 +216,7 @@ A speed or disk claim about this saver records:
   indexes; `put` and `get_tuple` p50 and p95; client CPU; peak RSS;
 - **fairness:** the same pool size on every arm, upstream with and without pipeline mode,
   Postgres compression at its default, sequential and concurrent workloads reported apart, so
-  the effect of upstream's lock is not credited to our SQL; planner statistics a fixed
+  the effect of upstream's lock (on every arm up to 3.2.0) is not credited to our SQL; planner statistics a fixed
   condition of each timed run (`four_arm.py`, `turn_profile.py`, and `list_index.py`'s
   sequential runs; not yet the other harnesses): the run's first quarter of turns is not
   timed, then its tables are analysed (`ANALYZE`), so the timed turns start with statistics

@@ -58,7 +58,7 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
 ## 3. Tables
 
 - **Upstream's four tables, created by upstream's own migration list run verbatim** under
-  upstream's version numbers (head is 9 in `langgraph-checkpoint-postgres` 3.2.0). At start-up the
+  upstream's version numbers (head is 9 in `langgraph-checkpoint-postgres` 3.2.0 and 3.3.0). At start-up the
   saver checks the recorded head and refuses a head it does not know.
 - **Our tables**, tracked in a migration ledger of our own: `opc_blob_patch` (which stored value is
   a patch, and against which full copy), `opc_thread_head` (fence generation, head checkpoint and
