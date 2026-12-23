@@ -20,7 +20,12 @@ from open_postgres_checkpointer import (
     ThreadConflictError,
     alist_threads,
 )
-from open_postgres_checkpointer.ext import aget_channel_values, aget_latest_tuples
+from open_postgres_checkpointer.ext import (
+    aget_channel_values,
+    aget_latest_tuples,
+    aget_status,
+    averify,
+)
 
 from ._lifecycle import (
     META,
@@ -179,6 +184,26 @@ async def test_a_saver_on_a_hot_standby_serves_every_read(
     assert await aget_channel_values(replica, config("reads"), ["m"]) == {
         "m": step_value(12)
     }
+    verified = await averify(replica, thread_ids=["reads", "reads-delta"])
+    assert verified.problems == ()
+    assert verified.values >= 12
+    assert (await averify(replica)).threads >= 2
+
+
+async def test_a_hot_standbys_status(
+    servers: _Servers,
+    primary: AsyncOpenPostgresCheckpointer,
+    replica: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await grow(primary, "status", 3)
+    await execute(servers.primary, "ANALYZE")
+    await _replayed(servers)
+    status = await aget_status(replica)
+    assert status.in_recovery
+    assert status.failures == status.notes == ()
+    # the standby's own counters say nothing about the primary's rows
+    assert {t.dead_rows for t in status.tables} == {None}
+    assert {t.name: t.has_statistics for t in status.tables}["opc_blob_patch"] is True
 
 
 async def test_every_write_on_a_hot_standby_fails(

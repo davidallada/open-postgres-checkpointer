@@ -526,6 +526,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             await asyncio.get_running_loop().run_in_executor(
                 None, lambda: executor.shutdown(wait=True)
             )
+        except RuntimeError:
+            # No thread can be started to wait on: the interpreter is exiting (an atexit
+            # hook) and has already joined the codec thread.
+            executor.shutdown(wait=False)
         except BaseException:
             executor.shutdown(wait=False)
             raise

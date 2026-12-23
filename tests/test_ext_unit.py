@@ -6,7 +6,7 @@ import gzip
 import hashlib
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -21,8 +21,10 @@ from open_postgres_checkpointer.ext import (
     ThreadExport,
     aget_channel_history,
     aget_channel_values,
+    aget_checkpoint_at,
     aget_latest_channel_values,
     aget_latest_tuples,
+    aget_thread_usage,
     aimport_thread,
     asweep_thin,
     portability,
@@ -63,32 +65,64 @@ def test_importing_ext_loads_none_of_its_modules() -> None:
 def test_ext_exports_every_name_and_none_from_top_level() -> None:
     expected = {
         "EXPORT_FORMAT_VERSION",
+        "Branch",
+        "ChannelUsage",
         "ChannelVersion",
+        "DatabaseStatus",
+        "CheckpointInfo",
         "ExportedBlob",
         "ExportedCheckpoint",
         "ExportedWrite",
+        "NamespaceInfo",
+        "StatusFinding",
+        "TableStatus",
+        "StoredSize",
+        "SeedReport",
+        "ArchiveReport",
         "ThinReport",
         "ThreadExport",
+        "VerifyProblem",
+        "VerifyReport",
+        "ThreadUsage",
+        "ValueUsage",
+        "aarchive_expired",
         "aexport_thread",
         "aexport_thread_stream",
         "afork_thread",
+        "aget_branches",
         "aget_channel_history",
         "aget_channel_values",
+        "aget_checkpoint_at",
         "aget_latest_channel_values",
         "aget_latest_tuples",
+        "aget_status",
+        "aget_thread_usage",
         "aimport_thread",
         "aimport_thread_stream",
+        "alist_namespaces",
+        "alist_checkpoints",
+        "aseed_thread_heads",
+        "archive_expired",
         "asweep_thin",
+        "averify",
         "export_thread",
         "export_thread_stream",
         "fork_thread",
+        "get_branches",
         "get_channel_history",
         "get_channel_values",
+        "get_checkpoint_at",
         "get_latest_channel_values",
         "get_latest_tuples",
+        "get_status",
+        "get_thread_usage",
         "import_thread",
         "import_thread_stream",
+        "list_namespaces",
+        "list_checkpoints",
+        "seed_thread_heads",
         "sweep_thin",
+        "verify",
     }
     assert set(ext.__all__) == expected
     assert expected <= set(dir(ext))
@@ -104,6 +138,14 @@ async def test_aget_latest_tuples_validates_and_short_circuits_empty() -> None:
         with pytest.raises(TypeError, match="not a str"):
             await aget_latest_tuples(saver, "thread-1")
         assert await aget_latest_tuples(saver, []) == {}
+
+
+async def test_aget_thread_usage_validates_and_short_circuits_empty() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(TypeError, match="not a str"):
+            await aget_thread_usage(saver, "thread-1")
+        assert await aget_thread_usage(saver, []) == []
 
 
 async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
@@ -174,6 +216,17 @@ async def test_aget_channel_history_validates_limit() -> None:
         ] == []
 
 
+async def test_aget_checkpoint_at_refuses_a_naive_datetime() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match="must have a time zone"):
+            _ = await aget_checkpoint_at(
+                saver,
+                {"configurable": {"thread_id": "t"}},
+                datetime(2026, 1, 1),
+            )
+
+
 def test_thread_export_bytes_round_trip_and_validation() -> None:
     bundle = ThreadExport(
         format_version=EXPORT_FORMAT_VERSION,
@@ -232,8 +285,10 @@ _GZIPPED_JSON = gzip.compress(b'{"format_version": 1}')
         + b"\xff"
         + _GZIPPED_JSON[11:],  # deflate's reserved block type
         b"xx" + _GZIPPED_JSON[2:],
+        # json raises RecursionError, no ValueError either
+        gzip.compress(b"[" * 200_000 + b"]" * 200_000),
     ],
-    ids=["truncated", "corrupt-deflate", "bad-magic"],
+    ids=["truncated", "corrupt-deflate", "bad-magic", "nested-too-deep"],
 )
 def test_thread_export_from_bytes_damaged_bundle_raises_value_error(
     data: bytes,

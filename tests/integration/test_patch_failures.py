@@ -29,6 +29,7 @@ from open_postgres_checkpointer import (
     PatchError,
     _sql,
 )
+from open_postgres_checkpointer.ext import aget_channel_history, aget_channel_values
 
 from ._lifecycle import (
     FULL_TYPE,
@@ -158,6 +159,82 @@ async def test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinc
         ("01", FULL_TYPE, None),
         *[(f"{i:02}", PATCH_TYPE, "01") for i in range(2, 6)],
     ]
+
+
+async def test_an_ext_read_that_meets_a_stale_base_forgets_it(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """``aget_tuple`` drops a held base whose bytes are not the stored ones, because a put
+    that patches against it stores a value no other saver can read. An ``ext`` read that
+    finds the same must drop it too."""
+    await grow(ours, "t", 5)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        await other.adelete_thread("t")
+        last = await _put_coinciding(other, config("t"), 1, "x")
+        last = await _put_coinciding(other, last, 2, "x")  # a patch on version 01
+
+    read = await aget_channel_values(ours, config("t"), ["m"])
+    assert read == {"m": run_value("x", 2)}
+    await _put_coinciding(ours, last, 3, "x")
+
+    assert await all_read_back(fresh_reader, "t") == 3
+
+
+async def test_an_ext_read_sent_other_bytes_than_the_held_base_forgets_it(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """The value read is the base's own version, so no patch fails against the held one."""
+    await grow(ours, "t", 5)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        await other.adelete_thread("t")
+        last = await _put_coinciding(other, config("t"), 1, "x")
+
+    read = await aget_channel_values(ours, config("t"), ["m"])
+    assert read == {"m": run_value("x", 1)}
+    await _put_coinciding(ours, last, 2, "x")
+
+    assert await all_read_back(fresh_reader, "t") == 2
+
+
+async def test_a_channel_history_that_meets_a_stale_base_forgets_it(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """The whole history also yields the base's own version, so the database sends its bytes
+    and the read is right whatever ``ours`` holds. The held base is stale all the same."""
+    await grow(ours, "t", 5)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        await other.adelete_thread("t")
+        last = await _put_coinciding(other, config("t"), 1, "x")
+        last = await _put_coinciding(other, last, 2, "x")  # a patch on version 01
+
+    history = [e.value async for e in aget_channel_history(ours, config("t"), "m")]
+    assert history == [run_value("x", 2), run_value("x", 1)]
+    await _put_coinciding(ours, last, 3, "x")
+
+    assert await all_read_back(fresh_reader, "t") == 3
+
+
+async def test_a_channel_history_yields_a_value_newer_than_a_damaged_held_base(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """A stored base that no longer decompresses says nothing about the held one, which the
+    newer patches still fit. The history raises only once it comes to the damaged value."""
+    await grow(ours, "t", 3)
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute(
+            "UPDATE checkpoint_blobs SET blob = 'x' WHERE thread_id = 't' AND version = '01'"
+        )
+
+    history = aget_channel_history(ours, config("t"), "m")
+    assert (await anext(history)).value == step_value(3)
+    with pytest.raises(PatchError, match="version='01'"):
+        _ = [entry async for entry in history]
 
 
 class _Recording(TypedDict):
