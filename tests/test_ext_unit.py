@@ -19,6 +19,7 @@ from open_postgres_checkpointer.ext import (
     ExportedCheckpoint,
     ExportedWrite,
     ThreadExport,
+    adelete_threads_matching,
     aget_channel_history,
     aget_channel_values,
     aget_checkpoint_at,
@@ -82,6 +83,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "StoredSize",
         "SeedReport",
         "ArchiveReport",
+        "DeleteReport",
         "InterruptedThread",
         "ThinReport",
         "ThreadExport",
@@ -90,6 +92,8 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "ThreadUsage",
         "ValueUsage",
         "aarchive_expired",
+        "adelete_threads_matching",
+        "delete_threads_matching",
         "ThreadStatus",
         "aexport_thread",
         "aexport_thread_stream",
@@ -233,6 +237,22 @@ async def test_asweep_thin_refuses_arguments_before_reading_anything(
             await asweep_thin(
                 saver, idle_for, keep_last=keep_last, max_threads=max_threads
             )
+
+
+@pytest.mark.parametrize(
+    ("filter_", "max_threads", "message"),
+    [
+        ({}, 1, "filter must not be empty"),
+        ({"a": 1}, 0, "max_threads must be at least 1"),
+    ],
+)
+async def test_adelete_threads_matching_refuses_arguments_before_reading_anything(
+    filter_: dict[str, Any], max_threads: int, message: str
+) -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(ValueError, match=message):
+            await adelete_threads_matching(saver, filter_, max_threads=max_threads)
 
 
 async def test_aget_channel_history_validates_limit() -> None:

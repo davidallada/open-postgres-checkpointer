@@ -1,0 +1,150 @@
+"""Delete every thread that has a checkpoint with given metadata, for account deletion."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from psycopg import DataError
+from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
+from psycopg.types.json import Jsonb
+
+from open_postgres_checkpointer.ext import _sql as _ext_sql
+
+if TYPE_CHECKING:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
+
+
+@dataclass(frozen=True, slots=True)
+class DeleteReport:
+    """What one
+    [`adelete_threads_matching`][open_postgres_checkpointer.ext.adelete_threads_matching]
+    call did."""
+
+    thread_ids: tuple[str, ...]
+    """Threads deleted, or with `dry_run=True` the threads a call would delete, in
+    `thread_id` order."""
+    failed: tuple[str, ...]
+    """Threads left whole because their delete failed with `ForeignKeyViolation`,
+    `SerializationFailure` or `DeadlockDetected`. They still match: a new pass from the
+    start tries them again."""
+    more: bool
+    """Whether more matching threads were found than the call's `max_threads`."""
+    last_thread_id: str | None
+    """The last thread this call reached, deleted or failed; pass it as `after_thread` to go
+    on while `more` is true. `None` when nothing matched."""
+
+
+async def adelete_threads_matching(
+    saver: AsyncOpenPostgresCheckpointer,
+    filter: dict[str, Any],  # noqa: A002 -- alist's name
+    *,
+    dry_run: bool = False,
+    max_threads: int = 100,
+    after_thread: str | None = None,
+) -> DeleteReport:
+    """Delete every thread of which any checkpoint's metadata contains `filter` (`@>`), in
+    any namespace: all of a user's threads when an account is closed, say.
+
+    `alist_threads(filter=...)` matches only a thread's latest root checkpoint, so it misses
+    a thread whose last run left the key out. **Run with `dry_run=True` first** and look at
+    the threads it names. The match can be wider than expected:
+
+    - One matching checkpoint is enough, so a thread two users wrote to matches both.
+    - A copy keeps its source's metadata, whether `acopy_thread`, `afork_thread` or an
+      import made it. A thread copied from user A to user B matches A too, and is deleted
+      with A's.
+    - An empty object or list inside `filter` matches any object or list there, and `None`
+      matches a stored null.
+
+    A thread with no matching metadata is not found: one whose runs never passed the key,
+    or one that holds only pending writes.
+
+    Each thread goes as `saver.adelete_thread` deletes it, in its own transaction, idle or
+    not. One call deletes at most `max_threads` threads, in `thread_id` order. To cover them
+    all:
+
+    ```python
+    report = await adelete_threads_matching(saver, {"user_id": "u1"})
+    while report.more:
+        report = await adelete_threads_matching(
+            saver, {"user_id": "u1"}, after_thread=report.last_thread_id
+        )
+    ```
+
+    The threads are picked before the first is deleted. One that starts to match only after
+    that may be missed, and one that stops matching is deleted all the same. A run that is
+    still going can also write to a thread after its delete. So stop the runs that write
+    this metadata first, and end with a dry run that names no thread.
+
+    No index serves the match: each call reads the `checkpoints` table, at most once. On a
+    large table, raise `max_threads` to make fewer calls.
+
+    Args:
+        saver: Checkpointer whose database to delete from.
+        filter: Metadata to match; must not be empty, as every thread contains `{}`.
+        dry_run: Name the threads and delete nothing.
+        max_threads: Most threads to delete, or to name, in this call.
+        after_thread: Start after this thread: the last call's `last_thread_id`.
+
+    Raises:
+        ValueError: `filter` is empty or holds a value Postgres cannot store in JSON (a NUL
+            character, a lone surrogate, NaN or an infinity), or `max_threads` is below 1.
+            Nothing is deleted.
+    """
+    if not filter:
+        msg = "filter must not be empty: every thread would match it"
+        raise ValueError(msg)
+    if max_threads < 1:
+        msg = f"max_threads must be at least 1; got {max_threads!r}"
+        raise ValueError(msg)
+    # 1. Pick the threads. One extra tells whether more wait.
+    try:
+        rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+            _ext_sql.MATCHING_THREADS_SQL,
+            {
+                "filter": Jsonb(filter),
+                "after_thread": after_thread,
+                "limit": max_threads + 1,
+            },
+        )
+    except DataError as e:
+        msg = f"filter or after_thread holds a value Postgres cannot store: {e}"
+        raise ValueError(msg) from e
+    picked: list[str] = [row["thread_id"] for row in rows[:max_threads]]
+    # 2. Delete each on its own, so one that fails does not keep the others.
+    failed: list[str] = []
+    if not dry_run:
+        for thread_id in picked:
+            try:
+                await saver.adelete_thread(thread_id)
+            except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
+                failed.append(thread_id)
+    return DeleteReport(
+        thread_ids=tuple(t for t in picked if t not in failed),
+        failed=tuple(failed),
+        more=len(rows) > max_threads,
+        last_thread_id=picked[-1] if picked else None,
+    )
+
+
+def delete_threads_matching(
+    saver: OpenPostgresCheckpointer,
+    filter: dict[str, Any],  # noqa: A002 -- list's name
+    *,
+    dry_run: bool = False,
+    max_threads: int = 100,
+    after_thread: str | None = None,
+) -> DeleteReport:
+    """[`adelete_threads_matching`][open_postgres_checkpointer.ext.adelete_threads_matching]
+    for the sync saver."""
+    return saver._run(  # pyright: ignore[reportPrivateUsage]
+        adelete_threads_matching(
+            saver._saver,  # pyright: ignore[reportPrivateUsage]
+            filter,
+            dry_run=dry_run,
+            max_threads=max_threads,
+            after_thread=after_thread,
+        )
+    )
