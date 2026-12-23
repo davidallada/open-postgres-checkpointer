@@ -67,6 +67,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0062](docs/adr/0062-rewind-thread.md)).
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
+- `ext.adelete_threads_matching` / `delete_threads_matching` and `opc delete --filter JSON`: delete
+  every thread of which any checkpoint's metadata contains a filter, for closing an account or
+  offboarding a tenant. `alist_threads(filter=...)` matches only the latest root checkpoint and so
+  misses threads whose last run left the key out. `dry_run=True`, or `opc delete --dry-run`, names the
+  threads first ([ADR-0073](docs/adr/0073-delete-threads-by-metadata.md)).
 - `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
   call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
   the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
@@ -85,6 +90,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.asweep_thin` / `ext.sweep_thin` prune threads idle for `idle_for` down to their latest
   `keep_last` checkpoints instead of deleting them, and return a `ThinReport` whose
   `last_thread_id` resumes the pass.
+- `ext.aprune_older_than` / `ext.prune_older_than` delete the checkpoints of given threads older than
+  an age, also in threads in daily use, always keeping the latest `keep_last` per namespace and what
+  the kept ones need ([ADR-0068](docs/adr/0068-prune-by-age.md)).
 - `opc sweep --filter JSON`, `opc thin` and `opc delete`: expiry by metadata, thinning idle threads
   and deleting named threads from the command line, so a scheduled job can run them. `--filter`
   refuses `{}`, and `opc delete` without `--yes` only prints row counts and exits with code 2
@@ -107,6 +115,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saver-wide lock on a pool, and say which ratios were measured against 3.2.0, which did. They also
   no longer say that upstream's `aput` is not atomic or takes several round trips: it is one
   pipeline, on both versions.
+- The docs give speed ratios against upstream 3.3.0 under concurrency. On a pool our async saver no
+  longer leads: 0.92×–1.02× its turns/s on a plain graph and 0.78× on a `DeltaChannel` graph, at 8
+  and 32 threads (`docs/design/upstream-3-3-0.md`).
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at

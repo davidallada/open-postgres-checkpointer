@@ -271,6 +271,25 @@ refuses calls in child processes with `CheckpointerError`.
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
+- **Retention by age.** `ext.aprune_older_than(saver, thread_ids, age)` (or `prune_older_than` for
+  the sync saver) deletes the checkpoints older than `age`, also in a thread in daily use, and keeps
+  the latest `keep_last` (1 by default) of each namespace. To keep 30 days of history:
+
+  ```python
+  from open_postgres_checkpointer import alist_threads
+  from open_postgres_checkpointer.ext import aprune_older_than
+
+  async for thread in alist_threads(saver):
+      thread_id = thread.config["configurable"]["thread_id"]
+      await aprune_older_than(saver, [thread_id], timedelta(days=30))
+  ```
+
+  The age is counted from the time the client stored in the checkpoint: one whose client clock ran
+  behind is deleted early by as much, and a copied thread keeps the original times.
+
+  It raises the same retryable errors as `aprune` when a writer changes the thread meanwhile. Some
+  older checkpoints stay because a kept one needs them, so this is not erasure
+  ([ADR-0068](adr/0068-prune-by-age.md)).
 - **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
   holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
@@ -323,6 +342,57 @@ refuses calls in child processes with `CheckpointerError`.
   await arewind_thread(saver, before)  # the turn is gone
   await graph.ainvoke({"messages": [("user", "a better one")]}, config)
   ```
+- **Closing an account.** `ext.adelete_threads_matching(saver, {"user_id": "u1"})` deletes every thread
+  of which any checkpoint's metadata contains the filter, in any namespace. Do not loop over
+  `alist_threads(filter=...)` for this: it matches only the latest root checkpoint, so it misses a
+  thread whose last run left `user_id` out.
+
+  **It finds only what the stored checkpoints still say.** If a thread's first run passed `user_id` and
+  its last did not, pruning can delete the checkpoint that names the user. The thread is then not found,
+  the dry run does not name it, and the user's messages stay readable in it. `aprune`, with or without
+  `keep_last`, `ext.asweep_thin`, `ext.aprune_older_than` and a fork with `include_history=False` can
+  all do this. So:
+
+  - pass the key in the config `metadata` of **every** run, and start before the first prune;
+  - or keep your own list of each user's thread IDs and delete those with `adelete_thread`. If history
+    was ever pruned while some runs left the key out, that list is the only complete one.
+
+  Do a dry run first:
+
+  ```python
+  from open_postgres_checkpointer.ext import adelete_threads_matching
+
+  async def threads_of(user_id, *, dry_run):
+      found, after, more = [], None, True
+      while more:
+          report = await adelete_threads_matching(
+              saver, {"user_id": user_id}, dry_run=dry_run, after_thread=after
+          )
+          found += report.thread_ids
+          after, more = report.last_thread_id, report.more
+      return found
+
+  print(await threads_of("u1", dry_run=True))  # look at these, then
+  await threads_of("u1", dry_run=False)
+  ```
+
+  - `acopy_thread`, `afork_thread` and an import keep the source's metadata, so a thread copied from
+    user A to user B matches A as well and is deleted with A's threads. The dry run prints thread
+    IDs only: it cannot show that a thread is shared with another user, so check the IDs against your
+    own records.
+  - Values match by type: `{"user_id": 42}` does not match a stored `"42"`.
+  - Stop the user's runs first, and end with a dry run that names no thread. That shows that no stored
+    checkpoint matches, not that nothing of the user's is left. A thread that starts to
+    match only after a call picked its threads can be missed, and a run still going can write to a
+    thread after its delete.
+  - A thread none of whose checkpoints carries the key, because no run passed it or pruning removed the
+    ones that did, is not found. Nor is one that holds only pending writes. Copies outside the
+    database, such as bundles from `opc archive` and backups, are yours to delete.
+  - `report.failed` names threads whose delete collided with another transaction. Run it again.
+  - Any other error, a `lock_timeout` say, ends the call without a report of the threads it had already
+    deleted. It is safe to run again: those no longer match.
+  - Each call reads the `checkpoints` table, at most once, since no index serves the match. On a large
+    table raise `max_threads` (100 by default) to make fewer calls.
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
@@ -462,7 +532,10 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
-  prints how many rows each thread has, deletes nothing and exits with code 2.
+  prints how many rows each thread has, deletes nothing and exits with code 2; with `--dry-run`
+  it does the same and exits with code 0.
+- `opc delete --filter JSON --yes [CONNINFO]` — deletes every thread of which any checkpoint's metadata
+  contains the object, through `ext.adelete_threads_matching`. `--yes` and `--dry-run` work as above.
 - `opc threads [CONNINFO]` — lists threads, newest first, for the commands that need a thread ID
   (`--filter`, `--limit`, `--before`, `--json`, `--prepare-threshold {N|none}`). It changes nothing.
 - `opc calibrate [...]` — forwards directly to `opc-calibrate`.
@@ -595,7 +668,14 @@ each time, so enough of those would use up the limit before the rest are reached
 ```bash
 opc delete --thread-id t1 --thread-id t2        # prints the row counts, exits with code 2
 opc delete --thread-id t1 --thread-id t2 --yes  # deletes them
+opc delete --filter '{"user_id": "u1"}' --dry-run  # names every thread u1 has a checkpoint in
+opc delete --filter '{"user_id": "u1"}' --yes      # deletes them
 ```
+
+With `--filter`, each thread goes in its own transaction. One whose delete collides with another
+transaction is kept and named on stderr, the rest are deleted, and the exit code is 1: run it again.
+What the filter matches, copies of a thread included, is under "Closing an account" in
+[Behaviour that differs](#behaviour-that-differs-from-upstreams-saver).
 
 A thread ID with no rows is reported with 0 rows and is not an error, so a repeated delete
 succeeds. The counts are read just before the delete, which also takes what a run commits in
