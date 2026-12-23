@@ -547,6 +547,160 @@ async def test_a_streamed_export_reads_a_never_analysed_thread_once(
     assert rows_read(rows, "checkpoint_blobs") == len(batch)
 
 
+async def _never_analyse(conn: AsyncConnection[Any]) -> None:
+    """Keep autovacuum from giving the tables the reads join any planner statistics."""
+    for table in (
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "opc_blob_patch",
+    ):
+        await conn.execute(
+            sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
+                sql.Identifier(table)
+            )
+        )
+
+
+async def test_reads_find_a_patch_row_by_its_key_on_never_analysed_tables(
+    db: str,
+) -> None:
+    """A read looks up one patch row per stored value. Without statistics the planner
+    preferred ``opc_blob_patch_base``, which finds the channel's every patch (#151)."""
+    steps, page = 60, 20
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, max_size=1) as saver:
+
+        async def index_rows_read() -> int:
+            async with saver.pool.connection() as conn:
+                await conn.execute("SELECT pg_stat_force_next_flush()")
+                cur = await conn.execute(
+                    """
+                    SELECT sum(idx_tup_read)::int FROM pg_stat_user_indexes
+                    WHERE relname = 'opc_blob_patch'
+                    """
+                )
+                row: Any = await cur.fetchone()
+            return row[0]
+
+        async with saver.pool.connection() as conn:
+            await _never_analyse(conn)
+        items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(400)]
+        config: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        last = config
+        for step in range(1, steps + 1):
+            cp = empty_checkpoint()
+            cp["id"] = f"{step:04d}"
+            cp["channel_values"] = {"m": [*items, *(f"new-{j}" for j in range(step))]}
+            cp["channel_versions"] = {"m": f"{step:04d}"}
+            last = await saver.aput(last, cp, {}, {"m": f"{step:04d}"})
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute("SELECT count(*) FROM opc_blob_patch")
+            row: Any = await cur.fetchone()
+        assert row[0] > page  # else a read of every patch would pass
+
+        start = await index_rows_read()
+        await saver.aget_tuple(config)
+        after_get = await index_rows_read()
+        listed = [t async for t in saver.alist(config, limit=page)]
+        after_list = await index_rows_read()
+
+    assert len(listed) == page
+    assert after_get - start <= 1
+    assert after_list - after_get <= page
+
+
+@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+@pytest.mark.parametrize("analyse", [False, True], ids=["never-analysed", "analysed"])
+@pytest.mark.parametrize(
+    ("text", "args", "values"),
+    [
+        pytest.param(
+            _sql.GET_LATEST_SQL,
+            {"thread_id": "t", "checkpoint_ns": ""},
+            1,
+            id="GET_LATEST_SQL",
+        ),
+        pytest.param(
+            _sql.GET_BY_ID_SKIP_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "checkpoint_id": f"{_CHAIN:06d}",
+                "limit": 1,
+                "skip_channels": ["m"],
+                "skip_versions": ["000001"],
+            },
+            1,
+            id="GET_BY_ID_SKIP_SQL",
+        ),
+        pytest.param(
+            _sql.SELECT_BY_KEYS_SQL,
+            {
+                "threads": ["t"] * 3,
+                "nss": [""] * 3,
+                "ids": ["000001", "000100", "000200"],  # the first is a full copy
+            },
+            3,
+            id="SELECT_BY_KEYS_SQL",
+        ),
+        pytest.param(
+            ext_sql.CHANNEL_VALUES_LATEST_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channels": ["m"],
+                "held_threads": ["t"],
+                "held_channels": ["m"],
+                "held_versions": ["000001"],
+            },
+            1,
+            id="CHANNEL_VALUES_LATEST_SQL",
+        ),
+        pytest.param(
+            ext_sql.CHANNEL_HISTORY_LATEST_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "channel": "m",
+                "before": None,
+                "limit": 10,
+                "held_version": None,
+            },
+            10,
+            id="CHANNEL_HISTORY_LATEST_SQL",
+        ),
+    ],
+)
+async def test_a_patch_row_lookup_reads_one_row_per_value(
+    db: str,
+    mode: str,
+    analyse: bool,
+    text: LiteralString,
+    args: dict[LiteralString, Any],
+    values: int,
+) -> None:
+    """Each statement that looks patch rows up reads at most one per stored value, with and
+    without statistics (#151)."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _never_analyse(conn)
+        await _long_thread_among_many(conn, analyse=analyse)
+        await conn.execute("PREPARE probe AS " + _positional(text, args))
+        await conn.execute(
+            sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+        )
+        cur = await conn.execute(
+            sql.SQL(
+                "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE probe ({})"
+            ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    plan = row[0][0]["Plan"]
+
+    assert "opc_blob_patch" in str(plan)  # the lookup is in the plan at all
+    assert rows_read(plan, "opc_blob_patch") <= values
+
+
 def _join_filter_removed(plan: dict[str, Any]) -> int:
     """Rows the plan's join filters compared and dropped, over all their loops."""
     own = plan.get("Rows Removed by Join Filter", 0) * plan.get("Actual Loops", 1)

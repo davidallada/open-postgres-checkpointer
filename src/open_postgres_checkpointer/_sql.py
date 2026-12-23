@@ -510,14 +510,19 @@ def _with_bases(*, skip: bool) -> LiteralString:
     named: LiteralString = ", FALSE AS is_base_only" if skip else ""
     base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
     return f"""-- each named value with its base's version when it is a patch (NULL for a full copy).
--- LIMIT 1 for the reason the blobs lateral below gives.
+-- One key, written as a range in key order: only the primary key returns that order, so the
+-- LIMIT stops there. Written with `=`, it costs the same through `opc_blob_patch_base` when
+-- there are no statistics, and that index finds the channel's every patch (#151).
 vals AS MATERIALIZED (
     SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
     FROM keys k
     LEFT JOIN LATERAL (
         SELECT base_version FROM opc_blob_patch
-        WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
-          AND channel = k.channel AND version = k.version
+        WHERE (thread_id, checkpoint_ns, channel, version)
+              >= (k.thread_id, k.checkpoint_ns, k.channel, k.version)
+          AND (thread_id, checkpoint_ns, channel, version)
+              <= (k.thread_id, k.checkpoint_ns, k.channel, k.version)
+        ORDER BY thread_id, checkpoint_ns, channel, version
         LIMIT 1
     ) s ON TRUE
 ),

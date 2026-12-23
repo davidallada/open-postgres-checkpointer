@@ -494,10 +494,13 @@ vers AS MATERIALIZED (
 blob_keys AS MATERIALIZED (
     SELECT v.version, p.base_version
     FROM vers v
-    LEFT JOIN LATERAL (
+    LEFT JOIN LATERAL (  -- a range of one key, for the reason core's `_with_bases` gives
         SELECT base_version FROM opc_blob_patch
-        WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
-          AND channel = %(channel)s AND version = v.version
+        WHERE (thread_id, checkpoint_ns, channel, version)
+              >= (%(thread_id)s, %(checkpoint_ns)s, %(channel)s, v.version)
+          AND (thread_id, checkpoint_ns, channel, version)
+              <= (%(thread_id)s, %(checkpoint_ns)s, %(channel)s, v.version)
+        ORDER BY thread_id, checkpoint_ns, channel, version
         LIMIT 1
     ) p ON TRUE
 ),
