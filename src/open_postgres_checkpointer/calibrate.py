@@ -1424,13 +1424,15 @@ async def calibrate(
             )
         else:
             rows = await _fetch_rows(
-                conn, _sql.CALIBRATE_SAMPLE_THREADS_SQL, {"limit": max_threads + 1}
+                conn,
+                _sql.CALIBRATE_SAMPLE_THREADS_SQL,
+                {"limit": _sql.one_more(max_threads)},
             )
             if not rows:
                 rows = await _fetch_rows(
                     conn,
                     _sql.CALIBRATE_SAMPLE_BLOB_THREADS_SQL,
-                    {"limit": max_threads + 1},
+                    {"limit": _sql.one_more(max_threads)},
                 )
             has_more_threads = len(rows) > max_threads
             sampled_ids = [str(r["thread_id"]) for r in rows[:max_threads]]

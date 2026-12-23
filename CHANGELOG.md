@@ -218,8 +218,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   day in the session's time zone, so after its clocks moved forward they deleted or thinned threads
   up to an hour too early. A period too long for the calendar, such as `timedelta.max`, now matches
   no thread instead of raising `DatetimeFieldOverflow`.
-- The same functions accept any `max_threads`. `sys.maxsize`, for "no limit", raised
-  `NumericValueOutOfRange`.
+- The same functions, `compact` and `calibrate` accept any `max_threads`. `sys.maxsize`, for "no
+  limit", raised `NumericValueOutOfRange`.
 - `asweep_expired` and `sweep_expired` name the threads they deleted also when a database error, such
   as a lost connection or a pool timeout, stops them: they return the report, with `more` true, and
   log the error. They raised it, and no later call could name those threads. An error before the
