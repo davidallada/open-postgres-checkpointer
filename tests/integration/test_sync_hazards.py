@@ -3,6 +3,7 @@ its block still open, an interrupt while it opens, and iterators that fail part 
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import logging
 import os
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
@@ -21,6 +22,9 @@ from open_postgres_checkpointer import OpenPostgresCheckpointer
 from open_postgres_checkpointer.ext import get_channel_history
 
 from ._lifecycle import META, config
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 pytestmark = pytest.mark.integration
 
@@ -159,6 +163,159 @@ def test_an_open_block_collected_on_the_loops_thread_is_closed_there(db: str) ->
         out, err = child.communicate()
         pytest.fail(f"the block was never closed; stdout={out!r} stderr={err!r}")
     assert (child.returncode, out, err) == (0, "closed\nanswered\n", "")
+
+
+#: The same, collected on a thread that holds a lock the loop needs. Any allocation there can
+#: start a collection. ``COLLECT`` picks the place: handing a task to an executor, as
+#: LangGraph does for each node, or making a call on the saver.
+_COLLECT_WITH_A_LOCK_HELD = """
+import asyncio, concurrent.futures.thread as pool_module, gc, os, threading
+from concurrent.futures import Future
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+class App:
+    def __init__(self):
+        self.itself = self
+        self.block = OpenPostgresCheckpointer.from_conn_string(os.environ["OPC_TEST_URI"])
+        self.saver = self.block.__enter__()
+
+async def call():
+    await asyncio.sleep(0.1)
+    return "answered"
+
+def collect_first(owner, name, collect):
+    original = getattr(owner, name)
+    def patched(*args, **kwargs):
+        setattr(owner, name, original)
+        collect(*args)
+        return original(*args, **kwargs)
+    setattr(owner, name, patched)
+
+def collect_under_the_condition(future, *_):
+    with future._condition:
+        gc.collect()
+
+gc.disable()
+saver = App().saver
+(thread,) = (t for t in threading.enumerate() if t.name == "opc-sync-loop")
+if os.environ["COLLECT"] == "submit":
+    collect_first(pool_module, "_WorkItem", lambda *_: gc.collect())
+    pool_module.ThreadPoolExecutor(1).submit(int).result()
+    answer = "answered"
+elif os.environ["COLLECT"] == "call-submitted":
+    collect_first(asyncio, "run_coroutine_threadsafe", lambda *_: gc.collect())
+    answer = saver._run(call())
+else:
+    collect_first(Future, "result", collect_under_the_condition)
+    answer = saver._run(call())
+thread.join()
+assert saver._loop.is_closed()
+gc.collect()  # logs what was left half closed
+print(answer, flush=True)
+"""
+
+
+@pytest.mark.parametrize("collect", ["submit", "call-submitted", "call-waiting"])
+def test_an_open_block_collected_with_a_lock_held_does_not_wait_for_the_loop(
+    db: str, collect: str
+) -> None:
+    child = subprocess.Popen(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-W", "always", "-c", _COLLECT_WITH_A_LOCK_HELD],
+        env={**os.environ, "OPC_TEST_URI": db, "COLLECT": collect},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out, err = child.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        out, err = child.communicate()
+        pytest.fail(f"both threads wait for good; stdout={out!r} stderr={err!r}")
+    assert (child.returncode, out, err) == (0, "answered\n", "")
+
+
+#: A signal handler leaves the block while another thread is in a call. ``INTERRUPTED`` is
+#: what the handler interrupts: a call of its own thread's, or the end of a garbage
+#: collection, where Python runs a handler whose signal came during the collection.
+_LEAVE_IN_A_SIGNAL_HANDLER = """
+import asyncio, gc, os, signal, sys, threading, time
+from contextlib import ExitStack
+from open_postgres_checkpointer import OpenPostgresCheckpointer
+
+stack = ExitStack()
+saver = stack.enter_context(OpenPostgresCheckpointer.from_conn_string(os.environ["OPC_TEST_URI"]))
+(thread,) = (t for t in threading.enumerate() if t.name == "opc-sync-loop")
+answers = []
+
+async def call(seconds):
+    await asyncio.sleep(seconds)
+    return "answered"
+
+def leave(*_):
+    stack.close()
+    ended = not thread.is_alive()
+    caller.join(5)  # it has its answer, and only has to note it
+    print(answers, ended, flush=True)
+    sys.exit(0)
+
+signals = [signal.SIGTERM]
+
+def signal_at_the_end(phase, _info):
+    if phase == "stop" and signals:
+        signal.raise_signal(signals.pop())
+
+signal.signal(signal.SIGTERM, leave)
+caller = threading.Thread(target=lambda: answers.append(saver._run(call(1.5))), daemon=True)
+caller.start()
+while not saver._gate.calls:
+    time.sleep(0.01)
+if os.environ["INTERRUPTED"] == "call":
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    saver._run(call(1))
+else:
+    gc.callbacks.insert(0, signal_at_the_end)
+    gc.collect()
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals required")
+@pytest.mark.parametrize("interrupted", ["call", "collection"])
+def test_leaving_the_block_in_a_signal_handler_waits_for_running_calls(
+    db: str, interrupted: str
+) -> None:
+    child = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", _LEAVE_IN_A_SIGNAL_HANDLER],
+        env={**os.environ, "OPC_TEST_URI": db, "INTERRUPTED": interrupted},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (child.returncode, child.stdout) == (0, "['answered'] True\n"), child.stderr
+
+
+def test_closing_a_generator_that_holds_the_block_waits_for_running_calls(
+    db: str,
+) -> None:
+    """As a web framework's dependency or a fixture does. Its ``GeneratorExit`` alone does
+    not mean that garbage collection closes the block."""
+
+    def dependency() -> Generator[OpenPostgresCheckpointer]:
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            yield saver
+
+    async def call() -> None:
+        await asyncio.sleep(0.5)
+
+    held = dependency()
+    saver = next(held)
+    caller = threading.Thread(target=lambda: saver._run(call()), daemon=True)
+    caller.start()
+    while not saver._gate.calls:
+        time.sleep(0.01)
+    held.close()
+    assert saver._loop.is_closed()
 
 
 def test_a_sync_history_hands_out_the_entries_before_a_value_it_cannot_read(
