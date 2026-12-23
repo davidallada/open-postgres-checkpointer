@@ -27,7 +27,11 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.integration
 
-transcript: Any = pytest.importorskip("langgraph.channels.transcript")
+# ImportError: a langgraph that has the module fails to import it beside an older
+# langgraph-checkpoint, which lacks the types it needs
+transcript: Any = pytest.importorskip(
+    "langgraph.channels.transcript", exc_type=ImportError
+)
 
 
 class _Plain(TypedDict):
