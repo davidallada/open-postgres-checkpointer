@@ -257,6 +257,25 @@ refuses calls in child processes with `CheckpointerError`.
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
+- **Retention by age.** `ext.aprune_older_than(saver, thread_ids, age)` (or `prune_older_than` for
+  the sync saver) deletes the checkpoints older than `age`, also in a thread in daily use, and keeps
+  the latest `keep_last` (1 by default) of each namespace. To keep 30 days of history:
+
+  ```python
+  from open_postgres_checkpointer import alist_threads
+  from open_postgres_checkpointer.ext import aprune_older_than
+
+  async for thread in alist_threads(saver):
+      thread_id = thread.config["configurable"]["thread_id"]
+      await aprune_older_than(saver, [thread_id], timedelta(days=30))
+  ```
+
+  The age is counted from the time the client stored in the checkpoint: one whose client clock ran
+  behind is deleted early by as much, and a copied thread keeps the original times.
+
+  It raises the same retryable errors as `aprune` when a writer changes the thread meanwhile. Some
+  older checkpoints stay because a kept one needs them, so this is not erasure
+  ([ADR-0068](adr/0068-prune-by-age.md)).
 - **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
   holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor

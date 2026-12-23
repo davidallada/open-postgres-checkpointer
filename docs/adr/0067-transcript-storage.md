@@ -47,7 +47,7 @@ entries. A refused put rolls back and stores nothing. The locks:
   the put, or the put reads what it left.
 
 The delete of unread transcripts is part of `RETAIN_DELETE_SQL`, the one statement behind `aprune`,
-`adelete_for_runs`, thinning and rewind.
+`adelete_for_runs`, `ext.aprune_older_than`, thinning and rewind.
 
 What each operation does with a transcript:
 
@@ -55,7 +55,7 @@ What each operation does with a transcript:
 | --- | --- |
 | `aput`, `aget_transcript` and their sync forms | supported, on `langgraph-checkpoint` 4.3 too, where no channel uses them |
 | `adelete_thread`, `asweep_expired` | delete it with the thread |
-| `aprune`, `adelete_for_runs`, `ext.asweep_thin` | delete each transcript that no checkpoint left reads, itself or through a fork |
+| `aprune`, `adelete_for_runs`, `ext.asweep_thin`, `ext.aprune_older_than` | delete each transcript that no checkpoint left reads, itself or through a fork |
 | `ext.arewind_thread` | the same, and delete the undone messages of a transcript that is still read |
 | `acopy_thread`, `ext.afork_thread` | copy what the copied checkpoints read, and no more |
 | `ext` export, both bundle versions | **refused** with `CheckpointerError`: a bundle has no place for the messages yet |

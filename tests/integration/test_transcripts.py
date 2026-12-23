@@ -353,8 +353,9 @@ async def test_deleting_a_thread_deletes_its_transcripts_and_no_others(
     assert await _texts(either, other) == ["x"]
 
 
+@pytest.mark.parametrize("by_age", [False, True], ids=["keep_latest", "by_age"])
 async def test_prune_deletes_a_transcript_only_once_nothing_reads_it(
-    db: str, either: Any
+    db: str, either: Any, by_age: bool
 ) -> None:
     old = await _put(either, "t", ["a", "b", "c"])
     fork = await _put(either, "t", ["B"], after=old, fork_at=1)
@@ -362,7 +363,12 @@ async def test_prune_deletes_a_transcript_only_once_nothing_reads_it(
     latest = await _put(either, "t", ["d"], after=fork)
     sub = await _put(either, "t", ["in a subgraph"], ns="child")
 
-    await either.aprune(["t"])
+    if not by_age:
+        await either.aprune(["t"])
+    elif isinstance(either, AsAsync):
+        await asyncio.to_thread(ext.prune_older_than, either.saver, ["t"], timedelta(0))
+    else:
+        await ext.aprune_older_than(either, ["t"], timedelta(0))
 
     # `fork`'s transcript is read, and through it the start of `old`'s; `side`'s is not
     assert await _texts(either, latest) == ["a", "B", "d"]
