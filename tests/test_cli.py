@@ -630,3 +630,13 @@ def test_a_malformed_conninfo_is_refused_without_its_password(
     assert exited.value.code == 1
     leaked = "not-a-real-pw" in capsys.readouterr().err
     assert not leaked, "stderr holds the password"
+
+
+@pytest.mark.parametrize("command", ["setup", "calibrate", "compact", "rehydrate"])
+def test_an_argument_that_is_not_utf8_is_an_error_not_a_traceback(
+    capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([command, "dbname=\udcff"])  # how Python passes on a byte 0xff
+    assert exited.value.code == 1
+    assert "surrogates not allowed" in capsys.readouterr().err
