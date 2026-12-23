@@ -44,6 +44,7 @@ upstream on disk by construction.
 | Second-writer fence | Ships |
 | Thread expiry and a sweeper method the application calls | Ships |
 | Expiry by metadata filter; thinning idle threads (`open_postgres_checkpointer.ext.asweep_thin`) | Ships ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)) |
+| Delete a thread's checkpoints older than an age (`open_postgres_checkpointer.ext.aprune_older_than`) | Ships ([ADR-0068](adr/0068-prune-by-age.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |

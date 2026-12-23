@@ -110,7 +110,7 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
   the rollback command (`rehydrate.py`), upstream's vendored migrations and our own ledger
   (`_migrations.py`), error types (`_errors.py`), and the opt-in extended operations (`ext/`:
   batch and channel reads in `reads.py`, thread forking in `fork.py`, thinning idle threads in
-  `retention.py`, their SQL in `ext/_sql.py`;
+  `retention.py`, deleting checkpoints by age in `age.py`, their SQL in `ext/_sql.py`;
   [ADR-0044](docs/adr/0044-ext-module.md)).
 - `docs/architecture.md` — the design. `docs/compatibility.md` — the promise to adopters.
   `docs/adr/` — one record per decision. `docs/design/` — the approach comparison and benchmark write-ups.

@@ -13,6 +13,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from open_postgres_checkpointer.ext.age import aprune_older_than, prune_older_than
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
     from open_postgres_checkpointer.ext.history import (
         ChannelVersion,
@@ -89,6 +90,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "aimport_thread_stream",
     ),
+    "aprune_older_than": ("open_postgres_checkpointer.ext.age", "aprune_older_than"),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
@@ -117,6 +119,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "import_thread_stream",
     ),
+    "prune_older_than": ("open_postgres_checkpointer.ext.age", "prune_older_than"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
@@ -137,6 +140,7 @@ __all__ = [
     "aget_latest_tuples",
     "aimport_thread",
     "aimport_thread_stream",
+    "aprune_older_than",
     "asweep_thin",
     "export_thread",
     "export_thread_stream",
@@ -147,6 +151,7 @@ __all__ = [
     "get_latest_tuples",
     "import_thread",
     "import_thread_stream",
+    "prune_older_than",
     "sweep_thin",
 ]
 

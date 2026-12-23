@@ -732,3 +732,14 @@ WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
 ORDER BY h.thread_id
 LIMIT %(limit)s
 """
+
+
+# ── aprune_older_than ───────────────────────────────────────────────────────────────────
+
+# The checkpoints of a thread whose ``ts`` is older than the age, on the database's clock. One
+# without a ``ts`` is not listed, so it is kept.
+OLD_CHECKPOINTS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id FROM checkpoints
+WHERE thread_id = %(thread_id)s
+  AND (checkpoint ->> 'ts')::timestamptz < now() - %(age)s
+"""
