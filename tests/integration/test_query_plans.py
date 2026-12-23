@@ -11,6 +11,8 @@ once (``prepare_threshold=0``) and Postgres moves to the generic plan after five
 
 from __future__ import annotations
 
+import itertools
+import random
 from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
@@ -804,6 +806,105 @@ async def test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row(
                     )
             await conn.execute("DEALLOCATE probe")
     assert not wrong, "\n".join(wrong)
+
+
+# Text that some collation ignores a part of, or takes for other text of the list.
+_LOOK_ALIKES = [
+    *("", " ", "0", "1", "01", "1 ", " 1", "1.0", "1.00", "1.0.5", "1-0", "10", "1_0"),
+    *("a", "A", "b", "B", "ab", "a b", "a-b", "a.b", "aB", "\\", "%", "a%"),
+    *("\u00e9", "e\u0301", "\u00c9", "e", "\u00df", "ss", "\ufb01", "fi", "\uff11"),
+    *("i", "I", "\u0131", "\u0130", "\u200b1", "1\u200b", "\U0001f600"),
+    *(
+        "00000000000000000000000000000001.0.12",
+        "00000000000000000000000000000001.0.120",
+    ),
+]
+# What follows CREATE COLLATION, and whether it takes different text for equal.
+_COLLATIONS: dict[str, tuple[LiteralString, bool]] = {
+    "C": ('FROM "C"', False),
+    "en_US": ('FROM "en_US.utf8"', False),
+    "icu, punctuation last": (
+        "(provider = icu, locale = 'en-US-u-ka-shifted')",
+        False,
+    ),
+    "icu, base letters only": (
+        "(provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("collation", _COLLATIONS)
+async def test_a_patch_row_lookup_finds_the_row_with_an_equal_key(
+    db: str, collation: str
+) -> None:
+    """The lookup asks for a range of one version (#151). It finds what plain equality on
+    the whole key finds, whatever the key columns' collation: an order may place different
+    texts together, but only a nondeterministic collation makes them equal."""
+    definition, equates = _COLLATIONS[collation]
+    rng = random.Random(151)
+    texts = {
+        "".join(rng.choices("aAbB01 .-_\u00e9\u0301", k=rng.randint(1, 5)))
+        for _ in range(400)
+    }
+    versions = [*_LOOK_ALIKES, *sorted(texts - set(_LOOK_ALIKES))]
+    keys = [
+        key
+        for key in itertools.product(("t", "T"), ("", "t"), ("m", "m ", "M"), versions)
+        if rng.random() < 0.5
+    ]
+    rows = [(*key, f"base-{i}") for i, key in enumerate(keys) if rng.random() < 0.5]
+    lookup = sql.SQL(", {} SELECT * FROM vals").format(
+        sql.SQL(_sql._with_bases(skip=False))
+    )
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute("CREATE SCHEMA other")
+        await conn.execute(
+            sql.SQL("CREATE COLLATION other.c {}").format(sql.SQL(definition))
+        )
+        # the real table's indexes without its foreign keys
+        await conn.execute(
+            "CREATE TABLE other.opc_blob_patch (LIKE opc_blob_patch INCLUDING ALL)"
+        )
+        for column in ("thread_id", "checkpoint_ns", "channel", "version"):
+            await conn.execute(
+                sql.SQL(
+                    "ALTER TABLE other.opc_blob_patch ALTER {} TYPE text COLLATE other.c"
+                ).format(sql.Identifier(column))
+            )
+        await conn.execute("SET search_path = other, public")
+        async with conn.cursor() as cur:
+            await cur.executemany(
+                "INSERT INTO opc_blob_patch VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                rows,
+            )
+        cur = await conn.execute("SELECT * FROM opc_blob_patch")
+        stored: dict[Any, str] = {row[:4]: row[4] for row in await cur.fetchall()}
+        asked = [list(column) for column in zip(*keys, strict=True)]
+        named = sql.SQL("""
+            WITH keys AS (
+                SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[])
+                    AS k(thread_id, checkpoint_ns, channel, version)
+            )""")
+        cur = await conn.execute(named + lookup, asked)
+        found = {row[:4]: row[4] for row in await cur.fetchall()}
+        cur = await conn.execute(
+            named
+            + sql.SQL("""
+            SELECT k.*, p.base_version FROM keys k LEFT JOIN opc_blob_patch p
+                USING (thread_id, checkpoint_ns, channel, version)
+            """),
+            asked,
+        )
+        equal = {row[:4]: row[4] for row in await cur.fetchall()}
+
+    assert found == equal
+    assert len(found) == len(keys)
+    if equates:  # else this collation tests nothing the others do not
+        assert any(base and key not in stored for key, base in found.items())
+    else:
+        assert found == {key: stored.get(key) for key in keys}
+    assert None in found.values()
 
 
 def _join_filter_removed(plan: dict[str, Any]) -> int:
