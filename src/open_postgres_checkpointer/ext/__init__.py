@@ -19,6 +19,14 @@ if TYPE_CHECKING:
         aget_channel_history,
         get_channel_history,
     )
+    from open_postgres_checkpointer.ext.lineage import (
+        Branch,
+        NamespaceInfo,
+        aget_branches,
+        alist_namespaces,
+        get_branches,
+        list_namespaces,
+    )
     from open_postgres_checkpointer.ext.portability import (
         EXPORT_FORMAT_VERSION,
         ExportedBlob,
@@ -47,19 +55,37 @@ if TYPE_CHECKING:
         asweep_thin,
         sweep_thin,
     )
+    from open_postgres_checkpointer.ext.status import (
+        DatabaseStatus,
+        StatusFinding,
+        TableStatus,
+        aget_status,
+        get_status,
+    )
+    from open_postgres_checkpointer.ext.timeline import (
+        CheckpointInfo,
+        alist_checkpoints,
+        list_checkpoints,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "EXPORT_FORMAT_VERSION": (
         "open_postgres_checkpointer.ext.portability",
         "EXPORT_FORMAT_VERSION",
     ),
+    "Branch": ("open_postgres_checkpointer.ext.lineage", "Branch"),
     "ChannelVersion": ("open_postgres_checkpointer.ext.history", "ChannelVersion"),
+    "DatabaseStatus": ("open_postgres_checkpointer.ext.status", "DatabaseStatus"),
+    "CheckpointInfo": ("open_postgres_checkpointer.ext.timeline", "CheckpointInfo"),
     "ExportedBlob": ("open_postgres_checkpointer.ext.portability", "ExportedBlob"),
     "ExportedCheckpoint": (
         "open_postgres_checkpointer.ext.portability",
         "ExportedCheckpoint",
     ),
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
+    "NamespaceInfo": ("open_postgres_checkpointer.ext.lineage", "NamespaceInfo"),
+    "StatusFinding": ("open_postgres_checkpointer.ext.status", "StatusFinding"),
+    "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
@@ -68,6 +94,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "aexport_thread_stream",
     ),
     "afork_thread": ("open_postgres_checkpointer.ext.fork", "afork_thread"),
+    "aget_branches": ("open_postgres_checkpointer.ext.lineage", "aget_branches"),
     "aget_channel_history": (
         "open_postgres_checkpointer.ext.history",
         "aget_channel_history",
@@ -84,10 +111,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "aget_latest_tuples",
     ),
+    "aget_status": ("open_postgres_checkpointer.ext.status", "aget_status"),
     "aimport_thread": ("open_postgres_checkpointer.ext.portability", "aimport_thread"),
     "aimport_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
         "aimport_thread_stream",
+    ),
+    "alist_namespaces": ("open_postgres_checkpointer.ext.lineage", "alist_namespaces"),
+    "alist_checkpoints": (
+        "open_postgres_checkpointer.ext.timeline",
+        "alist_checkpoints",
     ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
@@ -96,6 +129,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "export_thread_stream",
     ),
     "fork_thread": ("open_postgres_checkpointer.ext.fork", "fork_thread"),
+    "get_branches": ("open_postgres_checkpointer.ext.lineage", "get_branches"),
     "get_channel_history": (
         "open_postgres_checkpointer.ext.history",
         "get_channel_history",
@@ -112,41 +146,61 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.reads",
         "get_latest_tuples",
     ),
+    "get_status": ("open_postgres_checkpointer.ext.status", "get_status"),
     "import_thread": ("open_postgres_checkpointer.ext.portability", "import_thread"),
     "import_thread_stream": (
         "open_postgres_checkpointer.ext.portability",
         "import_thread_stream",
+    ),
+    "list_namespaces": ("open_postgres_checkpointer.ext.lineage", "list_namespaces"),
+    "list_checkpoints": (
+        "open_postgres_checkpointer.ext.timeline",
+        "list_checkpoints",
     ),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
 __all__ = [
     "EXPORT_FORMAT_VERSION",
+    "Branch",
     "ChannelVersion",
+    "CheckpointInfo",
+    "DatabaseStatus",
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
+    "NamespaceInfo",
+    "StatusFinding",
+    "TableStatus",
     "ThinReport",
     "ThreadExport",
     "aexport_thread",
     "aexport_thread_stream",
     "afork_thread",
+    "aget_branches",
     "aget_channel_history",
     "aget_channel_values",
     "aget_latest_channel_values",
     "aget_latest_tuples",
+    "aget_status",
     "aimport_thread",
     "aimport_thread_stream",
+    "alist_checkpoints",
+    "alist_namespaces",
     "asweep_thin",
     "export_thread",
     "export_thread_stream",
     "fork_thread",
+    "get_branches",
     "get_channel_history",
     "get_channel_values",
     "get_latest_channel_values",
     "get_latest_tuples",
+    "get_status",
     "import_thread",
     "import_thread_stream",
+    "list_checkpoints",
+    "list_namespaces",
     "sweep_thin",
 ]
 

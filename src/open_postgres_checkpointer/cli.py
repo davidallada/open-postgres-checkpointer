@@ -3,6 +3,7 @@
 Subcommands:
 
 - ``opc setup [CONNINFO]`` — apply upstream and OPC schema migrations (idempotent).
+- ``opc status [CONNINFO]`` — say whether the database is ready for this version, read-only.
 - ``opc sweep [CONNINFO] --older-than DURATION`` — delete idle threads in batches.
 - ``opc thin [CONNINFO] --older-than DURATION --keep-last N`` — prune idle threads' history.
 - ``opc delete [CONNINFO] --thread-id ID --yes`` — delete the named threads.
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+
+    from open_postgres_checkpointer.ext import DatabaseStatus
 
 _T = TypeVar("_T")
 
@@ -262,6 +265,80 @@ async def _setup(
         "checkpoint_migrations_head": _migrations.HEAD,
         "opc_migrations_head": _migrations.OPC_HEAD,
     }
+
+
+async def _status(
+    conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
+) -> DatabaseStatus:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import aget_status
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        return await aget_status(saver)
+
+
+def _format_status(status: DatabaseStatus) -> str:
+    """``opc status``'s text."""
+
+    def number(value: int | None) -> str:
+        return "?" if value is None else f"{value:,}"
+
+    def ledger(name: str, version: int | None, head: int) -> str:
+        return f"{name}: {'none' if version is None else version} (needs {head})"
+
+    rows = [
+        (
+            "table",
+            "rows (est.)",
+            "dead rows",
+            "row bytes",
+            "index bytes",
+            "TOAST bytes",
+        ),
+        *(
+            (
+                f"{t.schema}.{t.name}",
+                *map(
+                    number,
+                    (
+                        t.estimated_rows,
+                        t.dead_rows,
+                        t.table_bytes,
+                        t.index_bytes,
+                        t.toast_bytes,
+                    ),
+                ),
+            )
+            for t in status.tables
+        ),
+    ]
+    name_width, *widths = (max(map(len, column)) for column in zip(*rows, strict=True))
+    lines = [
+        "Ready for this version." if status.ok else "Not ready for this version.",
+        ledger(
+            "checkpoint_migrations",
+            status.checkpoint_migrations,
+            status.checkpoint_migrations_head,
+        ),
+        ledger("opc_migrations", status.opc_migrations, status.opc_migrations_head),
+        *(["server: standby"] if status.in_recovery else []),
+        *(f"FAIL: {f.message}" for f in status.failures),
+        *(f"note: {n.message}" for n in status.notes),
+    ]
+    if status.tables:
+        lines.append("")
+        lines += [
+            "  ".join(
+                [
+                    name.ljust(name_width),
+                    *(c.rjust(w) for c, w in zip(cells, widths, strict=True)),
+                ]
+            )
+            for name, *cells in rows
+        ]
+    return "\n".join(lines)
 
 
 async def _sweep(
@@ -712,6 +789,7 @@ def _build_parser() -> tuple[
     _add_bundle_parsers(subparsers)
     _add_thin_parser(subparsers)
     _add_delete_parser(subparsers)
+    _add_status_parser(subparsers)
     return parser, setup_parser, sweep_parser
 
 
@@ -858,6 +936,23 @@ def _add_delete_parser(
     )
     delete_parser.add_argument("--yes", action="store_true", help="delete the threads")
     delete_parser.set_defaults(run=_run_delete, parser=delete_parser)
+
+
+def _add_status_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    status_parser = subparsers.add_parser(
+        "status",
+        help="say whether the database is ready for this version, without changing it",
+        description=(
+            "Check the migration ledgers, tables and indexes this version needs, and "
+            + "report the patching switch, missing planner statistics, and table sizes. "
+            + "Read-only. Exits with 1 when a check fails; notes do not change the exit "
+            + "status."
+        ),
+    )
+    _add_common_args(status_parser, json_help="emit the status as JSON")
+    status_parser.set_defaults(run=_run_status, parser=status_parser)
 
 
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
@@ -1031,6 +1126,21 @@ def _run_delete(args: argparse.Namespace) -> None:
     if not args.yes:
         sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
         sys.exit(2)
+
+
+def _run_status(args: argparse.Namespace) -> None:
+    status = _run_async(
+        "status",
+        _status(args.conninfo, conn_kwargs=_conn_kwargs_from_args(args, args.parser)),
+    )
+    text = (
+        json.dumps(status.to_dict(), indent=2)
+        if args.as_json
+        else _format_status(status)
+    )
+    sys.stdout.write(f"{text}\n")
+    if not status.ok:
+        sys.exit(1)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

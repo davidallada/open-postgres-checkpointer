@@ -26,14 +26,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.
+- `opc status` and `ext.aget_status` / `get_status`: whether a database is ready for the installed
+  release, without changing it. It checks both migration ledgers and the tables, indexes and
+  foreign keys they record, and reports the patching switch, missing planner statistics, and each table's size and dead
+  rows. `opc status` exits with 1 when a check fails
+  ([ADR-0057](docs/adr/0057-database-status.md)).
 - `ext.aget_latest_channel_values` / `get_latest_channel_values`: named channels of many threads'
   latest checkpoints, in one round trip.
 - `ext.aget_channel_history(before=...)`: read a channel's history in pages, passing the last
   entry's `config` to get the next one.
+- `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
+  metadata and times, without loading their values, for a history panel or an undo menu
+  ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
   from it (ADR-0054). The default still copies the whole lineage.
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
+- `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
+  call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
+  the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
+  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)).
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
   thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
@@ -60,6 +72,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aget_channel_values` and `ext.aget_channel_history` no longer transfer a patch's base that
   the saver already holds in its base cache, as `aget_tuple` does. They still never add to that
   cache.
+- The docs compare with `langgraph-checkpoint-postgres` 3.3.0, whose async saver no longer holds a
+  saver-wide lock on a pool, and say which ratios were measured against 3.2.0, which did. They also
+  no longer say that upstream's `aput` is not atomic or takes several round trips: it is one
+  pipeline, on both versions.
 - `asweep_expired` and `sweep_expired` run their per-thread transactions on one pooled connection
   instead of checking one out per thread, and give it back between two threads whenever another
   client waits for a connection, so a live put or read still waits for one thread's delete at

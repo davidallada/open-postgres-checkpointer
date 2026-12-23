@@ -6,7 +6,7 @@ the same database, without migrating data. The way back is [Rolling back](rollba
 ## What you need
 
 - The Python, PostgreSQL and `psycopg` versions in [Supported versions](#supported-versions).
-- A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0,
+- A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0 or 3.3.0 (the same list),
   or an empty one. The saver checks upstream's migration ledger on its first operation and raises
   `MigrationError` unless `setup()` has brought it to the head this saver knows.
 - Every pooled connection in autocommit mode. `from_conn_string` sets that up; a pool you build
@@ -266,6 +266,49 @@ refuses calls in child processes with `CheckpointerError`.
 - **Listing threads.** `alist_threads(saver, filter=..., before=..., limit=...)` (or
   `list_threads` for the sync saver) pages through threads newest first by their latest root
   checkpoint, filtered on its metadata.
+- **Branches.** Running a graph from an older checkpoint leaves the checkpoints after it in place,
+  so the thread then holds two branches, and `aget_state_history` lists both in one sequence.
+  `ext.aget_branches(saver, config)` (or `get_branches`) returns each branch's tip, newest first,
+  the checkpoint it forked from and its length. A branch picker, and a run that goes on from the
+  picked branch:
+
+  ```python
+  from open_postgres_checkpointer.ext import aget_branches
+
+  branches = await aget_branches(saver, {"configurable": {"thread_id": thread_id}})
+  for branch in branches:
+      state = await app.aget_state(branch.config)
+      print(branch.created_at, branch.length, branch.is_latest, state.values)
+
+  await app.ainvoke(new_input, branches[picked].config)
+  ```
+- **Subgraph calls.** `ext.alist_namespaces(saver, thread_id)` (or `list_namespaces`) lists the
+  thread's checkpoint namespaces, one per subgraph call, each with its latest checkpoint, also
+  for calls that have finished. `prefix="node"` lists the calls that node made and what they
+  called.
+- **Undo menu or history panel.** `ext.alist_checkpoints` (or `list_checkpoints` for the sync saver)
+  lists a thread's checkpoints newest first with their metadata and parents, and loads no channel
+  values. With `filter={"source": "input"}` there is one entry per user turn, and its
+  `parent_config` is the state before that turn, or None for the first:
+
+  ```python
+  from open_postgres_checkpointer.ext import alist_checkpoints
+
+  thread = {"configurable": {"thread_id": "t1", "checkpoint_ns": ""}}
+  turns = [
+      c async for c in alist_checkpoints(saver, thread, filter={"source": "input"}, limit=20)
+  ]
+  # undo the last turn, and send something else instead
+  if turns and turns[0].parent_config:
+      await graph.ainvoke(new_input, turns[0].parent_config)
+  ```
+
+  Keep `checkpoint_ns` in the config: without it every subgraph's checkpoints are listed too.
+  Nothing is deleted by an undo, so the menu goes on listing the undone turn; follow
+  `parent_config` from the newest checkpoint of an unfiltered listing to show one branch. Runs with
+  `durability="exit"` store no `input` checkpoint. If the checkpoint was pruned after it was listed,
+  the run raises `ThreadConflictError`
+  ([ADR-0061](adr/0061-checkpoint-timeline.md)).
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
   on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
@@ -290,6 +333,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 
 - `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently (`--json`,
   `--prepare-threshold {N|none}`).
+- `opc status [CONNINFO]` — says whether the database is ready for the installed release, without
+  changing it (`--json`, `--prepare-threshold {N|none}`; see
+  [below](#checking-a-database-opc-status)).
 - `opc sweep --older-than DURATION [CONNINFO]` — loops `asweep_expired` across batches until
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
@@ -313,6 +359,32 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments.
+
+### Checking a database (`opc status`)
+
+`opc status` reads the two migration ledgers and Postgres's catalogs, scans no table that holds
+threads, and exits with 1 when a check fails:
+
+| Reported as | What | Exit status |
+|---|---|---|
+| `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; a foreign key of `opc_blob_patch` gone or changed; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid | 1 |
+| `note` | patching switched off by `rehydrate`; a table with rows and no planner statistics; one of upstream's `*_thread_id_idx` indexes missing or invalid, or another invalid index | 0 |
+
+Where one statement repairs a finding, its message gives it. Adding a foreign key back blocks writes
+while Postgres checks the rows, and is refused while a patch names a value that is gone. Restoring
+`checkpoint_blobs` after a `DROP TABLE ... CASCADE` does not bring these keys back, so run
+`opc status` again after a restore.
+
+`opc status` does not check that the role has the privileges the saver needs. The rest of the output is each table's
+estimated and dead rows, and the bytes in its rows, indexes and TOAST. A `?` is a number the server
+does not have: an estimate before the first `ANALYZE`, or dead rows on a standby, which keeps its own
+counters.
+
+It also runs on an empty database, on one only upstream's saver set up, and on a hot standby. The role
+needs `SELECT` on `checkpoint_migrations`, `opc_migrations` and `opc_patching_off`; missing
+statistics are only reported for the tables it can read. From code, `ext.aget_status(saver)` (sync:
+`get_status`) returns the same as a `DatabaseStatus`
+([ADR-0057](adr/0057-database-status.md)).
 
 ### Kubernetes `initContainer` (`opc setup`)
 
@@ -542,13 +614,13 @@ while True:
 
 Figures below come from the benchmark cases in
 [benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md)
-on PostgreSQL 16, run before the first release.
+on PostgreSQL 16, run before the first release against upstream 3.2.0.
 
 - On a `DeltaChannel` graph, where upstream's `put` is already cheap, ours pays about 1–1.5 ms
   more per `put` on a new connection, planning its larger statement; on a pool that stays open it
   is 0.72–1.16× upstream's. Keep the saver's pool open across runs, not one per request.
 - At 8 concurrent threads on one saver, the plain graph's `put` p50 is 3.6–5.2× its
-  single-thread p50, below upstream's at the same concurrency. The time is spent
+  single-thread p50, below upstream 3.2.0's at the same concurrency. The time is spent
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
@@ -637,7 +709,7 @@ the saver does not retry it. Not tested.
 | Python | 3.11, 3.12, 3.13, 3.14 (CI runs the unit suite on each; the integration suite runs on 3.13 and 3.14) |
 | PostgreSQL | 15 and 16, required in the weekly integration matrix; 17 and 18 run in that matrix as early warning, without failing it |
 | `langgraph-checkpoint` | 4.3.1 up to, not including, 5 |
-| `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 (not a dependency: the saver carries its migrations) |
+| `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 and 3.3.0, which are the same (not a dependency: the saver carries its migrations) |
 | `psycopg` | 3.3.6 or newer (older versions can hang when a task is cancelled on Python 3.11) |
 | `psycopg-pool` | 3.2 or newer |
 
@@ -733,7 +805,7 @@ duplicate row.
 
 ## When upstream adds a migration
 
-The saver carries upstream's migrations as of `langgraph-checkpoint-postgres` 3.2.0 (version 9 in
+The saver carries upstream's migrations as of `langgraph-checkpoint-postgres` 3.3.0 (version 9 in
 `checkpoint_migrations`) and refuses a database whose ledger records a newer version, raising
 `MigrationError`: a newer upstream's tables may differ from the ones this saver writes. So:
 

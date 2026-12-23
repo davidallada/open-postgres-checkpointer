@@ -7,7 +7,7 @@ decision records in [Decisions](../adr/README.md).
 
 | Note | What it covers |
 |---|---|
-| [Write ordering without a lock](write-ordering.md) | Why LangGraph's per-run ordering lets the saver drop upstream's global lock |
+| [Write ordering without a lock](write-ordering.md) | Why LangGraph's per-run ordering lets the saver do without the saver-wide lock upstream's async saver held up to 3.2.0 |
 | [Patch placement](patch-placement.md) | Where patch bytes and side rows live ([ADR-0008](../adr/0008-patch-placement.md)) |
 | [Patch write and read paths](patch-write-path.md) | Patch wire format, zstd parameters, base cache, and `rehydrate` |
 | [Second-writer fence and thread expiry](fence-and-expiry.md) | Optimistic concurrency token (`opc_thread_head`) and idle-thread sweeper |

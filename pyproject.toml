@@ -100,7 +100,7 @@ test = [
     # Upstream as the baseline and the benchmarks' arms: its saver, the conformance suite
     # that proves the test rig, and the graphs the corpus and benchmarks drive.
     # >=1.2.20: the corpus was captured there (Interrupt gained response_schema in 1.2.14).
-    "langgraph-checkpoint-postgres==3.2.0",
+    "langgraph-checkpoint-postgres==3.3.0",
     "langgraph-checkpoint-conformance==0.0.2",
     "langgraph>=1.2.20",
     "langchain-core>=1",

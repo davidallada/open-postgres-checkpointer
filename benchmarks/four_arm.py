@@ -26,7 +26,7 @@ bars are judged on the latter). Latency: ``aput`` over the last ``PUT_WINDOW`` p
 Concurrent: K threads advanced at once through one saver (``asyncio.gather``), each for
 ``--conc-steps`` turns, ``--reps`` times with the arms interleaved and rotated as above.
 Throughput in turns per second; ``aput`` and, on upstream's arms, its wait on the saver-wide
-lock per put (our arms hold no lock); the bar is judged on the median
+lock per put (0 on a pool since upstream 3.3.0; our arms hold no lock); the bar is judged on the median
 of the per-repetition ``aput`` p50s. Event-loop lag comes from one more run per arm, after the
 repetitions, that reports nothing else: its 1 ms sampler costs CPU and loop turns that would
 otherwise land in the measured runs' figures. ``ours-core``'s upstream tables should equal

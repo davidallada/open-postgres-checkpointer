@@ -17,9 +17,10 @@ The benchmark rule's arms (:data:`ARMS`, :data:`FOUR_ARMS`) are timed savers:
 
 Every saver runs on an ``AsyncConnectionPool`` of :data:`POOL_SIZE` connections, except
 an arm with ``pipeline=True``: upstream refuses a pool together with a pipeline
-(``aio.py:57-60`` in ``langgraph-checkpoint-postgres`` 3.2.0), so that arm is one
-connection in pipeline mode. Upstream takes one saver-wide lock around every cursor
-(``aio.py:428``), so it uses one connection at a time whatever the pool size.
+(``aio.py:57-60`` in ``langgraph-checkpoint-postgres`` 3.3.0), so that arm is one
+connection in pipeline mode. Upstream takes its saver-wide lock around every cursor on
+a single connection only (``aio.py:430-433``); up to 3.2.0 it took it on a pool too, and
+used one connection at a time whatever the pool size.
 
 Workloads, all built on the synthetic conversation below (the four-arm harnesses drive
 the graphs):
@@ -634,7 +635,7 @@ _CALL: ContextVar[Call | None] = ContextVar("gf_call", default=None)
 
 
 class TimedLock(asyncio.Lock):
-    """Upstream's saver-wide lock (``aio.py:428``), with each timed call's wait on it recorded."""
+    """Upstream's saver-wide lock (``aio.py:433``), with each timed call's wait on it recorded."""
 
     async def acquire(self) -> Literal[True]:
         t0 = time.perf_counter()
