@@ -87,7 +87,7 @@ Issues are tracked on GitHub: <https://github.com/davidallada/open-postgres-chec
 ## Upstream reference
 
 There is no `langgraph/` clone in this repository. Cite upstream by installed package version and path inside it (for example
-`langgraph/checkpoint/postgres/base.py` in `langgraph-checkpoint-postgres` 3.2.0).
+`langgraph/checkpoint/postgres/base.py` in `langgraph-checkpoint-postgres` 3.3.0).
 
 ## Dependency holds
 
@@ -95,7 +95,7 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
   `asyncio.iscoroutinefunction` (deprecated on Python 3.14; it turns into a test-collection failure).
   Re-apply with `uv lock --upgrade-package pytest==9.1.1`, never by editing the lock. Why:
   [`.wiki/langsmith-plugin-masks-py314-deprecation.md`](.wiki/langsmith-plugin-masks-py314-deprecation.md).
-- `langgraph-checkpoint-postgres` is pinned to 3.2.0 in the test group; the weekly `upstream-drift`
+- `langgraph-checkpoint-postgres` is pinned to 3.3.0 in the test group; the weekly `upstream-drift`
   workflow upgrades langgraph, the checkpoint packages, psycopg, psycopg-pool and
   backports.zstd, then runs the
   vendored-migrations, contract and write-ordering checks, the corpus (and its regeneration),
@@ -109,8 +109,13 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
   statement it and `rehydrate` send (`_sql.py`), the patch codec and base cache (`_patch.py`),
   the rollback command (`rehydrate.py`), upstream's vendored migrations and our own ledger
   (`_migrations.py`), error types (`_errors.py`), and the opt-in extended operations (`ext/`:
-  batch and channel reads in `reads.py`, thread forking in `fork.py`, thinning idle threads in
-  `retention.py`, their SQL in `ext/_sql.py`;
+  batch and channel reads in `reads.py`, channel history in `history.py`, checkpoints without values
+  in `timeline.py`, namespaces and branches in `lineage.py`, thread forking in `fork.py`, export and
+  import in `portability.py`, thinning idle threads in `retention.py`, archiving them before
+  deletion in `archive.py`, database status in `status.py`, checking stored values in
+  `integrity.py`, the checkpoint at a given time in `as_of.py`, bytes per thread in `usage.py`, head
+  rows for threads upstream created after `setup()` in `heads.py`; their SQL in `ext/_sql.py`,
+  except `lineage.py`, `status.py`, `usage.py` and `heads.py`, which hold their own;
   [ADR-0044](docs/adr/0044-ext-module.md)).
 - `docs/architecture.md` — the design. `docs/compatibility.md` — the promise to adopters.
   `docs/adr/` — one record per decision. `docs/design/` — the approach comparison and benchmark write-ups.

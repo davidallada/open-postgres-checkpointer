@@ -2,9 +2,9 @@
 
 **Status: measured 2026-11-14, before public release.** Stage 8's README run missed two acceptance bars on the
 `DeltaChannel` agent threads of `large_threads`: `put` p50 at 1.39×, 1.81× and 1.76× upstream
-(bar 1.25×), and 1 MB disk at 1.061× (bar 1.05×). This note records where both come from. Every
+3.2.0 (bar 1.25×), and 1 MB disk at 1.061× (bar 1.05×). This note records where both come from. Every
 run below has `commit.dirty` false and `host.contended` false, and each ratio is between arms of
-the same run.
+the same run, with upstream at 3.2.0.
 
 ## Where the `put` time went (measured)
 

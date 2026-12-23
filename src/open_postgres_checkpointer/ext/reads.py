@@ -10,7 +10,7 @@ from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
-from open_postgres_checkpointer import _patch
+from open_postgres_checkpointer import PatchError, _patch
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -36,10 +36,11 @@ async def read_with_held_bases(
 ) -> _T:
     """``read``, given the bases ``saver`` holds for ``channels`` of ``thread_ids`` so that
     the database need not send them; given none, once more, when a held one turns out not to
-    be the stored one.
+    be the stored one. The saver then forgets those bases, as ``aget_tuple`` does: a put that
+    patched against a stale one would store a value no other saver can read.
 
-    It leaves the base cache's order and counters, which serve the saver's own puts and
-    reads, as they are."""
+    Otherwise it leaves the base cache, its order and counters included, as it is: they serve
+    the saver's own puts and reads."""
     wanted = set(channels)
     held = {
         (thread_id, checkpoint_ns, channel, base.version): base
@@ -52,6 +53,8 @@ async def read_with_held_bases(
     try:
         return await read(held)
     except _patch.StaleCachedBaseError:
+        for thread_id, ns, channel, _ in held:
+            saver._base_cache.drop((thread_id, ns, channel))  # pyright: ignore[reportPrivateUsage]
         return await read({})
 
 
@@ -60,7 +63,9 @@ def stored_values(
 ) -> _patch.Stored:
     """The value rows of one ext read, ready to decode. ``held`` is the bases the read's
     statement was told the saver holds: it sends such a base's row without its bytes, so a
-    patch on it raises `StaleCachedBaseError` when the held bytes are not the row's."""
+    patch on it raises `StaleCachedBaseError` when the held bytes are not the row's. A held
+    base that is itself a wanted value comes with its bytes, and other bytes than the held
+    ones raise it here. Call it off the event loop: it decodes those values."""
     encoded: dict[_patch.Key, _patch.Encoded] = {}
     skipped: set[_patch.Key] = set()
     for key, row in rows:
@@ -70,7 +75,15 @@ def stored_values(
         if blob is None and typ != "empty":
             skipped.add(key)
         encoded[key] = _patch.Encoded(typ, blob or b"", row["base_version"])
-    return _patch.Stored(encoded, cached_bases=held, skipped_bases=skipped)
+    stored = _patch.Stored(encoded, keep=held, cached_bases=held, skipped_bases=skipped)
+    for key in held.keys() & (encoded.keys() - skipped):
+        try:
+            _, raw = stored.raw(key)
+        except PatchError:
+            continue  # unreadable, which the caller learns when it comes to that value
+        if raw != held[key].prefix.dict_content:
+            raise _patch.StaleCachedBaseError(key)
+    return stored
 
 
 def _unique(names: Sequence[str], argument: str, items: str) -> list[str]:

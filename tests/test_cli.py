@@ -23,6 +23,7 @@ from open_postgres_checkpointer import calibrate as calibrate_module
 from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer import compact as compact_module
 from open_postgres_checkpointer import rehydrate as rehydrate_module
+from open_postgres_checkpointer.ext import SeedReport
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -324,7 +325,9 @@ def test_cli_sweep_dry_run_calls_once_without_looping(
             *,
             max_threads: int = 100,
             dry_run: bool = False,
+            filter: dict[str, Any] | None = None,  # noqa: A002 -- the saver's name
         ) -> SweepReport:
+            assert filter is None
             calls.append((idle_for, max_threads, dry_run))
             return SweepReport(swept=50, skipped=2, failed=0, more=True)
 
@@ -412,6 +415,75 @@ def test_cli_sweep_validates_arguments() -> None:
         with pytest.raises(SystemExit) as exited:
             cli_module.main(bad_args)
         assert exited.value.code == 2
+
+
+# ── opc sweep --filter, opc thin, opc delete ────────────────────────────────────────────
+
+
+@pytest.fixture
+def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test when the CLI goes as far as opening the database."""
+
+    def refuse(*_a: Any, **_kw: Any) -> None:
+        pytest.fail("the CLI opened a connection")
+
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        refuse,
+    )
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        *("", "tenant=a", "{}", "[]", '["tenant"]', '"a"', "1", "null"),
+        '{"tenant": "a", "tenant": "b"}',
+        '{"user": {"id": 1, "id": 2}}',
+    ],
+)
+def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
+    command: list[str], bad: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([*command, "--older-than", "1d", "--filter", bad])
+    assert exited.value.code == 2
+    assert "--filter" in capsys.readouterr().err.splitlines()[-1]
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize("command", [["sweep"], ["thin", "--keep-last", "1"]])
+def test_cli_refuses_a_second_filter(
+    command: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The last one alone would match threads the first one leaves out."""
+    filters = ["--filter", '{"tenant": "a"}', "--filter", '{"plan": "free"}']
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main([*command, "--older-than", "1d", *filters])
+    assert exited.value.code == 2
+    assert "--filter can be given only once" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("no_connection")
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["thin", "--older-than", "1d"],
+        ["thin", "--keep-last", "1"],
+        ["thin", "--older-than", "0s", "--keep-last", "1"],
+        ["thin", "--older-than", "1M", "--keep-last", "1"],
+        ["thin", "--older-than", "1d", "--keep-last", "0"],
+        ["thin", "--older-than", "1d", "--keep-last", "1", "--max-threads", "0"],
+        ["thin", "--older-than", "1d", "--keep-last", "1", "--dry-run"],
+        ["delete"],
+        ["delete", "--yes"],
+    ],
+)
+def test_cli_thin_and_delete_validate_arguments(bad_args: list[str]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(bad_args)
+    assert exited.value.code == 2
 
 
 def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
@@ -538,3 +610,57 @@ def test_cli_forwards_calibrate_and_rehydrate_verbatim(
     )
     assert proc.returncode == 0, proc.stderr
     assert __version__ in proc.stdout
+
+
+# ── seed-heads ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("arguments", "calls", "seeded", "more"),
+    [
+        ([], [(1000, None), (1000, "t1000"), (1000, "t2000")], 2500, False),
+        (["--max-threads", "2000"], [(1000, None), (1000, "t1000")], 2000, True),
+        (["--max-threads", "1001"], [(1000, None), (1, "t1000")], 1001, True),
+        (["--after-thread=t2400"], [(1000, "t2400")], 100, False),
+    ],
+)
+def test_cli_seed_heads_goes_on_from_the_last_thread_up_to_max_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    calls: list[tuple[int, str | None]],
+    seeded: int,
+    more: bool,
+) -> None:
+    threads = [f"t{i:04}" for i in range(1, 2501)]
+    made: list[tuple[int, str | None]] = []
+
+    async def seed(
+        _saver: Any, *, max_threads: int, after_thread: str | None, dry_run: bool
+    ) -> SeedReport:
+        assert not dry_run
+        made.append((max_threads, after_thread))
+        left = [t for t in threads if t > (after_thread or "")]
+        took = tuple(left[:max_threads])
+        return SeedReport(took, len(left) > max_threads, took[-1] if took else None)
+
+    @asynccontextmanager
+    async def from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[None]:
+        yield None
+
+    monkeypatch.setattr("open_postgres_checkpointer.ext.aseed_thread_heads", seed)
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        from_conn_string,
+    )
+    cli_module.main(["seed-heads", *arguments, "--json"])
+    assert made == calls
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["seeded"], summary["more"]) == (seeded, more)
+
+
+@pytest.mark.parametrize("arguments", [["--max-threads", "0"], ["--max-threads=-1"]])
+def test_cli_seed_heads_refuses_max_threads_below_one(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["seed-heads", *arguments])
+    assert exited.value.code == 2

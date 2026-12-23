@@ -3,13 +3,21 @@
 Subcommands:
 
 - ``opc setup [CONNINFO]`` — apply upstream and OPC schema migrations (idempotent).
+- ``opc status [CONNINFO]`` — say whether the database is ready for this version, read-only.
 - ``opc sweep [CONNINFO] --older-than DURATION`` — delete idle threads in batches.
+- ``opc archive [CONNINFO] --older-than DURATION --output-dir DIR`` — write each idle thread
+  to a bundle, then delete it.
+- ``opc thin [CONNINFO] --older-than DURATION --keep-last N`` — prune idle threads' history.
+- ``opc delete [CONNINFO] --thread-id ID --yes`` — delete the named threads.
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
+- ``opc usage [CONNINFO] {--thread-id ID | --top N}`` — rows and stored bytes per thread and channel.
 - ``opc rehydrate [...]`` — forward to ``opc-rehydrate``.
 - ``opc compact [...]`` — forward to ``opc-compact``.
 - ``opc export [CONNINFO] --thread-id ID --output FILE`` — write one thread to a bundle.
 - ``opc import [CONNINFO] --input FILE`` — read a bundle into an unoccupied thread.
 - ``opc inspect FILE`` — say what a bundle holds, without a database.
+- ``opc verify [CONNINFO]`` — check that every value this saver stored still decodes.
+- ``opc seed-heads [CONNINFO]`` — let sweeps find threads upstream created after setup.
 
 Also runnable via ``python -m open_postgres_checkpointer``.
 """
@@ -18,19 +26,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import shlex
 import sys
 import tempfile
 from collections import defaultdict
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Final, TypeVar
+from typing import IO, TYPE_CHECKING, Any, Final, TypeVar, cast
 
 import psycopg
 
@@ -40,6 +50,7 @@ from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
     from collections.abc import (
+        AsyncIterator,
         Callable,
         Coroutine,
         Generator,
@@ -47,6 +58,8 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+
+    from open_postgres_checkpointer.ext import DatabaseStatus
 
 _T = TypeVar("_T")
 
@@ -71,6 +84,11 @@ _PREPARE_THRESHOLD_HELP: Final = (
     "prepared-statement threshold passed to psycopg: a non-negative integer or "
     + "'none' to disable prepared statements (e.g. behind older PgBouncer in "
     + "transaction mode; default: psycopg/saver default 0)"
+)
+
+_FILTER_HELP: Final = (
+    "only threads whose latest root checkpoint's metadata contains this non-empty JSON "
+    + """object, e.g. '{"tenant": "a"}' (default: every idle thread)"""
 )
 
 
@@ -108,6 +126,35 @@ class SweepSummary:
             f"Swept {self.swept} thread(s) in {self.batches} batch(es) "
             + f"(skipped={self.skipped}, failed={self.failed}, more={more_str})."
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _ThinSummary:
+    """Aggregated outcome of one ``opc thin`` invocation across batches."""
+
+    thinned: int
+    """Threads pruned, also those that lost nothing (see ``ThinReport.thread_ids``)."""
+    failed: int
+    """Threads whose prune failed, as ``ThinReport.failed`` counts them."""
+    more: bool
+    """Whether more threads to thin were found past this invocation."""
+    batches: int
+    """Number of ``asweep_thin`` calls executed."""
+    last_thread_id: str | None
+    """The last thread reached, for ``--after-thread``; None when there was none."""
+
+    def format_text(self) -> str:
+        """Render the summary, with how to go on when more threads wait."""
+        text = (
+            f"Thinned {self.thinned} thread(s) in {self.batches} batch(es) "
+            + f"(failed={self.failed}, more={str(self.more).lower()})."
+        )
+        if self.more and self.last_thread_id is not None:
+            text += (
+                f"\nMore threads remain; pass --after-thread={shlex.quote(self.last_thread_id)} "
+                + "to continue."
+            )
+        return text
 
 
 def parse_duration(raw: str) -> timedelta:
@@ -184,6 +231,33 @@ def _conn_kwargs_from_args(
     return {"prepare_threshold": threshold}
 
 
+def _filter_from_args(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> dict[str, Any] | None:
+    """``--filter``, or None without it. Refused, since each would match more threads than
+    the user meant: ``{}``, a second ``--filter``, and a key given twice."""
+    if args.filter is None:
+        return None
+    if len(args.filter) > 1:
+        parser.error("--filter can be given only once; put every key in one object")
+    (raw,) = args.filter
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value = dict(pairs)
+        if len(value) < len(pairs):
+            msg = "a key is given twice in one object"
+            raise ValueError(msg)
+        return value
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_keys)
+    except ValueError as e:
+        parser.error(f"--filter is not usable JSON: {e}")
+    if not isinstance(value, dict) or not value:
+        parser.error(f"--filter must be a non-empty JSON object; got {raw!r}")
+    return cast("dict[str, Any]", value)
+
+
 async def _setup(
     conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -200,6 +274,80 @@ async def _setup(
     }
 
 
+async def _status(
+    conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
+) -> DatabaseStatus:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import aget_status
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        return await aget_status(saver)
+
+
+def _format_status(status: DatabaseStatus) -> str:
+    """``opc status``'s text."""
+
+    def number(value: int | None) -> str:
+        return "?" if value is None else f"{value:,}"
+
+    def ledger(name: str, version: int | None, head: int) -> str:
+        return f"{name}: {'none' if version is None else version} (needs {head})"
+
+    rows = [
+        (
+            "table",
+            "rows (est.)",
+            "dead rows",
+            "row bytes",
+            "index bytes",
+            "TOAST bytes",
+        ),
+        *(
+            (
+                f"{t.schema}.{t.name}",
+                *map(
+                    number,
+                    (
+                        t.estimated_rows,
+                        t.dead_rows,
+                        t.table_bytes,
+                        t.index_bytes,
+                        t.toast_bytes,
+                    ),
+                ),
+            )
+            for t in status.tables
+        ),
+    ]
+    name_width, *widths = (max(map(len, column)) for column in zip(*rows, strict=True))
+    lines = [
+        "Ready for this version." if status.ok else "Not ready for this version.",
+        ledger(
+            "checkpoint_migrations",
+            status.checkpoint_migrations,
+            status.checkpoint_migrations_head,
+        ),
+        ledger("opc_migrations", status.opc_migrations, status.opc_migrations_head),
+        *(["server: standby"] if status.in_recovery else []),
+        *(f"FAIL: {f.message}" for f in status.failures),
+        *(f"note: {n.message}" for n in status.notes),
+    ]
+    if status.tables:
+        lines.append("")
+        lines += [
+            "  ".join(
+                [
+                    name.ljust(name_width),
+                    *(c.rjust(w) for c, w in zip(cells, widths, strict=True)),
+                ]
+            )
+            for name, *cells in rows
+        ]
+    return "\n".join(lines)
+
+
 async def _sweep(
     conn_string: str,
     *,
@@ -207,6 +355,7 @@ async def _sweep(
     batch_size: int = DEFAULT_SWEEP_BATCH_SIZE,
     max_threads: int | None = None,
     dry_run: bool = False,
+    metadata_filter: dict[str, Any] | None = None,
     conn_kwargs: Mapping[str, Any] | None = None,
 ) -> SweepSummary:
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
@@ -218,7 +367,7 @@ async def _sweep(
             # A dry run never clears `more`, so it must run once rather than loop.
             limit = batch_size if max_threads is None else max_threads
             report = await saver.asweep_expired(
-                older_than, max_threads=limit, dry_run=True
+                older_than, max_threads=limit, dry_run=True, filter=metadata_filter
             )
             return SweepSummary(
                 swept=report.swept,
@@ -249,7 +398,7 @@ async def _sweep(
                 older_than,
                 max_threads=limit,
                 dry_run=False,
-                filter=None,
+                filter=metadata_filter,
                 left_alone=left_alone,
             )
             total_swept += report.swept
@@ -272,6 +421,236 @@ async def _sweep(
             batches=batches,
             dry_run=False,
         )
+
+
+async def _thin(
+    conn_string: str,
+    *,
+    older_than: timedelta,
+    keep_last: int,
+    metadata_filter: dict[str, Any] | None,
+    max_threads: int | None,
+    after_thread: str | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> _ThinSummary:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import asweep_thin
+
+    thinned = failed = batches = 0
+    last_thread_id: str | None = None
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while True:
+            left = (
+                DEFAULT_SWEEP_BATCH_SIZE
+                if max_threads is None
+                else max_threads - thinned - failed
+            )
+            # the cursor passes every thread once, also one whose prune failed
+            report = await asweep_thin(
+                saver,
+                older_than,
+                keep_last=keep_last,
+                filter=metadata_filter,
+                max_threads=min(DEFAULT_SWEEP_BATCH_SIZE, left),
+                after_thread=last_thread_id or after_thread,
+            )
+            thinned += len(report.thread_ids)
+            failed += report.failed
+            batches += 1
+            last_thread_id = report.last_thread_id or last_thread_id
+            if not report.more or thinned + failed == max_threads:
+                return _ThinSummary(
+                    thinned=thinned,
+                    failed=failed,
+                    more=report.more,
+                    batches=batches,
+                    last_thread_id=last_thread_id,
+                )
+
+
+async def _delete(
+    conn_string: str,
+    *,
+    thread_ids: Sequence[str],
+    yes: bool,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer import _sql
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+
+    threads: list[dict[str, Any]] = []
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        for thread_id in dict.fromkeys(thread_ids):
+            ((rows,),) = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
+                _sql.COPY_TARGET_ROWS_SQL, {"target": thread_id}
+            )
+            threads.append({"thread_id": thread_id, "rows": rows})
+        if yes:
+            await saver.aprune(thread_ids, strategy="delete")
+    return {"deleted": yes, "threads": threads}
+
+
+async def _usage(
+    conn_string: str,
+    *,
+    thread_ids: Sequence[str] | None,
+    top: int | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import usage
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        if top is not None:
+            thread_ids = await usage.top_threads(saver, top)
+        threads = await usage.aget_thread_usage(saver, thread_ids or [])
+    return {"threads": [t.to_dict() for t in threads]}
+
+
+def _format_usage(report: Mapping[str, Any]) -> str:
+    """``opc usage``'s text; names from the database are quoted, as in
+    :func:`_format_inspection`."""
+
+    def sizes(usage: Mapping[str, Mapping[str, int]]) -> str:
+        return ", ".join(
+            f"{label} {size['rows']:,} ({size['bytes']:,} bytes)"
+            for kind, label in (
+                ("plain", "plain"),
+                ("full_copy", "full copy"),
+                ("patch", "patch"),
+            )
+            if (size := usage[kind])["rows"]
+        )
+
+    lines: list[str] = []
+    for thread in report["threads"]:
+        checkpoints = thread["checkpoints"]
+        lines += [
+            f"Thread {thread['thread_id']!r}: {thread['bytes']:,} bytes",
+            f"  checkpoints: {checkpoints['rows']:,} ({checkpoints['bytes']:,} bytes)",
+            *(
+                f"  {channel['channel']!r} {part}: {text}"
+                for channel in thread["channels"]
+                for part in ("blobs", "writes")
+                if (text := sizes(channel[part]))
+            ),
+        ]
+    return "\n".join(lines) or "No threads."
+
+
+_SEED_BATCH: Final = 1000
+"""Threads per ``aseed_thread_heads`` call of ``opc seed-heads``."""
+
+
+class _BundleDir:
+    """``opc archive``'s output directory: one file per bundle, none ever replaced."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self.files: dict[str, str] = {}
+        """Each written thread's file name."""
+
+    async def write(self, thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        """Store the bundle; on return its content and its name are on disk."""
+        # Lowercase, so names that differ do so on a case-insensitive file system too. The
+        # hash tells apart ids with the same readable part; the temporary file's random
+        # part, two bundles of one id.
+        readable = re.sub(r"[^a-z0-9]+", "-", thread_id.lower())[:64].strip("-")
+        digest = hashlib.sha256(thread_id.encode()).hexdigest()[:32]
+        now = datetime.now(UTC).strftime("%Y%m%dt%H%M%Sz")
+        part = tempfile.NamedTemporaryFile(  # noqa: SIM115 -- closed below, before the rename
+            dir=self._path,
+            prefix=f"{readable or 'thread'}-{digest}-{now}-",
+            suffix=".bundle.partial",
+            delete=False,
+        )
+        partial = Path(part.name)
+        try:
+            with part:
+                async for chunk in chunks:
+                    part.write(chunk)
+                part.flush()
+                os.fsync(part.fileno())
+            final = partial.with_suffix("")
+            if final.exists():
+                msg = f"{final} already exists"
+                raise FileExistsError(msg)
+            partial.rename(final)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        self.files[thread_id] = final.name
+        if os.name == "posix":  # Windows cannot open a directory to sync it
+            directory = os.open(self._path, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+    async def discard(self, thread_id: str, /) -> None:
+        """Remove the bundle of a thread that was kept."""
+        (self._path / self.files.pop(thread_id)).unlink()
+
+
+async def _archive(
+    conn_string: str,
+    *,
+    older_than: timedelta,
+    output_dir: str,
+    metadata_filter: dict[str, Any] | None,
+    max_threads: int | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import archive
+
+    path = Path(output_dir)
+    if not path.is_dir():
+        msg = f"--output-dir {output_dir} is not an existing directory"
+        raise ValueError(msg)
+    bundles = _BundleDir(path)
+    archived: list[dict[str, str]] = []
+    kept: list[str] = []
+    failed: list[str] = []
+    batches = 0
+    left_alone: set[str] = set()  # as in _sweep: each thread is tried once
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while True:
+            tried = len(archived) + len(kept) + len(failed)
+            report = await archive._archive_expired(  # pyright: ignore[reportPrivateUsage]
+                saver,
+                older_than,
+                bundles.write,
+                discard=bundles.discard,
+                filter=metadata_filter,
+                max_threads=DEFAULT_SWEEP_BATCH_SIZE
+                if max_threads is None
+                else min(DEFAULT_SWEEP_BATCH_SIZE, max_threads - tried),
+                left_alone=left_alone,
+            )
+            archived += [
+                {"thread_id": t, "file": bundles.files[t]} for t in report.thread_ids
+            ]
+            kept += report.kept
+            failed += report.failed
+            batches += 1
+            tried = len(archived) + len(kept) + len(failed)
+            if not report.more or tried == max_threads:
+                return {
+                    "archived": archived,
+                    "kept": kept,
+                    "failed": failed,
+                    "more": report.more,
+                    "batches": batches,
+                }
 
 
 _BUNDLE_BLOCK: Final = 64 * 1024
@@ -459,6 +838,77 @@ def _format_inspection(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_VERIFY_PAGE: Final = 100
+"""Threads per ``averify`` call."""
+
+
+async def _verify(
+    conn_string: str,
+    *,
+    thread_ids: Sequence[str] | None,
+    after_thread: str | None,
+    max_threads: int | None,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import integrity
+
+    threads = values = writes = 0
+    problems: list[dict[str, Any]] = []
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while True:
+            left = _VERIFY_PAGE if max_threads is None else max_threads - threads
+            report = await integrity.averify(
+                saver,
+                thread_ids=thread_ids,
+                after_thread=after_thread,
+                max_threads=min(_VERIFY_PAGE, left),
+            )
+            threads += report.threads
+            values += report.values
+            writes += report.writes
+            problems += map(asdict, report.problems)
+            after_thread = report.last_thread_id
+            if not report.more or threads == max_threads:
+                break
+    return {
+        "threads": threads,
+        "values": values,
+        "writes": writes,
+        "problems": problems,
+        "more": report.more,
+        "last_thread_id": after_thread,
+    }
+
+
+def _format_verification(report: Mapping[str, Any]) -> str:
+    """``opc verify``'s text; names from the database are quoted, as in ``opc inspect``."""
+
+    def line(p: Mapping[str, Any]) -> str:
+        where = (
+            f"version {p['version']!r}"
+            if p["checkpoint_id"] is None
+            else f"pending write {p['idx']} of task {p['task_id']!r}, "
+            + f"checkpoint {p['checkpoint_id']!r}"
+        )
+        return (
+            f"  {p['kind']}: thread {p['thread_id']!r}, "
+            + f"namespace {p['checkpoint_ns']!r}, channel {p['channel']!r}, {where}"
+        )
+
+    lines = [
+        f"Checked {report['values']} value(s) and {report['writes']} pending write(s) "
+        + f"in {report['threads']} thread(s): {len(report['problems'])} problem(s).",
+        *map(line, report["problems"]),
+    ]
+    if report["more"]:
+        after = shlex.quote(f"--after-thread={report['last_thread_id']}")
+        lines.append(f"More threads remain; pass {after} to continue.")
+    return "\n".join(lines)
+
+
 def _prog_name() -> str | None:
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0.endswith("__main__.py"):
@@ -486,8 +936,8 @@ def _build_parser() -> tuple[
         prog=_prog_name(),
         description=(
             "Operational CLI for Open Postgres Checkpointer: schema setup, "
-            + "idle-thread sweeping, corpus calibration, rollback, and thread export "
-            + "and import."
+            + "idle-thread sweeping, thinning and archiving, thread deletion, corpus calibration, "
+            + "rollback, and thread export and import."
         ),
     )
     parser.add_argument(
@@ -553,6 +1003,9 @@ def _build_parser() -> tuple[
             + "threads remain beyond that count"
         ),
     )
+    sweep_parser.add_argument(
+        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
+    )
 
     # Listed in top-level --help; actual invocation is forwarded verbatim before parse_args.
     subparsers.add_parser(
@@ -570,8 +1023,49 @@ def _build_parser() -> tuple[
         add_help=False,
         help="compress existing upstream rows in place",
     )
+    _add_usage_parser(subparsers)
     _add_bundle_parsers(subparsers)
+    _add_verify_parser(subparsers)
+    _add_archive_parser(subparsers)
+    _add_thin_parser(subparsers)
+    _add_delete_parser(subparsers)
+    _add_status_parser(subparsers)
+    _add_seed_heads_parser(subparsers)
     return parser, setup_parser, sweep_parser
+
+
+def _add_usage_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    usage_parser = subparsers.add_parser(
+        "usage",
+        help="report the rows and stored bytes of threads, per channel",
+        description=(
+            "Report how many rows and stored bytes threads hold, per channel and by the "
+            + "way each value is stored: plain, compressed full copy or patch. Bytes are "
+            + "the values as Postgres stores them, without keys, row headers and indexes. "
+            + "Read-only."
+        ),
+    )
+    _add_common_args(usage_parser, json_help="emit the report as JSON")
+    which = usage_parser.add_mutually_exclusive_group(required=True)
+    which.add_argument(
+        "--thread-id",
+        action="append",
+        dest="thread_ids",
+        metavar="ID",
+        help="a thread to report (repeatable); one that does not exist reports 0 rows",
+    )
+    which.add_argument(
+        "--top",
+        type=int,
+        metavar="N",
+        help=(
+            "report the N threads with the most stored bytes; reads every row of the "
+            + "checkpoint tables"
+        ),
+    )
+    usage_parser.set_defaults(run=_run_usage, parser=usage_parser)
 
 
 def _add_bundle_parsers(
@@ -648,6 +1142,208 @@ def _add_bundle_parsers(
     inspect_parser.set_defaults(run=_run_inspect)
 
 
+def _add_verify_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    parser = subparsers.add_parser(
+        "verify",
+        help="check that every value this saver stored still decodes",
+        description=(
+            "Decompress every compressed value, patch and pending write and check the "
+            + "patches' side rows, without changing anything. Exits 1 when it finds a "
+            + "problem. Not checked: upstream's plain rows, which carry no checksum. Not "
+            + "reported: a value whose row is missing altogether, though a run then goes on "
+            + "silently with that channel missing."
+        ),
+    )
+    _add_common_args(parser, json_help="emit the report as JSON")
+    parser.add_argument(
+        "--thread-id",
+        action="append",
+        dest="thread_ids",
+        metavar="ID",
+        help="check this thread instead of every thread (repeatable)",
+    )
+    parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="most threads to check in this run (default: all)",
+    )
+    parser.add_argument(
+        "--after-thread",
+        default=None,
+        metavar="ID",
+        help="start after this thread (pass a prior run's last_thread_id)",
+    )
+    parser.set_defaults(run=_run_verify, parser=parser)
+
+
+def _add_archive_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    archive_parser = subparsers.add_parser(
+        "archive",
+        help="write each idle thread to a bundle file, then delete it",
+        description=(
+            "Write every thread untouched for at least --older-than on the database's "
+            + "clock to its own bundle (format version 2) in --output-dir, then delete the "
+            + "thread, once the file is on disk and only if nothing was written to the "
+            + "thread since. 'opc sweep --dry-run' counts the idle threads first."
+        ),
+    )
+    _add_common_args(archive_parser, json_help="emit the archive summary as JSON")
+    archive_parser.add_argument(
+        "--older-than",
+        required=True,
+        metavar="DURATION",
+        help="minimum idle duration before a thread is archived, as for 'opc sweep'",
+    )
+    archive_parser.add_argument(
+        "--output-dir",
+        required=True,
+        metavar="DIR",
+        help=(
+            "existing directory for the bundles, readable by their owner only; it is not "
+            + "created, so an unmounted volume is an error"
+        ),
+    )
+    archive_parser.add_argument(
+        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
+    )
+    archive_parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="maximum idle threads to process in this invocation (default: unlimited)",
+    )
+    archive_parser.set_defaults(run=_run_archive, parser=archive_parser)
+
+
+def _add_thin_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    thin_parser = subparsers.add_parser(
+        "thin",
+        help="prune idle threads down to their latest checkpoints",
+        description=(
+            "Prune every thread untouched for at least --older-than on the database's "
+            + "clock down to its latest --keep-last checkpoints per namespace, the latest "
+            + "of each run, and what those read. There is no dry run: the command deletes "
+            + "history as soon as it runs."
+        ),
+    )
+    _add_common_args(thin_parser, json_help="emit the thinning summary as JSON")
+    thin_parser.add_argument(
+        "--older-than",
+        required=True,
+        metavar="DURATION",
+        help="minimum idle duration before a thread is thinned, as for 'opc sweep'",
+    )
+    thin_parser.add_argument(
+        "--keep-last",
+        type=int,
+        required=True,
+        metavar="N",
+        help="checkpoints to keep per namespace, at least 1",
+    )
+    thin_parser.add_argument(
+        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
+    )
+    thin_parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="maximum threads to process in this invocation (default: unlimited)",
+    )
+    thin_parser.add_argument(
+        "--after-thread",
+        default=None,
+        metavar="ID",
+        help="start after this thread ID (pass the prior last_thread_id)",
+    )
+    thin_parser.set_defaults(run=_run_thin, parser=thin_parser)
+
+
+def _add_delete_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    delete_parser = subparsers.add_parser(
+        "delete",
+        help="delete the named threads",
+        description=(
+            "Delete every row of the named threads, idle or not, in one transaction. "
+            + "Without --yes, print how many rows each thread has, delete nothing and "
+            + "exit with code 2."
+        ),
+    )
+    _add_common_args(delete_parser, json_help="emit the threads and row counts as JSON")
+    delete_parser.add_argument(
+        "--thread-id",
+        action="append",
+        required=True,
+        dest="thread_ids",
+        metavar="ID",
+        help="thread to delete (repeatable)",
+    )
+    delete_parser.add_argument("--yes", action="store_true", help="delete the threads")
+    delete_parser.set_defaults(run=_run_delete, parser=delete_parser)
+
+
+def _add_status_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    status_parser = subparsers.add_parser(
+        "status",
+        help="say whether the database is ready for this version, without changing it",
+        description=(
+            "Check the migration ledgers, tables and indexes this version needs, and "
+            + "report the patching switch, missing planner statistics, and table sizes. "
+            + "Read-only. Exits with 1 when a check fails; notes do not change the exit "
+            + "status."
+        ),
+    )
+    _add_common_args(status_parser, json_help="emit the status as JSON")
+    status_parser.set_defaults(run=_run_status, parser=status_parser)
+
+
+def _add_seed_heads_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    parser = subparsers.add_parser(
+        "seed-heads",
+        help="let sweeps find threads upstream's saver created after setup",
+        description=(
+            "Give a head row to each thread that has checkpoints and none, such as one "
+            + "upstream's saver created after 'opc setup'. 'opc sweep' finds threads by "
+            + "that row; a seeded thread counts as idle from now."
+        ),
+    )
+    _add_common_args(parser, json_help="emit the summary as JSON")
+    parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="maximum threads to seed in this invocation (default: unlimited)",
+    )
+    parser.add_argument(
+        "--after-thread",
+        default=None,
+        metavar="ID",
+        help="start after this thread ID, as printed by an earlier run",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="count the threads that would be seeded and write nothing",
+    )
+    parser.set_defaults(run=_run_seed_heads, parser=parser)
+
+
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
     try:
         with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
@@ -707,6 +1403,7 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
         sweep_parser.error("--batch-size must be at least 1")
     if args.max_threads is not None and args.max_threads < 1:
         sweep_parser.error("--max-threads must be at least 1")
+    metadata_filter = _filter_from_args(args, sweep_parser)
     conn_kwargs = _conn_kwargs_from_args(args, sweep_parser)
 
     summary = _run_async(
@@ -717,6 +1414,7 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
             batch_size=args.batch_size,
             max_threads=args.max_threads,
             dry_run=args.dry_run,
+            metadata_filter=metadata_filter,
             conn_kwargs=conn_kwargs,
         ),
     )
@@ -724,6 +1422,83 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
         sys.stdout.write(f"{json.dumps(summary.to_dict(), indent=2)}\n")
     else:
         sys.stdout.write(f"{summary.format_text()}\n")
+
+
+def _run_usage(args: argparse.Namespace) -> None:
+    if args.top is not None and args.top < 1:
+        args.parser.error("--top must be at least 1")
+    report = _run_async(
+        "usage",
+        _usage(
+            args.conninfo,
+            thread_ids=args.thread_ids,
+            top=args.top,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    text = json.dumps(report, indent=2) if args.as_json else _format_usage(report)
+    sys.stdout.write(f"{text}\n")
+
+
+async def _seed_heads(
+    conn_string: str,
+    *,
+    max_threads: int | None,
+    after_thread: str | None,
+    dry_run: bool,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import aseed_thread_heads
+
+    seeded = 0
+    more = True
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while more and (max_threads is None or max_threads > 0):
+            report = await aseed_thread_heads(
+                saver,
+                max_threads=min(max_threads or _SEED_BATCH, _SEED_BATCH),
+                after_thread=after_thread,
+                dry_run=dry_run,
+            )
+            seeded += len(report.thread_ids)
+            more = report.more
+            after_thread = report.last_thread_id or after_thread
+            if max_threads is not None:
+                max_threads -= _SEED_BATCH
+    return {
+        "seeded": seeded,
+        "more": more,
+        "last_thread_id": after_thread,
+        "dry_run": dry_run,
+    }
+
+
+def _run_seed_heads(args: argparse.Namespace) -> None:
+    if args.max_threads is not None and args.max_threads < 1:
+        args.parser.error("--max-threads must be at least 1")
+    summary = _run_async(
+        "seed-heads",
+        _seed_heads(
+            args.conninfo,
+            max_threads=args.max_threads,
+            after_thread=args.after_thread,
+            dry_run=args.dry_run,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    if args.as_json:
+        sys.stdout.write(f"{json.dumps(summary, indent=2)}\n")
+        return
+    did = "Dry run: would seed" if args.dry_run else "Seeded"
+    sys.stdout.write(f"{did} {summary['seeded']} thread(s).\n")
+    if summary["more"]:
+        sys.stdout.write(
+            "More threads remain; pass "
+            + f"--after-thread={shlex.quote(summary['last_thread_id'])} to continue.\n"
+        )
 
 
 def _run_export(args: argparse.Namespace) -> None:
@@ -764,6 +1539,134 @@ def _run_inspect(args: argparse.Namespace) -> None:
     report = _run_async("inspect", _inspect(args.file))
     text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
     sys.stdout.write(f"{text}\n")
+
+
+def _run_verify(args: argparse.Namespace) -> None:
+    if args.max_threads is not None and args.max_threads < 1:
+        args.parser.error("--max-threads must be at least 1")
+    if args.thread_ids is not None and not (
+        args.max_threads is None and args.after_thread is None
+    ):
+        args.parser.error(
+            "--thread-id cannot be combined with --max-threads or --after-thread"
+        )
+    report = _run_async(
+        "verify",
+        _verify(
+            args.conninfo,
+            thread_ids=args.thread_ids,
+            after_thread=args.after_thread,
+            max_threads=args.max_threads,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    text = (
+        json.dumps(report, indent=2) if args.as_json else _format_verification(report)
+    )
+    sys.stdout.write(f"{text}\n")
+    if report["problems"]:
+        sys.exit(1)
+
+
+def _run_archive(args: argparse.Namespace) -> None:
+    parser: argparse.ArgumentParser = args.parser
+    try:
+        older_than = parse_duration(args.older_than)
+    except ValueError as e:
+        parser.error(str(e))
+    if args.max_threads is not None and args.max_threads < 1:
+        parser.error("--max-threads must be at least 1")
+    summary = _run_async(
+        "archive",
+        _archive(
+            args.conninfo,
+            older_than=older_than,
+            output_dir=args.output_dir,
+            metadata_filter=_filter_from_args(args, parser),
+            max_threads=args.max_threads,
+            conn_kwargs=_conn_kwargs_from_args(args, parser),
+        ),
+    )
+    if args.as_json:
+        text = json.dumps(summary, indent=2)
+    else:
+        text = "\n".join(
+            [
+                f"Archived {len(summary['archived'])} thread(s) to {args.output_dir} "
+                + f"(kept={len(summary['kept'])}, failed={len(summary['failed'])}, "
+                + f"more={str(summary['more']).lower()}).",
+                *(f"Failed, not deleted: {t!r}" for t in summary["failed"]),
+            ]
+        )
+    sys.stdout.write(f"{text}\n")
+
+
+def _run_thin(args: argparse.Namespace) -> None:
+    parser: argparse.ArgumentParser = args.parser
+    try:
+        older_than = parse_duration(args.older_than)
+    except ValueError as e:
+        parser.error(str(e))
+    if args.keep_last < 1:
+        parser.error("--keep-last must be at least 1")
+    if args.max_threads is not None and args.max_threads < 1:
+        parser.error("--max-threads must be at least 1")
+    summary = _run_async(
+        "thin",
+        _thin(
+            args.conninfo,
+            older_than=older_than,
+            keep_last=args.keep_last,
+            metadata_filter=_filter_from_args(args, parser),
+            max_threads=args.max_threads,
+            after_thread=args.after_thread,
+            conn_kwargs=_conn_kwargs_from_args(args, parser),
+        ),
+    )
+    text = (
+        json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
+    )
+    sys.stdout.write(f"{text}\n")
+
+
+def _run_delete(args: argparse.Namespace) -> None:
+    result = _run_async(
+        "delete",
+        _delete(
+            args.conninfo,
+            thread_ids=args.thread_ids,
+            yes=args.yes,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    verb = "Deleted" if args.yes else "Would delete"
+    text = (
+        json.dumps(result, indent=2)
+        if args.as_json
+        else "\n".join(
+            f"{verb} thread {t['thread_id']!r}: {t['rows']} row(s)."
+            for t in result["threads"]
+        )
+    )
+    sys.stdout.write(f"{text}\n")
+    if not args.yes:
+        sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
+        sys.exit(2)
+
+
+def _run_status(args: argparse.Namespace) -> None:
+    status = _run_async(
+        "status",
+        _status(args.conninfo, conn_kwargs=_conn_kwargs_from_args(args, args.parser)),
+    )
+    text = (
+        json.dumps(status.to_dict(), indent=2)
+        if args.as_json
+        else _format_status(status)
+    )
+    sys.stdout.write(f"{text}\n")
+    if not status.ok:
+        sys.exit(1)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

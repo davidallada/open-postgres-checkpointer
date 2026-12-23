@@ -261,6 +261,20 @@ def _decode_channel_history(
     return reversed(replayed)
 
 
+def _next_batch(
+    entries: Iterator[ChannelVersion], size: int
+) -> tuple[list[ChannelVersion], Exception | None]:
+    """Up to ``size`` entries, and the error that ended them early: the entries read
+    before it still go to the caller first."""
+    batch: list[ChannelVersion] = []
+    try:
+        for entry in islice(entries, size):
+            batch.append(entry)
+    except Exception as e:
+        return batch, e
+    return batch, None
+
+
 async def aget_channel_history(
     saver: AsyncOpenPostgresCheckpointer,
     config: RunnableConfig,
@@ -281,7 +295,7 @@ async def aget_channel_history(
     To read a history in pages, pass `limit` and, from the second page on, the last entry's
     `config` as `before`, with the same `config` each time. A page shorter than `limit` is
     the last one. The pages join into the history read at once, also when a run adds
-    checkpoints to the thread in between.
+    checkpoints to the thread in between, from the latest checkpoint or an older one.
 
     For a plain channel, only checkpoints where `channel`'s version changed are yielded.
     For a `DeltaChannel`, pass `channel_spec` (such as `graph.channels[channel]`); the
@@ -303,7 +317,10 @@ async def aget_channel_history(
         channel_spec: Optional channel prototype (`ChannelProtocol`, e.g.
             `graph.channels[channel]`), required when `channel` is a `DeltaChannel`.
         before: Yield only entries whose checkpoint is older than this config's
-            `checkpoint_id`, as `alist`'s `before` does.
+            `checkpoint_id`, as `alist`'s `before` does. When `config` names no
+            `checkpoint_id` and this checkpoint exists, the walk starts at it and not at the
+            latest one, so for a checkpoint on an abandoned branch you get that branch's
+            older entries.
         limit: Maximum number of versions to yield (newest first).
 
     Raises:
@@ -358,9 +375,14 @@ async def aget_channel_history(
     # Off the event loop too, in batches that double: a caller that stops early has paid for
     # less than twice what it took, and one that reads on does not change threads per entry.
     size = 1
-    while batch := await asyncio.to_thread(list, islice(entries, size)):
+    while True:
+        batch, error = await asyncio.to_thread(_next_batch, entries, size)
         for entry in batch:
             yield entry
+        if error is not None:
+            raise error
+        if not batch:
+            return
         size *= 2
 
 

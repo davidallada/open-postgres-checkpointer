@@ -26,7 +26,7 @@ from open_postgres_checkpointer.sync import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import AsyncGenerator, Generator, Iterator
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
@@ -125,6 +125,43 @@ def test_the_exit_waits_for_an_iterator_closed_during_a_call(
         cast("Generator[int]", iterator).close()
         _end_calls(saver._loop, saver._gate)
         assert closed.is_set()
+
+
+def test_the_exit_waits_for_an_iterator_collected_on_the_loops_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Else the loop is stopped under it: the generator never ends, and an export's
+    connection is not given back."""
+    closed = threading.Event()
+
+    async def close(iterator: Iterator[int]) -> None:
+        cast("Generator[int]", iterator).close()  # where the collector can run it
+
+    with _saver_on_a_loop(monkeypatch) as saver:
+        iterator = saver._iterate(_rows_slow_to_close(closed))
+        next(iterator)
+        saver._run(close(iterator))
+        _end_calls(saver._loop, saver._gate)
+        assert closed.is_set()
+
+
+def test_an_iterator_hands_out_what_it_read_before_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As the async iterator does, whatever the size of a page."""
+
+    async def rows() -> AsyncGenerator[int]:
+        yield 1
+        yield 2
+        msg = "the third row cannot be read"
+        raise ValueError(msg)
+
+    with _saver_on_a_loop(monkeypatch) as saver:
+        monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 10)
+        iterator = saver._iterate(rows())
+        assert [next(iterator), next(iterator)] == [1, 2]
+        with pytest.raises(ValueError, match="third row"):
+            next(iterator)
 
 
 def test_an_iterator_collected_during_a_call_does_not_wait_for_the_loop(

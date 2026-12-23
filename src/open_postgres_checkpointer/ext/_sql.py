@@ -547,8 +547,17 @@ WHERE c.depth > (SELECT min(depth) FROM needed)
 CHANNEL_HISTORY_BY_ID_SQL: LiteralString = _channel_history_sql(
     " AND checkpoint_id = %(checkpoint_id)s"
 )
+# From `before` when that checkpoint exists: the latest one can have moved to another branch
+# since the page `before` ends. Each subquery is one index probe.
 CHANNEL_HISTORY_LATEST_SQL: LiteralString = _channel_history_sql(
-    " ORDER BY checkpoint_id DESC LIMIT 1"
+    """ AND checkpoint_id = coalesce(
+              (SELECT checkpoint_id FROM checkpoints
+               WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+                 AND checkpoint_id = %(before)s::text),
+              (SELECT checkpoint_id FROM checkpoints
+               WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+               ORDER BY checkpoint_id DESC LIMIT 1)
+          )"""
 )
 
 
@@ -732,4 +741,212 @@ WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
            ELSE FALSE END
 ORDER BY h.thread_id
 LIMIT %(limit)s
+"""
+
+
+# ── alist_checkpoints ───────────────────────────────────────────────────────────────────
+
+# What an entry is made of: no row of values or writes. ``head_seq`` is for the fence's token, as in
+# core's ``_read_sql``.
+_TIMELINE_COLUMNS: LiteralString = """
+    c.thread_id, c.checkpoint_ns, c.checkpoint_id, c.parent_checkpoint_id, c.metadata,
+    c.checkpoint ->> 'ts' AS created_at,
+    (SELECT h.seq FROM opc_thread_head h WHERE h.thread_id = c.thread_id) AS head_seq"""
+
+# ``metadata @> filter``, written so that the planner takes nearly every row to match. It
+# takes a bare ``@>`` with a parameter to match almost none: a page then looks as if it must
+# read the whole thread anyway, and it reads and sorts the thread for every page.
+TIMELINE_FILTER: LiteralString = (
+    "CASE WHEN metadata @> %(filter)s THEN 1 ELSE 0 END <> 0"
+)
+
+
+def timeline_sql(where: LiteralString) -> LiteralString:
+    """The entries of the first ``%(limit)s`` checkpoints meeting ``where`` (a fixed
+    predicate on ``checkpoints``), in core's ``ORDER``. With the thread and namespace fixed,
+    the primary key read backwards serves the order and stops once the page is full. When a
+    page takes nearly the whole thread, Postgres may read all of it and sort instead."""
+    return f"""
+SELECT {_TIMELINE_COLUMNS}
+FROM checkpoints c
+WHERE {where}
+ORDER BY {_core_sql.ORDER}
+LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates this module's columns, core's ORDER and fixed predicates
+
+
+# The entries of the checkpoints keyed by the three arrays, one primary-key probe each, as
+# core's ``SELECT_BY_KEYS_SQL`` finds them.
+TIMELINE_BY_KEYS_SQL: LiteralString = f"""
+SELECT {_TIMELINE_COLUMNS}
+FROM unnest(%(threads)s::text[], %(nss)s::text[], %(ids)s::text[])
+     AS k(thread_id, checkpoint_ns, checkpoint_id)
+CROSS JOIN LATERAL (
+    SELECT * FROM checkpoints x
+    WHERE x.thread_id = k.thread_id AND x.checkpoint_ns = k.checkpoint_ns
+      AND x.checkpoint_id = k.checkpoint_id
+    LIMIT 1
+) c
+ORDER BY {_core_sql.ORDER}
+"""  # noqa: S608 -- interpolates this module's columns and core's ORDER
+
+
+# ── averify ─────────────────────────────────────────────────────────────────────────────
+
+
+def _threads_walk(name: LiteralString, table: LiteralString) -> LiteralString:
+    """A recursive CTE of ``table``'s thread ids where ``{after}``, in order: one
+    primary-key probe per thread, however many rows each has. It runs only as far as the
+    select that reads it asks."""
+    return f"""{name}(thread_id) AS (
+    (SELECT thread_id FROM {table} WHERE {{after}}
+     ORDER BY thread_id LIMIT 1)
+    UNION ALL
+    SELECT n.thread_id FROM {name} CROSS JOIN LATERAL (
+        SELECT t.thread_id FROM {table} t WHERE t.thread_id > {name}.thread_id
+        ORDER BY t.thread_id LIMIT 1
+    ) n
+)"""  # noqa: S608 -- interpolates only the fixed names below
+
+
+# The next threads with a stored value, a pending write or a side row: `{after}` is TRUE at
+# first (a thread id may be empty), then `VERIFY_THREADS_AFTER`. `{patches}`, here
+# and in VERIFY_BLOB_KEYS_SQL, is `opc_blob_patch`, or `VERIFY_NO_PATCHES` in a database
+# without that table.
+VERIFY_THREADS_SQL: LiteralString = f"""
+WITH RECURSIVE {_threads_walk("b", "checkpoint_blobs")},
+{_threads_walk("w", "checkpoint_writes")},
+{_threads_walk("p", "{patches}")}
+SELECT thread_id FROM (
+    (SELECT thread_id FROM b LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM p LIMIT %(limit)s)
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
+# Asked of the table, not of our ledger: a restore can lose either one alone.
+VERIFY_HAS_PATCHES_SQL: LiteralString = (
+    "SELECT to_regclass('opc_blob_patch') IS NOT NULL"
+)
+VERIFY_THREADS_AFTER: LiteralString = "thread_id > %(after_thread)s"
+VERIFY_NO_PATCHES: LiteralString = """(
+    SELECT NULL::text AS thread_id, NULL::text AS checkpoint_ns, NULL::text AS channel,
+           NULL::text AS version, NULL::text AS base_version
+    WHERE false
+)"""
+
+VERIFY_SNAPSHOT_SQL: LiteralString = (
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+)
+
+# One thread's values in our encoding, and every side row, whether or not its value and its
+# base exist: `type` is NULL for a side row without a value, `base_type` for a base that is
+# not there. Side rows are grouped in, and bases probed for, as in STREAM_BLOB_KEYS_SQL.
+VERIFY_BLOB_KEYS_SQL: LiteralString = """
+SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.stored, b.base_version,
+       f.type AS base_type, coalesce(octet_length(f.blob), 0) AS base_stored
+FROM (
+    SELECT checkpoint_ns, channel, version, max(type) AS type, max(stored) AS stored,
+           max(base_version) AS base_version
+    FROM (
+        SELECT checkpoint_ns, channel, version, type,
+               coalesce(octet_length(blob), 0) AS stored, NULL::text AS base_version
+        FROM checkpoint_blobs WHERE thread_id = %(thread_id)s
+        UNION ALL
+        SELECT checkpoint_ns, channel, version, NULL, 0, base_version
+        FROM {patches} s WHERE thread_id = %(thread_id)s
+    ) r
+    GROUP BY checkpoint_ns, channel, version
+    HAVING max(type) LIKE 'opc:%%' OR max(base_version) IS NOT NULL
+) b
+LEFT JOIN LATERAL (
+    SELECT type, blob FROM checkpoint_blobs
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = b.checkpoint_ns
+      AND channel = b.channel AND version = b.base_version
+    LIMIT 1
+) f ON TRUE
+ORDER BY b.checkpoint_ns, b.channel, b.version
+"""
+
+VERIFY_WRITE_KEYS_SQL: LiteralString = """
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored
+FROM checkpoint_writes
+WHERE thread_id = %(thread_id)s AND type LIKE 'opc:%%'
+ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
+"""
+
+
+# ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────
+
+# The first checkpoint at or before the time, walking the primary key backwards from the
+# newest. No bound on ``checkpoint_id`` can stand in for ``ts`` (ADR-0064). ``head_seq`` is
+# for the fence's token, as in core's ``_read_sql``.
+CHECKPOINT_AT_SQL: LiteralString = """
+SELECT c.checkpoint_id,
+       (SELECT h.seq FROM opc_thread_head h WHERE h.thread_id = c.thread_id) AS head_seq
+FROM checkpoints c
+WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = %(checkpoint_ns)s
+  AND (c.checkpoint ->> 'ts')::timestamptz <= %(at)s
+ORDER BY c.checkpoint_id DESC
+LIMIT 1
+"""
+
+
+# ── aarchive_expired ────────────────────────────────────────────────────────────────────
+# `xmin` is the transaction that wrote a row version: an insert or update gives the row a
+# transaction no earlier read could see, whoever wrote it. So when the rows deleted carry
+# the `xmin`s read before the export, each is a row version the export read.
+
+# The `xmin` of each row of the thread, in a fixed order; NULL when it has none.
+ARCHIVE_ROWS_SQL: LiteralString = """
+SELECT string_agg(r.x, ',' ORDER BY r.x) FROM (
+    SELECT xmin::text AS x FROM checkpoints WHERE thread_id = %(thread_id)s
+    UNION ALL
+    SELECT xmin::text FROM checkpoint_blobs WHERE thread_id = %(thread_id)s
+    UNION ALL
+    SELECT xmin::text FROM checkpoint_writes WHERE thread_id = %(thread_id)s
+) r
+"""
+
+# The core's `SWEEP_DELETE_SQL`, after the same lock and with the same rule for a newer root
+# checkpoint, that also returns what it deleted as `ARCHIVE_ROWS_SQL` does, for the caller
+# to compare and roll back. A check before the delete would not do: upstream's saver does
+# not take the head row's lock, so it can commit between the two, and a delete that waited
+# on its update deletes the updated row. RETURNING reports the version really deleted.
+ARCHIVE_DELETE_SQL: LiteralString = """
+WITH candidate AS (
+    SELECT h.thread_id,
+           (SELECT max(k.checkpoint_id) FROM checkpoints k
+            WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
+              AND k.checkpoint_id > coalesce(h.head_id, '')) AS newer_root
+    FROM opc_thread_head h
+    WHERE h.thread_id = %(thread_id)s
+),
+refreshed AS (
+    UPDATE opc_thread_head h
+    SET touched_at = now(), head_id = c.newer_root, claim_id = NULL, claim_seq = NULL
+    FROM candidate c WHERE h.thread_id = c.thread_id AND c.newer_root IS NOT NULL
+),
+gone AS (
+    DELETE FROM opc_thread_head h USING candidate c
+    WHERE h.thread_id = c.thread_id AND c.newer_root IS NULL
+    RETURNING h.thread_id
+),
+del_checkpoints AS (
+    DELETE FROM checkpoints WHERE thread_id IN (SELECT thread_id FROM gone)
+    RETURNING xmin::text AS x
+),
+del_blobs AS (
+    DELETE FROM checkpoint_blobs WHERE thread_id IN (SELECT thread_id FROM gone)
+    RETURNING xmin::text AS x
+),
+del_writes AS (
+    DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM gone)
+    RETURNING xmin::text AS x
+)
+SELECT EXISTS (SELECT 1 FROM gone),
+       (SELECT string_agg(r.x, ',' ORDER BY r.x) FROM (
+            SELECT x FROM del_checkpoints
+            UNION ALL SELECT x FROM del_blobs
+            UNION ALL SELECT x FROM del_writes) r)
 """
