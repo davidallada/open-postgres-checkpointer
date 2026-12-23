@@ -189,7 +189,8 @@ def compress(raw: bytes, level: int = COMPRESSION_LEVEL) -> bytes:
 def max_base_len(raw_len: int, patch_fraction: float) -> int:
     """The largest base a value of ``raw_len`` bytes is patched against: one that fits
     zstd's window with the value and is at most ``1 / patch_fraction`` times the value."""
-    return min(WINDOW - raw_len, int(raw_len / patch_fraction))
+    # int() last: a tiny fraction makes the quotient infinite
+    return int(min(WINDOW - raw_len, raw_len / patch_fraction))
 
 
 def make_patch(base: bytes | Base, raw: bytes) -> bytes | None:

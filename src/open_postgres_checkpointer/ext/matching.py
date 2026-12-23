@@ -9,6 +9,7 @@ from psycopg import DataError
 from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -119,7 +120,7 @@ async def adelete_threads_matching(
             {
                 "filter": Jsonb(filter),
                 "after_thread": after_thread,
-                "limit": max_threads + 1,
+                "limit": _core_sql.one_more(max_threads),
             },
         )
     except DataError as e:

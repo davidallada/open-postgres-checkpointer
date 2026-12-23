@@ -837,25 +837,28 @@ FROM unnest(
 """
 
 # The head as COPY_THREAD_SQL picks it: max() in the database's collation, over the rows
-# the statements before this one inserted.
+# the statements before this one inserted. now() is when the transaction began, which can be
+# long ago for a bundle that arrived slowly.
 IMPORT_HEAD_SQL: LiteralString = """
-INSERT INTO opc_thread_head (thread_id, head_id, seq)
+INSERT INTO opc_thread_head (thread_id, head_id, seq, touched_at)
 SELECT %(target)s,
        (SELECT max(checkpoint_id) FROM checkpoints
         WHERE thread_id = %(target)s AND checkpoint_ns = ''),
-       nextval('opc_head_seq')
+       nextval('opc_head_seq'), clock_timestamp()
 ON CONFLICT (thread_id) DO UPDATE
-SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = now()
+SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = EXCLUDED.touched_at
 """
 
 
 # ── asweep_thin ─────────────────────────────────────────────────────────────────────────
 
+
 # The idle threads with more than `keep_last` checkpoints in some namespace. A latest root
 # checkpoint newer than the head is upstream's, as in the core's `SWEEP_DELETE_SQL`. The
 # CASE orders the work: outside one, Postgres counts first, reading the whole history of
 # every idle thread and not only of the ones that match.
-THIN_CANDIDATES_SQL: LiteralString = """
+def _thin_candidates_sql(after: LiteralString) -> LiteralString:
+    return f"""
 SELECT h.thread_id
 FROM opc_thread_head h
 CROSS JOIN LATERAL (
@@ -863,7 +866,7 @@ CROSS JOIN LATERAL (
     WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
     ORDER BY k.checkpoint_id DESC LIMIT 1
 ) latest
-WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
+WHERE now() - nullif(h.touched_at, 'infinity') > %(idle_for)s AND {after}
   AND CASE WHEN latest.checkpoint_id <= coalesce(h.head_id, '')
                 AND latest.metadata @> %(filter)s
            THEN EXISTS (SELECT 1 FROM checkpoints k WHERE k.thread_id = h.thread_id
@@ -871,7 +874,14 @@ WHERE h.touched_at < now() - %(idle_for)s AND h.thread_id > %(after_thread)s
            ELSE FALSE END
 ORDER BY h.thread_id
 LIMIT %(limit)s
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed predicates
+
+
+# The first call has no thread to start after: a thread id may be empty.
+THIN_CANDIDATES_FIRST_SQL: LiteralString = _thin_candidates_sql("TRUE")
+THIN_CANDIDATES_SQL: LiteralString = _thin_candidates_sql(
+    "h.thread_id > %(after_thread)s"
+)
 
 
 # ── alist_checkpoints ───────────────────────────────────────────────────────────────────
@@ -1004,6 +1014,23 @@ FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type LIKE 'opc:%%'
 ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 """
+
+
+# ── opc digest ──────────────────────────────────────────────────────────────────────────
+
+# VERIFY_THREADS_SQL for the tables a digest covers: it leaves out ``checkpoints``, and a
+# thread can have rows there alone, when its values are all kept inside the checkpoint.
+DIGEST_THREADS_SQL: LiteralString = f"""
+WITH RECURSIVE {_threads_walk("c", "checkpoints")},
+{_threads_walk("b", "checkpoint_blobs")},
+{_threads_walk("w", "checkpoint_writes")}
+SELECT thread_id FROM (
+    (SELECT thread_id FROM c LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM b LIMIT %(limit)s)
+    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
 
 
 # ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────

@@ -906,6 +906,19 @@ _IDLE, _HISTORY = 200, 50
             id="thin-rare",
         ),
         pytest.param(
+            ext_sql.THIN_CANDIDATES_FIRST_SQL,
+            "interval, jsonb, bigint, bigint",
+            {
+                "idle_for": "0",
+                "filter": '{"k": "rare"}',
+                "keep_last": 1,
+                "limit": 11,
+            },
+            1,
+            _IDLE + _HISTORY,
+            id="thin-rare-first",
+        ),
+        pytest.param(
             ext_sql.AGE_SWEEP_THREADS_SQL,
             "text, jsonb, bigint",
             {"after_thread": "", "filter": '{"k": "rare"}', "limit": 11},

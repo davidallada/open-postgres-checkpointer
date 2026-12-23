@@ -1,0 +1,63 @@
+{
+  "_samples": {
+    "start": {
+      "loadavg": [
+        3.79,
+        4.12,
+        4.05
+      ],
+      "mem_available_kb": 2186356,
+      "psi": {
+        "cpu": "some avg10=2.72 avg60=2.06 avg300=1.29 total=3079607883 | full avg10=0.00 avg60=0.00 avg300=0.00 total=0",
+        "io": "some avg10=0.39 avg60=0.42 avg300=0.67 total=1110263686 | full avg10=0.32 avg60=0.30 avg300=0.45 total=929889081",
+        "memory": "some avg10=0.00 avg60=0.00 avg300=0.00 total=11824199 | full avg10=0.00 avg60=0.00 avg300=0.00 total=11482246"
+      },
+      "ts": "2026-12-23T19:08:55+00:00"
+    }
+  },
+  "commit": {
+    "dirty": false,
+    "sha": "1c648597b7dd63d2cf3e6c7a4767b6af57b9e1af",
+    "short_sha": "1c64859"
+  },
+  "host": {
+    "contended": false,
+    "io_full_peak": 0.32,
+    "load_per_core_peak": 0.237,
+    "mem_total_kb": 35820132,
+    "note": "",
+    "nproc": 16
+  },
+  "server": {
+    "error": "",
+    "image_digest": "postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084",
+    "provenance": "throwaway postgres:16 testcontainer",
+    "settings": {
+      "autovacuum": "on",
+      "checkpoint_timeout": "300",
+      "default_toast_compression": "pglz",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "jit": "on",
+      "max_wal_size": "1024",
+      "random_page_cost": "4",
+      "server_version_num": "160016",
+      "shared_buffers": "16384",
+      "synchronous_commit": "on",
+      "wal_compression": "off"
+    },
+    "settings_missing": []
+  },
+  "ts": "2026-12-23T19:08:57+00:00",
+  "versions": {
+    "backports.zstd": "1.8.0",
+    "langgraph": "1.2.25",
+    "langgraph-checkpoint": "4.3.2",
+    "langgraph-checkpoint-postgres": "3.3.0",
+    "open-postgres-checkpointer": "1.4.0",
+    "ormsgpack": "1.13.1",
+    "psycopg": "3.3.9",
+    "psycopg-pool": "3.3.3",
+    "python": "3.13.18"
+  }
+}

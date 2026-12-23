@@ -356,12 +356,11 @@ async def test_tables_are_found_through_the_search_path(db: str) -> None:
     """The saver's tables in a schema of their own, beside a set in ``public`` that is
     broken: only the connection's ``search_path`` says which one it uses."""
     await execute(db, 'CREATE SCHEMA "My App"')
+    alone = make_conninfo(db, options='-csearch_path="My\\ App"')
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(alone) as saver:
+        await saver.setup()  # with public in the path it would use the tables there
     uri = make_conninfo(db, options='-csearch_path="My\\ App",public')
     async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
-        # an unqualified name finds public's ledgers, so the copy has to be made first
-        for ledger in sorted(_LEDGERS):
-            await execute(uri, f'CREATE TABLE "My App".{ledger} (v int PRIMARY KEY)')  # pyright: ignore[reportArgumentType]
-        await saver.setup()
         await grow(saver, "t", 1)
         await execute(db, "DROP TABLE public.opc_blob_patch")
         await _invalidate(db, "public.checkpoints_thread_id_idx")

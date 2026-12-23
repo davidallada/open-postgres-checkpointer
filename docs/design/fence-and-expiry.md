@@ -270,7 +270,7 @@ async def asweep_expired(
 The application calls it (on a schedule of its choosing); the saver starts no task. One call:
 
 1. Picks up to `max_threads` candidates: `SELECT thread_id, seq FROM opc_thread_head WHERE
-   touched_at < now() - idle_for ORDER BY touched_at LIMIT max_threads`. No index (decision D8): a
+   now() - touched_at > idle_for ORDER BY touched_at LIMIT max_threads`. No index (decision D8): a
    scan of one small row per thread. The query also flags each candidate that has a root
    checkpoint newer than its head; with `dry_run=True` (added 2026-12-07) the call stops here
    and returns counts from that flag, and a real sweep ignores it and decides in step 2.
@@ -324,7 +324,8 @@ nor the lagging-clock case and adds conditions to the fence's statement. Tests:
 `test_a_thread_whose_fenced_put_came_from_a_lagging_clock_still_expires`, all failing before the
 change (`measured`).
 
-**Isolation and locking.** `READ COMMITTED`, one transaction per thread. Under
+**Isolation and locking.** `READ COMMITTED`, whatever level the database defaults to, one
+transaction per thread. Under
 `REPEATABLE READ` a row updated after the snapshot makes `FOR UPDATE` raise a serialization failure
 instead of skipping (`inferred` from PostgreSQL's documentation of `FOR UPDATE` at that level), and
 the skip is what keeps a pass moving past busy threads. The head row is the
@@ -335,7 +336,9 @@ and refuses; `copy_thread` from it reads one snapshot, as today.
 transaction, so cancelling the call rolls back at most one thread and a re-run continues. The old
 repository's "sweeper cancellation fix" was `psycopg>=3.3.6`, which this repository already requires (`pyproject.toml`). The
 sweeper uses the saver's own pool, so an earlier design's lost connection settings cannot recur, and
-its failures raise typed errors or are counted, never swallowed. Rows are not bounded within one
+its failures raise typed errors or are counted, never swallowed. An error after the first delete,
+a lost connection say, ends the pass with the report of what it deleted and `more` true, since no
+later pass can name those threads; the next pass raises it if it lasts. Rows are not bounded within one
 thread: a thread is deleted whole or not at all, the same unit as `adelete_thread`. Splitting a
 large thread across statements would show half-deleted threads to readers.
 

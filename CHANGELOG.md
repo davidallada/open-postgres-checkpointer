@@ -31,6 +31,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every value and pending write this saver stored still decodes and that `opc_blob_patch` agrees with
   the values it names. Each problem is reported with its row's key and a kind; the command exits 1
   when there is one ([ADR-0056](docs/adr/0056-verify-stored-values.md)).
+- `ext.athread_digest` / `thread_digest` and `opc digest`: a hash of everything a thread stores, one
+  line per thread for `diff`, to show that a restore, a move, a failover, `compact` or `rehydrate`
+  lost nothing. It is the same however a value is stored and on any server, and changes when a
+  checkpoint, value, pending write or metadata is missing or different
+  ([ADR-0071](docs/adr/0071-thread-digest.md)).
 - `ext.aseed_thread_heads` / `seed_thread_heads` and `opc seed-heads`: give a head row to threads
   `langgraph-checkpoint-postgres` created after `setup()`, for example during a rolling deploy, so
   `asweep_expired` finds and expires them ([ADR-0066](docs/adr/0066-seed-thread-heads.md)).
@@ -177,6 +182,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `setup()` raises `MigrationError` at its deadline when another open transaction blocks writes to
   a migration ledger, or is still creating it. It used to wait for as long as that transaction
   lasted.
+- `setup()` no longer hides existing threads when the `search_path` names several schemas and the
+  tables are not in the first one, as on the default path once the role gets a schema of its own. It
+  created our tables, and on the next start a second set of upstream's, in the first schema; it now
+  migrates the tables the path finds. When the path finds one database's tables in several schemas
+  and there are migrations to apply, it raises `MigrationError` before it creates anything. A
+  database already split needs the steps in `docs/adoption.md`, "Repairing tables split over two
+  schemas". Do not drop the tables in the first schema: reading the patched threads needs them. A
+  tenant on `tenant_x, public` that has no tables of its own now shares upstream's in `public`,
+  where `setup()` used to make it a set of its own.
+- `setup()` on a schema that holds upstream's tables, with a database of ours in a later schema of
+  the `search_path`, adds our tables to it. It took the other database's for its own, so the two
+  shared head rows (deleting a thread in one removed the other's) and no patch was stored.
 - The sync saver could hang for good when Python's garbage collector closed one of its iterators,
   such as `list()`'s, before it was read to its end, at the moment the same thread was making
   another call.
@@ -213,6 +230,30 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
   `ext.sweep_thin` count a deadlocked prune the same way.
+- A put that holds a `TranscriptChannel` (beta in `langgraph` 1.3.3) raises `CheckpointerError`,
+  which names the channel, and stores nothing. This saver does not support that channel. With a
+  custom serde that accepts any value, the first turn used to succeed and store a value that no
+  later turn could read.
+- `asweep_expired`, `ext.asweep_thin`, `ext.aarchive_expired`, their sync twins and `opc sweep`,
+  `opc thin` and `opc archive` measure idle time as elapsed time. They counted a day as a calendar
+  day in the session's time zone, so after its clocks moved forward they deleted or thinned threads
+  up to an hour too early. A period too long for the calendar, such as `timedelta.max`, now matches
+  no thread instead of raising `DatetimeFieldOverflow`.
+- The same functions, `compact` and `calibrate` accept any `max_threads`. `sys.maxsize`, for "no
+  limit", raised `NumericValueOutOfRange`.
+- `asweep_expired` and `sweep_expired` name the threads they deleted also when a database error, such
+  as a lost connection or a pool timeout, stops them: they return the report, with `more` true, and
+  log the error. They raised it, and no later call could name those threads. An error before the
+  first delete is still raised.
+- `asweep_expired`, `ext.aarchive_expired`, `adelete_thread` and `aprune(strategy="delete")` (and
+  their sync twins) are safe beside a running write in a database whose
+  `default_transaction_isolation` is `repeatable read`. They could miss what the write had just
+  committed and leave its rows with no head row, where no sweep finds them.
+- A thread imported by `ext.aimport_thread_stream`, `ext.aimport_thread`, their sync twins or
+  `opc import` is idle from the end of the import. It counted from the start, so after an import that
+  took longer than a sweep's period the next sweep could delete the new thread.
+- `ext.asweep_thin`, `ext.sweep_thin` and `opc thin` thin a thread whose id is the empty string.
+  They passed over it.
 - `rehydrate` works when `conn_kwargs` sets `row_factory=dict_row`, the row factory upstream's
   saver asks for. Before, it did not wait for older transactions and then always failed its final
   check.
@@ -225,6 +266,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A saver's `with_allowlist` clone keeps the saver alive. With `LANGGRAPH_STRICT_MSGPACK` on,
   `compile()` keeps only the clone, so a graph returned by a function that built the saver
   failed with "cannot schedule new futures after shutdown".
+- A `bytearray` channel value that a node changed in place while the put before it was still being
+  stored could make the thread's later checkpoints unreadable by any other saver, or raise
+  `BufferError` in the node. The put, and `aput_writes`, now store the value as it was when they
+  serialized it.
+- `PatchConfig` with a `patch_fraction` near zero, such as `1e-306`, made a put raise
+  `OverflowError`. Such a saver stores full copies.
 - `opc-calibrate` no longer reads far past `--max-bytes` on large values. It fetched 16 rows at a
   time and counted their bytes afterwards, so 16 values of 10 MiB were read with a 10 MiB cap. The
   server now sends no value past the cap.

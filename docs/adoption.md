@@ -96,6 +96,98 @@ with OpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     graph.invoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
 
+### Which schema `setup()` uses
+
+The saver finds its tables through the connection's `search_path`, as upstream's does. `setup()`
+adds what is missing to the schema where the path finds upstream's tables, also when that is not
+the path's first schema, and the role needs `CREATE` on that schema. Only when the path finds none
+of them does it create all tables, in the path's first schema.
+
+- **A schema per tenant.** With a path such as `tenant_a, public`, a tenant without tables of its
+  own uses the ones in `public`, if there are any, and shares their threads. To give it its own, run
+  `setup()` once with `tenant_a` alone in the path.
+- **Upstream's tables in one schema, ours in a later one.** With `tenant_a, public`, upstream's
+  tables in `tenant_a` and a database of ours in `public`, `setup()` adds our tables to `tenant_a`.
+  Savers of this package that already run on that path have used `public`'s until then, and their
+  runs fail while `setup()` works. Here, stop them before `setup()` and start them after it.
+- **Tables in several schemas.** When there are migrations to apply and the path finds one
+  database's tables in more than one schema, `setup()` changes nothing and raises
+  `MigrationError`, naming the tables in each. It never moves or drops a table. See
+  [Repairing tables split over two schemas](#repairing-tables-split-over-two-schemas).
+- **Upstream's `setup()`** always creates its tables in the path's first schema. On a path that
+  finds them in a later one, calling it hides the threads behind new, empty tables. Do not call it
+  on such a path.
+
+### Repairing tables split over two schemas
+
+Up to version 1.4.0, our `setup()` split a database when the path found upstream's tables in a later
+schema. Each start did a part of it. After one start, `setup()` now raises `MigrationError`. After a
+second one it raises nothing, but `opc status` reports the foreign keys of `opc_blob_patch` and the
+index `opc_checkpoints_root_latest` as missing. Below, `app` is the path's first schema and `public` the one
+with the threads; put your own names in their place. Do not drop the tables in `app` or take `app`
+out of the path instead: `app.opc_blob_patch` is the only record of which full copy each patch needs.
+
+First see which state you have:
+
+```sql
+SELECT schemaname, tablename FROM pg_tables
+WHERE schemaname IN ('app', 'public') AND tablename ~ '^(checkpoint|opc_)' ORDER BY 1, 2;
+SELECT count(*) FROM app.checkpoint_migrations;
+SELECT DISTINCT n.nspname FROM pg_constraint k
+JOIN pg_class c ON c.oid = k.confrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE k.conrelid = 'app.opc_blob_patch'::regclass AND k.contype = 'f';
+```
+
+| | After one start | After a second start |
+| --- | --- | --- |
+| In `app` | `checkpoint_migrations`, `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head` | those, and `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` |
+| In `public` | `checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` | the same |
+| Rows in `app.checkpoint_migrations` | 0: this is the empty ledger | 10 |
+| Schema the last query names | `public` | `public` |
+| Threads | all in `public` | those written since the second start are in `app` |
+
+If yours differs in any row, these steps are not for it: change nothing and
+[open an issue](https://github.com/davidallada/open-postgres-checkpointer/issues). Otherwise take a
+backup, stop every saver on this database, upstream's too, and run the steps for your state as the
+owner of the tables. They are one transaction: when a statement fails, nothing has changed. Do not run
+the steps for one start after a second one: they succeed there and leave the threads divided.
+
+After one start:
+
+```sql
+BEGIN;
+DROP TABLE app.checkpoint_migrations;
+ALTER TABLE app.opc_migrations SET SCHEMA public;
+ALTER TABLE app.opc_blob_patch SET SCHEMA public;
+ALTER TABLE app.opc_patching_off SET SCHEMA public;
+ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
+COMMIT;
+```
+
+After a second start, the threads in `app` are added to those in `public` first. A thread that went
+on after its history disappeared gets it back, and its newest checkpoint stays the newest. A thread
+you deleted since the second start comes back too, because its rows in `public` were never deleted:
+delete it again after the repair.
+
+```sql
+BEGIN;
+INSERT INTO public.checkpoints SELECT * FROM app.checkpoints;
+INSERT INTO public.checkpoint_blobs SELECT * FROM app.checkpoint_blobs;
+INSERT INTO public.checkpoint_writes SELECT * FROM app.checkpoint_writes;
+DROP TABLE app.checkpoints, app.checkpoint_blobs, app.checkpoint_writes;
+DROP TABLE app.checkpoint_migrations;
+ALTER TABLE app.opc_migrations SET SCHEMA public;
+ALTER TABLE app.opc_blob_patch SET SCHEMA public;
+ALTER TABLE app.opc_patching_off SET SCHEMA public;
+ALTER TABLE app.opc_thread_head SET SCHEMA public;
+ALTER SEQUENCE app.opc_head_seq SET SCHEMA public;
+COMMIT;
+```
+
+Then call `setup()` and start the savers, all of a version after 1.4.0: that one and older ones would
+split the tables again. The `search_path` can stay as it is.
+
 ## In a web service
 
 Keep **one checkpointer pool and one saver per process**, opened at startup and closed on
@@ -136,7 +228,9 @@ async def turn(thread_id: str, request: Request, inputs: dict):
 
 Calling `await saver.setup()` at startup is safe across rolling replicas: concurrent boots are
 serialized by the migration lock, and on an already-current database `setup()` only reads the two
-migration ledgers.
+migration ledgers and which schema the tables are in. The exception is a `search_path` with
+upstream's tables in one schema and ours in a later one
+([Which schema `setup()` uses](#which-schema-setup-uses)).
 
 ### Close a sync stream you stop reading
 
@@ -237,7 +331,8 @@ refuses calls in child processes with `CheckpointerError`.
   count.
 
   `report.thread_ids` names the threads the call deleted, so you can delete what you keep beside
-  them.
+  them. A call that loses its connection after it deleted some threads returns the report for them,
+  with `more` true, and logs the error instead of raising it.
 
   **A period per tenant.** Pass `filter` to sweep only threads whose latest root checkpoint's
   metadata contains it, as `alist_threads` matches. The key must be in config `metadata` on every
@@ -570,6 +665,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
 - `opc inspect FILE` — reports what a bundle holds, without a database (`--json`).
 - `opc verify [CONNINFO]` — checks that every value this saver stored still decodes (`--thread-id`,
   `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`).
+- `opc digest [CONNINFO]` — prints a hash of each thread's content, to compare two databases
+  (`--thread-id`, `--max-threads`, `--after-thread`, `--prepare-threshold {N|none}`; see
+  [below](#comparing-two-databases-opc-digest)).
 - `opc seed-heads [CONNINFO]` — gives a head row to each thread that has checkpoints and none, so
   `opc sweep` finds it (`--dry-run`, `--max-threads`, `--after-thread ID`, `--json`,
   `--prepare-threshold {N|none}`). Needed once, after [rolling out](#rolling-out). It is safe while
@@ -854,7 +952,8 @@ or pending write, and a kind:
 - **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
   nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
   checkpoints that name a version with no stored value, so the two cannot be told apart. A clean report
-  therefore does not prove that a restore brought every row back.
+  therefore does not prove that a restore brought every row back;
+  [`opc digest`](#comparing-two-databases-opc-digest) can, if you ran it before.
 - **Not checked:** upstream's plain rows, which carry no checksum, and the serializer's own type tag:
   nothing is deserialized, so a tag the serializer does not know passes here and fails the read.
 - **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
@@ -875,6 +974,49 @@ problems = [*report.problems]
 while report.more:
     report = await averify(saver, after_thread=report.last_thread_id)
     problems += report.problems
+```
+
+### Comparing two databases (`opc digest`)
+
+```bash
+# Before and after a restore, a move, a failover, compact or rehydrate; PG* name the database
+opc digest > before.txt || exit 1
+opc digest > after.txt || exit 1
+diff <(sort before.txt) <(sort after.txt) && echo "nothing was lost"
+```
+
+`opc digest` ([ADR-0071](adr/0071-thread-digest.md)) prints one line per thread, `sha256:v1:…` and the
+quoted thread ID, with non-ASCII characters escaped. The hash covers every checkpoint, stored value, pending write and metadata of the
+thread, so a missing or changed row changes its line, and a missing thread has none. It changes nothing in
+the database, and also runs on a hot standby and on a database where `opc setup` never ran, unless its upstream
+tables are so old that `checkpoint_writes` has no `task_path` column.
+
+- **The same thread has the same line** before and after `opc compact` and `opc rehydrate`, after an
+  export and import, and on another Postgres version. Values count as the bytes the serializer made,
+  however they are stored. Nothing is deserialized.
+- **Sort before `diff`.** Threads come in the order of the database's collation, which two databases need
+  not share.
+- **Stop the writers first**, or compare idle threads only: each thread is read in a snapshot of its own,
+  and any put, prune or expiry changes its line.
+- **Exit code 1** means that a value of a thread does not decode, or that a thread named with
+  `--thread-id` has no rows. Each is reported on stderr and has no line; the others are still printed.
+  `opc verify` says what is damaged. Any other error, such as a lost connection, also exits 1, and stops
+  the run.
+- **A thread without a line is not compared.** One that is unreadable in both databases makes no
+  difference to `diff`, and two failed runs leave two equal files. So check the exit code of `opc digest`
+  itself, as above; a pipe into `sort` hides it.
+- **On Windows** lines end in CRLF: compare with a file from another system by `diff --strip-trailing-cr`.
+- **`--max-threads N`** stops after `N` threads and prints the `--after-thread` option that continues, on
+  stderr.
+- **Not a signature.** It finds loss and damage. Whoever can write to the tables can compute a new hash.
+
+From Python, `ext.athread_digest` (or `thread_digest` for the sync saver) returns one thread's hash, or
+`None` when the thread has no rows:
+
+```python
+from open_postgres_checkpointer.ext import athread_digest
+
+assert await athread_digest(restored, "t1") == await athread_digest(original, "t1")
 ```
 
 ## Calibrating configuration from existing data
@@ -1000,6 +1142,10 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
   processes should shorten it (not measured).
+- `TranscriptChannel`, in beta in `langgraph` 1.3.3, is not supported. A put that holds one raises
+  `CheckpointerError` and stores nothing of that checkpoint. A graph compiles without an error,
+  because LangGraph does not tell the saver which channels it has. A thread that already holds a
+  plain message list goes on as one. Use `add_messages` or a `DeltaChannel` for new threads.
 - A value larger than `base_cache_bytes` is stored as compressed full copies: no base over the
   bound is held or fetched (`base_cache_bytes=0` disables patching altogether).
   Raising the bound lets such a value patch up to about 128 MB, past which a value and
@@ -1158,8 +1304,8 @@ The saver takes two Postgres advisory locks:
   concurrent `setup()` calls of ours run one at a time. It polls for up to 120 seconds, then
   raises `MigrationError` naming the key; `pg_locks` shows the holder (`locktype` advisory,
   `objid` 1869637475). It releases the lock when it finishes. Upstream's `setup()` does not take
-  it. On a database already at its head `setup()` only reads the two ledgers: no lock and no
-  DDL, so a role without `CREATE` on the schema can call it.
+  it. On a database already at its head `setup()` only reads the two ledgers and which schema the
+  tables are in: no lock and no DDL, so a role without `CREATE` on the schema can call it.
 - **Copies.** `acopy_thread` / `copy_thread` takes the transaction lock on the key pair
   `(1869636468, hashtext(target_thread_id))` (`1869636468` is ASCII `opct`), so copies to one
   target run one at a time. Postgres keeps one-key and two-key advisory locks apart, so the two
