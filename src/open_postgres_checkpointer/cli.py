@@ -10,6 +10,7 @@ Subcommands:
 - ``opc export [CONNINFO] --thread-id ID --output FILE`` — write one thread to a bundle.
 - ``opc import [CONNINFO] --input FILE`` — read a bundle into an unoccupied thread.
 - ``opc inspect FILE`` — say what a bundle holds, without a database.
+- ``opc seed-heads [CONNINFO]`` — let sweeps find threads upstream created after setup.
 
 Also runnable via ``python -m open_postgres_checkpointer``.
 """
@@ -22,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sys
 import tempfile
 from collections import defaultdict
@@ -273,6 +275,9 @@ async def _sweep(
             dry_run=False,
         )
 
+
+_SEED_BATCH: Final = 1000
+"""Threads per ``aseed_thread_heads`` call of ``opc seed-heads``."""
 
 _BUNDLE_BLOCK: Final = 64 * 1024
 """Bytes read from a bundle file at a time."""
@@ -571,6 +576,7 @@ def _build_parser() -> tuple[
         help="compress existing upstream rows in place",
     )
     _add_bundle_parsers(subparsers)
+    _add_seed_heads_parser(subparsers)
     return parser, setup_parser, sweep_parser
 
 
@@ -646,6 +652,40 @@ def _add_bundle_parsers(
         "--json", action="store_true", dest="as_json", help="emit the report as JSON"
     )
     inspect_parser.set_defaults(run=_run_inspect)
+
+
+def _add_seed_heads_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
+) -> None:
+    parser = subparsers.add_parser(
+        "seed-heads",
+        help="let sweeps find threads upstream's saver created after setup",
+        description=(
+            "Give a head row to each thread that has checkpoints and none, such as one "
+            + "upstream's saver created after 'opc setup'. 'opc sweep' finds threads by "
+            + "that row; a seeded thread counts as idle from now."
+        ),
+    )
+    _add_common_args(parser, json_help="emit the summary as JSON")
+    parser.add_argument(
+        "--max-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="maximum threads to seed in this invocation (default: unlimited)",
+    )
+    parser.add_argument(
+        "--after-thread",
+        default=None,
+        metavar="ID",
+        help="start after this thread ID, as printed by an earlier run",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="count the threads that would be seeded and write nothing",
+    )
+    parser.set_defaults(run=_run_seed_heads, parser=parser)
 
 
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
@@ -724,6 +764,67 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
         sys.stdout.write(f"{json.dumps(summary.to_dict(), indent=2)}\n")
     else:
         sys.stdout.write(f"{summary.format_text()}\n")
+
+
+async def _seed_heads(
+    conn_string: str,
+    *,
+    max_threads: int | None,
+    after_thread: str | None,
+    dry_run: bool,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import aseed_thread_heads
+
+    seeded = 0
+    more = True
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while more and (max_threads is None or max_threads > 0):
+            report = await aseed_thread_heads(
+                saver,
+                max_threads=min(max_threads or _SEED_BATCH, _SEED_BATCH),
+                after_thread=after_thread,
+                dry_run=dry_run,
+            )
+            seeded += len(report.thread_ids)
+            more = report.more
+            after_thread = report.last_thread_id or after_thread
+            if max_threads is not None:
+                max_threads -= _SEED_BATCH
+    return {
+        "seeded": seeded,
+        "more": more,
+        "last_thread_id": after_thread,
+        "dry_run": dry_run,
+    }
+
+
+def _run_seed_heads(args: argparse.Namespace) -> None:
+    if args.max_threads is not None and args.max_threads < 1:
+        args.parser.error("--max-threads must be at least 1")
+    summary = _run_async(
+        "seed-heads",
+        _seed_heads(
+            args.conninfo,
+            max_threads=args.max_threads,
+            after_thread=args.after_thread,
+            dry_run=args.dry_run,
+            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+        ),
+    )
+    if args.as_json:
+        sys.stdout.write(f"{json.dumps(summary, indent=2)}\n")
+        return
+    did = "Dry run: would seed" if args.dry_run else "Seeded"
+    sys.stdout.write(f"{did} {summary['seeded']} thread(s).\n")
+    if summary["more"]:
+        sys.stdout.write(
+            "More threads remain; pass "
+            + f"--after-thread={shlex.quote(summary['last_thread_id'])} to continue.\n"
+        )
 
 
 def _run_export(args: argparse.Namespace) -> None:

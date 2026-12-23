@@ -23,6 +23,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bundle of either version into an unoccupied thread, and what a bundle holds, read without a
   database. A failed export leaves no file under its final name, and an existing one is replaced only
   with `--force` (#56).
+- `ext.aseed_thread_heads` / `seed_thread_heads` and `opc seed-heads`: give a head row to threads
+  `langgraph-checkpoint-postgres` created after `setup()`, for example during a rolling deploy, so
+  `asweep_expired` finds and expires them ([ADR-0066](docs/adr/0066-seed-thread-heads.md)).
 - Documented reading from a replica: a second saver on a pool to a hot standby serves reads, and
   what a lagging read's config does on the primary (`docs/adoption.md`, #56). Tested against a
   streaming standby.

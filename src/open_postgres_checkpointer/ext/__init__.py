@@ -14,6 +14,11 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
+    from open_postgres_checkpointer.ext.heads import (
+        SeedReport,
+        aseed_thread_heads,
+        seed_thread_heads,
+    )
     from open_postgres_checkpointer.ext.history import (
         ChannelVersion,
         aget_channel_history,
@@ -60,6 +65,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ExportedCheckpoint",
     ),
     "ExportedWrite": ("open_postgres_checkpointer.ext.portability", "ExportedWrite"),
+    "SeedReport": ("open_postgres_checkpointer.ext.heads", "SeedReport"),
     "ThinReport": ("open_postgres_checkpointer.ext.retention", "ThinReport"),
     "ThreadExport": ("open_postgres_checkpointer.ext.portability", "ThreadExport"),
     "aexport_thread": ("open_postgres_checkpointer.ext.portability", "aexport_thread"),
@@ -89,6 +95,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "aimport_thread_stream",
     ),
+    "aseed_thread_heads": (
+        "open_postgres_checkpointer.ext.heads",
+        "aseed_thread_heads",
+    ),
     "asweep_thin": ("open_postgres_checkpointer.ext.retention", "asweep_thin"),
     "export_thread": ("open_postgres_checkpointer.ext.portability", "export_thread"),
     "export_thread_stream": (
@@ -117,6 +127,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.portability",
         "import_thread_stream",
     ),
+    "seed_thread_heads": ("open_postgres_checkpointer.ext.heads", "seed_thread_heads"),
     "sweep_thin": ("open_postgres_checkpointer.ext.retention", "sweep_thin"),
 }
 
@@ -126,6 +137,7 @@ __all__ = [
     "ExportedBlob",
     "ExportedCheckpoint",
     "ExportedWrite",
+    "SeedReport",
     "ThinReport",
     "ThreadExport",
     "aexport_thread",
@@ -137,6 +149,7 @@ __all__ = [
     "aget_latest_tuples",
     "aimport_thread",
     "aimport_thread_stream",
+    "aseed_thread_heads",
     "asweep_thin",
     "export_thread",
     "export_thread_stream",
@@ -147,6 +160,7 @@ __all__ = [
     "get_latest_tuples",
     "import_thread",
     "import_thread_stream",
+    "seed_thread_heads",
     "sweep_thin",
 ]
 

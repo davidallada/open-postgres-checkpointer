@@ -23,6 +23,7 @@ from open_postgres_checkpointer import calibrate as calibrate_module
 from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer import compact as compact_module
 from open_postgres_checkpointer import rehydrate as rehydrate_module
+from open_postgres_checkpointer.ext import SeedReport
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -538,3 +539,57 @@ def test_cli_forwards_calibrate_and_rehydrate_verbatim(
     )
     assert proc.returncode == 0, proc.stderr
     assert __version__ in proc.stdout
+
+
+# ── seed-heads ──────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("arguments", "calls", "seeded", "more"),
+    [
+        ([], [(1000, None), (1000, "t1000"), (1000, "t2000")], 2500, False),
+        (["--max-threads", "2000"], [(1000, None), (1000, "t1000")], 2000, True),
+        (["--max-threads", "1001"], [(1000, None), (1, "t1000")], 1001, True),
+        (["--after-thread=t2400"], [(1000, "t2400")], 100, False),
+    ],
+)
+def test_cli_seed_heads_goes_on_from_the_last_thread_up_to_max_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    calls: list[tuple[int, str | None]],
+    seeded: int,
+    more: bool,
+) -> None:
+    threads = [f"t{i:04}" for i in range(1, 2501)]
+    made: list[tuple[int, str | None]] = []
+
+    async def seed(
+        _saver: Any, *, max_threads: int, after_thread: str | None, dry_run: bool
+    ) -> SeedReport:
+        assert not dry_run
+        made.append((max_threads, after_thread))
+        left = [t for t in threads if t > (after_thread or "")]
+        took = tuple(left[:max_threads])
+        return SeedReport(took, len(left) > max_threads, took[-1] if took else None)
+
+    @asynccontextmanager
+    async def from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[None]:
+        yield None
+
+    monkeypatch.setattr("open_postgres_checkpointer.ext.aseed_thread_heads", seed)
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
+        from_conn_string,
+    )
+    cli_module.main(["seed-heads", *arguments, "--json"])
+    assert made == calls
+    summary = json.loads(capsys.readouterr().out)
+    assert (summary["seeded"], summary["more"]) == (seeded, more)
+
+
+@pytest.mark.parametrize("arguments", [["--max-threads", "0"], ["--max-threads=-1"]])
+def test_cli_seed_heads_refuses_max_threads_below_one(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli_module.main(["seed-heads", *arguments])
+    assert exited.value.code == 2
