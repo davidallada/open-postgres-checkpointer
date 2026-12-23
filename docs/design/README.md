@@ -19,6 +19,7 @@ decision records in [Decisions](../adr/README.md).
 | [`DeltaChannel` turn profile at K=1](delta-history-turn-profile.md) | Where a `DeltaChannel` chat turn's time goes per saver call, the delta walk's hashed seed probe and its fix, and pending-write compression on that graph |
 | [The already-claimed `aput_writes` arm](claimed-writes-arm.md) | What a fenced write costs once its run holds the claim, on the parallel-`Send` case, and the options if it ever matters |
 | [Soak under an agent workload](soak-2026-12-13.md) | Three hours of a tool-calling agent graph: memory, `stats()`, growth, `ext` reads, `opc-calibrate`, and the parked items it triggers |
+| [Against upstream 3.3.0](upstream-3-3-0.md) | What is left of our lead under concurrency now that upstream's async saver takes no lock on a pool |
 | [Query plan audit](query-plan-audit.md) | Every statement through the plan cache on many-thread and one-thread data, the per-step key probe fix, and what is left for #88 |
 
 ## Labels on numbers

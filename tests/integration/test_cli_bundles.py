@@ -3,7 +3,10 @@ PostgreSQL."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
+import signal
 import subprocess
 import sys
 from typing import TYPE_CHECKING
@@ -13,7 +16,7 @@ import pytest
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 from open_postgres_checkpointer.ext import aexport_thread
 
-from ._lifecycle import big_graph, config, counts, read_back, run_turns
+from ._lifecycle import big_graph, config, counts, put_values, read_back, run_turns
 from .conftest import _new_database
 
 if TYPE_CHECKING:
@@ -96,6 +99,21 @@ async def test_import_takes_a_version_1_bundle(
     assert await read_back(ours, "copy") == await read_back(ours, "t")
 
 
+async def test_an_import_succeeds_when_the_console_cannot_encode_its_thread_id(
+    ours: AsyncOpenPostgresCheckpointer, db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exit code 1 says nothing was written, so it must not follow a committed import."""
+    await run_turns(big_graph().compile(checkpointer=ours), "t", 1)
+    bundle = _opc("export", db, "--thread-id", "t", "--output", "-").stdout
+
+    monkeypatch.setenv("PYTHONIOENCODING", "latin-1")
+    args = ("import", db, "--input", "-", "--target-thread-id", "\u65e5\u672c")
+    done = _opc(*args, stdin=bundle)
+
+    assert await read_back(ours, "\u65e5\u672c") == await read_back(ours, "t")
+    assert done.returncode == 0, done.stderr.decode()[-200:]
+
+
 async def test_failures_exit_1_and_write_nothing(
     ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
 ) -> None:
@@ -113,6 +131,28 @@ async def test_failures_exit_1_and_write_nothing(
     assert done.stderr.startswith(b"opc import: invalid export bundle: it is truncated")
     assert not any((await counts(db, "copy")).values())
     assert (await ours.aget_tuple(config("copy"))) is None
+
+
+async def test_ctrl_c_stops_an_export_whose_reader_does_not_read(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    value = random.Random(0).randbytes(1 << 20)  # does not compress, and fills the pipe
+    await put_values(ours, "t", "01", {"ch": value})
+    with subprocess.Popen(  # noqa: S603 -- fixed sys.executable + test arguments
+        [*_OPC, "export", db, "--thread-id", "t", "--output", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as exporting:
+        try:
+            assert exporting.stdout is not None
+            exporting.stdout.read(1)  # it has begun to write
+            await asyncio.sleep(1)  # and now waits for room
+            exporting.send_signal(signal.SIGINT)
+            exporting.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            exporting.kill()
+            pytest.fail("still running 10 s after Ctrl-C")
+        assert exporting.returncode == 130
 
 
 async def test_export_into_a_pipe_closed_early_reports_it_once(

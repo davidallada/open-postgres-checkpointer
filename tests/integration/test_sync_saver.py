@@ -109,6 +109,15 @@ async def test_a_sync_graph_on_delta_channels_reads_back_as_through_the_async_sa
     assert await read_back(AsAsync(sync_saver), "t") == expected
 
 
+async def test_put_writes_stores_the_task_path_a_later_read_orders_writes_by(
+    sync_saver: OpenPostgresCheckpointer, db: str
+) -> None:
+    _put(sync_saver, config("t"), "01")
+    sync_saver.put_writes(config("t", "01"), [("m", "v")], "task", "~pull~1")
+
+    assert await fetch(db, "SELECT task_path FROM checkpoint_writes") == [("~pull~1",)]
+
+
 async def _ours(uri: str) -> tuple[int, int]:
     """Patches, and stored values this saver compressed (patches included)."""
     ((patches, compressed),) = await fetch(

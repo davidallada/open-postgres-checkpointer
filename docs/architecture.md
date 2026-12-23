@@ -46,7 +46,9 @@ upstream on disk by construction.
 | Expiry by metadata filter; thinning idle threads (`open_postgres_checkpointer.ext.asweep_thin`) | Ships ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)) |
 | Head rows for threads upstream created after `setup()` (`open_postgres_checkpointer.ext.aseed_thread_heads`, `opc seed-heads`) | Ships ([ADR-0066](adr/0066-seed-thread-heads.md)) |
 | Archiving idle threads before their deletion (`open_postgres_checkpointer.ext.aarchive_expired`) | Ships ([ADR-0065](adr/0065-archive-then-delete.md)) |
+| Delete a thread's checkpoints older than an age (`open_postgres_checkpointer.ext.aprune_older_than`) | Ships ([ADR-0068](adr/0068-prune-by-age.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
+| Threads waiting on an interrupt; status of given threads (`open_postgres_checkpointer.ext`: `alist_interrupted_threads`, `aget_thread_statuses`) | Ships ([ADR-0060](adr/0060-interrupt-inbox.md)) |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
 | List a thread's checkpoints without their values (`open_postgres_checkpointer.ext.alist_checkpoints`) | Ships ([ADR-0061](adr/0061-checkpoint-timeline.md)) |
 | History of one channel (`open_postgres_checkpointer.ext.aget_channel_history`) | Ships ([ADR-0034](adr/0034-channel-history-to-build.md), [ADR-0044](adr/0044-ext-module.md)) |
@@ -57,6 +59,7 @@ upstream on disk by construction.
 | Checkpoint namespaces of a thread, and its branches (`open_postgres_checkpointer.ext`: `alist_namespaces`, `aget_branches`) | Ships ([ADR-0063](adr/0063-namespaces-and-branches.md)) |
 | Database status, read-only (`open_postgres_checkpointer.ext.aget_status`, `opc status`) | Ships ([ADR-0057](adr/0057-database-status.md)) |
 | The checkpoint a thread had at a given time (`open_postgres_checkpointer.ext.aget_checkpoint_at`) | Ships ([ADR-0064](adr/0064-checkpoint-at-a-time.md)) |
+| Rewinding a thread to an earlier checkpoint, in place (`open_postgres_checkpointer.ext.arewind_thread`) | Ships ([ADR-0062](adr/0062-rewind-thread.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`
@@ -171,6 +174,11 @@ checkpoint metadata. That key is present only when the caller put it in config m
 callers who thin or delete by run must pass it there. `delete_for_runs` logs how many checkpoints
 matched and how many it deleted. It is not an erasure guarantee
 ([ADR-0012](adr/0012-delete-for-runs-not-erasure.md)).
+
+`ext.arewind_thread` goes the other way: it keeps the older checkpoints and deletes what was saved
+after one of them, with that checkpoint's own pending writes, which came after it too. Unlike a
+prune it takes the head row's lock and moves the head, so a run that read the thread before is
+refused ([ADR-0062](adr/0062-rewind-thread.md)).
 
 ## 8. Fence and expiry
 
