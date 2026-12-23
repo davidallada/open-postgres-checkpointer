@@ -1,0 +1,61 @@
+{
+  "cells": 661,
+  "checkpoints": {
+    "requested": 48,
+    "timed": 0
+  },
+  "cmd": "uv run python benchmarks/four_arm.py --ns 200 --reps 1 --ks 8 --conc-steps 30",
+  "commit": {
+    "dirty": false,
+    "sha": "b294600d381ea41eda9eebc4fa8113184c3e28dc",
+    "short_sha": "b294600"
+  },
+  "duration_s": 475.35,
+  "exit_code": 0,
+  "failure": "",
+  "harness": "four_arm.py",
+  "host": {
+    "contended": false,
+    "io_full_peak": null,
+    "load_per_core_peak": 0.268,
+    "mem_total_kb": 12364288,
+    "note": "",
+    "nproc": 13
+  },
+  "kind": "run",
+  "server": {
+    "error": "",
+    "image_digest": "postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084",
+    "provenance": "throwaway postgres:16 testcontainer",
+    "settings": {
+      "autovacuum": "on",
+      "checkpoint_timeout": "300",
+      "default_toast_compression": "pglz",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "jit": "on",
+      "max_wal_size": "1024",
+      "random_page_cost": "4",
+      "server_version_num": "160016",
+      "shared_buffers": "16384",
+      "synchronous_commit": "on",
+      "wal_compression": "off"
+    },
+    "settings_missing": []
+  },
+  "stdout_path": "four_arm.py.out",
+  "timed_out": false,
+  "ts": "2026-12-23T18:29:46+00:00",
+  "verdict": "PASS",
+  "versions": {
+    "backports.zstd": "1.8.0",
+    "langgraph": "1.2.25",
+    "langgraph-checkpoint": "4.3.2",
+    "langgraph-checkpoint-postgres": "3.3.0",
+    "open-postgres-checkpointer": "1.4.0",
+    "ormsgpack": "1.13.1",
+    "psycopg": "3.3.9",
+    "psycopg-pool": "3.3.3",
+    "python": "3.13.18"
+  }
+}

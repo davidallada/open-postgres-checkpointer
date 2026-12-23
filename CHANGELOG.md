@@ -230,6 +230,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   example with a prune of the same thread, as `failed` and go on to the next one. Before,
   `DeadlockDetected` ended the whole pass with no report. `ext.asweep_thin` and
   `ext.sweep_thin` count a deadlocked prune the same way.
+- `aget_tuple`, `alist`, `ext.aget_channel_values`, `ext.aget_latest_channel_values` and
+  `ext.aget_channel_history` find a value's patch row with one primary-key probe, whatever the
+  planner statistics. Without statistics, as in a new database, each lookup could read every patch
+  row of the channel (#151).
 - A put that holds a `TranscriptChannel` (beta in `langgraph` 1.3.3) raises `CheckpointerError`,
   which names the channel, and stores nothing. This saver does not support that channel. With a
   custom serde that accepts any value, the first turn used to succeed and store a value that no

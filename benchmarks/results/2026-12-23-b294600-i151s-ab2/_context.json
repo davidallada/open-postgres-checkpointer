@@ -1,0 +1,59 @@
+{
+  "_samples": {
+    "start": {
+      "loadavg": [
+        3.54,
+        2.28,
+        1.44
+      ],
+      "mem_available_kb": 11935560,
+      "psi": {},
+      "ts": "2026-12-23T18:38:50+00:00"
+    }
+  },
+  "commit": {
+    "dirty": false,
+    "sha": "b294600d381ea41eda9eebc4fa8113184c3e28dc",
+    "short_sha": "b294600"
+  },
+  "host": {
+    "contended": false,
+    "io_full_peak": null,
+    "load_per_core_peak": 0.272,
+    "mem_total_kb": 12364288,
+    "note": "",
+    "nproc": 13
+  },
+  "server": {
+    "error": "",
+    "image_digest": "postgres@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084",
+    "provenance": "throwaway postgres:16 testcontainer",
+    "settings": {
+      "autovacuum": "on",
+      "checkpoint_timeout": "300",
+      "default_toast_compression": "pglz",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "jit": "on",
+      "max_wal_size": "1024",
+      "random_page_cost": "4",
+      "server_version_num": "160016",
+      "shared_buffers": "16384",
+      "synchronous_commit": "on",
+      "wal_compression": "off"
+    },
+    "settings_missing": []
+  },
+  "ts": "2026-12-23T18:39:02+00:00",
+  "versions": {
+    "backports.zstd": "1.8.0",
+    "langgraph": "1.2.25",
+    "langgraph-checkpoint": "4.3.2",
+    "langgraph-checkpoint-postgres": "3.3.0",
+    "open-postgres-checkpointer": "1.4.0",
+    "ormsgpack": "1.13.1",
+    "psycopg": "3.3.9",
+    "psycopg-pool": "3.3.3",
+    "python": "3.13.18"
+  }
+}

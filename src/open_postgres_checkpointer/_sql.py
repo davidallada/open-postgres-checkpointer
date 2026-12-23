@@ -510,14 +510,20 @@ def _with_bases(*, skip: bool) -> LiteralString:
     named: LiteralString = ", FALSE AS is_base_only" if skip else ""
     base_only: LiteralString = ", TRUE AS is_base_only" if skip else ""
     return f"""-- each named value with its base's version when it is a patch (NULL for a full copy).
--- LIMIT 1 for the reason the blobs lateral below gives.
+-- One primary-key probe each, whatever the statistics. A plain `version = k.version` costs
+-- the same or a little less through `opc_blob_patch_base`, which finds the channel's every
+-- patch (#151). A range has an order, and only the primary key returns it presorted. `twice`
+-- makes the planner expect two rows, not one: LIMIT 1 then halves the presorted plan's cost
+-- but not a sort's. The bounds are per column because Postgres before 18 reads on past the
+-- upper bound of a row comparison.
 vals AS MATERIALIZED (
     SELECT k.thread_id, k.checkpoint_ns, k.channel, k.version, s.base_version
     FROM keys k
     LEFT JOIN LATERAL (
-        SELECT base_version FROM opc_blob_patch
+        SELECT base_version FROM opc_blob_patch CROSS JOIN (VALUES (1), (1)) twice (n)
         WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
-          AND channel = k.channel AND version = k.version
+          AND channel = k.channel AND version >= k.version AND version <= k.version
+        ORDER BY version
         LIMIT 1
     ) s ON TRUE
 ),
