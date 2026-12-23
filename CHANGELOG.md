@@ -58,6 +58,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
   metadata and times, without loading their values, for a history panel or an undo menu
   ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).
+- `ext.alist_steps` / `list_steps`: the same list, each checkpoint with the tasks that ran from it:
+  node, writes, error and interrupts, as `aget_state_history` has them, without loading the state
+  ([ADR-0072](docs/adr/0072-steps-without-state.md)).
 - `ext.afork_thread(include_history=False)`: fork a checkpoint with only what a run needs to go on
   from it (ADR-0054). The default still copies the whole lineage.
 - `ext.arewind_thread` / `ext.rewind_thread`: undo turns in place. An earlier root checkpoint becomes

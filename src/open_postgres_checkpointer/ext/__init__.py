@@ -96,6 +96,12 @@ if TYPE_CHECKING:
         aget_status,
         get_status,
     )
+    from open_postgres_checkpointer.ext.steps import (
+        Step,
+        StepTask,
+        alist_steps,
+        list_steps,
+    )
     from open_postgres_checkpointer.ext.timeline import (
         CheckpointInfo,
         alist_checkpoints,
@@ -130,6 +136,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "NamespaceInfo": ("open_postgres_checkpointer.ext.lineage", "NamespaceInfo"),
     "RewindReport": ("open_postgres_checkpointer.ext.rewind", "RewindReport"),
     "StatusFinding": ("open_postgres_checkpointer.ext.status", "StatusFinding"),
+    "Step": ("open_postgres_checkpointer.ext.steps", "Step"),
+    "StepTask": ("open_postgres_checkpointer.ext.steps", "StepTask"),
     "TableStatus": ("open_postgres_checkpointer.ext.status", "TableStatus"),
     "StoredSize": ("open_postgres_checkpointer.ext.usage", "StoredSize"),
     "SeedReport": ("open_postgres_checkpointer.ext.heads", "SeedReport"),
@@ -188,6 +196,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "alist_checkpoints",
     ),
+    "alist_steps": ("open_postgres_checkpointer.ext.steps", "alist_steps"),
     "aseed_thread_heads": (
         "open_postgres_checkpointer.ext.heads",
         "aseed_thread_heads",
@@ -241,6 +250,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "open_postgres_checkpointer.ext.timeline",
         "list_checkpoints",
     ),
+    "list_steps": ("open_postgres_checkpointer.ext.steps", "list_steps"),
     "seed_thread_heads": ("open_postgres_checkpointer.ext.heads", "seed_thread_heads"),
     "rewind_thread": ("open_postgres_checkpointer.ext.rewind", "rewind_thread"),
     "list_interrupted_threads": (
@@ -268,6 +278,8 @@ __all__ = [
     "RewindReport",
     "SeedReport",
     "StatusFinding",
+    "Step",
+    "StepTask",
     "StoredSize",
     "TableStatus",
     "ThinReport",
@@ -295,6 +307,7 @@ __all__ = [
     "alist_checkpoints",
     "alist_interrupted_threads",
     "alist_namespaces",
+    "alist_steps",
     "aprune_older_than",
     "archive_expired",
     "arewind_thread",
@@ -318,6 +331,7 @@ __all__ = [
     "list_checkpoints",
     "list_interrupted_threads",
     "list_namespaces",
+    "list_steps",
     "prune_older_than",
     "rewind_thread",
     "seed_thread_heads",
