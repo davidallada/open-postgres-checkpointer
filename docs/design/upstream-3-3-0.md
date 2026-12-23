@@ -17,6 +17,9 @@ Against 3.2.0 the same case gives 0.43–0.81× the `put` p50 and 1.16–1.82× 
 where upstream still locks: its sync saver (0.58× the `put` p50 and 1.47× the turns/s at K=8) and its
 single connection in pipeline mode (0.47–0.48× and 1.78–1.90× at K=8 and 32).
 
+With one thread and 100 turns, our `DeltaChannel` puts are slower than 3.3.0's: 1.56–1.78× its `put`
+p50 on the four `DeltaChannel` workloads.
+
 Our client CPU per turn is 1.06–1.15× upstream's on the plain graph and 1.33× on the `DeltaChannel`
 graph at K=8 and 32. One process drives every thread, so that is probably what costs the turns/s
 (`inferred`: no run separates it).
