@@ -22,6 +22,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     OpenPostgresCheckpointer,
+    ext,
 )
 
 from ._lifecycle import fetch
@@ -83,6 +84,9 @@ class _Async:
     async def history(self, config: RunnableConfig) -> list[Any]:
         return [s async for s in self.app.aget_state_history(config)]
 
+    async def rewind(self, config: RunnableConfig) -> None:
+        await ext.arewind_thread(self.app.checkpointer, config)
+
 
 class _Sync(_Async):
     async def run(self, state: Any, config: RunnableConfig, durability: str) -> Any:
@@ -97,6 +101,9 @@ class _Sync(_Async):
 
     async def history(self, config: RunnableConfig) -> list[Any]:
         return await asyncio.to_thread(lambda: list(self.app.get_state_history(config)))
+
+    async def rewind(self, config: RunnableConfig) -> None:
+        await asyncio.to_thread(ext.rewind_thread, self.app.checkpointer, config)
 
 
 @pytest.fixture(params=["async", "sync"])
@@ -168,3 +175,25 @@ async def test_a_thread_that_holds_a_plain_list_goes_on_as_one(
     )
     assert [m.content for m in out["messages"]] == ["one", "reply-1", "two", "reply-3"]
     assert await fetch(db, "SELECT count(*) FROM opc_transcript") == [(0,)]
+
+
+async def test_a_rewind_deletes_the_messages_of_the_undone_turn(
+    db: str, compiled: Any
+) -> None:
+    app = compiled(_graph(_Transcribed))
+    config: RunnableConfig = {"configurable": {"thread_id": "t"}}
+    await app.run(_turn(HumanMessage("first")), config, "sync")
+    latest = (await app.history(config))[0]
+    query = "SELECT seq, message_id FROM opc_transcript_entry ORDER BY 1"
+    stored = await fetch(db, query)
+
+    await app.run(_turn(HumanMessage("undone")), config, "sync")
+    await app.rewind(latest.config)
+    assert await fetch(db, query) == stored
+    out = await app.run(_turn(HumanMessage("next")), config, "sync")
+    assert [m.content for m in out["messages"]] == [
+        "first",
+        "reply-1",
+        "next",
+        "reply-3",
+    ]

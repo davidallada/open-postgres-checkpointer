@@ -364,8 +364,8 @@ FORK_THREAD_SHALLOW_SQL: LiteralString = _fork_sql(
 
 # ── arewind_thread ──────────────────────────────────────────────────────────────────────
 # One READ COMMITTED transaction: give the thread a head row if it has none, lock it with
-# core's DELETE_LOCK_SQL, then REWIND_HOLD_SQL, REWIND_DELETE_SQL and core's
-# RETAIN_DELETE_SQL.
+# core's DELETE_LOCK_SQL, then REWIND_HOLD_SQL, REWIND_DELETE_SQL, core's
+# RETAIN_DELETE_SQL and REWIND_TRANSCRIPTS_SQL.
 
 # So a thread only upstream wrote has a row to lock, and to refuse stale runs with.
 REWIND_HEAD_SQL: LiteralString = """
@@ -491,6 +491,22 @@ FROM checkpoints c
 WHERE c.thread_id = %(thread_id)s
 ORDER BY c.checkpoint_ns, c.checkpoint_id DESC
 """  # noqa: S608 -- this module's fixed fragments
+
+# After RETAIN_DELETE_SQL, which leaves a transcript that is still read whole (ADR-0067): the
+# messages past the last one any pointer left reads. Safe under the head row's lock, which a
+# put with a transcript takes before it looks at what is stored.
+REWIND_TRANSCRIPTS_SQL: LiteralString = f"""
+WITH RECURSIVE pointers AS (
+    SELECT checkpoint_ns, transcript_id, head FROM opc_transcript_ref
+    WHERE thread_id = %(thread_id)s
+),
+{_core_sql.read_transcripts_sql("%(thread_id)s")}
+DELETE FROM opc_transcript_entry e
+USING (SELECT checkpoint_ns, transcript_id, max(head) AS head FROM read_transcripts
+       GROUP BY checkpoint_ns, transcript_id) r
+WHERE e.thread_id = %(thread_id)s AND e.checkpoint_ns = r.checkpoint_ns
+  AND e.transcript_id = r.transcript_id AND e.seq > r.head
+"""  # noqa: S608 -- core's fixed fragment
 
 
 # ── aget_channel_history ────────────────────────────────────────────────────────────────

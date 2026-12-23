@@ -59,7 +59,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   message is stored once, in three new tables of ours, and a checkpoint holds only a pointer.
   Needs `setup()`. Exporting a thread that holds one, `rehydrate` while any thread does, and
   full-copies mode refuse it with `CheckpointerError`
-  ([ADR-0067](docs/adr/0067-transcript-storage.md)).
+  ([ADR-0067](docs/adr/0067-transcript-storage.md)). If the application's database role has rights on
+  named tables only, give it rights on `opc_transcript`, `opc_transcript_entry` and
+  `opc_transcript_ref` too, or deletes, sweeps, prunes and copies fail for every graph.
 - `ext.alist_checkpoints` / `list_checkpoints`: the checkpoints `alist` lists, as ids, parents,
   metadata and times, without loading their values, for a history panel or an undo menu
   ([ADR-0061](docs/adr/0061-checkpoint-timeline.md)).

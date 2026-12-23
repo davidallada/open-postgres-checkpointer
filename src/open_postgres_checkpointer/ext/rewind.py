@@ -49,7 +49,8 @@ async def arewind_thread(
     - every subgraph checkpoint saved after it, or started from it or a newer root
       checkpoint. A subgraph that keeps its own history (`checkpointer=True`) goes on from
       the latest checkpoint it had then;
-    - their pending writes, and every stored value and patch no checkpoint left reads;
+    - their pending writes, and every stored value, patch and `TranscriptChannel` message no
+      checkpoint left reads;
     - the pending writes of the checkpoint itself, and of a checkpoint such a subgraph goes
       on from when a deleted one followed it. They came after: a later run's input, the
       results, errors, interrupts and resume answers of the step that followed.
@@ -144,6 +145,7 @@ async def arewind_thread(
             },
             prepare=False,
         )
+        await cur.execute(_ext_sql.REWIND_TRANSCRIPTS_SQL, {"thread_id": thread_id})
     saver._base_cache.drop_threads({thread_id})  # pyright: ignore[reportPrivateUsage]
     gone = [(ns, i) for ns, i, deleted in rows if deleted]
     root = tuple(i for ns, i in gone if ns == "")

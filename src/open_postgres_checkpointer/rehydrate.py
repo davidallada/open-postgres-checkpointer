@@ -5,7 +5,8 @@ place as the serde's own bytes under the serde's own type, which is the row upst
 have written, and each patch's side row is deleted with it. The steps:
 
 1. Turn patching off (a row in ``opc_patching_off``). From then on every put writes only
-   upstream's rows; a running saver sees the switch on its next put.
+   upstream's rows; a running saver sees the switch on its next put. While a thread holds a
+   ``TranscriptChannel``, whose messages it cannot rewrite, it raises here and sets no switch.
 2. Wait until every transaction in this database that started before the switch has
    ended: those are the only puts that can still write a row of ours. A session left idle in
    a transaction holds rehydrate here until it ends; a warning names the sessions it waits for.
@@ -295,9 +296,21 @@ async def _refuse_transcripts(conn: AsyncConnection[Any]) -> None:
         msg = (
             f"{threads} threads hold a TranscriptChannel (the first is {first!r}), whose "
             "messages rehydrate cannot yet rewrite as rows langgraph-checkpoint-postgres "
-            "reads. Delete those threads with adelete_thread first, or stay on this saver"
+            "reads; nothing was changed. Delete those threads with adelete_thread first"
         )
         raise CheckpointerError(msg)
+
+
+async def _turn_patching_off(conn: AsyncConnection[Any]) -> None:
+    """Set the switch, or raise as `_refuse_transcripts` does and change nothing.
+
+    One transaction, under a lock every put with a transcript waits for: one already under
+    way commits first and is seen, and a later one sees the switch and is refused.
+    """
+    async with conn.transaction():
+        await conn.execute(_sql.TRANSCRIPTS_LOCK_SQL)
+        await _refuse_transcripts(conn)
+        await conn.execute(_sql.PATCHING_OFF_SQL)
 
 
 async def rehydrate(
@@ -329,8 +342,8 @@ async def rehydrate(
         ValueError: `batch_bytes` is less than 1.
         PoolConfigError: `conn_kwargs` sets `autocommit=False`.
         CheckpointerError: rows in this saver's format remain after all passes finish, or
-            a thread holds a `TranscriptChannel`, which it cannot rewrite yet; found at the
-            start, nothing was changed.
+            a thread holds a `TranscriptChannel`, which it cannot rewrite yet; that is
+            found before anything is changed, the patching-off switch included.
     """
     if batch_bytes < 1:
         msg = f"batch_bytes must be at least 1; got {batch_bytes!r}"
@@ -343,10 +356,8 @@ async def rehydrate(
 
         # 1. Turn patching off. 2. Wait out the transactions that started before.
         if not dry_run:
-            await conn.execute(_sql.PATCHING_OFF_SQL)
+            await _turn_patching_off(conn)
             await _wait_for_older_transactions(conn)
-            # again: one of those may have stored a transcript, and none can from now on
-            await _refuse_transcripts(conn)
 
         # 3. Rewrite patches, then full copies, then pending writes, a batch at a time.
         passes: tuple[_Pass, ...] = (

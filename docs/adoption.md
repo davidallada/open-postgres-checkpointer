@@ -64,7 +64,10 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
    row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
    `UniqueViolation`; ours retries for up to 120 seconds, then raises `MigrationError`. Run
-   `setup()` again on whichever failed.
+   `setup()` again on whichever failed. If the application's role has rights on named tables only,
+   give it `SELECT`, `INSERT`, `UPDATE` and `DELETE` on every new table of ours after an upgrade too.
+   Without them on the three transcript tables, deletes, sweeps, prunes and copies fail with
+   `InsufficientPrivilege`, whether or not a graph uses them.
 2. **Deploy with `full_copies_only=True` everywhere.** In that mode every row the saver writes is
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
@@ -866,12 +869,17 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   growth.
 - A subgraph call stores its whole input, and its first value, as full copies each call
   (an open follow-up).
-- A graph with a `TranscriptChannel` (beta, `langgraph` 1.3.3) cannot run in full-copies mode, its
-  threads cannot be exported, and `rehydrate` does not start while one exists. A prune keeps every
-  message of a transcript that a checkpoint left still reads, also messages only a deleted
-  checkpoint read. Stop every older version of this saver before a graph uses the channel: one
-  still running deletes or copies a thread without its messages
-  ([ADR-0067](adr/0067-transcript-storage.md)).
+- A graph with a `TranscriptChannel` (beta, `langgraph` 1.3.3) is a one-way step
+  ([ADR-0067](adr/0067-transcript-storage.md)):
+    - It cannot run in full-copies mode, and its threads cannot be exported.
+    - `rehydrate` refuses the whole database while one thread holds such a channel.
+    - A thread that holds one cannot go back to `add_messages`: `langgraph` raises
+      `NotImplementedError`, on this saver too.
+    - A prune keeps every message of a transcript that a checkpoint left still reads, also messages
+      only a deleted checkpoint read.
+    - Stop every older version of this saver first. One still running deletes or copies a thread
+      without its messages. The messages it leaves behind also stop `rehydrate`, until you call
+      `adelete_thread` for that thread.
 
 The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#numbers)
 and the [design notes](design/README.md).

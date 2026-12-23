@@ -145,6 +145,7 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
 
     monkeypatch.setattr(rehydrate_module, "_scan", fake_scan)
     monkeypatch.setattr(rehydrate_module, "_rewrite", AsyncMock())
+    monkeypatch.setattr(rehydrate_module, "_turn_patching_off", AsyncMock())
     monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", AsyncMock())
     monkeypatch.setattr(rehydrate_module, "check_head", AsyncMock())
     monkeypatch.setattr(

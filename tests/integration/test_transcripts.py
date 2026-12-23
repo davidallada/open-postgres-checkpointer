@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.base.id import uuid6
-from psycopg import sql
+from psycopg import AsyncConnection, sql
 from psycopg.errors import ForeignKeyViolation
 
 from open_postgres_checkpointer import (
@@ -27,6 +27,7 @@ from open_postgres_checkpointer import (
     OpenPostgresCheckpointer,
     ThreadConflictError,
     _sql,
+    _transcripts,
     ext,
 )
 from open_postgres_checkpointer._transcripts import (
@@ -413,6 +414,69 @@ async def test_a_put_racing_a_prune_of_its_transcript_fails_whole(
     assert await _texts(ours, latest) == ["b"]
 
 
+async def _pointers_without_a_value(uri: str) -> int:
+    ((n,),) = await fetch(
+        uri,
+        """SELECT count(*) FROM opc_transcript_ref r WHERE NOT EXISTS (
+               SELECT 1 FROM checkpoint_blobs b
+               WHERE b.thread_id = r.thread_id AND b.checkpoint_ns = r.checkpoint_ns
+                 AND b.channel = r.channel AND b.version = r.version)""",
+    )
+    return n
+
+
+@pytest.mark.parametrize("undone", ["appended", "edited"])
+async def test_a_rewind_deletes_the_messages_of_what_it_undoes(
+    db: str, either: Any, undone: str
+) -> None:
+    first = await _put(either, "t", ["a", "b"])
+    sub = await _put(either, "t", ["in a subgraph"], ns="child")
+    target = await _put(either, "t", ["c"], after=first, fork_at=1)
+    before = await _dump(db, "t")
+
+    # after it: a longer list or an edit, and a turn on that
+    late = await _put(
+        either, "t", ["d"], after=target, fork_at=1 if undone == "edited" else None
+    )
+    await _put(either, "t", ["e"], after=late)
+    await _put(either, "t", ["in a later call"], after=sub)
+    if isinstance(either, AsAsync):
+        await asyncio.to_thread(ext.rewind_thread, either.saver, target.config)
+    else:
+        await ext.arewind_thread(either, target.config)
+
+    after = await _dump(db, "t")
+    for table in ("opc_transcript", "opc_transcript_entry", "opc_transcript_ref"):
+        assert after[table] == before[table]
+    assert await _texts(either, target) == ["a", "c"]
+    assert await _texts(either, sub) == ["in a subgraph"]
+    again = await _put(either, "t", ["f"], after=target)
+    assert await _texts(either, again) == ["a", "c", "f"]
+
+
+async def test_a_rewind_waits_for_a_put_under_way_and_undoes_it_too(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """A subgraph's put is not fenced: one that read the thread before the rewind and wrote
+    after it would append to messages the rewind deleted."""
+    target = await _put(ours, "t", ["root"])
+    sub = await _put(ours, "t", ["a"], ns="child")
+    target = await _put(ours, "t", ["root 2"], after=target)
+    sub = await _put(ours, "t", ["b"], after=sub)
+
+    async with paused_before(db, _sql.PUT_SQL) as (writer, paused, go):
+        putting = asyncio.create_task(_put(writer, "t", ["c"], after=sub))
+        await paused.wait()
+        rewinding = asyncio.create_task(ext.arewind_thread(ours, target.config))
+        done, _ = await asyncio.wait({rewinding}, timeout=1)
+        assert not done
+        go.set()
+        await putting
+        await rewinding
+    assert await _held(db, "t") == ["a", "root", "root 2"]
+    assert await _pointers_without_a_value(db) == 0
+
+
 async def test_a_copy_holds_what_its_checkpoints_read(db: str, either: Any) -> None:
     first = await _put(either, "t", ["a", "b", "c"])
     fork = await _put(either, "t", ["B"], after=first, fork_at=1)
@@ -501,6 +565,71 @@ async def test_rehydrate_refuses_a_transcript_before_it_changes_anything(
     await rehydrate(db)
     with pytest.raises(CheckpointerError, match="rehydrate has run"):
         await _put(ours, "t", ["a"])
+
+
+async def test_rehydrate_leaves_a_switch_that_was_already_on(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    await _put(ours, "t", ["a"])
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+    switch = await fetch(db, "SELECT * FROM opc_patching_off")
+    with pytest.raises(CheckpointerError, match="nothing was changed"):
+        await rehydrate(db)
+    assert await fetch(db, "SELECT * FROM opc_patching_off") == switch
+
+
+async def test_rehydrate_refused_by_a_put_under_way_changes_nothing(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """The database's first transcript commits after rehydrate looked for one."""
+    async with paused_before(db, _transcripts._INSERT_SQL) as (writer, paused, go):
+        putting = asyncio.create_task(_put(writer, "t", ["a"]))
+        await paused.wait()
+        rehydrating = asyncio.create_task(rehydrate(db))
+        done, _ = await asyncio.wait({rehydrating}, timeout=1)
+        assert not done
+        go.set()
+        turn = await putting
+        with pytest.raises(CheckpointerError, match="hold a TranscriptChannel"):
+            await rehydrating
+    assert await fetch(db, "SELECT count(*) FROM opc_patching_off") == [(0,)]
+    assert await _texts(ours, await _put(ours, "t", ["b"], after=turn)) == ["a", "b"]
+
+
+@pytest.mark.parametrize("isolation", [r"read\ committed", r"repeatable\ read"])
+async def test_a_put_that_meets_rehydrate_setting_its_switch_stores_nothing(
+    db: str, isolation: str
+) -> None:
+    options = {"options": f"-c default_transaction_isolation={isolation}"}
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, conn_kwargs=options
+        ) as saver,
+        await AsyncConnection.connect(db) as rehydrating,
+    ):
+        # as rehydrate does: look for a transcript and set the switch, under this lock
+        await rehydrating.execute(_sql.TRANSCRIPTS_LOCK_SQL)
+        putting = asyncio.create_task(_put(saver, "t", ["a"]))
+        done, _ = await asyncio.wait({putting}, timeout=1)
+        assert not done
+        await rehydrating.execute(_sql.PATCHING_OFF_SQL)
+        await rehydrating.commit()
+        with pytest.raises(CheckpointerError, match="full-copies mode"):
+            await putting
+    assert not any((await _dump(db, "t")).values())
+
+
+async def test_messages_an_older_saver_left_behind_stop_rehydrate_until_deleted(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    await _put(ours, "t", ["a"])
+    # an older saver's delete, which does not know the transcript tables
+    for table in ("checkpoints", "checkpoint_blobs", "opc_thread_head"):
+        await execute(db, sql.SQL("DELETE FROM {}").format(sql.Identifier(table)))
+    with pytest.raises(CheckpointerError, match="the first is 't'"):
+        await rehydrate(db)
+    await ours.adelete_thread("t")
+    await rehydrate(db)
 
 
 async def test_a_running_saver_refuses_a_transcript_once_patching_is_off(

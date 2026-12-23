@@ -88,11 +88,22 @@ TranscriptConflictError: Final[type[Exception]] = getattr(
 
 # ── statements ──────────────────────────────────────────────────────────────────────────
 
-# One transcript put at a time per thread and namespace, so what STATE_SQL reads still holds
-# when INSERT_SQL writes. Two keys, as COPY_LOCK_SQL. ASCII "optr".
+# A transcript put takes three locks before it reads what its rules need:
+# 1. rehydrate's switch cannot be set between the put's look at it and its commit
+#    (`_sql.TRANSCRIPTS_LOCK_SQL`). First, as it takes no snapshot: under REPEATABLE READ a
+#    put that waited here must see the switch.
+_TABLE_LOCK_SQL: LiteralString = "LOCK TABLE opc_transcript IN ROW EXCLUSIVE MODE"
+# 2. One transcript put at a time per thread and namespace, so what STATE_SQL reads still
+#    holds when INSERT_SQL writes. Two keys, as COPY_LOCK_SQL. ASCII "optr".
 _LOCK_SQL: LiteralString = (
     "SELECT pg_advisory_xact_lock(1869640818,"
     " hashtext(%(thread_id)s::text || chr(1) || %(checkpoint_ns)s::text))"
+)
+
+# 3. A rewind, a delete or a sweep of the thread waits for the put, or the put reads what it
+#    left. The lock a pending write takes: a put of another namespace does not wait for it.
+_HEAD_LOCK_SQL: LiteralString = (
+    "SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s FOR KEY SHARE"
 )
 
 # What the rules compare a put with, one row per fact, told apart by `kind`:
@@ -195,50 +206,6 @@ SELECT NULL, NULL, NULL, NULL, EXISTS (
     WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
       AND transcript_id = %(transcript_id)s AND seq > %(head)s::int)
 ORDER BY seq NULLS LAST
-"""
-
-# After a prune deleted stored values: the pointers whose value went, and then every
-# transcript that no pointer reads any more, itself or through a fork. A transcript still
-# read stays whole, entries past the last pointer included. Trimming those would race a
-# put appending after them, and that race has no foreign key to stop it.
-PRUNE_SQL: LiteralString = """
-WITH RECURSIVE live AS MATERIALIZED (
-    SELECT r.checkpoint_ns, r.channel, r.version, r.transcript_id
-    FROM opc_transcript_ref r
-    WHERE r.thread_id = %(thread_id)s
-      AND EXISTS (SELECT 1 FROM checkpoint_blobs b
-                  WHERE b.thread_id = r.thread_id AND b.checkpoint_ns = r.checkpoint_ns
-                    AND b.channel = r.channel AND b.version = r.version)
-),
-kept(checkpoint_ns, transcript_id) AS (
-    SELECT checkpoint_ns, transcript_id FROM live
-  UNION
-    SELECT t.checkpoint_ns, t.parent_transcript_id
-    FROM kept k
-    JOIN opc_transcript t
-      ON t.thread_id = %(thread_id)s AND t.checkpoint_ns = k.checkpoint_ns
-     AND t.transcript_id = k.transcript_id
-    WHERE t.parent_transcript_id IS NOT NULL
-),
-refs AS (
-    DELETE FROM opc_transcript_ref r
-    WHERE r.thread_id = %(thread_id)s
-      AND NOT EXISTS (SELECT 1 FROM live l
-                      WHERE l.checkpoint_ns = r.checkpoint_ns AND l.channel = r.channel
-                        AND l.version = r.version)
-),
-entries AS (
-    DELETE FROM opc_transcript_entry e
-    WHERE e.thread_id = %(thread_id)s
-      AND NOT EXISTS (SELECT 1 FROM kept k
-                      WHERE k.checkpoint_ns = e.checkpoint_ns
-                        AND k.transcript_id = e.transcript_id)
-)
-DELETE FROM opc_transcript t
-WHERE t.thread_id = %(thread_id)s
-  AND NOT EXISTS (SELECT 1 FROM kept k
-                  WHERE k.checkpoint_ns = t.checkpoint_ns
-                    AND k.transcript_id = t.transcript_id)
 """
 
 
@@ -430,7 +397,9 @@ async def put(
     ):
         # 1. Read what the rules need, and check them before anything is written.
         async with _connection.one_round_trip(conn):
+            await conn.execute(_TABLE_LOCK_SQL)
             await conn.execute(_LOCK_SQL, scope)
+            await conn.execute(_HEAD_LOCK_SQL, scope)
             await cur.execute(
                 _STATE_SQL,
                 {

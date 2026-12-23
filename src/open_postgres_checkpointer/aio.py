@@ -1454,8 +1454,6 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             await cur.execute(_sql.RETAIN_DELETE_SQL, params, prepare=False)
             row = await cur.fetchone()
             assert row is not None  # noqa: S101 -- the statement always returns one row
-            if row["transcripts"]:
-                await cur.execute(_transcripts.PRUNE_SQL, params)
             return row["deleted"]
 
     async def _copy_rows(

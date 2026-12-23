@@ -14,7 +14,9 @@ Deploy upstream's saver; nothing needs rewriting. Our tables stay until you drop
 as the row upstream's saver would have written, and deletes the side rows naming them.
 
 `rehydrate` cannot rewrite the messages of a `TranscriptChannel` (beta) yet. While any thread holds
-one it raises `CheckpointerError` and changes nothing; delete those threads first
+one it raises `CheckpointerError` and changes nothing, so no thread of the database can be rolled
+back. The error names the first such thread. Delete those threads with `adelete_thread` first. That
+includes a thread an older version of this saver deleted: it left the messages behind
 ([ADR-0067](adr/0067-transcript-storage.md)).
 
 1. **Size it.** A dry run changes nothing and prints a `RehydrateReport`: the rows it would

@@ -309,6 +309,24 @@ copied_head AS (
 ){copy_transcripts_sql(blobs, where)}"""  # noqa: S608 -- interpolates only callers' fixed fragments
 
 
+def read_transcripts_sql(thread: LiteralString) -> LiteralString:
+    """The recursive CTE ``read_transcripts``: each transcript of ``thread`` that the rows of
+    the CTE ``pointers`` read, and how far. One read in several ways can have a row for each,
+    so the highest ``head`` counts."""
+    return f"""read_transcripts(checkpoint_ns, transcript_id, head) AS (
+    SELECT checkpoint_ns, transcript_id, max(head) FROM pointers
+    GROUP BY checkpoint_ns, transcript_id
+  UNION
+    -- a fork reads its parent up to its fork point
+    SELECT t.checkpoint_ns, t.parent_transcript_id, least(r.head, t.fork_seq)
+    FROM read_transcripts r
+    JOIN opc_transcript t
+      ON t.thread_id = {thread} AND t.checkpoint_ns = r.checkpoint_ns
+     AND t.transcript_id = r.transcript_id
+    WHERE t.parent_transcript_id IS NOT NULL
+)"""  # noqa: S608 -- interpolates only callers' fixed fragments
+
+
 def copy_transcripts_sql(blobs: LiteralString, where: LiteralString) -> LiteralString:
     """The last CTEs of :func:`copy_rows_sql`, with its ``blobs`` and ``where``: the
     pointers among the copied values, and the transcripts they read (ADR-0067)."""
@@ -321,18 +339,7 @@ pointers AS MATERIALIZED (
                   WHERE b.checkpoint_ns = r.checkpoint_ns AND b.channel = r.channel
                     AND b.version = r.version)
 ),
--- each transcript they read and how far, then what each fork reads of its parent
-read_transcripts(checkpoint_ns, transcript_id, head) AS (
-    SELECT checkpoint_ns, transcript_id, max(head) FROM pointers
-    GROUP BY checkpoint_ns, transcript_id
-  UNION
-    SELECT t.checkpoint_ns, t.parent_transcript_id, least(r.head, t.fork_seq)
-    FROM read_transcripts r
-    JOIN opc_transcript t
-      ON t.thread_id = %(source)s AND t.checkpoint_ns = r.checkpoint_ns
-     AND t.transcript_id = r.transcript_id
-    WHERE t.parent_transcript_id IS NOT NULL
-),
+{read_transcripts_sql("%(source)s")},
 needed_transcripts AS MATERIALIZED (
     SELECT checkpoint_ns, transcript_id, max(head) AS head FROM read_transcripts
     WHERE (SELECT go FROM go)
@@ -1156,7 +1163,7 @@ RETAIN_CHAINS_SQL = (
 # loses its parent, as in upstream's prune; a dropped subgraph call's namespace loses its
 # writes too, as upstream's does. Returns the checkpoints deleted.
 RETAIN_DELETE_SQL: LiteralString = """
-WITH kept AS MATERIALIZED (
+WITH RECURSIVE kept AS MATERIALIZED (
     SELECT * FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[])
         AS k(checkpoint_ns, checkpoint_id)
 ),
@@ -1212,11 +1219,46 @@ blobs AS (
       AND NOT EXISTS (SELECT 1 FROM needed n
                       WHERE n.checkpoint_ns = b.checkpoint_ns AND n.channel = b.channel
                         AND n.version = b.version)
+),
+-- Transcripts (ADR-0067): the pointers whose value goes, and then every transcript that no
+-- pointer left reads, itself or through a fork. One still read stays whole, entries past its
+-- last pointer included: a prune takes no lock that a put appending after them would wait for.
+read_transcripts(checkpoint_ns, transcript_id) AS (
+    SELECT r.checkpoint_ns, r.transcript_id
+    FROM opc_transcript_ref r
+    JOIN needed n ON n.checkpoint_ns = r.checkpoint_ns AND n.channel = r.channel
+                 AND n.version = r.version
+    WHERE r.thread_id = %(thread_id)s
+    UNION
+    SELECT t.checkpoint_ns, t.parent_transcript_id
+    FROM read_transcripts r
+    JOIN opc_transcript t
+      ON t.thread_id = %(thread_id)s AND t.checkpoint_ns = r.checkpoint_ns
+     AND t.transcript_id = r.transcript_id
+    WHERE t.parent_transcript_id IS NOT NULL
+),
+transcript_refs AS (
+    DELETE FROM opc_transcript_ref r
+    WHERE r.thread_id = %(thread_id)s
+      AND NOT EXISTS (SELECT 1 FROM needed n
+                      WHERE n.checkpoint_ns = r.checkpoint_ns AND n.channel = r.channel
+                        AND n.version = r.version)
+),
+transcript_entries AS (
+    DELETE FROM opc_transcript_entry e
+    WHERE e.thread_id = %(thread_id)s
+      AND NOT EXISTS (SELECT 1 FROM read_transcripts r
+                      WHERE r.checkpoint_ns = e.checkpoint_ns
+                        AND r.transcript_id = e.transcript_id)
+),
+transcripts AS (
+    DELETE FROM opc_transcript t
+    WHERE t.thread_id = %(thread_id)s
+      AND NOT EXISTS (SELECT 1 FROM read_transcripts r
+                      WHERE r.checkpoint_ns = t.checkpoint_ns
+                        AND r.transcript_id = t.transcript_id)
 )
-SELECT count(*) AS deleted,
-       -- the caller then deletes the transcripts nothing reads any more
-       EXISTS (SELECT 1 FROM opc_transcript WHERE thread_id = %(thread_id)s) AS transcripts
-FROM gone
+SELECT count(*) AS deleted FROM gone
 """
 
 
@@ -1343,6 +1385,12 @@ WHERE w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
   AND w.checkpoint_id = n.checkpoint_id AND w.task_id = n.task_id AND w.idx = n.idx
   AND w.type = n.old_type
 """
+
+# Held while rehydrate looks for a transcript and sets its switch. It waits for every put
+# storing one and every copy, delete and prune under way, which hold ROW EXCLUSIVE. A
+# transcript put starts by taking that (`_transcripts.py`), so a later one waits here before
+# its snapshot, and then sees the switch.
+TRANSCRIPTS_LOCK_SQL: LiteralString = "LOCK TABLE opc_transcript IN SHARE MODE"
 
 # rehydrate's switch: from its commit on, every put writes only upstream's rows
 PATCHING_OFF_SQL: LiteralString = (
