@@ -34,6 +34,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from it (ADR-0054). The default still copies the whole lineage.
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
+- `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
+  call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
+  the branches time travel left in a thread, each with its tip and the checkpoint it forked from.
+  Neither reads a stored value ([ADR-0063](docs/adr/0063-namespaces-and-branches.md)).
 - `asweep_expired` and `sweep_expired` take `filter=...`, matched against the metadata of each
   thread's latest root checkpoint as `alist_threads` does, so one sweep per tenant gives each its
   own `idle_for`. `SweepReport.thread_ids` names the threads swept, or with `dry_run=True` the
