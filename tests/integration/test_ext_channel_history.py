@@ -22,10 +22,13 @@ from open_postgres_checkpointer.ext import (
 )
 
 from ._lifecycle import (
+    META,
     _content,
     big_graph,
     blob_rows,
     config,
+    long_chain,
+    new_checkpoint,
     put_values,
     run_turns,
 )
@@ -365,6 +368,52 @@ async def test_history_stops_at_an_ancestor_newer_than_the_target(
 
     entries = [e async for e in aget_channel_history(saver, config("t", "02"), "tag")]
     assert [e.value for e in entries] == ["b", "a"]
+
+
+async def test_history_reads_each_checkpoint_of_a_loop_once(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """``01`` names ``02`` as its parent before ``02`` exists, so the chain never ends."""
+    await put_values(saver, "t", "01", {"tag": "a"}, versions={"tag": "1"}, parent="02")
+    await put_values(saver, "t", "02", {"tag": "b"}, versions={"tag": "2"}, parent="01")
+
+    async with asyncio.timeout(60):  # a hang guard, not a latency claim
+        entries = [e async for e in aget_channel_history(saver, config("t"), "tag")]
+
+    assert [e.value for e in entries] == ["b", "a"]
+
+
+async def test_history_of_hundreds_of_checkpoints_is_whole(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Past 256 hops the walk checks for a loop; a long chain is none, so it goes on."""
+    await long_chain(db, "t", 300)
+
+    entries = [e async for e in aget_channel_history(ours, config("t"), "n")]
+
+    assert [e.value for e in entries] == list(range(300, 0, -1))
+
+
+async def test_a_replay_starts_from_an_inline_value_and_applies_writes_by_task_path(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """The channel held a plain string before it became a ``DeltaChannel``. Its step's two
+    tasks finished in the other order than the live run applied them in."""
+    spec: Any = DeltaChannel(lambda state, writes: state + "".join(writes), str)
+    first = await put_values(saver, "t", "01", {"log": "s"}, versions={"log": "1"})
+    await saver.aput_writes(first, [("log", "2")], "task-a", "~pull~2")
+    await saver.aput_writes(first, [("log", "1")], "task-b", "~pull~1")
+    metadata: Any = {**META, "counters_since_delta_snapshot": {"log": [1, 1]}}
+    await saver.aput(first, new_checkpoint("02", {}, {"log": "2"}), metadata, {})
+
+    entries = [
+        e
+        async for e in aget_channel_history(
+            saver, config("t"), "log", channel_spec=spec
+        )
+    ]
+
+    assert [e.value for e in entries] == ["s12", "s"]
 
 
 _replay_started = threading.Event()

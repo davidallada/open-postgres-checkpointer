@@ -82,6 +82,26 @@ async def test_a_loop_visits_every_thread_once_and_the_next_pass_finds_no_work(
     )
 
 
+async def test_a_thread_is_picked_by_its_longest_namespace_not_by_all_of_them(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``long`` has one root checkpoint and three of a subgraph, the newest in the thread;
+    ``wide`` has as many, but no namespace holds more than ``keep_last``."""
+    for thread, names in (("long", ("c", "c", "c")), ("wide", ("c", "d", "e"))):
+        await put_checkpoint(ours, config(thread), "01")
+        for i, ns in enumerate(names, start=2):
+            await put_checkpoint(ours, config(thread, checkpoint_ns=ns), f"0{i}")
+
+    report = await asweep_thin(ours, timedelta(0), keep_last=2)
+
+    assert report.thread_ids == ("long",)
+    assert await fetch(
+        db,
+        """SELECT checkpoint_ns, checkpoint_id FROM checkpoints
+           WHERE thread_id = 'long' ORDER BY checkpoint_id""",
+    ) == [("", "01"), ("c", "03"), ("c", "04")]
+
+
 async def test_a_filter_thins_only_threads_whose_latest_root_checkpoint_matches(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

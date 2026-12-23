@@ -290,6 +290,28 @@ class HandBuiltThread:
         return cp["id"]
 
 
+async def long_chain(uri: str, thread: str, length: int) -> None:
+    """A chain of ``length`` root checkpoints ``0001``, ``0002``, ... inserted by one
+    statement. Channel ``n`` holds each one's number; ``log`` has a new version in each
+    and a value, ``seed``, only in the first."""
+    await execute(
+        uri,
+        """INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id,
+                                    checkpoint, metadata)
+           SELECT %s, lpad(i::text, 4, '0'),
+                  CASE WHEN i > 1 THEN lpad((i - 1)::text, 4, '0') END,
+                  jsonb_build_object(
+                      'v', 4, 'id', lpad(i::text, 4, '0'), 'versions_seen', '{}'::jsonb,
+                      'channel_versions', jsonb_build_object('n', lpad(i::text, 4, '0'),
+                                                             'log', lpad(i::text, 4, '0')),
+                      'channel_values', jsonb_build_object('n', i)
+                          || CASE WHEN i = 1 THEN '{"log": "seed"}'::jsonb ELSE '{}' END),
+                  '{}'
+           FROM generate_series(1, %s) i""",
+        (thread, length),
+    )
+
+
 def blobs_read(
     kept: set[tuple[str, str]],
     versions: dict[tuple[str, str], dict[str, str]],
