@@ -169,10 +169,10 @@ async def test_aget_thread_statuses_validates_and_short_circuits_empty() -> None
 
 @pytest.mark.parametrize(
     "configurable",
-    [{}, {"thread_id": "t"}, {"thread_id": "t", "checkpoint_id": ""}],
+    [None, "t", {}, {"thread_id": "t"}, {"thread_id": "t", "checkpoint_id": ""}],
 )
 async def test_alist_interrupted_threads_refuses_a_before_that_is_no_cursor(
-    configurable: dict[str, Any],
+    configurable: Any,
 ) -> None:
     pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
     async with AsyncOpenPostgresCheckpointer(pool) as saver:
