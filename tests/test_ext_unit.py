@@ -285,8 +285,10 @@ _GZIPPED_JSON = gzip.compress(b'{"format_version": 1}')
         + b"\xff"
         + _GZIPPED_JSON[11:],  # deflate's reserved block type
         b"xx" + _GZIPPED_JSON[2:],
+        # json raises RecursionError, no ValueError either
+        gzip.compress(b"[" * 200_000 + b"]" * 200_000),
     ],
-    ids=["truncated", "corrupt-deflate", "bad-magic"],
+    ids=["truncated", "corrupt-deflate", "bad-magic", "nested-too-deep"],
 )
 def test_thread_export_from_bytes_damaged_bundle_raises_value_error(
     data: bytes,

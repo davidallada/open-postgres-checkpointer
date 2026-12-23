@@ -546,8 +546,17 @@ WHERE c.depth > (SELECT min(depth) FROM needed)
 CHANNEL_HISTORY_BY_ID_SQL: LiteralString = _channel_history_sql(
     " AND checkpoint_id = %(checkpoint_id)s"
 )
+# From `before` when that checkpoint exists: the latest one can have moved to another branch
+# since the page `before` ends. Each subquery is one index probe.
 CHANNEL_HISTORY_LATEST_SQL: LiteralString = _channel_history_sql(
-    " ORDER BY checkpoint_id DESC LIMIT 1"
+    """ AND checkpoint_id = coalesce(
+              (SELECT checkpoint_id FROM checkpoints
+               WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+                 AND checkpoint_id = %(before)s::text),
+              (SELECT checkpoint_id FROM checkpoints
+               WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+               ORDER BY checkpoint_id DESC LIMIT 1)
+          )"""
 )
 
 
