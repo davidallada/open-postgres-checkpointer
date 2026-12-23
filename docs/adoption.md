@@ -602,9 +602,11 @@ which the other commands read as seconds, is refused. `--thread-id` prunes only 
 Threads it could not prune are counted in `failed`, leave the exit code at 0, and are tried again by
 the next run. One whose stored `ts` is not a time, or whose prune ran into the server's
 `statement_timeout` or `lock_timeout`, can fail on every run and is named on stderr. Any other error,
-such as a lost connection, ends the run with exit code 1 and no summary. What it had pruned stays
-pruned; running it again is safe and starts from the first thread. For the same reason, leave
-`--max-threads` out of a scheduled job: the last threads would never be reached.
+such as a lost connection or a cancel with `pg_cancel_backend`, ends the run with exit code 1 and no
+summary. So does a `statement_timeout` on a server whose `lc_messages` is not English, since only the
+message tells it from a cancel. What the run had pruned stays pruned; running it again is safe and
+starts from the first thread. For the same reason, leave `--max-threads` out of a scheduled job: the
+last threads would never be reached.
 
 Pruning can delete the checkpoint whose metadata names a user, and deleting that account's threads by
 metadata then no longer finds the thread.

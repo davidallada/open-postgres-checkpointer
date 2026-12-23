@@ -34,11 +34,13 @@ from ._lifecycle import (
     config,
     execute,
     fail_checkpoint_deletes,
+    fetch,
     grow,
     id_versioned_checkpoint,
     put_checkpoint,
     root_ids,
     tagged,
+    wait_for_lock,
 )
 from .test_cli import _run_opc
 from .test_ext_age import _age
@@ -203,6 +205,36 @@ async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
 
         assert (await asweep_older_than(saver, _MONTH)).deleted == 2
     assert await root_ids(db, "bad") == ["03"]
+
+
+async def test_a_prune_that_is_cancelled_on_the_server_ends_the_pass(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``pg_cancel_backend`` has the SQLSTATE of a statement timeout, but someone meant the
+    job to stop: it exits with 1 and prunes no other thread."""
+    await _daily(ours, db, "a", "bad", "c")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(
+            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+        )
+        run = asyncio.create_task(
+            asyncio.to_thread(_run_opc, "prune", db, "--older-than=30d", "--json")
+        )
+        await wait_for_lock(db, marker="checkpoints")
+        cancelled = await fetch(
+            db,
+            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+        )
+        assert cancelled == [(True,)]
+        proc = await run
+        await holder.rollback()
+
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert "canceling statement due to user request" in proc.stderr
+    left = [await root_ids(db, t) for t in ("a", "bad", "c")]
+    assert left == [["03"], ["01", "02", "03"], ["01", "02", "03"]]
 
 
 async def test_threads_upstream_writes_are_swept_once_they_have_a_head_row(

@@ -10,7 +10,7 @@ from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from psycopg import DataError
+from psycopg import DataError, Error
 from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg.types.json import Jsonb
 
@@ -27,9 +27,14 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
+
+class _StatementTimeout(Error):
+    """A `QueryCanceled` that was a timeout, not someone cancelling the statement."""
+
+
 #: What can fail one thread's prune on every pass, unlike a conflict: a ``ts`` that is not a
 #: time, and a statement or lock timeout that a long history or a held row runs into.
-_LASTING = (DataError, QueryCanceled, LockNotAvailable)
+_LASTING = (DataError, _StatementTimeout, LockNotAvailable)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +51,8 @@ class AgeSweepReport:
     (see `aprune_older_than`), the prune ran into the server's `statement_timeout` or
     `lock_timeout`, or a checkpoint's `ts` is not a time Postgres can read. The last three are
     also logged as a warning, since they can fail on every pass. The next pass tries them all
-    again."""
+    again. A prune cancelled on the server (`pg_cancel_backend`) is not counted: it ends the
+    pass."""
     more: bool
     """Whether more threads were found than the call's `max_threads`."""
     last_thread_id: str | None
@@ -198,9 +204,18 @@ async def sweep_threads(
     async def prune(thread_id: str) -> None:
         nonlocal deleted
         try:
-            deleted += await aprune_older_than(
-                saver, [thread_id], age, keep_last=keep_last
-            )
+            try:
+                deleted += await aprune_older_than(
+                    saver, [thread_id], age, keep_last=keep_last
+                )
+            except QueryCanceled as e:
+                # pg_cancel_backend raises it too; only the message tells them apart
+                if (
+                    e.diag.message_primary
+                    != "canceling statement due to statement timeout"
+                ):
+                    raise
+                raise _StatementTimeout(*e.args) from e
         except _LASTING as e:
             _log.warning("thread %r was not pruned by age: %s", thread_id, e)
             raise
@@ -232,9 +247,11 @@ async def asweep_older_than(
     written, so it also bounds the history of a thread in daily use. It never deletes a whole
     thread: the latest `keep_last` root checkpoints stay whatever their age.
 
-    A thread whose prune fails is counted and the call goes on. An error outside a thread's
-    prune, such as a lost connection, is raised: what was pruned stays pruned, and calling
-    again is safe.
+    A thread whose prune fails is counted and the call goes on. A lost connection, an error
+    outside a thread's prune and a statement cancelled with `pg_cancel_backend` are raised:
+    what was pruned stays pruned, and calling again is safe. Only the server's message tells
+    such a cancel from a `statement_timeout`, so where `lc_messages` translates it, a
+    `statement_timeout` is raised as well.
 
     One call visits at most `max_threads` threads, in `thread_id` order, whether or not they
     have anything to delete. To cover them all:

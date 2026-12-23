@@ -29,8 +29,11 @@ returns an `AgeSweepReport`. `opc prune` loops it.
   `statement_timeout` or `lock_timeout` ending the thread's prune. All but the conflicts can fail on
   every pass, and would then keep every thread after them from being pruned. They are also logged with
   the thread ID, and `opc prune` prints that to stderr. `asweep_thin` still ends on a timeout.
-- **An error outside a thread's prune ends the pass:** a lost connection, or a timeout while reading a
-  page of threads. The threads already pruned stay pruned. Running again is safe and starts over.
+- **Any other error ends the pass:** a lost connection, or a timeout while reading a page of threads.
+  The threads already pruned stay pruned. Running again is safe and starts over.
+- **`pg_cancel_backend` ends the pass too.** Whoever cancels a job that deletes history means it to
+  stop. It has the SQLSTATE of a statement timeout, and only the server's message tells them apart, so
+  on a server whose `lc_messages` translates it, a statement timeout also ends the pass.
 - **`after_thread=None` starts at the beginning.** `""` is a thread ID, so as a cursor it means "after
   that thread", and the thread itself is visited.
 - **A thread with a root checkpoint newer than its head is visited.** `asweep_thin` leaves it alone
