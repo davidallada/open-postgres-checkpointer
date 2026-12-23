@@ -72,6 +72,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0062](docs/adr/0062-rewind-thread.md)).
 - `open_postgres_checkpointer.calibrate.calibrate_sync`, `calibrate` for synchronous code, like
   `rehydrate_sync` and `compact_sync` (#56).
+- `ext.adelete_threads_matching` / `delete_threads_matching` and `opc delete --filter JSON`: delete
+  every thread of which any checkpoint's metadata contains a filter, for closing an account or
+  offboarding a tenant. `alist_threads(filter=...)` matches only the latest root checkpoint and so
+  misses threads whose last run left the key out. `dry_run=True`, or `opc delete --dry-run`, names the
+  threads first ([ADR-0073](docs/adr/0073-delete-threads-by-metadata.md)).
 - `ext.alist_namespaces` / `list_namespaces`: a thread's checkpoint namespaces, one per subgraph
   call, finished ones too, each with its latest checkpoint. `ext.aget_branches` / `get_branches`:
   the branches time travel left in a thread, each with its tip and the checkpoint it forked from.

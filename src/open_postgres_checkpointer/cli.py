@@ -8,7 +8,8 @@ Subcommands:
 - ``opc archive [CONNINFO] --older-than DURATION --output-dir DIR`` — write each idle thread
   to a bundle, then delete it.
 - ``opc thin [CONNINFO] --older-than DURATION --keep-last N`` — prune idle threads' history.
-- ``opc delete [CONNINFO] --thread-id ID --yes`` — delete the named threads.
+- ``opc delete [CONNINFO] {--thread-id ID | --filter JSON} --yes`` — delete the named threads,
+  or every thread with a checkpoint whose metadata matches.
 - ``opc threads [CONNINFO]`` — list threads, newest first.
 - ``opc calibrate [...]`` — forward to ``opc-calibrate``.
 - ``opc usage [CONNINFO] {--thread-id ID | --top N}`` — rows and stored bytes per thread and channel.
@@ -478,6 +479,10 @@ async def _thin(
                 )
 
 
+_DELETE_PAGE: Final = 1000
+"""Threads ``opc delete --filter`` picks at a time; each pick reads ``checkpoints``."""
+
+
 async def _delete(
     conn_string: str,
     *,
@@ -500,6 +505,37 @@ async def _delete(
         if yes:
             await saver.aprune(thread_ids, strategy="delete")
     return {"deleted": yes, "threads": threads}
+
+
+async def _delete_matching(
+    conn_string: str,
+    *,
+    metadata_filter: dict[str, Any],
+    yes: bool,
+    conn_kwargs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+    from open_postgres_checkpointer.ext import adelete_threads_matching
+
+    threads: list[dict[str, str]] = []
+    failed: list[str] = []
+    after: str | None = None
+    more = True
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    ) as saver:
+        while more:
+            report = await adelete_threads_matching(
+                saver,
+                metadata_filter,
+                dry_run=not yes,
+                max_threads=_DELETE_PAGE,
+                after_thread=after,
+            )
+            threads += [{"thread_id": t} for t in report.thread_ids]
+            failed += report.failed
+            more, after = report.more, report.last_thread_id
+    return {"deleted": yes, "threads": threads, "failed": failed}
 
 
 async def _usage(
@@ -1437,23 +1473,38 @@ def _add_delete_parser(
 ) -> None:
     delete_parser = subparsers.add_parser(
         "delete",
-        help="delete the named threads",
+        help="delete the named threads, or those with matching metadata",
         description=(
-            "Delete every row of the named threads, idle or not, in one transaction. "
-            + "Without --yes, print how many rows each thread has, delete nothing and "
-            + "exit with code 2."
+            "Delete every row of the named threads, idle or not, in one transaction, or "
+            + "with --filter of every matching thread, each in its own. Without --yes, "
+            + "print the threads (named ones with their row counts), delete nothing and "
+            + "exit with code 2; with --dry-run, do the same and exit with code 0."
         ),
     )
     _add_common_args(delete_parser, json_help="emit the threads and row counts as JSON")
-    delete_parser.add_argument(
+    which = delete_parser.add_mutually_exclusive_group(required=True)
+    which.add_argument(
         "--thread-id",
         action="append",
-        required=True,
         dest="thread_ids",
         metavar="ID",
         help="thread to delete (repeatable)",
     )
-    delete_parser.add_argument("--yes", action="store_true", help="delete the threads")
+    which.add_argument(
+        "--filter",
+        action="append",
+        metavar="JSON",
+        help=(
+            "every thread of which any checkpoint's metadata contains this non-empty "
+            + """JSON object, e.g. '{"user_id": "u1"}'; a copy of a thread keeps its """
+            + "metadata and matches too; reads the whole checkpoints table"
+        ),
+    )
+    confirm = delete_parser.add_mutually_exclusive_group()
+    confirm.add_argument("--yes", action="store_true", help="delete the threads")
+    confirm.add_argument(
+        "--dry-run", action="store_true", help="print the threads and delete nothing"
+    )
     delete_parser.set_defaults(run=_run_delete, parser=delete_parser)
 
 
@@ -1877,13 +1928,22 @@ def _run_thin(args: argparse.Namespace) -> None:
 
 
 def _run_delete(args: argparse.Namespace) -> None:
+    metadata_filter = _filter_from_args(args, args.parser)
+    conn_kwargs = _conn_kwargs_from_args(args, args.parser)
     result = _run_async(
         "delete",
         _delete(
             args.conninfo,
             thread_ids=args.thread_ids,
             yes=args.yes,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            conn_kwargs=conn_kwargs,
+        )
+        if metadata_filter is None
+        else _delete_matching(
+            args.conninfo,
+            metadata_filter=metadata_filter,
+            yes=args.yes,
+            conn_kwargs=conn_kwargs,
         ),
     )
     verb = "Deleted" if args.yes else "Would delete"
@@ -1891,12 +1951,18 @@ def _run_delete(args: argparse.Namespace) -> None:
         json.dumps(result, indent=2)
         if args.as_json
         else "\n".join(
-            f"{verb} thread {t['thread_id']!r}: {t['rows']} row(s)."
+            f"{verb} thread {t['thread_id']!r}"
+            + (f": {t['rows']} row(s)." if "rows" in t else ".")
             for t in result["threads"]
         )
+        or "No thread matches."
     )
     sys.stdout.write(f"{text}\n")
-    if not args.yes:
+    if failed := result.get("failed"):
+        names = ", ".join(map(repr, failed))
+        sys.stderr.write(f"opc delete: not deleted, run it again: {names}\n")
+        sys.exit(1)
+    if not (args.yes or args.dry_run):
         sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
         sys.exit(2)
 

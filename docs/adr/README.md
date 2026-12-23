@@ -124,3 +124,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |
 | [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Proposed |
 | [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |
+| [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed |
