@@ -157,10 +157,13 @@ async def assert_conformance(
     factory: Callable[[], AsyncIterator[BaseCheckpointSaver[Any]]],
     *,
     base_only: bool = False,
+    skip: frozenset[str] = frozenset(),
 ) -> None:
     """Upstream's conformance suite passes on the saver ``factory`` yields: only the base
-    capabilities with ``base_only``, else every capability, each detected."""
-    report = await validate(checkpointer_test(name=name)(factory))
+    capabilities with ``base_only``, else every capability but ``skip``, each detected."""
+    report = await validate(
+        checkpointer_test(name=name, skip_capabilities=set(skip))(factory)
+    )
     report.print_report()
     if base_only:
         assert report.passed_all_base()
@@ -168,7 +171,7 @@ async def assert_conformance(
     # passed_all() skips a capability it did not detect: a lost override would pass
     assert {c for c, r in report.results.items() if r.detected} == {
         c.value for c in Capability
-    }
+    } - skip
     assert report.passed_all()
 
 

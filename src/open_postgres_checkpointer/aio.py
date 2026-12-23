@@ -114,7 +114,7 @@ from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4, Int8
 from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
 
-from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer import _connection, _patch, _sql, _transcripts
 from open_postgres_checkpointer._errors import (
     CheckpointerError,
     ThreadConflictError,
@@ -706,9 +706,20 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         All but the retry also need the parent checkpoint to still exist. A put without a
         token, or in a subgraph's namespace, is admitted, as upstream's is.
 
+        A `TranscriptChannel` (beta, `langgraph` 1.3.3) stores each message once, in this
+        saver's own tables (ADR-0067). A put that holds one runs in a transaction of four
+        statements instead of one.
+
         Raises:
             ThreadConflictError: the fence refused the put; nothing was written and the
                 saver does not retry it.
+            TranscriptConflictError: `langgraph.checkpoint.base`'s; another run appended to
+                the same transcript first. Nothing was written; LangGraph retries the put
+                on a fork of the transcript.
+            ValueError: a transcript breaks another of upstream's rules; nothing was
+                written.
+            CheckpointerError: a `TranscriptChannel` in full-copies mode, whose rows
+                upstream's saver could not read; nothing was written.
         """
         configurable = config.get("configurable", {})
         thread_id = configurable["thread_id"]
@@ -719,6 +730,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # `true` marker inline. Copies, so the caller's checkpoint is never changed.
         inline_values: dict[str, Any] = {}
         blob_values: dict[str, Any] = {}
+        transcripts: dict[str, _transcripts.WriteShape] = {}
         for k, v in checkpoint["channel_values"].items():
             if isinstance(v, _DeltaSnapshot):
                 inline_values[k] = True
@@ -726,6 +738,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     blob_values[k] = v
             elif v is None or isinstance(v, (str, int, float, bool)):
                 inline_values[k] = v
+            elif isinstance(v, (_transcripts.Write, _transcripts.Ref)):
+                transcripts[k] = _transcripts.as_write(v)
             elif k in new_versions:
                 blob_values[k] = v
         row_checkpoint = checkpoint.copy()
@@ -824,6 +838,16 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
             pre_encoded = [(v, done[v.channel]) for v in values]
 
+        # A TranscriptChannel's value is its pointer, stored as upstream would; its messages
+        # go into this saver's own tables, in the put's transaction (`_store`).
+        pending: _transcripts.Pending | None = None
+        if transcripts:
+            pointers, pending = await self._on_codec_thread(
+                lambda: self._serialize_transcripts(transcripts, new_versions)
+            )
+            values += pointers
+            pre_encoded += [(v, _patch.Encoded(v.typ, v.raw, None)) for v in pointers]
+
         # 4. Write the checkpoint and its values in one statement, behind the fence.
         token = _head_token(configurable, thread_id)
         params: dict[str, Any] = {
@@ -844,7 +868,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # No per-(thread, ns) gate: LangGraph chains a run's puts itself; concurrent runs meet
         # the fence in PUT_SQL.
         try:
-            stored = await self._store(params, pre_encoded)
+            stored = await self._store(params, pre_encoded, pending)
         except ForeignKeyViolation:
             # A base was deleted (a prune, another process) after this writer last saw
             # it; the deferred key refused the patch at commit and nothing was written,
@@ -864,7 +888,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     (v, _patch.Encoded(v.typ, v.raw, None)) for v in values
                 ]
                 ready_bases = {}
-            stored = await self._store(params, retry_encoded)
+            stored = await self._store(params, retry_encoded, pending)
         patches = sum(1 for _, e in stored if e.base_version is not None)
         self._codec_state.patch_writes += patches
         self._codec_state.full_copy_writes += len(stored) - patches
@@ -953,38 +977,65 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 self._base_cache.put((thread_id, checkpoint_ns, channel), base)
         return done, built_bases
 
+    def _serialize_transcripts(
+        self,
+        writes: Mapping[str, _transcripts.WriteShape],
+        new_versions: ChannelVersions,
+    ) -> tuple[list[_Value], _transcripts.Pending]:
+        """The pointers a put stores, and its entries, serialized (on the codec thread)."""
+        versions = {k: str(new_versions[k]) for k in writes if k in new_versions}
+        pointers: list[_Value] = []
+        for k, version in versions.items():
+            ref = _transcripts.Ref(writes[k].transcript_id, writes[k].head)
+            typ, raw = self.serde.dumps_typed(ref)
+            _patch.refuse_reserved_type(typ)
+            pointers.append(_Value(k, version, typ, raw))
+        return pointers, _transcripts.serialize(
+            writes, versions, self.serde, self._writes_config
+        )
+
     async def _store(
         self,
         params: dict[str, Any],
         encoded: list[tuple[_Value, _patch.Encoded]],
+        transcripts: _transcripts.Pending | None,
     ) -> list[tuple[_Value, _patch.Encoded]]:
         """Write one put; returns each value the statement inserted.
         Raises ``ThreadConflictError`` when the fence refused the put."""
         # Loops at most twice: a put refused because `rehydrate` turned patching off is
         # written again as upstream's rows.
         while True:
+            if transcripts is not None and self._full_copies:
+                msg = (
+                    f"channels {sorted(transcripts.writes)} are TranscriptChannels, whose "
+                    "messages only this saver can read, and this saver is in full-copies "
+                    "mode (full_copies_only=True, or rehydrate has run); the put wrote "
+                    "nothing"
+                )
+                raise CheckpointerError(msg)
             to_write = (
                 [(v, _patch.Encoded(v.typ, v.raw, None)) for v, _ in encoded]
                 if self._full_copies
                 else encoded
             )
             patched = [(v, e) for v, e in to_write if e.base_version is not None]
-            rows = await self._fetch(
-                _sql.PUT_SQL,
-                {
-                    **params,
-                    "types": [e.typ for _, e in to_write],
-                    # Non-empty list[bytes] keeps OID 1001 (_bytea, BINARY) so psycopg
-                    # prepares PUT_SQL once; PUT_SQL filters the placeholder via
-                    # `b.channel IS NOT NULL` when `channels` is empty.
-                    "blobs": [e.blob for _, e in to_write] or [b""],
-                    "patch_channels": [v.channel for v, _ in patched],
-                    "base_versions": [e.base_version for _, e in patched],
-                    "ours": any(
-                        e.typ.startswith(_patch.OUR_PREFIX) for _, e in to_write
-                    ),
-                },
-            )
+            put_params = {
+                **params,
+                "types": [e.typ for _, e in to_write],
+                # Non-empty list[bytes] keeps OID 1001 (_bytea, BINARY) so psycopg
+                # prepares PUT_SQL once; PUT_SQL filters the placeholder via
+                # `b.channel IS NOT NULL` when `channels` is empty.
+                "blobs": [e.blob for _, e in to_write] or [b""],
+                "patch_channels": [v.channel for v, _ in patched],
+                "base_versions": [e.base_version for _, e in patched],
+                "ours": transcripts is not None
+                or any(e.typ.startswith(_patch.OUR_PREFIX) for _, e in to_write),
+            }
+            if transcripts is None:
+                rows = await self._fetch(_sql.PUT_SQL, put_params)
+            else:
+                async with self._connection() as conn:
+                    rows = await _transcripts.put(conn, transcripts, put_params)
             refusal = next(
                 (r["refusal"] for r in rows if r["refusal"] is not None), None
             )
@@ -1399,6 +1450,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             await cur.execute(_sql.RETAIN_DELETE_SQL, params, prepare=False)
             row = await cur.fetchone()
             assert row is not None  # noqa: S101 -- the statement always returns one row
+            if row["transcripts"]:
+                await cur.execute(_transcripts.PRUNE_SQL, params)
             return row["deleted"]
 
     async def _copy_rows(
@@ -2114,6 +2167,30 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if cached_bases:
             self._codec_state.wire_skip_hits += len(skipped_bases)
         return tuples, primed
+
+    async def aget_transcript(
+        self, *, config: RunnableConfig, ref: _transcripts.RefShape
+    ) -> _transcripts.TranscriptShape:
+        """The entries of a `TranscriptChannel`'s transcript up to `ref.head`, in the thread
+        and namespace of `config`. LangGraph calls it to restore such a channel, whose value
+        in a checkpoint is only the pointer `ref`.
+
+        Beta, as upstream's method is (`langgraph-checkpoint` 4.4.0).
+
+        Raises:
+            ValueError: fewer entries are stored than `ref` points at.
+        """
+        configurable = config.get("configurable", {})
+        async with self._connection() as conn:
+            rows = await _transcripts.fetch(
+                conn,
+                configurable["thread_id"],
+                configurable.get("checkpoint_ns", ""),
+                ref,
+            )
+        return await self._on_codec_thread(
+            lambda: _transcripts.load(rows, ref, self.serde)
+        )
 
     async def aget_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]

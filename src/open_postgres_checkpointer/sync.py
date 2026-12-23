@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     )
     from langgraph.checkpoint.serde.base import SerializerProtocol
 
+    from open_postgres_checkpointer import _transcripts
     from open_postgres_checkpointer._patch import PatchConfig
     from open_postgres_checkpointer.aio import SweepReport
 
@@ -300,6 +301,12 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         """[`AsyncOpenPostgresCheckpointer.acopy_thread`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.acopy_thread]."""
         self._run(self._saver.acopy_thread(source_thread_id, target_thread_id))
+
+    def get_transcript(
+        self, *, config: RunnableConfig, ref: _transcripts.RefShape
+    ) -> _transcripts.TranscriptShape:
+        """[`AsyncOpenPostgresCheckpointer.aget_transcript`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aget_transcript]."""
+        return self._run(self._saver.aget_transcript(config=config, ref=ref))
 
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]

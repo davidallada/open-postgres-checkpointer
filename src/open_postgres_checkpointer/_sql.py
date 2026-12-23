@@ -258,7 +258,8 @@ def copy_rows_sql(
     head_id: LiteralString,
 ) -> LiteralString:
     """The CTEs that write a copy: ``copied_checkpoints``, ``copied_blobs``,
-    ``copied_writes``, ``copied_patches`` and ``copied_head``.
+    ``copied_writes``, ``copied_patches``, ``copied_head`` and the transcripts the copied
+    pointers read. The statement must be ``WITH RECURSIVE``.
 
     Each of the first four arguments names a table or CTE with the columns of the table
     it fills. Its rows matching ``where`` go in under ``%(target)s`` when the statement's
@@ -305,6 +306,55 @@ copied_head AS (
     ON CONFLICT (thread_id) DO UPDATE
     SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq,
         claim_id = NULL, claim_seq = NULL, touched_at = now()
+),
+pointers AS MATERIALIZED (
+    SELECT r.checkpoint_ns, r.channel, r.version, r.transcript_id, r.head
+    FROM opc_transcript_ref r
+    WHERE r.thread_id = %(source)s
+      AND EXISTS (SELECT 1 FROM (SELECT * FROM {blobs} WHERE {where}) b
+                  WHERE b.checkpoint_ns = r.checkpoint_ns AND b.channel = r.channel
+                    AND b.version = r.version)
+),
+-- each transcript they read and how far, then what each fork reads of its parent
+read_transcripts(checkpoint_ns, transcript_id, head) AS (
+    SELECT checkpoint_ns, transcript_id, max(head) FROM pointers
+    GROUP BY checkpoint_ns, transcript_id
+  UNION
+    SELECT t.checkpoint_ns, t.parent_transcript_id, least(r.head, t.fork_seq)
+    FROM read_transcripts r
+    JOIN opc_transcript t
+      ON t.thread_id = %(source)s AND t.checkpoint_ns = r.checkpoint_ns
+     AND t.transcript_id = r.transcript_id
+    WHERE t.parent_transcript_id IS NOT NULL
+),
+needed_transcripts AS MATERIALIZED (
+    SELECT checkpoint_ns, transcript_id, max(head) AS head FROM read_transcripts
+    WHERE (SELECT go FROM go)
+    GROUP BY checkpoint_ns, transcript_id
+),
+copied_transcripts AS (
+    INSERT INTO opc_transcript
+        (thread_id, checkpoint_ns, transcript_id, parent_transcript_id, fork_seq)
+    SELECT %(target)s, t.checkpoint_ns, t.transcript_id, t.parent_transcript_id, t.fork_seq
+    FROM needed_transcripts n
+    JOIN opc_transcript t
+      ON t.thread_id = %(source)s AND t.checkpoint_ns = n.checkpoint_ns
+     AND t.transcript_id = n.transcript_id
+),
+copied_entries AS (
+    INSERT INTO opc_transcript_entry
+        (thread_id, checkpoint_ns, transcript_id, seq, message_id, type, blob)
+    SELECT %(target)s, e.checkpoint_ns, e.transcript_id, e.seq, e.message_id, e.type, e.blob
+    FROM needed_transcripts n
+    JOIN opc_transcript_entry e
+      ON e.thread_id = %(source)s AND e.checkpoint_ns = n.checkpoint_ns
+     AND e.transcript_id = n.transcript_id AND e.seq <= n.head
+),
+copied_pointers AS (
+    INSERT INTO opc_transcript_ref
+        (thread_id, checkpoint_ns, channel, version, transcript_id, head)
+    SELECT %(target)s, checkpoint_ns, channel, version, transcript_id, head
+    FROM pointers WHERE (SELECT go FROM go)
 )"""  # noqa: S608 -- interpolates only callers' fixed fragments
 
 
@@ -332,7 +382,7 @@ _COPY_WRITES = copy_rows_sql(
 # the total of checkpoint, blob and write rows it copied (compared with
 # COPY_TARGET_ROWS_SQL's total).
 COPY_THREAD_SQL: LiteralString = f"""
-WITH state AS (
+WITH RECURSIVE state AS (
     SELECT {TARGET_OCCUPIED},
            EXISTS (SELECT 1 FROM opc_patching_off)
            AND (EXISTS (SELECT 1 FROM checkpoint_blobs
@@ -880,7 +930,10 @@ ORDER BY thread_id FOR UPDATE
 DELETE_THREADS_SQL: LiteralString = """
 WITH c AS (DELETE FROM checkpoints WHERE thread_id = ANY (%(thread_ids)s)),
      b AS (DELETE FROM checkpoint_blobs WHERE thread_id = ANY (%(thread_ids)s)),
-     h AS (DELETE FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s))
+     h AS (DELETE FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s)),
+     te AS (DELETE FROM opc_transcript_entry WHERE thread_id = ANY (%(thread_ids)s)),
+     tr AS (DELETE FROM opc_transcript_ref WHERE thread_id = ANY (%(thread_ids)s)),
+     t AS (DELETE FROM opc_transcript WHERE thread_id = ANY (%(thread_ids)s))
 DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
 """
 
@@ -988,6 +1041,15 @@ del_blobs AS (
 ),
 del_writes AS (
     DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM gone)
+),
+del_entries AS (
+    DELETE FROM opc_transcript_entry WHERE thread_id IN (SELECT thread_id FROM gone)
+),
+del_refs AS (
+    DELETE FROM opc_transcript_ref WHERE thread_id IN (SELECT thread_id FROM gone)
+),
+del_transcripts AS (
+    DELETE FROM opc_transcript WHERE thread_id IN (SELECT thread_id FROM gone)
 )
 SELECT EXISTS (SELECT 1 FROM gone) AS swept
 """
@@ -1137,7 +1199,10 @@ blobs AS (
                       WHERE n.checkpoint_ns = b.checkpoint_ns AND n.channel = b.channel
                         AND n.version = b.version)
 )
-SELECT count(*) AS deleted FROM gone
+SELECT count(*) AS deleted,
+       -- the caller then deletes the transcripts nothing reads any more
+       EXISTS (SELECT 1 FROM opc_transcript WHERE thread_id = %(thread_id)s) AS transcripts
+FROM gone
 """
 
 

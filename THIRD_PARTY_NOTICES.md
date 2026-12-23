@@ -1,6 +1,6 @@
 # Third-party notices
 
-This project includes code from the following project.
+This project includes code from the following projects.
 
 ## langgraph-checkpoint-postgres
 
@@ -9,7 +9,15 @@ This project includes code from the following project.
 - What is included: the schema migration statements in
   `src/open_postgres_checkpointer/_migrations.py` (`MIGRATIONS`), copied from
   `langgraph/checkpoint/postgres/base.py`, so this saver creates the same tables upstream does.
-- License: MIT
+- License: MIT, below
+
+## langgraph-checkpoint-conformance
+
+- Source: <https://github.com/langchain-ai/langgraph/tree/main/libs/checkpoint-conformance>
+- Version: 0.0.3
+- What is included: `tests/fixtures/transcript_cases.json`, a copy of
+  `langgraph/checkpoint/conformance/spec/transcript_cases.json`. It is used by the tests only.
+- License: MIT, below
 
 ```text
 MIT License

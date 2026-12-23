@@ -62,7 +62,10 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
   saver checks the recorded head and refuses a head it does not know.
 - **Our tables**, tracked in a migration ledger of our own: `opc_blob_patch` (which stored value is
   a patch, and against which full copy), `opc_thread_head` (fence generation, head checkpoint and
-  last-write time per thread) and `opc_patching_off` (the switch `rehydrate` sets).
+  last-write time per thread) and `opc_patching_off` (the switch `rehydrate` sets). Three more,
+  `opc_transcript`, `opc_transcript_entry` and `opc_transcript_ref`, hold the messages of
+  langgraph's beta `TranscriptChannel` and stay empty without one
+  ([ADR-0067](adr/0067-transcript-storage.md)).
 - **Patches live in upstream's `checkpoint_blobs`** under the type tag `opc:zstd-patch:<type>`, and
   saver-compressed full copies under `opc:zstd:<type>`. The side table's foreign key to the base row
   is `DEFERRABLE INITIALLY DEFERRED`; an immediate key would make upstream's `delete_thread` fail on

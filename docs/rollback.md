@@ -13,6 +13,10 @@ Deploy upstream's saver; nothing needs rewriting. Our tables stay until you drop
 `rehydrate` rewrites every patch, every compressed full copy and every compressed pending write
 as the row upstream's saver would have written, and deletes the side rows naming them.
 
+`rehydrate` cannot rewrite the messages of a `TranscriptChannel` (beta) yet. While any thread holds
+one it raises `CheckpointerError` and changes nothing; delete those threads first
+([ADR-0067](adr/0067-transcript-storage.md)).
+
 1. **Size it.** A dry run changes nothing and prints a `RehydrateReport`: the rows it would
    rewrite (`patches`, `full_copies`, `writes`), the bytes they take now (`stored_bytes`) and
    the bytes they take as upstream's rows (`rewritten_bytes`, the figure to check against free
@@ -68,7 +72,8 @@ head rows, so drop them only after the last one stops:
 
 ```sql
 DROP INDEX CONCURRENTLY IF EXISTS opc_checkpoints_root_latest;
-DROP TABLE IF EXISTS opc_blob_patch, opc_thread_head, opc_patching_off, opc_migrations;
+DROP TABLE IF EXISTS opc_blob_patch, opc_thread_head, opc_patching_off, opc_migrations,
+    opc_transcript, opc_transcript_entry, opc_transcript_ref;
 DROP SEQUENCE IF EXISTS opc_head_seq;
 ```
 

@@ -59,7 +59,8 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
 
 1. **Run `setup()` once, from one process** (or from a release job / init container with
    `opc setup`). It applies upstream's migrations and ours (our
-   tables are `opc_migrations`, `opc_blob_patch`, `opc_patching_off` and `opc_thread_head`, the
+   tables are `opc_migrations`, `opc_blob_patch`, `opc_patching_off`, `opc_thread_head`,
+   `opc_transcript`, `opc_transcript_entry` and `opc_transcript_ref`, the
    sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
    row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
    `UniqueViolation`; ours retries for up to 120 seconds, then raises `MigrationError`. Run
@@ -561,6 +562,12 @@ on PostgreSQL 16, run before the first release.
   growth.
 - A subgraph call stores its whole input, and its first value, as full copies each call
   (an open follow-up).
+- A graph with a `TranscriptChannel` (beta, `langgraph` 1.3.3) cannot run in full-copies mode, its
+  threads cannot be exported, and `rehydrate` does not start while one exists. A prune keeps every
+  message of a transcript that a checkpoint left still reads, also messages only a deleted
+  checkpoint read. Stop every older version of this saver before a graph uses the channel: one
+  still running deletes or copies a thread without its messages
+  ([ADR-0067](adr/0067-transcript-storage.md)).
 
 The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#numbers)
 and the [design notes](design/README.md).
@@ -657,10 +664,12 @@ What the saver stores beside upstream's rows:
 - **Tables.** `opc_blob_patch` names each patch's base, which is always a full copy, so a read
   applies at most one patch (index `opc_blob_patch_base`). `opc_patching_off` holds `rehydrate`'s
   switch. `opc_thread_head` and the sequence `opc_head_seq` hold each thread's head and
-  generation, for `ThreadConflictError` and expiry. The partial index
+  generation, for `ThreadConflictError` and expiry. `opc_transcript`, `opc_transcript_entry` and
+  `opc_transcript_ref` hold the messages of a `TranscriptChannel`, and are empty without one
+  ([ADR-0067](adr/0067-transcript-storage.md)). The partial index
   `opc_checkpoints_root_latest` on `checkpoints` serves thread listing.
 - **Migration ledger.** Our tables come from our own migrations, recorded in `opc_migrations`
-  (version 9 in this release). Upstream's ledger, `checkpoint_migrations`, records only
+  (version 12 in this release). Upstream's ledger, `checkpoint_migrations`, records only
   upstream's migrations.
 
 **What a version promises.** From 1.0.0 on, the stored format (the type tags, the frames and

@@ -21,6 +21,12 @@ from .conftest import assert_conformance
 pytestmark = pytest.mark.integration
 
 
+def _skip(full_copies: bool) -> frozenset[str]:
+    """Full-copies mode refuses transcripts, whose rows upstream's saver cannot read. The
+    suite tests them from 0.0.3 on."""
+    return frozenset({"transcript"} if full_copies else ())
+
+
 async def test_our_saver_passes_conformance(db: str, full_copies: bool) -> None:
     async def our_saver():
         async with AsyncOpenPostgresCheckpointer.from_conn_string(
@@ -29,7 +35,9 @@ async def test_our_saver_passes_conformance(db: str, full_copies: bool) -> None:
             yield saver
 
     await assert_conformance(
-        f"AsyncOpenPostgresCheckpointer, full_copies_only={full_copies}", our_saver
+        f"AsyncOpenPostgresCheckpointer, full_copies_only={full_copies}",
+        our_saver,
+        skip=_skip(full_copies),
     )
 
 
@@ -41,4 +49,6 @@ async def test_the_sync_saver_passes_conformance(db: str, full_copies: bool) -> 
             yield AsAsync(saver)
 
     # every capability detected: one AsAsync does not override would otherwise pass
-    await assert_conformance("OpenPostgresCheckpointer", sync_saver)
+    await assert_conformance(
+        "OpenPostgresCheckpointer", sync_saver, skip=_skip(full_copies)
+    )

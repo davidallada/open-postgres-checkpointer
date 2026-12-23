@@ -45,7 +45,7 @@ import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer import _connection, _patch, _sql, _transcripts
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_head
 
@@ -311,7 +311,9 @@ async def rehydrate(
     Raises:
         ValueError: `batch_bytes` is less than 1.
         PoolConfigError: `conn_kwargs` sets `autocommit=False`.
-        CheckpointerError: rows in this saver's format remain after all passes finish.
+        CheckpointerError: rows in this saver's format remain after all passes finish, or
+            a thread holds a `TranscriptChannel`, which it cannot rewrite yet; found at the
+            start, nothing was changed.
     """
     if batch_bytes < 1:
         msg = f"batch_bytes must be at least 1; got {batch_bytes!r}"
@@ -320,11 +322,14 @@ async def rehydrate(
     report = RehydrateReport()
     async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
         await check_head(conn)
+        await _transcripts.refuse_rehydrate(conn)
 
         # 1. Turn patching off. 2. Wait out the transactions that started before.
         if not dry_run:
             await conn.execute(_sql.PATCHING_OFF_SQL)
             await _wait_for_older_transactions(conn)
+            # again: one of those may have stored a transcript, and none can from now on
+            await _transcripts.refuse_rehydrate(conn)
 
         # 3. Rewrite patches, then full copies, then pending writes, a batch at a time.
         passes: tuple[_Pass, ...] = (

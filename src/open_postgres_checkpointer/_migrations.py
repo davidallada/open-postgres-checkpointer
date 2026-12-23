@@ -184,6 +184,41 @@ ON CONFLICT (thread_id) DO NOTHING""",
     """ALTER TABLE opc_thread_head
     ADD COLUMN IF NOT EXISTS claim_id text,
     ADD COLUMN IF NOT EXISTS claim_seq bigint""",
+    # Versions 10 to 12 (ADR-0067): the messages of langgraph's TranscriptChannel, empty
+    # until a graph uses one (`_transcripts.py`). No key references upstream's tables or
+    # opc_thread_head: that would add a trigger to rows every graph writes and deletes.
+    """CREATE TABLE IF NOT EXISTS opc_transcript (
+    thread_id            text NOT NULL,
+    checkpoint_ns        text NOT NULL,
+    transcript_id        text NOT NULL,
+    parent_transcript_id text,     -- set on a fork: it shares the parent's entries
+    fork_seq             integer,  -- up to this seq, and adds its own after it
+    PRIMARY KEY (thread_id, checkpoint_ns, transcript_id),
+    CHECK ((parent_transcript_id IS NULL) = (fork_seq IS NULL)),
+    FOREIGN KEY (thread_id, checkpoint_ns, parent_transcript_id) REFERENCES opc_transcript
+)""",
+    """CREATE TABLE IF NOT EXISTS opc_transcript_entry (
+    thread_id     text NOT NULL,
+    checkpoint_ns text NOT NULL,
+    transcript_id text NOT NULL,
+    seq           integer NOT NULL,
+    message_id    text NOT NULL,
+    type          text NOT NULL,
+    blob          bytea NOT NULL,
+    PRIMARY KEY (thread_id, checkpoint_ns, transcript_id, seq),
+    FOREIGN KEY (thread_id, checkpoint_ns, transcript_id) REFERENCES opc_transcript
+)""",
+    # each pointer in checkpoint_blobs, readable without the application's serde
+    """CREATE TABLE IF NOT EXISTS opc_transcript_ref (
+    thread_id     text NOT NULL,
+    checkpoint_ns text NOT NULL,
+    channel       text NOT NULL,
+    version       text NOT NULL,
+    transcript_id text NOT NULL,
+    head          integer NOT NULL,
+    PRIMARY KEY (thread_id, checkpoint_ns, channel, version),
+    FOREIGN KEY (thread_id, checkpoint_ns, transcript_id) REFERENCES opc_transcript
+)""",
 )
 #: The newest version of ours that this saver knows. A database whose ``opc_migrations``
 #: records a higher one is refused.
