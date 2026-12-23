@@ -250,7 +250,9 @@ async def call(seconds):
 
 def leave(*_):
     stack.close()
-    print(answers, thread.is_alive(), flush=True)
+    ended = not thread.is_alive()
+    caller.join(5)  # it has its answer, and only has to note it
+    print(answers, ended, flush=True)
     sys.exit(0)
 
 signals = [signal.SIGTERM]
@@ -260,7 +262,8 @@ def signal_at_the_end(phase, _info):
         signal.raise_signal(signals.pop())
 
 signal.signal(signal.SIGTERM, leave)
-threading.Thread(target=lambda: answers.append(saver._run(call(1.5))), daemon=True).start()
+caller = threading.Thread(target=lambda: answers.append(saver._run(call(1.5))), daemon=True)
+caller.start()
 while not saver._gate.calls:
     time.sleep(0.01)
 if os.environ["INTERRUPTED"] == "call":
@@ -285,7 +288,7 @@ def test_leaving_the_block_in_a_signal_handler_waits_for_running_calls(
         timeout=60,
         check=False,
     )
-    assert (child.returncode, child.stdout) == (0, "['answered'] False\n"), child.stderr
+    assert (child.returncode, child.stdout) == (0, "['answered'] True\n"), child.stderr
 
 
 def test_a_sync_history_hands_out_the_entries_before_a_value_it_cannot_read(
