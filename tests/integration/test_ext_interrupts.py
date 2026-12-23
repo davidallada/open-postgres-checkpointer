@@ -10,11 +10,13 @@ checked after every one, on threads written by upstream's saver and by ours, in 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import operator
-from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict, cast
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.func import entrypoint, task
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from psycopg import AsyncConnection, sql
@@ -193,9 +195,13 @@ def _names(threads: list[InterruptedThread]) -> list[str]:
 
 
 async def _check(
-    reader: AsyncOpenPostgresCheckpointer, state: StateSnapshot, thread: str
+    reader: AsyncOpenPostgresCheckpointer,
+    state: StateSnapshot,
+    thread: str,
+    hidden: frozenset[str] = frozenset(),
 ) -> ThreadStatus:
-    """Both functions say of ``thread`` what ``state``, the graph's own, says."""
+    """Both functions say of ``thread`` what ``state``, the graph's own, says; the listing
+    adds the interrupts that ask ``hidden``, which ``aget_state`` leaves out."""
     status = (await aget_thread_statuses(reader, [thread]))[thread]
     assert status.interrupted == bool(state.interrupts)
     assert status.errored == any(task.error is not None for task in state.tasks)
@@ -209,14 +215,18 @@ async def _check(
     }
     assert (status.metadata, status.created_at) == (state.metadata, state.created_at)
 
+    # each interrupt once, although a `@task` and its caller both store it
     listed = [t for t in await _listed(reader) if _names([t]) == [thread]]
     if not state.interrupts:
         assert listed == []
         return status
     (entry,) = listed
+    extra = [i for i in entry.interrupts if i.value in hidden]
+    assert {i.value for i in extra} == hidden
     assert sorted(entry.interrupts, key=lambda i: i.id) == sorted(
-        state.interrupts, key=lambda i: i.id
+        [*state.interrupts, *extra], key=lambda i: i.id
     )
+    assert len({i.id for i in entry.interrupts}) == len(entry.interrupts)
     assert (entry.config, entry.metadata, entry.created_at) == (
         status.config,
         status.metadata,
@@ -255,6 +265,138 @@ async def test_both_equal_aget_state_after_every_step(
                 if (await _check(ours, state, name)).errored:
                     errored.add(name)
     assert errored == {"failed", "failed after the answer", "beside a failed node"}
+
+
+@task
+def _ask_in_task(question: str) -> str:
+    return interrupt(question)
+
+
+@task
+def _ask_in_nested_task(question: str) -> str:
+    return _ask_in_task(question).result()
+
+
+@task
+def _fail_in_task() -> None:
+    msg = "boom"
+    raise ValueError(msg)
+
+
+def _calls_one(state: _Log) -> dict[str, list[str]]:
+    return {"log": [_ask_in_task("ask").result()]}
+
+
+def _calls_nested(state: _Log) -> dict[str, list[str]]:
+    return {"log": [_ask_in_nested_task("ask").result()]}
+
+
+def _calls_three_at_once(state: _Log) -> dict[str, list[str]]:
+    calls = [_ask_in_task(question) for question in "abc"]
+    return {"log": [call.result() for call in calls]}
+
+
+def _catches_a_failure(state: _Log) -> dict[str, list[str]]:
+    with contextlib.suppress(ValueError):
+        _fail_in_task().result()
+    return {"log": [interrupt("ask")]}
+
+
+def _calls_a_failure(state: _Log) -> None:
+    _fail_in_task().result()
+
+
+# name -> (what calls the tasks, then for each input after the first the question it
+# answers, what `aget_state` shows after each input, what it hides, whether it failed)
+_TASK_SCENARIOS: dict[
+    str, tuple[Any, list[str], list[tuple[set[str], set[str], bool]]]
+] = {
+    "one": (_calls_one, ["ask"], [({"ask"}, set(), False), (set(), set(), False)]),
+    "nested": (
+        _calls_nested,
+        ["ask"],
+        [({"ask"}, set(), False), (set(), set(), False)],
+    ),
+    "parallel, answered one by one": (
+        _calls_three_at_once,
+        # `c` first: one that `aget_state` hides can be answered by its id
+        ["c", "a", "b"],
+        [
+            ({"a"}, {"b", "c"}, False),
+            ({"a"}, {"b"}, False),
+            ({"b"}, set(), False),
+            (set(), set(), False),
+        ],
+    ),
+    "caught failure": (
+        _catches_a_failure,
+        ["ask"],
+        [({"ask"}, set(), False), (set(), set(), False)],
+    ),
+    "failure": (_calls_a_failure, [], [(set(), set(), True)]),
+}
+
+
+@pytest.mark.parametrize("durability", ["sync", "async", "exit"])
+@pytest.mark.parametrize("writer", ["ours", "upstream"])
+@pytest.mark.parametrize("caller", ["node", "entrypoint"])
+async def test_both_equal_aget_state_when_tasks_call_tasks(
+    db: str, writer: str, durability: str, caller: str
+) -> None:
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours,
+        AsyncPostgresSaver.from_conn_string(db) as upstream,
+    ):
+        saver = ours if writer == "ours" else upstream
+        for name, (function, answers, expected) in _TASK_SCENARIOS.items():
+            app: Any = (
+                _graph(function).compile(checkpointer=saver)
+                if caller == "node"
+                else cast("Any", entrypoint)(checkpointer=saver)(function)
+            )
+            step: Any = _START
+            for i, (shown, hidden, failed) in enumerate(expected):
+                if i:
+                    (entry,) = [t for t in await _listed(ours) if _names([t]) == [name]]
+                    ids = {q.value: q.id for q in entry.interrupts}
+                    step = Command(resume={ids[answers[i - 1]]: "yes"})
+                try:
+                    await app.ainvoke(step, _config(name), durability=durability)
+                except ValueError as e:
+                    assert str(e) == "boom"  # noqa: PT017 -- only one scenario fails
+                state = await app.aget_state(_config(name))
+                assert {q.value for q in state.interrupts} == shown, (name, i)
+                status = await _check(ours, state, name, frozenset(hidden))
+                assert status.errored == failed, (name, i)
+
+
+@pytest.mark.parametrize("durability", ["sync", "async"])
+async def test_an_answered_node_beside_a_failed_one_no_longer_waits(
+    ours: AsyncOpenPostgresCheckpointer, durability: str
+) -> None:
+    """Its interrupt is still stored, on a checkpoint where nothing waits. The node beside it
+    fails only once the other's write is stored, so that write is never cancelled."""
+    stored = "__interrupt__"
+
+    async def fail(state: _Log) -> None:
+        async with asyncio.timeout(20):
+            while True:
+                saved = await ours.aget_tuple(_config("t"))
+                if saved and stored in {w[1] for w in saved.pending_writes or []}:
+                    _fail(state)
+                await asyncio.sleep(0.01)
+
+    app = _graph(_ask, fail).compile(checkpointer=ours)
+    with pytest.raises(ValueError, match="boom"):
+        await app.ainvoke(_START, _config("t"), durability=durability)
+    status = await _check(ours, await app.aget_state(_config("t")), "t")
+    assert (status.interrupted, status.errored) == (True, True)
+
+    stored = "log"
+    with pytest.raises(ValueError, match="boom"):
+        await app.ainvoke(_RESUME, _config("t"), durability=durability)
+    status = await _check(ours, await app.aget_state(_config("t")), "t")
+    assert (status.interrupted, status.errored) == (False, True)
 
 
 async def test_an_interrupt_in_an_error_handler_is_listed_though_aget_state_omits_it(
