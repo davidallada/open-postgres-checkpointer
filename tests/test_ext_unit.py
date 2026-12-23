@@ -28,6 +28,7 @@ from open_postgres_checkpointer.ext import (
     aget_thread_usage,
     aimport_thread,
     alist_interrupted_threads,
+    aprune_older_than,
     asweep_thin,
     portability,
 )
@@ -114,6 +115,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "archive_expired",
         "arewind_thread",
         "alist_interrupted_threads",
+        "aprune_older_than",
         "asweep_thin",
         "averify",
         "export_thread",
@@ -136,6 +138,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "seed_thread_heads",
         "rewind_thread",
         "list_interrupted_threads",
+        "prune_older_than",
         "sweep_thin",
         "verify",
     }
@@ -237,6 +240,18 @@ async def test_asweep_thin_refuses_arguments_before_reading_anything(
             await asweep_thin(
                 saver, idle_for, keep_last=keep_last, max_threads=max_threads
             )
+
+
+async def test_aprune_older_than_refuses_arguments_before_reading_anything() -> None:
+    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(TypeError, match="not a str"):
+            await aprune_older_than(saver, "t", timedelta(days=1))
+        with pytest.raises(ValueError, match="age must be non-negative"):
+            await aprune_older_than(saver, ["t"], timedelta(seconds=-1))
+        with pytest.raises(ValueError, match="keep_last must be at least 1"):
+            await aprune_older_than(saver, ["t"], timedelta(days=1), keep_last=0)
+        assert await aprune_older_than(saver, [], timedelta(days=1)) == 0
 
 
 async def test_aget_channel_history_validates_limit() -> None:
