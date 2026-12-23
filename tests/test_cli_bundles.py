@@ -146,7 +146,7 @@ def test_inspect_prints_a_name_the_console_cannot_encode(tmp_path: Path) -> None
             + end(checkpoints=0, blobs=0, writes=0)
         )
     )
-    done = subprocess.run(
+    done = subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
         [sys.executable, "-m", "open_postgres_checkpointer", "inspect", str(bundle)],
         env={**os.environ, "PYTHONIOENCODING": "latin-1"},
         capture_output=True,
