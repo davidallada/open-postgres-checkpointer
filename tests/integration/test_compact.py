@@ -848,8 +848,7 @@ async def test_compact_rolls_back_a_seeded_head_row_when_nothing_compresses(
 async def test_compact_raises_the_connections_error_when_it_dies_in_a_rollback(
     db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The batch of a thread whose seeded head row is rolled back ends in a
-    ``psycopg.Rollback``, which psycopg swallows only once the server has rolled back."""
+    """psycopg only logs that a rollback failed, here that of a thread's seeded head row."""
     real = compact_module._compact_step
 
     async def then_the_server_ends_it(
