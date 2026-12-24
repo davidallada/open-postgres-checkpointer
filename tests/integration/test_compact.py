@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+import random
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -32,6 +33,7 @@ from ._lifecycle import (
     messages,
     put_step,
     rows_read,
+    rows_scanned,
     step_value,
 )
 from .conftest import (
@@ -618,8 +620,6 @@ async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
 ) -> None:
     """Passing after_thread=report.last_thread_id lets bounded max_threads loops
     advance past incompressible threads and terminate cleanly."""
-    import random
-
     rng = random.Random(42)
     # Random high-entropy bytes cannot be compressed by zstd, so thread "t-00" remains a
     # candidate row in checkpoint_blobs after compaction.
@@ -742,6 +742,33 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
     assert trunc.has_more is True
     assert trunc.last_thread_id is None
     assert "--after-thread" not in trunc.format_text()
+
+
+@pytest.mark.parametrize(
+    ("thread", "threads"),
+    [("md5(%s || i / 20)", 51), ("left(%s, 0) || 't'", 1)],
+    ids=["many threads", "one thread"],
+)
+async def test_compact_reads_a_mostly_compacted_table_once(
+    db: str, thread: LiteralString, threads: int
+) -> None:
+    """A rerun, once the statistics say every value is ours: the values it still finds do
+    not compress, and stay plain for good."""
+    insert: LiteralString = f"""INSERT INTO checkpoint_blobs
+            (thread_id, channel, version, type, blob)
+        SELECT {thread}, 'm', %s || i, %s, %s FROM generate_series(1, %s) i"""  # noqa: S608 -- fixed expressions
+    incompressible = random.Random(1).randbytes(600)
+    ours_row = ("ours", "v2-", "opc:zstd:msgpack", incompressible, 20_000)
+    await execute(db, insert, ours_row)
+    await execute(db, "ANALYZE")
+    await execute(db, insert, ("plain", "v1-", "msgpack", incompressible, 1_000))
+    before = await rows_scanned(db, "checkpoint_blobs")
+
+    report = await compact(db, dry_run=True)
+
+    assert (report.threads_scanned, report.blobs_unchanged) == (threads, 1_000)
+    # once to find the threads, once to read each one's rows
+    assert await rows_scanned(db, "checkpoint_blobs") - before <= 2.1 * 21_000
 
 
 async def test_compact_never_fences_a_live_run(fresh_db: str) -> None:

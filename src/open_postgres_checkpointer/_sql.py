@@ -1512,6 +1512,15 @@ COMPACT_PATCHING_OFF_SQL: LiteralString = (
     "SELECT EXISTS (SELECT 1 FROM opc_patching_off)"
 )
 
+# Sent in each transaction of compact's before its scans, which are to walk an index in key
+# order and stop at their LIMIT. Where the statistics say that few rows are left to compress,
+# the planner reads and sorts all the rows after the last key instead, once for each page and
+# each candidate thread. Without jit: the one sort left, which merges the candidates, would
+# then look so expensive that Postgres compiles the statement.
+COMPACT_KEY_ORDER_SQL: LiteralString = (
+    "SELECT set_config('enable_sort', 'off', true), set_config('jit', 'off', true)"
+)
+
 # Candidate threads holding at least one plain, non-internal blob or pending write large
 # enough to attempt compression, walked via loose index scans on checkpoint_blobs_pkey and
 # checkpoint_writes_pkey and merged inside PostgreSQL so ordering and deduplication follow

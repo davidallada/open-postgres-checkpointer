@@ -538,6 +538,7 @@ async def _compact_thread(
                         return
                     if lock_status == "missing":
                         return
+                await conn.execute(_sql.COMPACT_KEY_ORDER_SQL)
 
                 remaining = batch_bytes
                 if not blobs.done:
@@ -591,7 +592,8 @@ async def _fetch_candidate_threads(
     }
     if after_thread is not None:
         params["after_thread"] = after_thread
-    async with conn.cursor(row_factory=tuple_row) as cur:
+    async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(_sql.COMPACT_KEY_ORDER_SQL)
         await cur.execute(
             _sql.COMPACT_CANDIDATE_THREADS_SQL.format(after=after_sql), params
         )
