@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
+  run had called the subgraph, its next call began from nothing, and one already going on from it could lose
+  its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest
+  root checkpoint does ([ADR-0077](docs/adr/0077-a-subgraphs-own-history-outlives-its-run.md)).
 - `adelete_thread` and `aprune(strategy="delete")` no longer leave part of a thread behind when they race
   this saver's first run on a thread `langgraph-checkpoint-postgres` created. What stayed read back
   without the values that run had not changed. Now the delete takes what the run saved with it, or the run

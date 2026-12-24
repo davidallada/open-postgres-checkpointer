@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import operator
 import uuid
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import TASKS
+from langgraph.graph import END, START, StateGraph
 from psycopg.errors import SerializationFailure
 
 from open_postgres_checkpointer import (
@@ -64,11 +67,22 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
+
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.base import (
+        ChannelVersions,
+        Checkpoint,
+        CheckpointMetadata,
+    )
 
     from .conftest import UpstreamWrittenDb
 
 pytestmark = pytest.mark.integration
+
+
+def _extend(state: Any, writes: Sequence[Any]) -> Any:
+    return [*state, *(line for write in writes for line in write)]
 
 
 @asynccontextmanager
@@ -196,6 +210,137 @@ async def test_a_deleted_runs_subgraph_call_goes_with_it_in_the_thread_and_its_c
     for thread in ("t", "dst"):
         assert await read_back(saver, thread) == {k: before[k] for k in kept}, thread
         assert await namespaces(db, thread) == {ns for ns, _ in kept}, thread
+
+
+class _Memory(TypedDict):
+    plain: Annotated[list[str], operator.add]
+    delta: Annotated[list[str], DeltaChannel(_extend)]
+
+
+class _Told(TypedDict):
+    told: str
+
+
+def _remembering_app(saver: AsyncOpenPostgresCheckpointer) -> Any:
+    """A graph whose subgraph notes each run told to ``"remember"``, in a history of its own
+    (``checkpointer=True``)."""
+
+    def note(state: _Memory) -> _Memory:
+        line = f"note-{len(state['plain'])}"
+        return {"plain": [line], "delta": [line]}
+
+    memory: Any = StateGraph(_Memory)
+    memory.add_node("note", note)
+    memory.add_edge(START, "note")
+    memory.add_edge("note", END)
+    subgraph = memory.compile(checkpointer=True)
+
+    async def call(state: _Told) -> dict[str, Any]:
+        if state["told"] == "remember":
+            await subgraph.ainvoke({"plain": [], "delta": []})
+        return {}
+
+    app: Any = StateGraph(_Told)
+    app.add_node("call", call)
+    app.add_edge(START, "call")
+    app.add_edge("call", END)
+    return app.compile(checkpointer=saver)
+
+
+async def _run(
+    app: Any, run_id: str, told: str = "remember", durability: str = "sync"
+) -> None:
+    await app.ainvoke({"told": told}, config("t", run_id=run_id), durability=durability)
+
+
+async def _notes(app: Any) -> _Memory:
+    return (await app.aget_state(config("t", checkpoint_ns="call"))).values
+
+
+async def test_a_subgraph_goes_on_from_its_own_history_when_the_run_that_stored_it_goes(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _remembering_app(saver)
+    await _run(app, "A")
+    await _run(app, "B", told="nothing")
+
+    await saver.adelete_for_runs(["A"])
+
+    await _run(app, "C")
+    assert await _notes(app) == {
+        "plain": ["note-0", "note-1"],
+        "delta": ["note-0", "note-1"],
+    }
+
+
+class _DeletesARun(AsyncOpenPostgresCheckpointer):
+    """Deletes the run named in ``victim`` before the next subgraph put: the subgraph has read
+    its newest checkpoint and stored nothing yet."""
+
+    victim: str | None = None
+
+    async def aput(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    ) -> RunnableConfig:
+        if self.victim and config.get("configurable", {})["checkpoint_ns"]:
+            victim, self.victim = self.victim, None
+            await self.adelete_for_runs([victim])
+        return await super().aput(config, checkpoint, metadata, new_versions)
+
+
+async def test_a_subgraph_of_a_live_run_keeps_the_history_it_read_when_that_run_goes(
+    db: str,
+) -> None:
+    async with _DeletesARun.from_conn_string(db) as saver:
+        app = _remembering_app(saver)
+        await _run(app, "A")
+        saver.victim = "A"
+
+        await _run(app, "B")
+
+        assert saver.victim is None
+        assert await _notes(app) == {
+            "plain": ["note-0", "note-1"],
+            "delta": ["note-0", "note-1"],
+        }
+
+
+async def test_state_younger_than_the_newest_root_checkpoint_stays_for_a_run_that_read_it(
+    db: str,
+) -> None:
+    """As a run leaves it that the fence refused, or that stopped at an interrupt again: its
+    subgraph stored a checkpoint, and no root one followed. The run that read it has saved no
+    root checkpoint either (``durability="exit"``)."""
+    async with _DeletesARun.from_conn_string(db) as saver:
+        app = _remembering_app(saver)
+        await _run(app, "A")
+        late = config("t", checkpoint_ns="call", run_id="stopped")
+        await app.aupdate_state(late, {"plain": ["late"], "delta": ["late"]})
+        saver.victim = "stopped"
+
+        await _run(app, "B", durability="exit")
+
+        assert saver.victim is None
+        assert await _notes(app) == {
+            "plain": ["note-0", "late", "note-2"],
+            "delta": ["note-0", "late", "note-2"],
+        }
+
+
+async def test_a_subgraphs_own_history_goes_back_with_the_thread_when_the_newest_run_goes(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    app = _remembering_app(saver)
+    await _run(app, "A")
+    await _run(app, "B")
+
+    await saver.adelete_for_runs(["B"])
+
+    assert await _notes(app) == {"plain": ["note-0"], "delta": ["note-0"]}
 
 
 async def test_unmatched_runs_and_other_threads_are_untouched(

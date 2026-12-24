@@ -1381,6 +1381,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         - What a kept checkpoint reads stays: a deleted checkpoint's full copy while a kept
           patch rests on it, and on a ``DeltaChannel`` thread every checkpoint, deleted run
           or not, that a kept checkpoint's history walks through back to its snapshot.
+        - The newest checkpoint of a subgraph with a history of its own
+          (``checkpointer=True``) stays while the thread's newest root checkpoint does: the
+          subgraph goes on from it, whichever run stored it. To delete the newest run and
+          older ones, name them in one call; otherwise that checkpoint can be left behind.
         - A copied thread (``acopy_thread``) carries its source's run ids, so its
           checkpoints match too.
         - The stored values each namespace's newest checkpoint names stay even when that
@@ -1400,8 +1404,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
           ``setup()``, and this saver has neither written nor seeded, a run whose first put
           or write comes just before the delete, or is under way, may not be refused, nor one
           that reads the thread then. Either can lose its ``DeltaChannel`` values.
-        - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
-          deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
+        - A subgraph with a history of its own is not refused. When the thread's newest root
+          checkpoint goes under a run that has saved none of its own yet, as with
+          ``durability="exit"`` or in the first step after a resume, that run is refused,
+          but what its subgraph saved can lack its older ``DeltaChannel`` values.
 
         The count matched and deleted is logged at INFO.
 
@@ -1425,11 +1431,18 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         def policy(rows: Sequence[DictRow]) -> set[tuple[str, str]]:
             matched_rows = [r for r in rows if r["run_id"] in runs]
             matched_per_thread.append(len(matched_rows))
-            return {
+            kept = {
                 (r["checkpoint_ns"], r["checkpoint_id"])
                 for r in rows
                 if r["run_id"] not in runs
             }
+            # The next run of a subgraph with a history of its own (`checkpointer=True`: no
+            # task id in its namespace) goes on from its newest checkpoint, whichever run
+            # stored it. It stays while the thread's newest root checkpoint does (ADR-0077).
+            newest = {r["checkpoint_ns"]: r["checkpoint_id"] for r in reversed(rows)}
+            if ("", newest.get("")) in kept:
+                kept |= {(ns, i) for ns, i in newest.items() if ":" not in ns}
+            return kept
 
         self._base_cache.drop_threads({row["thread_id"] for row in thread_rows})
         deleted = 0
@@ -1437,8 +1450,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             deleted += await self._retain(row["thread_id"], policy)
         _log.info(
             "delete_for_runs: %d checkpoints of %d runs matched in %d threads; %d checkpoints "
-            "deleted (a matched checkpoint a kept one reads stays; a subgraph call goes with "
-            "its root)",
+            "deleted (a matched checkpoint a kept one reads stays, as does the one a "
+            "checkpointer=True subgraph goes on from, while the thread's newest root "
+            "checkpoint stays; a subgraph call goes with its root)",
             sum(matched_per_thread),
             len(runs),
             len(thread_rows),
