@@ -2148,10 +2148,11 @@ def _run_prune(args: argparse.Namespace) -> None:
 
 
 def _run_delete(args: argparse.Namespace) -> None:
+    from open_postgres_checkpointer.ext import matching
+
     metadata_filter = _filter_from_args(args, args.parser)
     conn_kwargs = _conn_kwargs_from_args(args, args.parser)
-    result = _run_async(
-        "delete",
+    coro = (
         _delete(
             args.conninfo,
             thread_ids=args.thread_ids,
@@ -2164,8 +2165,11 @@ def _run_delete(args: argparse.Namespace) -> None:
             metadata_filter=metadata_filter,
             yes=args.yes,
             conn_kwargs=conn_kwargs,
-        ),
+        )
     )
+    # says why a thread failed that can fail again on every run
+    with _warnings_on_stderr("delete", matching.__name__):
+        result = _run_async("delete", coro)
     verb = "Deleted" if args.yes else "Would delete"
     text = (
         json.dumps(result, indent=2)

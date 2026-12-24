@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from psycopg import DataError
-from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext.retention import prune_each
 
 if TYPE_CHECKING:
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,8 +31,9 @@ class DeleteReport:
     `thread_id` order."""
     failed: tuple[str, ...]
     """Threads left whole because their delete failed with `ForeignKeyViolation`,
-    `SerializationFailure` or `DeadlockDetected`. They still match: a new pass from the
-    start tries them again."""
+    `SerializationFailure` or `DeadlockDetected`, or ran into the server's
+    `statement_timeout` or `lock_timeout`, which is also logged, since it can happen on every
+    pass. They still match: a new pass from the start tries them again."""
     more: bool
     """Whether more matching threads were found than the call's `max_threads`."""
     last_thread_id: str | None
@@ -88,9 +92,9 @@ async def adelete_threads_matching(
     still going can also write to a thread after its delete. So stop the runs that write
     this metadata first, and end with a dry run that names no thread.
 
-    An error other than those `failed` lists, a `lock_timeout` say, ends the call without a
-    report of the threads it had already deleted. It is safe to call again: those no longer
-    match.
+    An error other than those `failed` lists, a lost connection or a cancel with
+    `pg_cancel_backend` say, ends the call without a report of the threads it had already
+    deleted. It is safe to call again: those no longer match.
 
     No index serves the match: each call reads the `checkpoints` table, at most once. On a
     large table, raise `max_threads` to make fewer calls.
@@ -128,16 +132,19 @@ async def adelete_threads_matching(
         raise ValueError(msg) from e
     picked: list[str] = [row["thread_id"] for row in rows[:max_threads]]
     # 2. Delete each on its own, so one that fails does not keep the others.
-    failed: list[str] = []
+    deleted = picked
     if not dry_run:
-        for thread_id in picked:
-            try:
-                await saver.adelete_thread(thread_id)
-            except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
-                failed.append(thread_id)
+        deleted = await prune_each(
+            picked,
+            saver.adelete_thread,
+            lambda thread_id, e: _log.warning(
+                "thread %r was not deleted: %s", thread_id, e
+            ),
+        )
+    gone = set(deleted)
     return DeleteReport(
-        thread_ids=tuple(t for t in picked if t not in failed),
-        failed=tuple(failed),
+        thread_ids=tuple(deleted),
+        failed=tuple(t for t in picked if t not in gone),
         more=len(rows) > max_threads,
         last_thread_id=picked[-1] if picked else None,
     )

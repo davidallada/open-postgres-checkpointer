@@ -33,8 +33,9 @@ async def prune_each(
     prune: Callable[[str], Awaitable[object]],
     warn: Callable[[str, Error], None],
 ) -> list[str]:
-    """``prune`` each thread, going on past one that fails for a reason of its own. Returns
-    the threads that did not. One per call: a prune of several stops at the first that fails.
+    """``prune`` (or delete) each thread, going on past one that fails for a reason of its own.
+    Returns the threads that did not. One per call: a prune of several stops at the first that
+    fails.
 
     ``warn`` is called for one that can fail on every pass, unlike one that another
     transaction changed meanwhile: a stored value Postgres cannot read, and a statement or

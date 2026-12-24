@@ -105,7 +105,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0047](0047-fence-aput-writes.md) | Fence `aput_writes` with a per-read claim | Accepted (amended by [ADR-0074](0074-fence-by-what-the-run-saw.md)) |
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
-| [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Proposed |
+| [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Proposed (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
 | [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Proposed |
 | [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Proposed |
 | [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
@@ -127,11 +127,12 @@ record three earlier decisions that had no number. The design and its current st
 | [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Proposed (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md)) |
 | [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |
 | [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Proposed |
-| [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed |
+| [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
 | [0074](0074-fence-by-what-the-run-saw.md) | The fence admits a run only on what it has seen | Accepted (amended by [ADR-0076](0076-deleting-the-newest-run-moves-the-fence.md)) |
 | [0075](0075-delta-history-client-cpu.md) | A delta history's small writes decompress on the event loop | Accepted |
 | [0076](0076-deleting-the-newest-run-moves-the-fence.md) | Deleting a thread's newest run moves the fence | Accepted |
 | [0077](0077-a-subgraphs-own-history-outlives-its-run.md) | A subgraph's own history outlives the run that stored it | Accepted |
 | [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |
-| [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed |
+| [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed (extended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
 | [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Proposed |
+| [0087](0087-bulk-commands-go-on-past-a-thread.md) | Bulk commands go on past a thread they cannot finish | Proposed |

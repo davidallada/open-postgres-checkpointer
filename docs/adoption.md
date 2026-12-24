@@ -483,8 +483,11 @@ refuses calls in child processes with `CheckpointerError`.
   - A thread none of whose checkpoints carries the key, because no run passed it or pruning removed the
     ones that did, is not found. Nor is one that holds only pending writes. Copies outside the
     database, such as bundles from `opc archive` and backups, are yours to delete.
-  - `report.failed` names threads whose delete collided with another transaction. Run it again.
-  - Any other error, a `lock_timeout` say, ends the call without a report of the threads it had already
+  - `report.failed` names threads whose delete collided with another transaction or ran into the server's
+    `statement_timeout` or `lock_timeout`; a timeout is also logged
+    ([ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). Run it again, with a longer
+    timeout for a thread that is too large for this one.
+  - Any other error, a lost connection say, ends the call without a report of the threads it had already
     deleted. It is safe to run again: those no longer match.
   - Each call reads the `checkpoints` table, at most once, since no index serves the match. On a large
     table raise `max_threads` (100 by default) to make fewer calls.
@@ -842,7 +845,8 @@ opc delete --filter '{"user_id": "u1"}' --yes      # deletes them
 ```
 
 With `--filter`, each thread goes in its own transaction. One whose delete collides with another
-transaction is kept and named on stderr, the rest are deleted, and the exit code is 1: run it again.
+transaction or runs into the server's `statement_timeout` or `lock_timeout` is kept and named on stderr,
+the rest are deleted, and the exit code is 1: run it again.
 What the filter matches, copies of a thread included, is under "Closing an account" in
 [Behaviour that differs](#behaviour-that-differs-from-upstreams-saver).
 
