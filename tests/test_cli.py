@@ -6,10 +6,17 @@ import argparse
 import asyncio
 import io
 import json
+import os
 import subprocess
 import sys
-from contextlib import asynccontextmanager
+from contextlib import (
+    asynccontextmanager,
+    contextmanager,
+    redirect_stderr,
+    redirect_stdout,
+)
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import psycopg
@@ -19,6 +26,7 @@ from open_postgres_checkpointer import (
     MigrationError,
     SweepReport,
     __version__,
+    _console,
     _migrations,
 )
 from open_postgres_checkpointer import calibrate as calibrate_module
@@ -28,7 +36,7 @@ from open_postgres_checkpointer import rehydrate as rehydrate_module
 from open_postgres_checkpointer.ext import SeedReport
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Generator
 
 
 # ── Duration parsing ────────────────────────────────────────────────────────────────────
@@ -806,8 +814,9 @@ _DATABASE_COMMANDS = {
         "postgresql://u:not-a-real-pw@[::1/db",
         "postgresql://u:not-a-real-pw@[::1]x/db",
         "host=h password=two not-a-real-pw",
+        "postgresql://u:two@not-a-real-pw@h/db",
     ],
-    ids=["open-bracket", "after-bracket", "unquoted-space"],
+    ids=["open-bracket", "after-bracket", "unquoted-space", "plain-at"],
 )
 def test_a_malformed_conninfo_is_refused_without_its_password(
     capsys: pytest.CaptureFixture[str], command: str, conninfo: str
@@ -820,6 +829,49 @@ def test_a_malformed_conninfo_is_refused_without_its_password(
     assert "the connection string is malformed" in err
     leaked = "not-a-real-pw" in err
     assert not leaked, "stderr holds the password"
+
+
+@pytest.mark.parametrize("database", ["", "/db"])
+@pytest.mark.parametrize(
+    "password",
+    ["a@b", "a@b@c", "@a", "a@b:c", "a:b@c", "a/b", "a@b/c", "a/b@c", "a@b#c", "a?b@c"],
+)
+def test_a_uri_libpq_splits_inside_the_password_is_refused(
+    password: str, database: str
+) -> None:
+    """Else libpq looks for a host named after the rest of the password, and says so."""
+    with pytest.raises(psycopg.ProgrammingError, match="write an '@'") as refused:
+        _console.check_conninfo(f"postgresql://u:{password}@h.invalid{database}")
+    assert "h.invalid" not in str(refused.value)
+
+
+def test_a_plain_at_in_a_uris_database_name_is_refused() -> None:
+    """It cannot be told from a password with a "/"."""
+    with pytest.raises(psycopg.ProgrammingError, match="database name as %40"):
+        _console.check_conninfo("postgresql://u:p" + "@h/db@x")
+
+
+@pytest.mark.parametrize(
+    "conninfo",
+    [
+        "",
+        "postgresql://",
+        "postgresql://h/db",
+        "postgresql://u@h:5432,[::1]:5433/db",
+        "postgresql://u:a%40b%2Fc@h/db",
+        "postgresql://u:a?b@h/db",
+        "postgresql://u:p%40ss@h/db%40x",
+        "postgresql://u:p@h/a%40b%2Fc",
+        "postgresql://u:p@h/db?application_name=a@b/c",
+        "postgresql://u:p@/db?host=/a@b/c",
+        "host=h user=u password=a@b/c:d",
+    ],
+)
+def test_a_conninfo_libpq_reads_as_meant_is_taken(
+    monkeypatch: pytest.MonkeyPatch, conninfo: str
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", "a@b/c")
+    _console.check_conninfo(conninfo)
 
 
 @pytest.mark.parametrize("command", _DATABASE_COMMANDS)
@@ -855,3 +907,80 @@ def test_a_thread_id_the_console_cannot_encode_does_not_fail_finished_work(
 
     sys.stdout.flush()
     assert b"\\u65e5" in printed.getvalue()
+
+
+@contextmanager
+def _unread_stdout() -> Generator[io.TextIOWrapper]:
+    """Stdout is a pipe nobody reads. Closing it fails, as Python's own flush at exit does,
+    unless the command took care of what is left in it."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    with open(writer, "w") as stdout, redirect_stdout(stdout):  # noqa: PTH123 -- a file descriptor
+        yield stdout
+
+
+@pytest.mark.parametrize("threads", [1, 1000], ids=["fits-the-buffer", "does-not"])
+@pytest.mark.parametrize(
+    ("arguments", "failed", "code", "said"),
+    [
+        (["--yes"], False, 141, ""),
+        (["--dry-run"], False, 141, ""),
+        (["--yes"], True, 1, "opc delete: not deleted, run it again: 'kept'\n"),
+        ([], False, 2, "opc delete: nothing was deleted; pass --yes to delete\n"),
+    ],
+    ids=["deleted", "dry-run", "failed", "refused"],
+)
+def test_a_result_nobody_reads_is_no_success_and_hides_no_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    threads: int,
+    code: int,
+    said: str,
+    *,
+    failed: bool,
+) -> None:
+    async def delete(_conninfo: str, **_kwargs: Any) -> dict[str, Any]:
+        rows = [{"thread_id": f"t{i}", "rows": 1} for i in range(threads)]
+        return {"threads": rows, "failed": ["kept"] if failed else []}
+
+    monkeypatch.setattr(cli_module, "_delete", delete)
+    with _unread_stdout(), pytest.raises(SystemExit) as exited:
+        cli_module.main(["delete", "--thread-id=t", *arguments])
+    assert (exited.value.code, capsys.readouterr().err) == (code, said)
+
+
+@pytest.mark.parametrize(("error", "code"), [(KeyboardInterrupt, 130), (ValueError, 1)])
+def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException], code: int
+) -> None:
+    """Ctrl-C also ends the ``tee`` in ``opc threads 2>&1 | tee log``."""
+
+    async def threads(_conninfo: str, **_kwargs: Any) -> dict[str, Any]:
+        raise error
+
+    monkeypatch.setattr(cli_module, "_threads", threads)
+    with _unread_stdout() as pipe, redirect_stderr(pipe):
+        pipe.reconfigure(line_buffering=True)  # as stderr is
+        with pytest.raises(SystemExit) as exited:
+            cli_module.main(["threads"])
+    assert exited.value.code == code
+
+
+@pytest.mark.parametrize("command", ["status", "verify"])
+def test_a_failed_check_nobody_reads_still_exits_with_1(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    found = {"problems": ["x" * 100_000]}  # more than stdout buffers
+
+    async def status(_conninfo: str, **_kwargs: Any) -> object:
+        return SimpleNamespace(ok=False, to_dict=lambda: found)
+
+    async def verify(_conninfo: str, **_kwargs: Any) -> object:
+        return found
+
+    monkeypatch.setattr(cli_module, "_status", status)
+    monkeypatch.setattr(cli_module, "_verify", verify)
+    with _unread_stdout(), pytest.raises(SystemExit) as exited:
+        cli_module.main([command, "--json"])
+    assert exited.value.code == 1
