@@ -66,9 +66,11 @@ Rules a change must keep
 4. No lock in the saver: LangGraph sends one run's puts in order, and two runs on one thread
    meet the fence inside the database.
 5. Serializing, compressing, patching and decoding run on the saver's one codec thread
-   (``_on_codec_thread``), never on the event loop. One exception (ADR-0049):
+   (``_on_codec_thread``), never on the event loop. Two exceptions:
    ``aput_writes`` serializes on the event loop and compresses there
-   too when its writes total at most ``_INLINE_WRITES_BYTES``. The bulk ``ext/`` reads
+   too when its writes total at most ``_INLINE_WRITES_BYTES`` (ADR-0049), and a delta
+   history decompresses up to that many bytes of small writes there before the codec
+   thread deserializes them (ADR-0075). The bulk ``ext/`` reads
    (``aexport_thread``, ``aget_latest_tuples``, ``aget_channel_history``) decode on
    ``asyncio.to_thread`` instead, so they do not hold up live puts and reads.
 
@@ -85,7 +87,7 @@ import uuid
 import warnings
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
@@ -118,6 +120,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
 from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import (
     CheckpointerError,
+    PatchError,
     ThreadConflictError,
 )
 from open_postgres_checkpointer._migrations import check_head, migrate
@@ -161,8 +164,8 @@ _log = logging.getLogger(__name__)
 # Rows read per `alist` round trip; also bounds the values one page holds in memory.
 _LIST_PAGE_SIZE = 100
 
-# An `aput_writes` whose writes serialize to at most this many bytes in all compresses
-# them on the event loop: the codec-thread hop costs more than the work (ADR-0049).
+# The most bytes of pending writes that one `aput_writes` compresses, or one delta history
+# decompresses, on the event loop (rule 5 above).
 _INLINE_WRITES_BYTES: Final = 64 * 1024
 
 
@@ -321,6 +324,31 @@ def _is_cacheable_channel(channel: str) -> bool:
     ``__pregel_tasks`` are never worth caching or patching.
     """
     return not channel.startswith("__")
+
+
+def _inflate_small_writes(rows: Sequence[DictRow]) -> None:
+    """Decompress a delta history's pending writes in place, up to ``_INLINE_WRITES_BYTES``
+    of them in all; the others stay as stored, for the codec thread.
+
+    Called on the event loop: zstd gives the interpreter lock up at every value, and a
+    codec-thread job of many small ones has to win it back from the event loop each time,
+    which costs more than decompressing them (ADR-0075).
+    """
+    left = _INLINE_WRITES_BYTES
+    for row in rows:
+        if row["kind"] != "w" or not row["type"].startswith(_patch.FULL_PREFIX):
+            continue
+        # a frame is stored only when it is smaller than its value: no need to open it
+        if len(row["blob"]) > left:
+            continue
+        # a write that is damaged or records no size is the codec thread's to read or report
+        with suppress(PatchError):
+            size = _patch.frame_len(row["blob"])
+            if size <= left:
+                left -= size
+                row["type"], row["blob"] = _patch.decode(
+                    row["type"], row["blob"], None, "pending write"
+                )
 
 
 def _encode_with_base(
@@ -692,7 +720,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             self._connection() as conn,
             conn.cursor(binary=True, row_factory=dict_row) as cur,
         ):
-            await cur.execute(query, params)
+            await cur.execute(*_sql.shorten(query, params))
             return await cur.fetchall()
 
     async def _fetch_tuples(
@@ -703,7 +731,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             self._connection() as conn,
             conn.cursor(binary=True, row_factory=tuple_row) as cur,
         ):
-            await cur.execute(query, params)
+            await cur.execute(*_sql.shorten(query, params))
             return await cur.fetchall()
 
     # ── writes ──────────────────────────────────────────────────────────────
@@ -2230,6 +2258,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 "channels": list(channels),
             },
         )
+        _inflate_small_writes(rows)
         return await self._on_codec_thread(
             lambda: self._load_delta_history(thread_id, checkpoint_ns, channels, rows)
         )

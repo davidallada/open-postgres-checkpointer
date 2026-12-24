@@ -1,6 +1,7 @@
 # Against upstream 3.3.0
 
-**Status: measured 2026-12-23.** Upstream 3.3.0's async saver takes no saver-wide lock on a pool
+**Status: measured 2026-12-23** on our code before 1.5.1; [After ADR-0075](#after-adr-0075) has the
+current figures. Upstream 3.3.0's async saver takes no saver-wide lock on a pool
 (`langgraph/checkpoint/postgres/aio.py:430-433`). This note measures what is left of our lead under
 concurrency.
 
@@ -24,11 +25,37 @@ Our client CPU per turn is 1.06–1.15× upstream's on the plain graph and 1.33�
 graph at K=8 and 32. One process drives every thread, so that is probably what costs the turns/s
 (`inferred`: no run separates it).
 
+## After ADR-0075
+
+[ADR-0075](../adr/0075-delta-history-client-cpu.md) cut our client CPU per turn. The same case on
+2026-12-24, against 3.3.0 only: 1.5.1 and the change, two runs each on one Coder workspace with 16
+CPUs, two repetitions a run, `--ns 100`, clean commits, `contended: false`. Medians of the four
+repetitions:
+
+| Graph | K | Ours | `put` p50, ours / 3.3.0 | `put` p95, ours / 3.3.0 | turns/s, ours / 3.3.0 | client CPU per turn, ours / 3.3.0 |
+|---|---|---|---|---|---|---|
+| plain | 8 | 1.5.1 | 0.98× | 1.16× | 0.84× | 1.22× |
+| plain | 8 | with ADR-0075 | 0.90× | 0.92× | 0.99× | 1.09× |
+| plain | 32 | 1.5.1 | 0.87× | 1.35× | 0.93× | 1.14× |
+| plain | 32 | with ADR-0075 | 0.75× | 1.06× | 1.03× | 1.04× |
+| `DeltaChannel` | 8 | 1.5.1 | 0.98× | 1.38× | 0.84× | 1.22× |
+| `DeltaChannel` | 8 | with ADR-0075 | 0.79× | 1.21× | 0.97× | 1.04× |
+| `DeltaChannel` | 32 | 1.5.1 | 1.50× | 1.51× | 0.74× | 1.40× |
+| `DeltaChannel` | 32 | with ADR-0075 | 0.66× | 1.90× | 0.87× | 1.15× |
+
+Every cell now meets the `put` p50 half of the bar. The turns/s half is met at K=32 on the plain graph,
+missed by 1 % at K=8 there, and missed on the `DeltaChannel` graph.
+
+Ledger: [`8bcec83-delta-ab2`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-24-8bcec83-delta-ab2),
+[`8bcec83-delta-r1`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-24-8bcec83-delta-r1) (1.5.1; the second holds the A/B table),
+[`7e81e2f-delta-ab1`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-24-7e81e2f-delta-ab1) and
+[`7e81e2f-delta-ab2`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-24-7e81e2f-delta-ab2). A fifth run, of 1.5.1, was contended and is not used.
+
 ## Runs
 
-Both runs are the `four-arm` case on Coder workspaces with 16 CPUs, PostgreSQL 16 and 8 pool
-connections, three repetitions, clean commits, `contended: false`. The two commits differ only in the
-upstream pin and the lock file.
+Both runs below, and every table after this one, are from 2026-12-23. They are the `four-arm` case on
+Coder workspaces with 16 CPUs, PostgreSQL 16 and 8 pool connections, three repetitions, clean commits,
+`contended: false`. The two commits differ only in the upstream pin and the lock file.
 
 | Upstream | Ledger | Arguments | Peak load per core | Peak IO `full avg10` |
 |---|---|---|---|---|

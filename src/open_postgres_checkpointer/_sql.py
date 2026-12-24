@@ -8,9 +8,45 @@ too: a fork and an import write that table as well.
 
 from __future__ import annotations
 
-from typing import LiteralString
+import re
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Final, LiteralString, cast
 
 from langgraph.checkpoint.serde.types import TASKS
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+# a string literal, a run of whitespace and comments, or a placeholder's name
+_TOKEN: Final = re.compile(r"('(?:[^']|'')*')|(?:\s|--[^\n]*)+|%\((\w+)\)")
+
+
+@lru_cache(maxsize=256)
+def _shortened(sql: LiteralString) -> tuple[LiteralString, dict[str, str]]:
+    """``sql`` without comments and line breaks, its placeholders numbered, and the number
+    each placeholder name got."""
+    numbers: dict[str, str] = {}
+
+    def replace(token: re.Match[str]) -> str:
+        literal, name = token.groups()
+        if name is not None:
+            return f"%({numbers.setdefault(name, str(len(numbers)))})"
+        return literal or " "
+
+    return cast("LiteralString", _TOKEN.sub(replace, sql).strip()), numbers
+
+
+def shorten(
+    sql: LiteralString, params: Mapping[str, Any]
+) -> tuple[LiteralString, dict[str, Any]]:
+    """The same statement and parameters in fewer bytes, for ``execute``.
+
+    psycopg parses a statement's placeholders in Python and remembers the result only for
+    a statement of at most 4,096 bytes (``psycopg/_queries.py``, 3.3.9). As written here,
+    ``PUT_SQL``, the reads and the delta history are longer, and were parsed at every call.
+    """
+    text, numbers = _shortened(sql)
+    return text, {number: params[name] for name, number in numbers.items()}
 
 
 def _ensure_head(cond: LiteralString) -> LiteralString:
@@ -387,8 +423,10 @@ SELECT (SELECT count(*) FROM checkpoints WHERE thread_id = %(target)s)
 # Subgraph writes and tokenless / legacy 3-element writes are unfenced and keep
 # `_ensure_head` so a thread whose only rows are writes still expires.
 # Returns `refusal`: 'patching_off', 'fenced', or NULL.
+# The leading comment names the statement in `pg_stat_activity`, which cuts it short; `shorten`
+# keeps it.
 def _put_writes_sql(on_conflict: LiteralString) -> LiteralString:
-    return f"""-- checkpoint_writes
+    return f"""/* checkpoint_writes */
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
 ),

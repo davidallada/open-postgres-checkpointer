@@ -1,0 +1,362 @@
+"""Saver variants: upstream, ours, and ours with one suspect switched off (throwaway).
+
+An arm is a base (`upstream`, `ours`, `core`) and `+`-joined switches, e.g. `core+up_hist`.
+Run as a script with a URI, it runs both savers' migrations.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sys
+import time
+from collections import defaultdict
+from typing import Any
+
+sys.path.insert(0, os.environ["PROBE_REPO"] + "/benchmarks")
+
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import AsyncConnection
+from psycopg.rows import tuple_row
+
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _sql, aio
+
+OPS: dict[str, list[float]] = defaultdict(list)
+EXTRA: dict[str, Any] = {}
+
+
+def reset_ops() -> None:
+    OPS.clear()
+
+
+def ops_summary() -> dict[str, Any]:
+    return {k: [len(v), sum(v)] for k, v in OPS.items()}
+
+
+# ── statements without the fence (ablation only: they weaken the guarantee) ─────────────
+
+PUT_NOFENCE = """
+WITH blobs AS (
+    INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+    SELECT %(thread_id)s, %(checkpoint_ns)s, b.channel, b.version, b.type, b.blob
+    FROM unnest(%(channels)s::text[], %(versions)s::text[], %(types)s::text[],
+                %(blobs)b::bytea[]) AS b(channel, version, type, blob)
+    WHERE b.channel IS NOT NULL
+    ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO NOTHING
+    RETURNING channel, version
+),
+patches AS (
+    INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
+    SELECT %(thread_id)s, %(checkpoint_ns)s, b.channel, b.version, p.base_version
+    FROM blobs b
+    JOIN unnest(%(patch_channels)s::text[], %(base_versions)s::text[])
+        AS p(channel, base_version) ON p.channel = b.channel
+),
+checkpoint AS (
+    INSERT INTO checkpoints
+        (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint, metadata)
+    SELECT %(thread_id)s, %(checkpoint_ns)s, %(checkpoint_id)s, %(parent_checkpoint_id)s,
+           %(checkpoint)s, %(metadata)s
+    ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id)
+    DO UPDATE SET checkpoint = EXCLUDED.checkpoint, metadata = EXCLUDED.metadata
+)
+SELECT channel, version, NULL AS refusal FROM blobs
+"""
+
+WRITES_NOFENCE = """-- checkpoint_writes
+WITH written AS (
+    INSERT INTO checkpoint_writes
+        (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob)
+    SELECT %(thread_id)s, %(checkpoint_ns)s, %(checkpoint_id)s, %(task_id)s, %(task_path)s,
+           w.idx, w.channel, w.type, w.blob
+    FROM unnest(%(idx)s::int[], %(channels)s::text[], %(types)s::text[],
+                %(blobs)b::bytea[]) AS w(idx, channel, type, blob)
+    ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO NOTHING
+)
+SELECT NULL AS refusal
+"""
+
+STATEMENTS = [
+    "PUT_SQL", "INSERT_WRITES_SQL", "UPSERT_WRITES_SQL", "GET_LATEST_SQL", "GET_BY_ID_SQL",
+    "GET_LATEST_SKIP_SQL", "GET_BY_ID_SKIP_SQL", "DELTA_HISTORY_BY_ID_SQL",
+    "DELTA_HISTORY_LATEST_SQL", "BASES_SQL",
+]
+
+
+def minify(sql: str) -> str:
+    """Comments and runs of whitespace out. No statement here has `--` or a double space
+    inside a literal (asserted by the caller comparing the server's parse)."""
+    sql = re.sub(r"--[^\n]*", "", sql)
+    return re.sub(r"\s+", " ", sql).strip()
+
+
+def param(sw: set[str], name: str) -> bool:
+    return name in sw
+
+
+def build(arm: str) -> tuple[type, dict[str, Any], set[str]]:
+    base, *rest = arm.split("+")
+    sw = set(rest)
+    if base == "upstream":
+        return _timed(AsyncPostgresSaver) if "ops" in sw else AsyncPostgresSaver, {}, sw
+    kw: dict[str, Any] = {"full_copies_only": base == "core"}
+
+    if "mincomp" in sw:  # the public option: values under 1 KiB stay plain
+        from open_postgres_checkpointer import PatchConfig
+
+        kw["patch_config"] = PatchConfig(min_compress_bytes=1024)
+    if "nofence_put" in sw:
+        _sql.PUT_SQL = PUT_NOFENCE
+    if "nofence_writes" in sw:
+        _sql.INSERT_WRITES_SQL = WRITES_NOFENCE
+    if "min" in sw or "min_put" in sw:
+        for n in STATEMENTS if "min" in sw else ["PUT_SQL"]:
+            setattr(_sql, n, minify(getattr(_sql, n)))
+    if "cacheparse" in sw:  # the same effect without touching the text: lift psycopg's limit
+        import psycopg._queries as q
+
+        q.MAX_CACHED_STATEMENT_LENGTH = 1 << 20
+
+    if "zreuse_c" in sw or "zreuse" in sw:
+        _zreuse_compress()
+    if "zreuse_d" in sw or "zreuse" in sw:
+        _zdirect_decompress()
+
+    ns: dict[str, Any] = {}
+    if "leanput" in sw:
+        _lean_put(ns)
+    if "slicehist" in sw:
+        _sliced_history(ns)
+    if "plainwrites" in sw:  # pending writes stored as upstream stores them
+        kw["_plainwrites"] = True
+    if "tuplehist" in sw:
+        _tuple_history(ns)
+    if "inline" in sw or "inline_put" in sw or "inline_read" in sw or "inline_hist" in sw:
+        put_only, read_only = "inline_put" in sw, "inline_read" in sw
+
+        async def _on_codec_thread(self: Any, fn: Any) -> Any:
+            self._check_open(check_pool=True)
+            is_put = "dump_and_encode" in fn.__qualname__
+            other = "inline_hist" in sw and "aget_delta_channel_history" not in fn.__qualname__
+            if other or (put_only and not is_put) or (read_only and is_put):
+                return await asyncio.get_running_loop().run_in_executor(
+                    self._codec_state.executor, fn
+                )
+            return fn()
+
+        ns["_on_codec_thread"] = _on_codec_thread
+
+    for flag, meth in (
+        ("up_put", "aput"),
+        ("up_writes", "aput_writes"),
+        ("up_get", "aget_tuple"),
+        ("up_hist", "aget_delta_channel_history"),
+    ):
+        if flag in sw:
+            ns[meth] = _delegate(meth)
+    cls = type("Variant", (AsyncOpenPostgresCheckpointer,), ns)
+    if "ops" in sw:
+        cls = _timed(cls)
+    return cls, kw, sw
+
+
+def _lean_put(ns: dict[str, Any]) -> None:
+    """A put that stores no value (two of a W-delta turn's three) runs PUT_SQL without its
+    blob and patch CTEs; the fence, the head move and the checkpoint row are the same text."""
+    full = _sql.PUT_SQL
+    a = re.search(r"blobs AS \(\s*INSERT INTO checkpoint_blobs", full).start()
+    b = re.search(r"checkpoint AS \(\s*INSERT INTO checkpoints", full).start()
+    lean = full[:a] + full[b:]
+    tail = re.search(r"SELECT channel, version, NULL AS refusal FROM blobs\s+UNION ALL\s+", lean)
+    lean = lean[: tail.start()] + lean[tail.end():]
+    lean = lean.replace("SELECT NULL, NULL, CASE", "SELECT NULL AS channel, NULL AS version, CASE")
+    lean = lean.replace("ELSE 'fenced' END", "ELSE 'fenced' END AS refusal")
+    lean = minify(lean)
+    assert len(lean) <= 4096, len(lean)
+    prev = ns.get("_fetch")
+
+    async def _fetch(self: Any, query: Any, params: Any) -> Any:
+        if query is full and not params["channels"]:
+            query = lean
+        if prev is not None:
+            return await prev(self, query, params)
+        return await AsyncOpenPostgresCheckpointer._fetch(self, query, params)
+
+    ns["_fetch"] = _fetch
+
+
+def _zreuse_compress() -> None:
+    """One compressor per thread and level, instead of one per value."""
+    import threading
+
+    zstd = _patch.zstd
+    local = threading.local()
+    end = zstd.ZstdCompressor.FLUSH_FRAME
+
+    def compress(raw: bytes, level: int = _patch.COMPRESSION_LEVEL) -> bytes:
+        try:
+            c = local.by_level[level]
+        except (AttributeError, KeyError):
+            c = zstd.ZstdCompressor(options=_patch._FULL_OPTIONS[level])
+            if not hasattr(local, "by_level"):
+                local.by_level = {}
+            local.by_level[level] = c
+        return c.compress(raw, end)
+
+    _patch.compress = compress
+
+
+def _zdirect_decompress() -> None:
+    """A decompressor per frame without `zstd.decompress`'s Python loop."""
+    zstd = _patch.zstd
+    inner, full, n = _patch.decode, _patch.FULL_PREFIX, len(_patch.FULL_PREFIX)
+    make = zstd.ZstdDecompressor
+
+    def decode(typ: str, blob: bytes, base: Any, where: str) -> tuple[str, bytes]:
+        if typ.startswith(full):
+            d = make()
+            raw = d.decompress(blob)
+            if d.eof and not d.unused_data:
+                return typ[n:], raw
+        return inner(typ, blob, base, where)
+
+    _patch.decode = decode
+
+
+SLICE = 8
+
+
+def _sliced_history(ns: dict[str, Any]) -> None:
+    """The history's writes decoded on the event loop, SLICE at a time with a turn of the
+    loop between slices; its seed on the codec thread."""
+    from langgraph.checkpoint.base import get_checkpoint_id, writes_sort_key
+
+    async def aget_delta_channel_history(self: Any, *, config: Any, channels: Any) -> Any:
+        if not channels:
+            return {}
+        c = config.get("configurable", {})
+        t, n, i = c["thread_id"], c.get("checkpoint_ns", ""), get_checkpoint_id(config)
+        rows = await self._fetch(
+            _sql.DELTA_HISTORY_BY_ID_SQL if i else _sql.DELTA_HISTORY_LATEST_SQL,
+            {"thread_id": t, "checkpoint_ns": n, "checkpoint_id": i, "channels": list(channels)},
+        )
+        writes = [r for r in rows if r["kind"] == "w"]
+        seeds = [r for r in rows if r["kind"] == "s"]
+        writes.sort(key=lambda r: (-r["depth"], writes_sort_key(
+            task_path=r["task_path"], task_id=r["task_id"], idx=r["idx"])))
+        loads, decode, done = self.serde.loads_typed, _patch.decode, []
+        for at in range(0, len(writes), SLICE):
+            if at:
+                await asyncio.sleep(0)
+            done += [(r["channel"], (r["task_id"], r["channel"], loads(
+                decode(r["type"], r["blob"], None, "pending write")))) for r in writes[at : at + SLICE]]
+        if seeds:
+            history = await self._on_codec_thread(lambda: self._load_delta_history(t, n, channels, seeds))
+        else:
+            history = {channel: {"writes": []} for channel in channels}
+        for channel, write in done:
+            history[channel]["writes"].append(write)
+        return history
+
+    ns["aget_delta_channel_history"] = aget_delta_channel_history
+
+
+def _tuple_history(ns: dict[str, Any]) -> None:
+    """The history rows as tuples, turned into the dicts' shape only where read."""
+    from langgraph.checkpoint.base import writes_sort_key
+
+    base_load = AsyncOpenPostgresCheckpointer._load_delta_history
+    cols = ("kind", "depth", "channel", "type", "blob", "task_id", "task_path", "idx",
+            "inline", "version", "base_version", "base_type", "base_blob")
+
+    prev = ns.get("_fetch") or AsyncOpenPostgresCheckpointer._fetch
+
+    async def _fetch(self: Any, query: Any, params: Any) -> Any:
+        if query is _sql.DELTA_HISTORY_BY_ID_SQL or query is _sql.DELTA_HISTORY_LATEST_SQL:
+            return await self._fetch_tuples(query, params)
+        return await prev(self, query, params)
+
+    def _load_delta_history(self: Any, t: Any, n: Any, channels: Any, rows: Any) -> Any:
+        writes = [r for r in rows if r[0] == "w"]
+        seeds = [dict(zip(cols, r, strict=True)) for r in rows if r[0] == "s"]
+        history = base_load(self, t, n, channels, seeds)
+        writes.sort(key=lambda r: (-r[1], writes_sort_key(task_path=r[6], task_id=r[5], idx=r[7])))
+        loads, decode = self.serde.loads_typed, _patch.decode
+        for r in writes:
+            history[r[2]]["writes"].append(
+                (r[5], r[2], loads(decode(r[3], r[4], None, "pending write"))))
+        return history
+
+    ns["_fetch"] = _fetch
+    ns["_load_delta_history"] = _load_delta_history
+
+
+def _delegate(meth: str) -> Any:
+    async def call(self: Any, *a: Any, **k: Any) -> Any:
+        return await getattr(self._up, meth)(*a, **k)
+
+    return call
+
+
+def _timed(cls: type) -> type:
+    """Wall time of each saver call, by method (adds two clock reads a call)."""
+
+    def wrap(meth: str) -> Any:
+        inner = getattr(cls, meth)
+
+        async def call(self: Any, *a: Any, **k: Any) -> Any:
+            t = time.perf_counter()
+            try:
+                return await inner(self, *a, **k)
+            finally:
+                OPS[meth].append((time.perf_counter() - t) * 1e3)
+
+        return call
+
+    return type(
+        "Timed",
+        (cls,),
+        {m: wrap(m) for m in ("aput", "aput_writes", "aget_tuple", "aget_delta_channel_history")},
+    )
+
+
+async def make(arm: str, pool: Any) -> Any:
+    if arm.startswith("harness-"):  # the repository's own instrumented savers
+        import _greenfield as gf
+
+        a = gf.ARMS[arm.removeprefix("harness-")]
+        if not a.core:
+            s: Any = gf.TimedSaver(conn=pool)
+        else:
+            s = gf.CoreSaver(pool, full_copies_only=not a.patches)
+        s.instrument()
+        return s
+    cls, kw, sw = build(arm)
+    if cls is AsyncPostgresSaver or issubclass(cls, AsyncPostgresSaver):
+        return cls(conn=pool)
+    plain = kw.pop("_plainwrites", False)
+    s = cls(pool, **kw)
+    if plain:
+        from dataclasses import replace
+
+        big = 1 << 40
+        s._writes_config = replace(s._writes_config, min_compress_bytes=big, min_patch_bytes=big)
+    s._up = AsyncPostgresSaver(conn=pool)
+    return s
+
+
+async def _setup(uri: str, arm: str) -> None:
+    async with AsyncPostgresSaver.from_conn_string(uri) as s:
+        await s.setup()
+    if arm.removeprefix("harness-").startswith("upstream"):
+        return  # as the harness: upstream's database has none of our tables or indexes
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as s:
+        await s.setup()
+    if "noidx" in arm.split("+"):
+        async with await AsyncConnection.connect(uri, autocommit=True) as c:
+            await c.execute("DROP INDEX opc_checkpoints_root_latest")
+
+
+if __name__ == "__main__":
+    asyncio.run(_setup(sys.argv[1], sys.argv[2]))

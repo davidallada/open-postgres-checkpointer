@@ -15,7 +15,7 @@ patches on upstream's own tables — with concurrent-run fencing,
 - **No saver-wide lock, async or sync:** Every operation takes its own pooled connection. Upstream
   3.3.0's sync saver still holds one lock (ours does **1.47×** its turns/sec with 8 threads at once),
   and so does its async saver on a single connection, which is what `from_conn_string` opens. On a
-  pool its async saver takes none since 3.3.0, and there we have no lead: **0.78×–1.02×** its
+  pool its async saver takes none since 3.3.0, and there we have no lead: **0.87×–1.03×** its
   turns/sec at 8–32 threads ([measurements](design/upstream-3-3-0.md)).
 - **Optimistic concurrent-run fencing:** Two overlapping runs on the same `thread_id` cannot
   silently fork history — the losing writer writes nothing and raises `ThreadConflictError`.

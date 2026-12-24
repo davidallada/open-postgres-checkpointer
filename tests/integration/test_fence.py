@@ -37,6 +37,7 @@ from ._lifecycle import (
     head_row,
     id_versioned_checkpoint,
     install_barrier,
+    is_statement,
     messages,
     newest_root_id,
     paused_before,
@@ -486,7 +487,7 @@ async def test_a_put_the_patching_off_switch_refuses_leaves_the_head_where_it_wa
 
     class DiesBeforeRetry(AsyncCursor[Any]):
         async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-            if query is _sql.PUT_SQL:
+            if is_statement(query, _sql.PUT_SQL):
                 sent.append(query)
                 if len(sent) == 2:
                     raise _Died

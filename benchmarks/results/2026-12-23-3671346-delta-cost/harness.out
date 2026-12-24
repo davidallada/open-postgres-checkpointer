@@ -1,0 +1,238 @@
+Two questions put to four_arm.py's concurrent section, for ADR-0075. Driver: harness.py.txt, beside this file.
+Saver at 7e81e2f, upstream 3.3.0, PostgreSQL 16, pool of 8. Every arm of a repetition runs in one process, as in
+the four-arm harness. Ratios are to upstream in the same repetition: median, and the range over the repetitions.
+
+ours          the harness's own arm: four inner methods of the saver are timed too, which upstream's arm has no match for
+ours-bare     the same saver with only the timing that upstream's arm has
+ours-min512   ours-bare with PatchConfig(min_compress_bytes=512); the default is 256
+ours-min1024  ours-bare with PatchConfig(min_compress_bytes=1024)
+
+Host A: 24 shared CPUs, AMD EPYC. Host B: 16 CPUs, Intel i9-13900H, the host of the four-arm runs 2026-12-24-*-delta-*.
+
+W-delta, K=8, host A
+  upstream      n=6  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours-bare     n=6  turns/s 0.98x [0.96 to 1.03]  put p50 0.92x  p95 1.06x  client cpu 1.03x
+  ours-min512   n=6  turns/s 1.01x [0.95 to 1.04]  put p50 0.91x  p95 1.07x  client cpu 1.00x
+  ours-min1024  n=6  turns/s 1.08x [1.03 to 1.10]  put p50 0.88x  p95 0.95x  client cpu 0.94x
+
+W-delta, K=32, host A
+  upstream      n=4  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours-bare     n=4  turns/s 0.98x [0.90 to 0.99]  put p50 0.69x  p95 1.68x  client cpu 1.03x
+  ours-min512   n=4  turns/s 0.98x [0.93 to 1.01]  put p50 0.68x  p95 1.65x  client cpu 1.02x
+  ours-min1024  n=4  turns/s 1.05x [1.04 to 1.06]  put p50 0.65x  p95 1.52x  client cpu 0.96x
+
+W-delta, K=8, host B
+  upstream      n=6  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours-bare     n=6  turns/s 0.89x [0.80 to 0.95]  put p50 0.87x  p95 1.34x  client cpu 1.14x
+  ours-min1024  n=6  turns/s 0.93x [0.87 to 0.97]  put p50 0.87x  p95 1.18x  client cpu 1.07x
+
+W-delta, K=32, host B
+  upstream      n=4  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours-bare     n=4  turns/s 0.87x [0.79 to 0.88]  put p50 0.68x  p95 1.97x  client cpu 1.15x
+  ours-min1024  n=4  turns/s 0.93x [0.85 to 0.98]  put p50 0.72x  p95 1.76x  client cpu 1.08x
+
+W-graph, K=8, host A
+  upstream      n=5  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours-bare     n=5  turns/s 0.98x [0.98 to 1.09]  put p50 0.87x  p95 0.94x  client cpu 1.08x
+  ours-min1024  n=5  turns/s 1.02x [0.99 to 1.08]  put p50 0.87x  p95 0.94x  client cpu 1.04x
+
+W-graph, K=32, host A
+  upstream      n=3  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours-bare     n=3  turns/s 1.01x [1.01 to 1.08]  put p50 0.82x  p95 1.15x  client cpu 1.05x
+  ours-min1024  n=3  turns/s 1.03x [1.02 to 1.10]  put p50 0.79x  p95 1.15x  client cpu 1.03x
+
+What the harness's extra timing costs, W-delta, K=8, host A: this branch and 1.5.1 (8bcec83) in turn, nine repetitions
+ 1.5.1
+  upstream      n=9  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours          n=9  turns/s 0.85x [0.80 to 0.91]  put p50 1.12x  p95 1.21x  client cpu 1.22x
+  ours-bare     n=9  turns/s 0.85x [0.84 to 0.91]  put p50 1.11x  p95 1.21x  client cpu 1.22x
+ 7e81e2f
+  upstream      n=9  turns/s 1.00x [1.00 to 1.00]  put p50 1.00x  p95 1.00x  client cpu 1.00x
+  ours          n=9  turns/s 0.96x [0.90 to 1.01]  put p50 0.90x  p95 1.17x  client cpu 1.05x
+  ours-bare     n=9  turns/s 0.98x [0.94 to 1.01]  put p50 0.85x  p95 1.14x  client cpu 1.04x
+
+Disk, one thread, host A (bytes after VACUUM, all tables and indexes)
+  W-delta  100 turns  upstream      bytes 1.000x  above the empty schema 1.000x
+  W-delta  100 turns  ours-bare     bytes 1.239x  above the empty schema 1.153x
+  W-delta  100 turns  ours-min512   bytes 1.239x  above the empty schema 1.153x
+  W-delta  100 turns  ours-min1024  bytes 1.269x  above the empty schema 1.186x
+  W-delta  400 turns  upstream      bytes 1.000x  above the empty schema 1.000x
+  W-delta  400 turns  ours-bare     bytes 0.982x  above the empty schema 0.948x
+  W-delta  400 turns  ours-min512   bytes 0.989x  above the empty schema 0.955x
+  W-delta  400 turns  ours-min1024  bytes 1.034x  above the empty schema 1.002x
+  W-graph  100 turns  upstream      bytes 1.000x  above the empty schema 1.000x
+  W-graph  100 turns  ours-bare     bytes 0.372x  above the empty schema 0.334x
+  W-graph  100 turns  ours-min1024  bytes 0.382x  above the empty schema 0.343x
+  W-graph  400 turns  upstream      bytes 1.000x  above the empty schema 1.000x
+  W-graph  400 turns  ours-bare     bytes 0.150x  above the empty schema 0.147x
+  W-graph  400 turns  ours-min1024  bytes 0.152x  above the empty schema 0.149x
+
+Raw cells
+
+W-delta, K=8, host A
+CONC W-delta  K=8   rep=0 upstream           turns/s=   104.0 aput p50/p95=5.71/33.50ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.80ms rss growth=37.8MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=   101.1 aput p50/p95=5.89/31.75ms client cpu/turn=10.21ms rss growth=8.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=0 ours-min512        turns/s=   107.5 aput p50/p95=5.47/29.15ms client cpu/turn=9.60ms rss growth=6.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=0 ours-min1024       turns/s=   113.6 aput p50/p95=5.28/28.13ms client cpu/turn=9.05ms rss growth=7.8MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=   101.1 aput p50/p95=5.59/30.96ms client cpu/turn=10.20ms rss growth=5.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=1 ours-min512        turns/s=   102.3 aput p50/p95=5.85/32.35ms client cpu/turn=10.08ms rss growth=4.8MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=1 ours-min1024       turns/s=   108.1 aput p50/p95=5.58/28.50ms client cpu/turn=9.50ms rss growth=5.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=1 upstream           turns/s=    98.5 aput p50/p95=6.61/33.64ms lock wait p50/p95=0.00/0.00ms client cpu/turn=10.31ms rss growth=6.8MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=2 ours-min512        turns/s=   100.9 aput p50/p95=5.91/31.23ms client cpu/turn=10.19ms rss growth=8.5MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=2 ours-min1024       turns/s=   113.4 aput p50/p95=5.47/27.74ms client cpu/turn=9.08ms rss growth=7.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=2 upstream           turns/s=   106.6 aput p50/p95=6.16/29.23ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.60ms rss growth=7.0MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=   104.8 aput p50/p95=5.66/30.31ms client cpu/turn=9.83ms rss growth=8.3MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=3 ours-min1024       turns/s=   110.7 aput p50/p95=5.66/27.33ms client cpu/turn=9.29ms rss growth=7.8MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=3 upstream           turns/s=   107.3 aput p50/p95=6.13/27.56ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.55ms rss growth=6.7MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=3 ours-bare          turns/s=   106.8 aput p50/p95=5.36/30.72ms client cpu/turn=9.67ms rss growth=8.2MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=3 ours-min512        turns/s=   105.6 aput p50/p95=5.69/29.57ms client cpu/turn=9.73ms rss growth=5.6MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=4 upstream           turns/s=   106.0 aput p50/p95=6.09/29.19ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.68ms rss growth=3.3MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=4 ours-bare          turns/s=   103.5 aput p50/p95=5.58/31.72ms client cpu/turn=9.98ms rss growth=8.0MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=4 ours-min512        turns/s=   107.8 aput p50/p95=5.33/31.19ms client cpu/turn=9.56ms rss growth=5.3MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=4 ours-min1024       turns/s=   112.5 aput p50/p95=5.30/27.63ms client cpu/turn=9.14ms rss growth=7.6MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=5 ours-bare          turns/s=    99.7 aput p50/p95=6.26/32.35ms client cpu/turn=10.33ms rss growth=7.6MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=5 ours-min512        turns/s=   104.5 aput p50/p95=5.52/31.06ms client cpu/turn=9.88ms rss growth=5.3MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=5 ours-min1024       turns/s=   113.6 aput p50/p95=5.33/27.72ms client cpu/turn=9.06ms rss growth=5.2MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=5 upstream           turns/s=   104.3 aput p50/p95=6.64/28.98ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.77ms rss growth=6.6MB puts=1800 roundtrip=ok(8 threads)
+
+W-delta, K=32, host A
+CONC W-delta  K=32  rep=0 upstream           turns/s=    97.1 aput p50/p95=40.81/112.98ms lock wait p50/p95=0.00/0.00ms client cpu/turn=10.52ms rss growth=89.3MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=0 ours-bare          turns/s=    94.5 aput p50/p95=26.49/184.53ms client cpu/turn=10.87ms rss growth=14.9MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=0 ours-min512        turns/s=    95.2 aput p50/p95=26.71/182.05ms client cpu/turn=10.80ms rss growth=12.3MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=0 ours-min1024       turns/s=   102.7 aput p50/p95=25.84/159.42ms client cpu/turn=9.99ms rss growth=12.2MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=1 ours-bare          turns/s=    94.0 aput p50/p95=27.14/182.81ms client cpu/turn=10.95ms rss growth=14.8MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=1 ours-min512        turns/s=    96.3 aput p50/p95=27.02/190.67ms client cpu/turn=10.68ms rss growth=16.0MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=1 ours-min1024       turns/s=   100.8 aput p50/p95=26.07/171.17ms client cpu/turn=10.17ms rss growth=15.9MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=1 upstream           turns/s=    95.2 aput p50/p95=38.85/112.31ms lock wait p50/p95=0.00/0.00ms client cpu/turn=10.71ms rss growth=16.9MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=2 ours-min512        turns/s=    96.7 aput p50/p95=26.89/169.79ms client cpu/turn=10.63ms rss growth=13.5MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=2 ours-min1024       turns/s=   102.5 aput p50/p95=25.87/166.48ms client cpu/turn=10.00ms rss growth=14.8MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=2 upstream           turns/s=    98.2 aput p50/p95=39.65/109.09ms lock wait p50/p95=0.00/0.00ms client cpu/turn=10.40ms rss growth=15.5MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=2 ours-bare          turns/s=    96.6 aput p50/p95=26.85/189.45ms client cpu/turn=10.65ms rss growth=18.6MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=3 ours-min1024       turns/s=   103.1 aput p50/p95=25.87/168.32ms client cpu/turn=9.95ms rss growth=14.7MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=3 upstream           turns/s=    99.5 aput p50/p95=39.48/110.52ms lock wait p50/p95=0.00/0.00ms client cpu/turn=10.26ms rss growth=15.0MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=3 ours-bare          turns/s=    89.5 aput p50/p95=29.54/193.54ms client cpu/turn=11.43ms rss growth=16.1MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=3 ours-min512        turns/s=    92.6 aput p50/p95=27.07/200.18ms client cpu/turn=11.08ms rss growth=14.6MB puts=7200 roundtrip=ok(32 threads)
+
+W-delta, K=8, host B
+CONC W-delta  K=8   rep=0 upstream           turns/s=   159.1 aput p50/p95=4.51/16.57ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.43ms rss growth=38.0MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=   151.2 aput p50/p95=3.81/20.56ms client cpu/turn=6.83ms rss growth=8.6MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=0 ours-min1024       turns/s=   154.7 aput p50/p95=3.88/19.30ms client cpu/turn=6.66ms rss growth=4.4MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=   133.6 aput p50/p95=4.09/25.64ms client cpu/turn=7.73ms rss growth=5.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=1 ours-min1024       turns/s=   160.8 aput p50/p95=3.85/21.10ms client cpu/turn=6.40ms rss growth=7.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=1 upstream           turns/s=   167.1 aput p50/p95=4.99/14.61ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.16ms rss growth=8.7MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=2 ours-min1024       turns/s=   152.4 aput p50/p95=3.90/21.76ms client cpu/turn=6.76ms rss growth=7.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=2 upstream           turns/s=   162.8 aput p50/p95=4.62/15.81ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.32ms rss growth=6.2MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=   146.1 aput p50/p95=3.81/22.12ms client cpu/turn=7.07ms rss growth=7.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=3 upstream           turns/s=   168.8 aput p50/p95=3.96/16.75ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.09ms rss growth=6.5MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=3 ours-bare          turns/s=   150.2 aput p50/p95=3.72/22.73ms client cpu/turn=6.87ms rss growth=5.5MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=3 ours-min1024       turns/s=   156.1 aput p50/p95=3.79/19.07ms client cpu/turn=6.59ms rss growth=5.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=4 ours-bare          turns/s=   142.8 aput p50/p95=4.05/22.13ms client cpu/turn=7.28ms rss growth=5.3MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=4 ours-min1024       turns/s=   141.9 aput p50/p95=3.81/21.15ms client cpu/turn=7.25ms rss growth=5.0MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=4 upstream           turns/s=   162.2 aput p50/p95=4.33/17.78ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.34ms rss growth=6.5MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=5 ours-min1024       turns/s=   151.0 aput p50/p95=3.83/20.60ms client cpu/turn=6.83ms rss growth=7.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=5 upstream           turns/s=   162.0 aput p50/p95=4.33/17.62ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.35ms rss growth=5.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-delta  K=8   rep=5 ours-bare          turns/s=   137.0 aput p50/p95=3.90/23.31ms client cpu/turn=7.52ms rss growth=7.6MB puts=1800 roundtrip=ok(8 threads)
+
+W-delta, K=32, host B
+CONC W-delta  K=32  rep=0 upstream           turns/s=   153.5 aput p50/p95=25.17/73.53ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.68ms rss growth=87.0MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=0 ours-bare          turns/s=   132.4 aput p50/p95=16.48/138.38ms client cpu/turn=7.78ms rss growth=16.7MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=0 ours-min1024       turns/s=   143.3 aput p50/p95=16.93/137.10ms client cpu/turn=7.16ms rss growth=13.8MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=1 ours-bare          turns/s=   121.5 aput p50/p95=18.13/145.43ms client cpu/turn=8.47ms rss growth=14.8MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=1 ours-min1024       turns/s=   129.4 aput p50/p95=20.07/131.58ms client cpu/turn=7.94ms rss growth=15.4MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=1 upstream           turns/s=   153.1 aput p50/p95=25.40/71.57ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.70ms rss growth=18.3MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=2 ours-min1024       turns/s=   139.1 aput p50/p95=19.14/121.96ms client cpu/turn=7.39ms rss growth=14.8MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=2 upstream           turns/s=   150.7 aput p50/p95=24.94/72.95ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.81ms rss growth=13.8MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=2 ours-bare          turns/s=   132.6 aput p50/p95=16.70/138.75ms client cpu/turn=7.76ms rss growth=16.1MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=3 upstream           turns/s=   148.7 aput p50/p95=26.01/74.38ms lock wait p50/p95=0.00/0.00ms client cpu/turn=6.90ms rss growth=13.7MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=3 ours-bare          turns/s=   130.2 aput p50/p95=18.06/151.14ms client cpu/turn=7.90ms rss growth=15.5MB puts=7200 roundtrip=ok(32 threads)
+CONC W-delta  K=32  rep=3 ours-min1024       turns/s=   145.7 aput p50/p95=17.24/119.47ms client cpu/turn=7.05ms rss growth=18.5MB puts=7200 roundtrip=ok(32 threads)
+
+W-graph, K=8, host A
+CONC W-graph  K=8   rep=0 upstream           turns/s=   112.7 aput p50/p95=14.43/24.28ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.19ms rss growth=40.3MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=0 ours-bare          turns/s=   110.7 aput p50/p95=12.61/24.62ms client cpu/turn=10.01ms rss growth=9.9MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=0 ours-min1024       turns/s=   115.0 aput p50/p95=12.58/23.42ms client cpu/turn=9.56ms rss growth=7.3MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=1 ours-bare          turns/s=   112.1 aput p50/p95=12.61/23.48ms client cpu/turn=9.83ms rss growth=7.6MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=1 ours-min1024       turns/s=   118.2 aput p50/p95=12.32/20.75ms client cpu/turn=9.30ms rss growth=7.4MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=1 upstream           turns/s=   113.9 aput p50/p95=13.79/23.81ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.10ms rss growth=7.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=2 ours-min1024       turns/s=   114.4 aput p50/p95=12.36/23.82ms client cpu/turn=9.59ms rss growth=9.8MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=2 upstream           turns/s=   112.2 aput p50/p95=14.27/24.50ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.23ms rss growth=7.4MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=2 ours-bare          turns/s=   119.8 aput p50/p95=11.86/21.61ms client cpu/turn=9.22ms rss growth=9.6MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=3 upstream           turns/s=   116.0 aput p50/p95=13.90/23.44ms lock wait p50/p95=0.00/0.00ms client cpu/turn=8.94ms rss growth=7.5MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=3 ours-bare          turns/s=   113.8 aput p50/p95=12.58/22.10ms client cpu/turn=9.67ms rss growth=9.5MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=3 ours-min1024       turns/s=   115.1 aput p50/p95=12.33/22.15ms client cpu/turn=9.53ms rss growth=7.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=4 ours-bare          turns/s=   116.6 aput p50/p95=12.26/22.38ms client cpu/turn=9.45ms rss growth=7.1MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=4 ours-min1024       turns/s=   116.0 aput p50/p95=12.24/22.68ms client cpu/turn=9.47ms rss growth=6.6MB puts=1800 roundtrip=ok(8 threads)
+CONC W-graph  K=8   rep=4 upstream           turns/s=   107.3 aput p50/p95=14.76/25.83ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.61ms rss growth=6.0MB puts=1800 roundtrip=ok(8 threads)
+
+W-graph, K=32, host A
+CONC W-graph  K=32  rep=0 upstream           turns/s=   103.1 aput p50/p95=68.57/101.31ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.97ms rss growth=85.9MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=0 ours-bare          turns/s=   110.9 aput p50/p95=55.29/106.47ms client cpu/turn=9.91ms rss growth=21.5MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=0 ours-min1024       turns/s=   113.3 aput p50/p95=50.28/116.33ms client cpu/turn=9.63ms rss growth=16.0MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=1 ours-bare          turns/s=   109.6 aput p50/p95=53.94/107.67ms client cpu/turn=9.97ms rss growth=18.4MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=1 ours-min1024       turns/s=   110.6 aput p50/p95=54.96/107.02ms client cpu/turn=9.89ms rss growth=15.8MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=1 upstream           turns/s=   108.6 aput p50/p95=64.71/93.87ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.54ms rss growth=13.1MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=2 ours-min1024       turns/s=   113.4 aput p50/p95=50.79/107.14ms client cpu/turn=9.64ms rss growth=19.4MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=2 upstream           turns/s=   110.2 aput p50/p95=64.22/93.32ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.39ms rss growth=13.5MB puts=7200 roundtrip=ok(32 threads)
+CONC W-graph  K=32  rep=2 ours-bare          turns/s=   111.2 aput p50/p95=52.34/107.19ms client cpu/turn=9.86ms rss growth=17.2MB puts=7200 roundtrip=ok(32 threads)
+
+W-delta, K=8, host A, harness timing: 'fix' is 7e81e2f, 'base' is 8bcec83
+fix round 1
+CONC W-delta  K=8   rep=0 upstream           turns/s=    96.4 aput p50/p95=7.76/30.32ms client cpu/turn=10.54ms
+CONC W-delta  K=8   rep=0 ours               turns/s=    88.5 aput p50/p95=7.38/32.22ms client cpu/turn=11.48ms
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=    94.0 aput p50/p95=6.34/34.57ms client cpu/turn=10.91ms
+CONC W-delta  K=8   rep=1 ours               turns/s=    89.0 aput p50/p95=6.99/34.41ms client cpu/turn=11.30ms
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=    96.3 aput p50/p95=6.16/34.37ms client cpu/turn=10.71ms
+CONC W-delta  K=8   rep=1 upstream           turns/s=    98.5 aput p50/p95=6.67/29.28ms client cpu/turn=10.38ms
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=    95.3 aput p50/p95=6.39/33.83ms client cpu/turn=10.78ms
+CONC W-delta  K=8   rep=2 upstream           turns/s=   100.1 aput p50/p95=7.09/30.37ms client cpu/turn=10.19ms
+CONC W-delta  K=8   rep=2 ours               turns/s=    95.4 aput p50/p95=6.26/36.88ms client cpu/turn=10.80ms
+base round 1
+CONC W-delta  K=8   rep=0 upstream           turns/s=    99.2 aput p50/p95=6.44/32.73ms client cpu/turn=10.28ms
+CONC W-delta  K=8   rep=0 ours               turns/s=    87.8 aput p50/p95=7.35/37.75ms client cpu/turn=12.11ms
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=    86.5 aput p50/p95=7.19/37.29ms client cpu/turn=12.28ms
+CONC W-delta  K=8   rep=1 ours               turns/s=    85.6 aput p50/p95=7.43/37.20ms client cpu/turn=12.39ms
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=    84.5 aput p50/p95=7.15/37.77ms client cpu/turn=12.57ms
+CONC W-delta  K=8   rep=1 upstream           turns/s=    94.5 aput p50/p95=7.99/31.12ms client cpu/turn=10.73ms
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=    85.3 aput p50/p95=7.21/37.81ms client cpu/turn=12.40ms
+CONC W-delta  K=8   rep=2 upstream           turns/s=   101.2 aput p50/p95=7.76/25.52ms client cpu/turn=10.09ms
+CONC W-delta  K=8   rep=2 ours               turns/s=    84.7 aput p50/p95=7.44/37.75ms client cpu/turn=12.52ms
+fix round 2
+CONC W-delta  K=8   rep=0 upstream           turns/s=   105.8 aput p50/p95=6.56/28.95ms client cpu/turn=9.66ms
+CONC W-delta  K=8   rep=0 ours               turns/s=   102.0 aput p50/p95=5.90/31.24ms client cpu/turn=10.10ms
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=   106.5 aput p50/p95=5.52/31.05ms client cpu/turn=9.68ms
+CONC W-delta  K=8   rep=1 ours               turns/s=   109.1 aput p50/p95=5.56/28.93ms client cpu/turn=9.47ms
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=   106.8 aput p50/p95=5.60/30.86ms client cpu/turn=9.65ms
+CONC W-delta  K=8   rep=1 upstream           turns/s=   107.8 aput p50/p95=7.04/24.31ms client cpu/turn=9.52ms
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=   106.4 aput p50/p95=5.42/32.67ms client cpu/turn=9.70ms
+CONC W-delta  K=8   rep=2 upstream           turns/s=   108.4 aput p50/p95=6.41/27.11ms client cpu/turn=9.48ms
+CONC W-delta  K=8   rep=2 ours               turns/s=   104.1 aput p50/p95=5.66/31.60ms client cpu/turn=9.88ms
+base round 2
+CONC W-delta  K=8   rep=0 upstream           turns/s=   103.6 aput p50/p95=6.04/30.89ms client cpu/turn=9.78ms
+CONC W-delta  K=8   rep=0 ours               turns/s=    88.1 aput p50/p95=6.76/37.47ms client cpu/turn=12.05ms
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=    88.3 aput p50/p95=6.96/35.57ms client cpu/turn=12.07ms
+CONC W-delta  K=8   rep=1 ours               turns/s=    86.4 aput p50/p95=6.84/42.01ms client cpu/turn=12.26ms
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=    91.0 aput p50/p95=7.17/34.97ms client cpu/turn=11.71ms
+CONC W-delta  K=8   rep=1 upstream           turns/s=   108.6 aput p50/p95=6.08/26.86ms client cpu/turn=9.46ms
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=    95.7 aput p50/p95=6.45/35.71ms client cpu/turn=11.16ms
+CONC W-delta  K=8   rep=2 upstream           turns/s=   104.8 aput p50/p95=6.27/28.76ms client cpu/turn=9.77ms
+CONC W-delta  K=8   rep=2 ours               turns/s=    94.0 aput p50/p95=6.58/34.28ms client cpu/turn=11.34ms
+fix round 3
+CONC W-delta  K=8   rep=0 upstream           turns/s=   109.2 aput p50/p95=5.98/28.20ms client cpu/turn=9.40ms
+CONC W-delta  K=8   rep=0 ours               turns/s=   101.8 aput p50/p95=5.69/32.68ms client cpu/turn=10.11ms
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=   103.1 aput p50/p95=5.74/32.06ms client cpu/turn=10.02ms
+CONC W-delta  K=8   rep=1 ours               turns/s=   104.0 aput p50/p95=5.82/30.49ms client cpu/turn=9.93ms
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=   104.1 aput p50/p95=5.58/32.91ms client cpu/turn=9.91ms
+CONC W-delta  K=8   rep=1 upstream           turns/s=   107.2 aput p50/p95=5.93/28.88ms client cpu/turn=9.56ms
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=   103.9 aput p50/p95=5.58/31.26ms client cpu/turn=9.93ms
+CONC W-delta  K=8   rep=2 upstream           turns/s=   108.9 aput p50/p95=6.69/25.10ms client cpu/turn=9.43ms
+CONC W-delta  K=8   rep=2 ours               turns/s=   104.1 aput p50/p95=5.70/31.15ms client cpu/turn=9.91ms
+base round 3
+CONC W-delta  K=8   rep=0 upstream           turns/s=   109.8 aput p50/p95=5.85/29.13ms client cpu/turn=9.33ms
+CONC W-delta  K=8   rep=0 ours               turns/s=    94.0 aput p50/p95=6.68/34.66ms client cpu/turn=11.34ms
+CONC W-delta  K=8   rep=0 ours-bare          turns/s=    92.4 aput p50/p95=6.68/35.75ms client cpu/turn=11.54ms
+CONC W-delta  K=8   rep=1 ours               turns/s=    92.5 aput p50/p95=6.73/35.20ms client cpu/turn=11.54ms
+CONC W-delta  K=8   rep=1 ours-bare          turns/s=    93.7 aput p50/p95=6.55/34.49ms client cpu/turn=11.37ms
+CONC W-delta  K=8   rep=1 upstream           turns/s=   108.7 aput p50/p95=6.23/29.15ms client cpu/turn=9.43ms
+CONC W-delta  K=8   rep=2 ours-bare          turns/s=    92.0 aput p50/p95=6.67/34.04ms client cpu/turn=11.58ms
+CONC W-delta  K=8   rep=2 upstream           turns/s=   108.2 aput p50/p95=6.01/29.45ms client cpu/turn=9.49ms
+CONC W-delta  K=8   rep=2 ours               turns/s=    90.6 aput p50/p95=7.12/35.60ms client cpu/turn=11.76ms

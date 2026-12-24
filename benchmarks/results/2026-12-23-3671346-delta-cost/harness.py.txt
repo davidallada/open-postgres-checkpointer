@@ -1,0 +1,47 @@
+"""four_arm.py's concurrent section with one more arm: our saver with only the timing upstream's arm has.
+
+python harness.py <tree> <k> <reps> <arms,comma> ; run with <tree>/.venv's python.
+ours       CoreSaver as the harness has it: aput, aput_writes, history timed, and four inner methods wrapped
+ours-bare  the same saver, the three calls timed as upstream's are, nothing else
+"""
+import asyncio, sys
+from contextlib import asynccontextmanager
+tree, k, reps, arms = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), tuple(sys.argv[4].split(","))
+sys.path.insert(0, f"{tree}/benchmarks")
+import _greenfield as gf, _server, four_arm
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, PatchConfig, aio
+assert aio.__file__.startswith(tree), aio.__file__
+
+class BareSaver(gf._Timed, AsyncOpenPostgresCheckpointer):
+    pass
+
+def with_min(n):
+    class MinSaver(BareSaver):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, patch_config=PatchConfig(min_compress_bytes=n), **kw)
+    return MinSaver
+
+CLASSES = {"ours-bare": BareSaver, "ours-min512": with_min(512), "ours-min1024": with_min(1024)}
+for n in CLASSES:
+    gf.ARMS[n] = gf.Arm(n, core=True, patches=True)
+real_open, Core = gf.open_saver, gf.CoreSaver
+
+@asynccontextmanager
+async def open_saver(uri, arm):
+    gf.CoreSaver = CLASSES.get(arm.name, Core)
+    async with real_open(uri, arm) as s:
+        assert type(s) is CLASSES.get(arm.name, Core if arm.core else gf.TimedSaver), type(s)
+        yield s
+
+gf.open_saver = open_saver
+
+
+async def main():
+    uri = _server.database_uri()
+    if k:
+        return await four_arm.concurrent(uri, {"W-delta": arms}, k, 100, reps)
+    empty = await gf.empty_schemas("four_arm.py", uri, [gf.ARMS[n] for n in arms])
+    for n in (100, 400):
+        await four_arm.sequential(uri, {"W-delta": arms}, n, 1, empty)
+
+asyncio.run(main())

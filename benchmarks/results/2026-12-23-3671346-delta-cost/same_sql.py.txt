@@ -1,0 +1,34 @@
+"""Are the prototype's shortened statements the same query as the base's? (throwaway)
+
+Prints, per hot statement, its length and pg_stat_statements' queryid, which hashes the
+parsed query without its text. Run once per source tree with PYTHONPATH=<tree>/src.
+"""
+
+import re
+import sys
+
+import psycopg
+
+from open_postgres_checkpointer import _sql
+
+NAMES = [
+    "PUT_SQL", "INSERT_WRITES_SQL", "UPSERT_WRITES_SQL", "GET_LATEST_SQL", "GET_BY_ID_SQL",
+    "GET_LATEST_SKIP_SQL", "GET_BY_ID_SKIP_SQL", "DELTA_HISTORY_BY_ID_SQL", "DELTA_HISTORY_LATEST_SQL",
+]
+with psycopg.connect(sys.argv[1], autocommit=True) as c:
+    c.execute("SET plan_cache_mode = force_generic_plan")
+    for name in NAMES:
+        sql = getattr(_sql, name)
+        order: list[str] = []
+
+        def number(m: re.Match) -> str:
+            if m[1] not in order:
+                order.append(m[1])
+            return f"${order.index(m[1]) + 1}"
+
+        text = re.sub(r"%\((\w+)\)[sbt]", number, sql).replace("%%", "%")
+        c.execute(f"PREPARE s AS {text}")
+        args = ", ".join(["NULL"] * len(order))
+        plan = c.execute(f"EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE s({args})").fetchone()[0]
+        c.execute("DEALLOCATE s")
+        print(name, len(sql.encode()), len(order), plan[0].get("Query Identifier"))

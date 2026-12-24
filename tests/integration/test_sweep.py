@@ -64,6 +64,7 @@ from ._lifecycle import (
     head_row,
     id_versioned_checkpoint,
     install_barrier,
+    is_statement,
     messages,
     newest_root_id,
     paused_before,
@@ -914,7 +915,7 @@ async def test_a_sweep_hands_its_connection_to_a_waiting_client_between_threads(
                 sent.append("sweep")
                 arrived.set()
                 await go.wait()
-            elif query is _sql.GET_LATEST_SQL:
+            elif is_statement(query, _sql.GET_LATEST_SQL):
                 sent.append("read")
             return await super().execute(query, *args, **kwargs)
 

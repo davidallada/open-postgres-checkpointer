@@ -610,7 +610,9 @@ refuses calls in child processes with `CheckpointerError`.
   (`min_patch_bytes=1024`), and patches are kept when at most 25% of their base's stored size
   (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
   every reader decodes stored values from their type tags regardless of the writer's thresholds
-  ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)).
+  ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)). On a `DeltaChannel` graph with
+  many threads on one saver, `min_compress_bytes=1024` gave 6 to 10 % more turns/s for about 5 % more disk
+  ([ADR-0075](adr/0075-delta-history-client-cpu.md)).
 - **Compression level.** `PatchConfig(compression_level=N)` sets the zstd level, 1 to 22 (default
   3), of the full copies a put stores. A higher level trades client CPU for disk: `aput` waits for
   the compression, and so does every other put and read of that saver, since they share one codec
