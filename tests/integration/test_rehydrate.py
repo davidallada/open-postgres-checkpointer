@@ -10,8 +10,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import random
 import textwrap
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
@@ -19,6 +21,7 @@ import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
+from psycopg.errors import SerializationFailure
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
@@ -40,7 +43,10 @@ from ._lifecycle import (
     listing_index_valid,
     messages,
     put_step,
+    put_values,
+    rows_scanned,
     step_value,
+    wait_for_lock,
 )
 from .conftest import (
     _Chat,
@@ -381,25 +387,25 @@ async def _rehydrate_around(
 ) -> bool:
     """Run ``rehydrate(uri)`` while ``open_txn`` holds a transaction open, and commit it
     once rehydrate is either seen polling again for older transactions or scanning. True
-    if no scan started before that commit, which is what rehydrate's wait must ensure."""
-    real_scan, real_wait = (
-        rehydrate_module._scan,
+    if no pass started before that commit, which is what rehydrate's wait must ensure."""
+    real_blocks, real_wait = (
+        rehydrate_module._blocks,  # what each pass asks first
         rehydrate_module._wait_for_older_transactions,
     )
     scanned_while_open: list[bool] = []
     scanned, looping = asyncio.Event(), asyncio.Event()
 
-    async def scan(*args: Any) -> Any:
+    async def blocks(*args: Any) -> Any:
         scanned_while_open.append(
             open_txn.info.transaction_status is TransactionStatus.INTRANS
         )
         scanned.set()
-        return await real_scan(*args)
+        return await real_blocks(*args)
 
     async def wait(conn: AsyncConnection[Any]) -> None:
         await real_wait(cast("AsyncConnection[Any]", _CountingPolls(conn, looping)))
 
-    monkeypatch.setattr(rehydrate_module, "_scan", scan)
+    monkeypatch.setattr(rehydrate_module, "_blocks", blocks)
     monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", wait)
     task = asyncio.create_task(rehydrate(uri, conn_kwargs=conn_kwargs))
     signals = [asyncio.create_task(e.wait()) for e in (scanned, looping)]
@@ -538,19 +544,22 @@ async def test_the_command_line_reports_rows_it_left_without_a_traceback(
     )
 
 
-class _RacingConn:
-    """A connection that runs ``race`` just before the rewriting statement: a put or a
+def _racing(conn: AsyncConnection[Any], race: Any) -> AsyncConnection[Any]:
+    """``conn``, now running ``race`` just before a batch's rewriting statement: a put or a
     delete landing between the batch's fetch and its update."""
+    batches = [
+        statement.format(locked="SKIP LOCKED")
+        for statement in (_sql.REHYDRATE_REWRITE_SQL, _sql.REHYDRATE_REWRITE_WRITES_SQL)
+    ]
 
-    def __init__(self, conn: AsyncConnection[Any], race: Any) -> None:
-        self._conn = conn
-        self._race = race
-        self.cursor = conn.cursor
+    class Racing(AsyncCursor[Any]):
+        async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            if query in batches:
+                await race()
+            return await super().execute(query, *args, **kwargs)
 
-    async def execute(self, query: Any, params: Any = None) -> Any:
-        if query in (_sql.REHYDRATE_REWRITE_SQL, _sql.REHYDRATE_REWRITE_WRITES_SQL):
-            await self._race()
-        return await self._conn.execute(query, params)
+    conn.cursor_factory = Racing
+    return conn
 
 
 async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
@@ -583,7 +592,7 @@ async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
                 )
                 replaced.append(key)
 
-        await real(cast("AsyncConnection[Any]", _RacingConn(conn, race)), batch)
+        await real(_racing(conn, race), batch)
 
     monkeypatch.setattr(rehydrate_module, "_rewrite", replace_first)
     await rehydrate(db, batch_bytes=1)
@@ -613,7 +622,7 @@ async def test_a_pending_write_replaced_meanwhile_keeps_its_new_bytes(
             )
 
     async def racing(conn: Any, batch: Any) -> None:
-        await real(cast("AsyncConnection[Any]", _RacingConn(conn, race)), batch)
+        await real(_racing(conn, race), batch)
 
     monkeypatch.setattr(rehydrate_module, "_rewrite_writes", racing)
     await rehydrate(db)
@@ -894,3 +903,264 @@ async def test_rehydrate_leaves_the_listing_index(
     await rehydrate(db)
 
     assert await listing_index_valid(db) is True
+
+
+@pytest.mark.parametrize("rows", ["values", "writes"])
+@pytest.mark.parametrize("by", ["delete", "upstream's delete", "prune"])
+async def test_a_batch_and_a_delete_of_its_thread_never_wait_for_each_other(
+    db: str, monkeypatch: pytest.MonkeyPatch, by: str, rows: str
+) -> None:
+    """Savers may keep running (docs/rollback.md). Each side locks the thread's rows in the
+    order its plan reads them. Here the delete has the first and waits for the second, while
+    the batch locks the third first and then wants the other two."""
+    name, table, second = {
+        "values": ("_rewrite", "checkpoint_blobs", "version = 'v-c2-m'"),
+        "writes": ("_rewrite_writes", "checkpoint_writes", "checkpoint_id = 'c2'"),
+    }[rows]
+    real = getattr(rehydrate_module, name)
+    # so a prune locks its rows as they are stored, and the batch in the order it is given
+    in_order = {
+        "options": "-c enable_seqscan=off -c enable_hashjoin=off -c enable_mergejoin=off"
+    }
+    outcomes: list[Any] = []
+
+    async def beside_a_delete(conn: AsyncConnection[Any], batch: Any) -> None:
+        async with await AsyncConnection.connect(db) as pace:
+            await pace.execute(
+                sql.SQL("SELECT 1 FROM {} WHERE {} FOR UPDATE").format(
+                    sql.Identifier(table), sql.SQL(cast("LiteralString", second))
+                )
+            )
+            delete = asyncio.create_task(
+                {
+                    "delete": lambda: saver.adelete_thread("t"),
+                    "upstream's delete": lambda: upstream.adelete_thread("t"),
+                    "prune": lambda: saver.aprune(["t"]),
+                }[by]()
+            )
+            # a prune's statement names the table too late for pg_stat_activity to show
+            marker = "WITH kept AS" if by == "prune" else f"DELETE FROM {table}"  # noqa: S608 -- a fixed name
+            await wait_for_lock(db, marker=marker)
+            rewrite = asyncio.create_task(real(conn, batch[::-1]))
+            await wait_for_lock(db, marker=f"UPDATE {table}")
+            await pace.commit()
+            outcomes.extend(
+                await asyncio.gather(rewrite, delete, return_exceptions=True)
+            )
+
+    monkeypatch.setattr(rehydrate_module, name, beside_a_delete)
+    async with (
+        AsyncPostgresSaver.from_conn_string(db) as upstream,
+        # no base in memory, so every value is a compressed full copy
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, base_cache_bytes=0, conn_kwargs=in_order
+        ) as saver,
+    ):
+        for i in (1, 2, 3, 4):
+            # the newest, which a prune keeps, has nothing for rehydrate to rewrite
+            value = b"" if i == 4 else bytes([i]) * 2000
+            at = await put_values(saver, "t", f"c{i}", {"m": value})
+            await saver.aput_writes(at, [("m", value)], "task")
+        await rehydrate(db, conn_kwargs=in_order)
+
+    rewritten, deleted = outcomes
+    assert rewritten is None
+    if by == "prune":
+        # its snapshot is older than the batch: it raises what its docstring says
+        assert isinstance(deleted, SerializationFailure)
+    else:
+        assert deleted is None
+
+
+async def test_a_batch_bound_past_one_statements_limit_still_rehydrates(
+    db: str,
+) -> None:
+    """The guide sizes ``--batch-bytes`` by the job's memory, and Postgres closes the
+    connection on a message of 1 GiB: a rerun would stop at the same batch every time."""
+    size = 128 * 1024 * 1024
+    stored = _patch.compress(bytes(size))
+    for i in range(9):
+        await execute(
+            db,
+            """INSERT INTO checkpoint_blobs
+               VALUES ('t', '', 'm', %s, 'opc:zstd:bytes', %s)""",
+            (f"{i}", stored),
+        )
+
+    report = await rehydrate(db, batch_bytes=2 * 1024**3)
+
+    assert report.rewritten_bytes == 9 * size > 1024**3
+    assert await _ours_left(db) == (0, 0)
+
+
+async def _partition(uri: str, table: LiteralString) -> None:
+    """Replace the empty ``table`` with one of four hash partitions and the same keys."""
+    await execute(uri, f"CREATE TABLE plain (LIKE {table} INCLUDING ALL)")
+    await execute(uri, f"DROP TABLE {table}")
+    await execute(
+        uri,
+        f"""CREATE TABLE {table} (LIKE plain INCLUDING ALL)
+            PARTITION BY HASH (thread_id)""",
+    )
+    await execute(uri, "DROP TABLE plain")
+    for i in ("0", "1", "2", "3"):
+        await execute(
+            uri,
+            f"""CREATE TABLE {table}_{i} PARTITION OF {table}
+                FOR VALUES WITH (MODULUS 4, REMAINDER {i})""",
+        )
+
+
+async def test_partitions_share_the_blocks_of_one_scan(fresh_db: str) -> None:
+    """A scan reads its range of blocks in every partition, and holds all the rows it finds."""
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await upstream.setup()
+    await _partition(fresh_db, "checkpoint_blobs")
+
+    async with await AsyncConnection.connect(fresh_db) as conn:
+        blocks = await rehydrate_module._blocks(conn, "checkpoint_blobs")
+
+    parent_and_partitions = 5
+    assert blocks.step == rehydrate_module._SCAN_BLOCKS // parent_and_partitions
+
+
+@pytest.mark.parametrize("ours", ["patches", "patches, full copies and writes"])
+async def test_rehydrate_of_partitioned_tables_rewrites_each_row_of_ours_and_no_other(
+    fresh_db: str, ours: str
+) -> None:
+    """An adopter's own partitions: each has a row at the ``ctid`` of the row a batch
+    rewrites, and the parent that rehydrate names has no blocks."""
+    rng = random.Random(1)
+
+    def body() -> bytes:
+        if ours == "patches":  # their bases do not compress, so they stay upstream's
+            return rng.randbytes(3000)
+        return " ".join(rng.choices(["lorem", "ipsum", "dolor", "sit"], k=600)).encode()
+
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await upstream.setup()
+        await _partition(fresh_db, "checkpoint_blobs")
+        await _partition(fresh_db, "checkpoint_writes")
+        for i in range(6):
+            value = rng.randbytes(300)
+            at = await put_values(upstream, "plain", f"c{i}", {"m": value})
+            await upstream.aput_writes(at, [("m", value)], "task")
+    plain = """SELECT b, w FROM checkpoint_blobs b FULL JOIN checkpoint_writes w
+               ON w.thread_id = b.thread_id AND w.checkpoint_id = split_part(version, '-', 2)
+               WHERE b.thread_id = 'plain' ORDER BY version"""
+    plain_rows = await fetch(fresh_db, plain)
+    assert len(plain_rows) == 6
+    threads = [f"t{i}" for i in range(8)]
+    saved: dict[str, bytes] = {}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        await saver.setup()
+        for thread in threads:
+            base = body()
+            for i in range(5):
+                value = saved[f"{thread} c{i}"] = base + b" step %d" % i
+                parent = f"c{i - 1}" if i else None
+                at = await put_values(
+                    saver, thread, f"c{i}", {"m": value}, parent=parent
+                )
+                if ours != "patches":
+                    await saver.aput_writes(at, [("m", value)], "task")
+
+    dry_run = await rehydrate(fresh_db, dry_run=True)
+    report = await rehydrate(fresh_db)
+
+    assert await fetch(fresh_db, plain) == plain_rows
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        read = {
+            f"{thread} {tup.checkpoint['id']}": tup
+            for thread in threads
+            async for tup in upstream.alist(config(thread))
+        }
+    values = {k: tup.checkpoint["channel_values"]["m"] for k, tup in read.items()}
+    assert values == saved
+    counts = (8 * 4, 0, 0)
+    if ours != "patches":
+        counts = (8 * 4, 8, 8 * 5)
+        writes = {k: (tup.pending_writes or [])[0][2] for k, tup in read.items()}
+        assert writes == saved
+    assert (report.patches, report.full_copies, report.writes) == counts
+    assert dry_run == replace(report, batches=0)
+
+
+async def test_a_batch_locks_a_bounded_number_of_small_rows(db: str) -> None:
+    """A delete waits for the batch that has its rows, so the bytes alone, which let one
+    batch hold tens of thousands of small rows, do not bound a batch."""
+    await execute(
+        db,
+        """INSERT INTO checkpoint_blobs
+           SELECT 't', '', 'm', i::text, 'opc:zstd:bytes', %s
+           FROM generate_series(1, 1200) i""",
+        (_patch.compress(b"x" * 600),),
+    )
+
+    report = await rehydrate(db)
+
+    assert (report.full_copies, report.batches) == (1200, 3)
+
+
+@pytest.mark.parametrize("analysed", [True, False])
+@pytest.mark.parametrize(
+    ("table", "key", "values"),
+    [
+        ("checkpoint_blobs", "version", "i::text"),
+        ("checkpoint_writes", "checkpoint_id, task_id, idx", "i::text, 'task', 0"),
+    ],
+    ids=["values", "writes"],
+)
+async def test_rehydrate_reads_a_mostly_upstream_table_once(
+    db: str,
+    table: LiteralString,
+    key: LiteralString,
+    values: LiteralString,
+    analysed: bool,
+) -> None:
+    """An adopted database: few rows are ours, and the statistics still say none is, since
+    autovacuum analyses a table only once a tenth of it has changed. Thread ids are
+    random, as uuids are, so the table is not stored in key order."""
+    insert: LiteralString = f"""INSERT INTO {table} (thread_id, channel, {key}, type, blob)
+        SELECT md5(%s || i / 20), 'm', {values}, %s, %s
+        FROM generate_series(1, %s) i"""  # noqa: S608 -- fixed names
+    value = b"x" * 600
+    await execute(db, insert, ("upstream", "msgpack", value, 20_000))
+    if analysed:
+        await execute(db, "ANALYZE")
+    ours_row = ("ours", "opc:zstd:msgpack", _patch.compress(value), 1_900)
+    await execute(db, insert, ours_row)
+    before = await rows_scanned(db, table)
+
+    report = await rehydrate(db, dry_run=True)
+
+    assert report.full_copies + report.writes == 1_900
+    assert await rows_scanned(db, table) - before <= 1.5 * (20_000 + 1_900)
+
+
+async def test_rehydrate_reads_the_patch_rows_once(db: str) -> None:
+    """Threads that grew since the statistics were gathered: the planner expects a few
+    hundred rows past any key among them, and there are many pages of them."""
+    # 200 threads that save a step each in turn, each patch against its thread's first value
+    blobs: LiteralString = """INSERT INTO checkpoint_blobs
+            (thread_id, channel, version, type, blob)
+        SELECT %s || md5((i %% 200)::text), 'm', lpad(i::text, 32, '0'),
+               'opc:zstd-patch:msgpack', %s
+        FROM generate_series(%s::int, %s::int) i"""
+    patches: LiteralString = """INSERT INTO opc_blob_patch
+            (thread_id, checkpoint_ns, channel, version, base_version)
+        SELECT %s || md5((i %% 200)::text), '', 'm', lpad(i::text, 32, '0'),
+               lpad((i %% 200)::text, 32, '0')
+        FROM generate_series(greatest(%s::int, 200), %s::int) i"""
+    frame = _patch.compress(b"x" * 600)
+    for prefix, first, last in (("a", 0, 4_999), ("b", 0, 299), ("b", 300, 19_999)):
+        if first:
+            await execute(db, "ANALYZE")
+        await execute(db, blobs, (prefix, frame, first, last))
+        await execute(db, patches, (prefix, first, last))
+    before = await rows_scanned(db, "opc_blob_patch")
+
+    report = await rehydrate(db, dry_run=True)
+
+    assert report.patches == 4_800 + 19_800
+    assert await rows_scanned(db, "opc_blob_patch") - before <= 1.5 * report.patches

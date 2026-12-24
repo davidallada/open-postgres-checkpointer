@@ -53,6 +53,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longest idle. `opc sweep --dry-run` counts the same way.
 - `opc thin` and `opc sweep` name a thread on stderr whose prune or delete ran into a server timeout, as
   `opc prune` does.
+- `rehydrate` no longer deadlocks with a delete or prune of a thread it is rewriting. One of the two
+  failed with `psycopg.errors.DeadlockDetected`.
+- `rehydrate` and `compact` no longer lose the connection when `batch_bytes` is about 1 GiB or more.
+  More than 512 MiB now counts as 512 MiB.
+- `rehydrate` and `compact` no longer read a whole table again for each page of rows when the planner
+  statistics say that few rows are left to rewrite, as on a large adopted database.
+- `compact` no longer raises a bare `psycopg.Rollback` when its connection dies as a batch rolls back.
 
 ## [1.5.2] - 2026-12-24
 

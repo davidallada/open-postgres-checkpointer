@@ -31,12 +31,18 @@ as the row upstream's saver would have written, and deletes the side rows naming
    on writes only upstream's rows. It waits until every transaction that started before the switch
    has ended (a session left idle in a transaction holds it there; every 10 seconds of waiting it
    logs a warning naming each such session's pid and `application_name`), then rewrites rows in batches
-   of at most `--batch-bytes` decoded bytes (64 MiB by default). That bounds a batch's values, not
-   the process: while a batch is sent the values are held about three times over (estimated from
-   the copies the code makes), so size `--batch-bytes` at about a third of the
-   memory the job may use. Each batch is one statement, so
+   of at most `--batch-bytes` decoded bytes (64 MiB by default, and never over 512 MiB, as
+   Postgres refuses a statement of 1 GiB). That bounds a batch's values, not
+   the process: while a batch is sent it needs four times the values' size, or six times where
+   they compress poorly (measured with batches of 32 to 475 MiB), so size `--batch-bytes` at about a
+   sixth of the memory the job may use. Each batch is one statement, and a row that a delete or another
+   transaction has locked is rewritten alone, once that transaction ends. So
    an interrupted run leaves every row readable; run it again to continue. It raises
-   `CheckpointerError` if a row of ours is left at the end.
+   `CheckpointerError` if a row of ours is left at the end. `VACUUM FULL` or `pg_repack` on one of
+   the tables during the run can cause that, as it moves rows: run it again. A locked row can also
+   make the run raise, and a rerun finish: when the other transaction updated the row without
+   changing its type, or deleted or replaced it on a database that defaults to `repeatable read` or
+   `serializable` (`psycopg.errors.SerializationFailure`).
 
    ```bash
    opc-rehydrate

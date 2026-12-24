@@ -113,16 +113,13 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
     scan_calls = 0
 
     async def fake_scan(
-        _conn: Any, query: Any, _after_sql: Any, last_key: Any
+        _conn: Any, query: Any, first_block: int, _end_block: int
     ) -> list[dict[str, Any]]:
         nonlocal scan_calls
         scan_calls += 1
-        if query != rehydrate_module._sql.REHYDRATE_FULL_COPIES_SQL:
+        if query != rehydrate_module._sql.REHYDRATE_FULL_COPIES_SQL or first_block:
             return []
-        if last_key is None:
-            return list(all_rows)
-        idx = int(last_key[3][1:]) + 1
-        return list(all_rows[idx:])
+        return list(all_rows)
 
     class _FakeConn:
         async def __aenter__(self) -> _FakeConn:
@@ -144,6 +141,8 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
             return context
 
     monkeypatch.setattr(rehydrate_module, "_scan", fake_scan)
+    two_scans = AsyncMock(return_value=range(0, 300, 256))
+    monkeypatch.setattr(rehydrate_module, "_blocks", two_scans)
     monkeypatch.setattr(rehydrate_module, "_rewrite", AsyncMock())
     monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", AsyncMock())
     monkeypatch.setattr(rehydrate_module, "check_head", AsyncMock())
@@ -158,8 +157,7 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
     assert report.batches == 3
     assert report.full_copies == 6
     assert report.rewritten_bytes == 6 * 16_384
-    # 1 empty patches scan + 2 full_copies scans (initial page + trailing empty) + 1 empty writes scan
-    assert scan_calls == 4
+    assert scan_calls == 3 * 2  # patches, full copies and writes, two block ranges each
 
 
 @pytest.mark.parametrize(
@@ -212,6 +210,7 @@ def test_rehydrate_forwards_conn_kwargs_and_rejects_autocommit_false(
         connect_kwargs.append(kwargs)
         return _FakeConn()
 
+    monkeypatch.setattr(rehydrate_module, "_blocks", AsyncMock(return_value=range(1)))
     monkeypatch.setattr(rehydrate_module, "_scan", AsyncMock(return_value=[]))
     monkeypatch.setattr(rehydrate_module, "check_head", AsyncMock())
     monkeypatch.setattr(
