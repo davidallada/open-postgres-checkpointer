@@ -64,7 +64,10 @@ async def _rewind(saver: AsyncOpenPostgresCheckpointer) -> None:
 #: thread left in ("t", "dst").
 OPERATIONS = [
     pytest.param(
-        _delete, (_sql.DELETE_LOCK_SQL, _sql.DELETE_THREADS_SQL), (0, 0), id="delete"
+        _delete,
+        (_sql.DELETE_ROOTS_SQL, _sql.DELETE_LOCK_SQL, _sql.DELETE_THREADS_SQL),
+        (0, 0),
+        id="delete",
     ),
     pytest.param(
         _prune, (_sql.SNAPSHOT_SQL, _sql.RETAIN_CHECKPOINTS_SQL), (2, 0), id="prune"
@@ -88,11 +91,11 @@ async def test_the_opening_statements_share_a_pipeline_where_libpq_has_one(
     db: str,
     monkeypatch: pytest.MonkeyPatch,
     operation: Operation,
-    together: tuple[LiteralString, LiteralString],
+    together: tuple[LiteralString, ...],
     left: tuple[int, int],
     libpq_has_pipelines: bool,
 ) -> None:
-    """Both statements go out in pipeline mode, or one by one on a libpq before 14; the
+    """The statements go out in pipeline mode, or one by one on a libpq before 14; the
     operation leaves the same rows either way."""
     modes: dict[Query, PipelineStatus] = {}
 
@@ -111,7 +114,7 @@ async def test_the_opening_statements_share_a_pipeline_where_libpq_has_one(
         read_back = (await all_read_back(saver, "t"), await all_read_back(saver, "dst"))
 
     expected = PipelineStatus.ON if libpq_has_pipelines else PipelineStatus.OFF
-    assert [modes[query] for query in together] == [expected, expected]
+    assert {modes[query] for query in together} == {expected}
     assert read_back == left
 
 

@@ -41,6 +41,7 @@ from open_postgres_checkpointer.ext import (
     aarchive_expired,
     aexport_thread_stream,
     aimport_thread_stream,
+    aseed_thread_heads,
     asweep_thin,
 )
 
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
         Coroutine,
     )
 
+    from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointMetadata
     from psycopg.abc import Query
 
@@ -711,6 +713,104 @@ async def test_a_put_racing_the_delete_of_its_thread_is_deleted_too(
 
     assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
     assert await head_row(db, "t") is None
+
+
+async def _read_upstreams_thread(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> RunnableConfig:
+    """Thread ``t``, which only upstream's saver wrote, so it has no head row (ADR-0020), as
+    a run of ours reads it."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(
+            config("t"), id_versioned_checkpoint("01", ["v"]), META, {"m": "01"}
+        )
+    assert await head_row(db, "t") is None
+    return await read_config(saver, "t")
+
+
+@_DELETES
+async def test_our_first_put_to_upstreams_thread_is_deleted_by_a_delete_racing_it(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    delete: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
+) -> None:
+    """The delete finds no head row to wait on while the put is uncommitted."""
+    read = await _read_upstreams_thread(ours, db)
+    await install_barrier(db, "checkpoints", "t")
+    async with barrier(db) as held:
+        put = asyncio.create_task(put_checkpoint(ours, read, "02", ["v"]))
+        await held.reached()
+        deleting = asyncio.create_task(delete(ours, "t"))
+        await held.reached(2)  # the delete waits on the checkpoint the put goes on from
+        await held.release()
+        await put
+        await deleting
+
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+    assert await head_row(db, "t") is None
+
+
+async def test_our_first_put_to_upstreams_thread_is_refused_by_a_delete_under_way(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    read = await _read_upstreams_thread(ours, db)
+    async with paused_before(db, _sql.DELETE_THREADS_SQL) as (deleter, arrived, go):
+        deleting = asyncio.create_task(deleter.adelete_thread("t"))
+        await arrived.wait()
+        put = asyncio.create_task(put_checkpoint(ours, read, "02", ["v"]))
+        await wait_for_lock(db, marker="opc_patching_off")  # the put
+        go.set()
+        await deleting
+
+        with pytest.raises(ThreadConflictError):
+            await put
+
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+
+
+async def test_our_second_put_to_upstreams_thread_does_not_outlive_a_delete_the_first_held_up(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The first put gave the thread its head row after the delete had started. The delete
+    must lock that row too, or the second put, uncommitted while it deletes, stays."""
+    read = await _read_upstreams_thread(ours, db)
+    await install_barrier(db, "checkpoints", "t")
+    async with paused_before(db, _sql.DELETE_THREADS_SQL) as (deleter, arrived, go):
+        async with barrier(db) as first:
+            put = asyncio.create_task(put_checkpoint(ours, read, "02", ["v"]))
+            await first.reached()
+            deleting = asyncio.create_task(deleter.adelete_thread("t"))
+            await first.reached(2)
+            await first.release()
+            await put
+        await arrived.wait()
+        async with barrier(db) as second:
+            put = asyncio.create_task(
+                put_checkpoint(ours, continuing_config(read, "02"), "03", ["v"])
+            )
+            await second.reached()  # waits for the delete, or stands at the barrier
+            go.set()
+            await asyncio.wait([deleting], timeout=1)
+            await second.release()
+            await asyncio.wait([put, deleting])
+
+    assert isinstance(put.exception(), ThreadConflictError)
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
+
+
+async def test_a_put_to_a_thread_with_a_head_row_does_not_lock_the_checkpoint_it_goes_on_from(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The lock would be one more row written by every put, and a delete, which locks the
+    head row first, could deadlock with it."""
+    await _read_upstreams_thread(ours, db)
+    await aseed_thread_heads(ours)
+    read = await read_config(ours, "t")
+
+    await put_checkpoint(ours, read, "02", ["v"])
+
+    locked = "SELECT checkpoint_id FROM checkpoints WHERE xmax::text <> '0'"
+    assert await fetch(db, locked) == []
 
 
 @_DELETES

@@ -381,8 +381,11 @@ async def test_a_seed_during_an_uncommitted_delete_leaves_a_harmless_row(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     await _upstream_puts(db, "t", "01", "02")
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput_writes(config("t", "02"), [("m", "v")], "task")
     read = await read_config(ours, "t")
-    await install_barrier(db, "checkpoints", "t", "DELETE")
+    # the delete's last statement, after it has looked for a head row
+    await install_barrier(db, "checkpoint_writes", "t", "DELETE")
     async with barrier(db) as held:
         delete = asyncio.create_task(ours.adelete_thread("t"))
         await held.reached()
@@ -390,6 +393,21 @@ async def test_a_seed_during_an_uncommitted_delete_leaves_a_harmless_row(
         await held.release()
         await delete
     await _check_lone_row_is_harmless_and_swept(ours, db, read)
+
+
+async def test_a_seed_before_a_delete_looks_for_the_head_row_goes_with_the_thread(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await _upstream_puts(db, "t", "01", "02")
+    await install_barrier(db, "checkpoints", "t", "DELETE")
+    async with barrier(db) as held:
+        delete = asyncio.create_task(ours.adelete_thread("t"))
+        await held.reached()
+        assert await _seeded(ours) == ("t",)
+        await held.release()
+        await delete
+
+    assert await head_row(db, "t") is None
 
 
 async def test_a_delete_during_an_uncommitted_seed_leaves_a_harmless_row(

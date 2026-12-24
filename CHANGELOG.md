@@ -24,6 +24,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   newest checkpoint no longer brings it back, unless that run started on an empty thread. A role that
   only runs `adelete_for_runs` needs `SELECT` and `UPDATE` on `opc_thread_head` and `USAGE` on
   `opc_head_seq` ([ADR-0076](docs/adr/0076-deleting-the-newest-run-moves-the-fence.md)).
+- `adelete_thread` and `aprune(strategy="delete")` no longer leave part of a thread behind when they race
+  this saver's first `put` to a thread `langgraph-checkpoint-postgres` created. What stayed read back
+  without the values that `put` had not changed. Now the delete takes the `put` with it, or the `put`
+  raises `ThreadConflictError` ([ADR-0078](docs/adr/0078-first-put-and-delete-meet-at-the-parent.md)).
 
 ## [1.5.1] - 2026-12-23
 

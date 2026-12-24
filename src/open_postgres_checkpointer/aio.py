@@ -1229,13 +1229,12 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         row, so a run that read the thread before is refused at its next put.
 
         One transaction: it first waits for any put or write holding the thread's head row,
-        so the delete includes what they commit. Rarely, it can miss one: when this saver's
+        or for this saver's first put to a thread `langgraph-checkpoint-postgres` wrote, so
+        the delete includes what they commit. Rarely, it can miss one: when this saver's
         first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
         between their two commits does not wait for the second. What that one stored stays,
         and `asweep_expired` does not find it until something writes to the thread again.
-        And when only `langgraph-checkpoint-postgres` had written the thread, this saver's
-        first put to it can stay if it ran at the same time as the delete, without the
-        values it had not changed. Deleting the thread once more removes either.
+        Deleting the thread once more removes it.
 
         Raises:
             psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
@@ -1320,6 +1319,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 _connection.read_committed(conn),
                 _connection.one_round_trip(conn),
             ):
+                await conn.execute(_sql.DELETE_ROOTS_SQL, params)
                 await conn.execute(_sql.DELETE_LOCK_SQL, params)
                 await conn.execute(_sql.DELETE_THREADS_SQL, params)
             return
@@ -1379,7 +1379,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
           refused at its next root put or write with ``ThreadConflictError``, whichever
           checkpoint it read. On a thread `langgraph-checkpoint-postgres` created after
           ``setup()``, and this saver has neither written nor seeded, a run whose first put
-          comes during the delete is not refused, and can lose its ``DeltaChannel`` values.
+          is under way when the delete comes is not refused, and can lose its
+          ``DeltaChannel`` values.
         - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
           deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
 

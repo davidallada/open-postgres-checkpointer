@@ -186,15 +186,20 @@ created AS (
            %(read_id)s::text,
            CASE WHEN %(read_id)s::text IS NULL THEN NULL ELSE (SELECT v FROM next_seq) END
     WHERE %(checkpoint_ns)s = '' AND NOT (SELECT refused FROM refused)
-      AND (%(unfenced)s
-           OR ((%(token_seq)s::bigint IS NULL
-                OR (%(token_seq)s = 0 AND {_FROM} = %(token_at)s))
-               AND (SELECT parent_exists FROM parent)))
       AND (NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)
            -- moved admits every unfenced put, so moving nothing means the row this
            -- snapshot shows was deleted under it (a sweep): the thread needs a new one. A
            -- tokenless put that needs its parent lost it there, and is refused
            OR (%(unfenced)s AND NOT EXISTS (SELECT 1 FROM moved)))
+      -- Without a head row, the parent is the one row a delete of the thread and this put
+      -- both lock (DELETE_ROOTS_SQL), so the second waits for the first. After the
+      -- check above: a put to a thread with a head row locks that row and not its parent.
+      AND (%(unfenced)s
+           OR ((%(token_seq)s::bigint IS NULL
+                OR (%(token_seq)s = 0 AND {_FROM} = %(token_at)s))
+               AND EXISTS (SELECT 1 FROM checkpoints
+                           WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
+                             AND checkpoint_id = {_FROM} FOR KEY SHARE)))
     -- A row committed after this statement's snapshot (`moved` cannot see it): the run's
     -- own writes made it, or a racing put. The rule meets its newest version under its
     -- row lock.
@@ -915,7 +920,19 @@ DELTA_HISTORY_LATEST_SQL = delta_history_sql(" ORDER BY checkpoint_id DESC LIMIT
 
 
 # ── delete_thread, prune "delete" ───────────────────────────────────────────────────────
-# One READ COMMITTED transaction: lock the threads' head rows, then delete.
+# One READ COMMITTED transaction: delete the root checkpoints of threads without a head row,
+# lock the others' head rows, then delete the rest.
+
+# A thread only upstream has written has no head row to lock. Its root checkpoints stand in:
+# our first put to it locks the one it goes on from (`created` in PUT_SQL), so deleting them
+# waits for that put, or the put for this transaction. Sent before DELETE_LOCK_SQL, which
+# then finds the head row of a put this waited for. A delete and not a FOR UPDATE, which
+# would need the UPDATE privilege. It touches no thread with a head row.
+DELETE_ROOTS_SQL: LiteralString = """
+DELETE FROM checkpoints WHERE checkpoint_ns = '' AND thread_id IN (
+    SELECT t FROM unnest(%(thread_ids)s::text[]) t
+    WHERE NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = t))
+"""
 
 # Waits out every writer holding a head row (a put's head move, a write's FOR KEY SHARE),
 # taking the rows in one order so two deletes never deadlock.
