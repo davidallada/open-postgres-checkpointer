@@ -1152,7 +1152,13 @@ async def _digest(
                 if line is not None:
                     # not repr: what it escapes varies with the Python version, and what
                     # stdout then escapes with its encoding
-                    sys.stdout.write(f"{line}  {thread_id!a}\n")
+                    try:
+                        sys.stdout.write(f"{line}  {thread_id!a}\n")
+                    except OSError as e:
+                        if not _console.is_closed_pipe(e):
+                            raise
+                        # not the connection's, which is an error
+                        sys.exit(_console.CLOSED_PIPE if complete else 1)
                 elif thread_ids is not None:  # a listed one was deleted since
                     missed(thread_id, "it has no rows")
             done += len(page)
@@ -1252,10 +1258,9 @@ def _build_parser() -> tuple[
         "--dry-run",
         action="store_true",
         help=(
-            "preview eligible idle threads in a single pass capped at --max-threads "
-            + f"(or --batch-size, default {DEFAULT_SWEEP_BATCH_SIZE}, when --max-threads "
-            + "is omitted) without deleting anything; more=true means additional eligible "
-            + "threads remain beyond that count"
+            "count the threads a sweep would delete, up to --max-threads (or --batch-size, "
+            + f"default {DEFAULT_SWEEP_BATCH_SIZE}, when --max-threads is omitted), without "
+            + "deleting anything; more=true means additional idle threads remain beyond those"
         ),
     )
     sweep_parser.add_argument(
@@ -1800,6 +1805,13 @@ def _warnings_on_stderr(label: str, logger: str) -> Generator[None]:
         log.removeHandler(handler)
 
 
+def _print(text: str, *, failed: bool) -> None:
+    """Write the result of a command. One that ``failed`` still says so in its exit code when
+    nobody reads the result."""
+    with _console.ignore_closed_pipe() if failed else nullcontext():
+        sys.stdout.write(f"{text}\n")
+
+
 def _forward(
     subcommand: str,
     entry: Callable[[Sequence[str] | None], None],
@@ -2007,7 +2019,7 @@ def _run_verify(args: argparse.Namespace) -> None:
     text = (
         json.dumps(report, indent=2) if args.as_json else _format_verification(report)
     )
-    sys.stdout.write(f"{text}\n")
+    _print(text, failed=bool(report["problems"]))
     if report["problems"]:
         sys.exit(1)
 
@@ -2165,13 +2177,17 @@ def _run_delete(args: argparse.Namespace) -> None:
         )
         or "No thread matches."
     )
-    sys.stdout.write(f"{text}\n")
-    if failed := result.get("failed"):
+    failed = result.get("failed")
+    refused = not (args.yes or args.dry_run)
+    _print(text, failed=bool(failed) or refused)
+    if failed:
         names = ", ".join(map(repr, failed))
-        sys.stderr.write(f"opc delete: not deleted, run it again: {names}\n")
+        with _console.ignore_closed_pipe():
+            sys.stderr.write(f"opc delete: not deleted, run it again: {names}\n")
         sys.exit(1)
-    if not (args.yes or args.dry_run):
-        sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
+    if refused:
+        with _console.ignore_closed_pipe():
+            sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
         sys.exit(2)
 
 
@@ -2185,7 +2201,7 @@ def _run_status(args: argparse.Namespace) -> None:
         if args.as_json
         else _format_status(status)
     )
-    sys.stdout.write(f"{text}\n")
+    _print(text, failed=not status.ok)
     if not status.ok:
         sys.exit(1)
 
@@ -2232,6 +2248,7 @@ def _run_threads(args: argparse.Namespace) -> None:
         )
 
 
+@_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``opc`` and ``python -m open_postgres_checkpointer``."""
     _console.escape_stdout()

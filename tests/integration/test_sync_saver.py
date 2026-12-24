@@ -549,27 +549,26 @@ def test_an_iterator_refused_while_the_block_is_left_is_closed_on_the_loop(
             await asyncio.sleep(0)  # suspends, as giving a connection back does
             closed.set()
 
-    with (
-        _locked(db, _LOCK_HEAD) as blocker,
-        OpenPostgresCheckpointer.from_conn_string(db) as saver,
-    ):
-        pages = saver._iterate(rows())
-        next(pages)
-        # keeps the block from being left before the next page is asked for
-        deleting = _in_thread(lambda: saver.delete_thread("t"))
-        asyncio.run(wait_for_lock(db, marker="opc_thread_head"))
-        gate = saver._gate
+    with _locked(db, _LOCK_HEAD) as blocker:
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            pages = saver._iterate(rows())
+            next(pages)
+            # keeps the block from being left before the next page is asked for
+            deleting = _in_thread(lambda: saver.delete_thread("t"))
+            asyncio.run(wait_for_lock(db, marker="opc_thread_head"))
+            gate = saver._gate
 
-        def next_page() -> None:
-            _until(lambda: gate.closing)
-            try:
-                next(pages)
-            finally:
-                blocker.rollback()
+            def next_page() -> None:
+                _until(lambda: gate.closing)
+                try:
+                    next(pages)
+                finally:
+                    blocker.rollback()
 
-        paging = _in_thread(next_page)
+            paging = _in_thread(next_page)
 
-    _ended(deleting, paging)
+        # before the blocker is closed: its thread can still be in rollback()
+        _ended(deleting, paging)
     assert deleting.result() is None
     with pytest.raises(CheckpointerError, match="is closed"):
         paging.result()

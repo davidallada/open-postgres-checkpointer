@@ -2,22 +2,45 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import re
 import sys
+from contextlib import contextmanager, suppress
 from io import TextIOWrapper
-from typing import cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+#: Exit code of a command whose reader closed the pipe: the one a shell gives a command that
+#: SIGPIPE ended, as 130 is the one for Ctrl-C.
+CLOSED_PIPE: Final = 141
+#: A URI's hosts, ports and database name. The user and password before them end at the first
+#: "@", unless a "/" comes first: then libpq reads none.
+_AFTER_PASSWORD: Final = re.compile(r"postgres(?:ql)?://(?:[^@/]*@)?([^?]*)")
+
 
 def check_conninfo(conninfo: str) -> None:
     """Refuse a connection string libpq cannot parse, without quoting it as libpq does: it
-    can hold a password, and a job's log keeps stderr."""
+    can hold a password, and a job's log keeps stderr. Refuse as well a URI with a plain "@"
+    where libpq reads the hosts or the database name: they can be the rest of a password that
+    holds an "@" or a "/", and libpq's errors name them."""
+    msg = "the connection string is malformed (not shown: it can hold a password)"
     try:
         conninfo_to_dict(conninfo)
     except ProgrammingError:
-        msg = "the connection string is malformed (not shown: it can hold a password)"
         raise ProgrammingError(msg) from None
+    if (uri := _AFTER_PASSWORD.match(conninfo)) and "@" in uri[1]:
+        msg += (
+            ": in a URI, write an '@' in the password or the database name as %40, "
+            "and a '/' in the password as %2F"
+        )
+        raise ProgrammingError(msg)
 
 
 def escape_stdout() -> None:
@@ -27,3 +50,50 @@ def escape_stdout() -> None:
         stdout = cast("TextIOWrapper", sys.stdout)
         if stdout.errors == "strict":
             stdout.reconfigure(errors="backslashreplace")
+
+
+def is_closed_pipe(e: OSError) -> bool:
+    """Whether ``e`` is from a write to a pipe nobody reads. Windows reports that as
+    ``EINVAL``, as it does a bad file name, but ``open`` puts the name in the error."""
+    return isinstance(e, BrokenPipeError) or (
+        os.name == "nt" and e.errno == errno.EINVAL and e.filename is None
+    )
+
+
+@contextmanager
+def ignore_closed_pipe() -> Generator[None]:
+    """For a message whose loss must not change the exit code."""
+    try:
+        yield
+    except OSError as e:
+        if not is_closed_pipe(e):
+            raise
+
+
+@contextmanager
+def quiet_on_closed_pipe() -> Generator[None]:
+    """End a command whose reader has gone, as with ``| head -1``, without a traceback, and
+    with ``CLOSED_PIPE`` in place of 0. An exit code of its own stays."""
+    code: str | int | None = None
+    try:
+        yield
+    except SystemExit as e:
+        code = e.code
+    except OSError as e:
+        if not is_closed_pipe(e):
+            raise
+        # with a context, it was reporting that error
+        interrupted = isinstance(e.__context__, KeyboardInterrupt)
+        code = 130 if interrupted else 1 if e.__context__ else CLOSED_PIPE
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            stream.flush()
+        except OSError as e:
+            if not is_closed_pipe(e):
+                continue  # such as a full disk: Python's to report at exit
+            code = code or CLOSED_PIPE
+            # else Python tries again at exit, reports the error and exits with 120
+            with suppress(OSError), Path(os.devnull).open("wb") as null:
+                os.dup2(null.fileno(), stream.fileno())
+    if code is not None:
+        sys.exit(code)

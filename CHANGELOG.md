@@ -38,6 +38,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
 - `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
   already gone in, it returned the thread ID although nothing was stored.
+- `SystemExit` raised in a `configure`, `reset` or `reconnect_failed` callback that the sync saver got in
+  `pool_kwargs` no longer makes every call wait forever. The pool logs it and goes on, as with any
+  other error in the callback.
+- An `opc` command whose reader goes away, as in `opc threads | head -1`, ends without a traceback and
+  with exit code 141 in place of 0. It used to exit with 120 or 1, also after its work was committed. A
+  command that failed keeps its own exit code. `opc-calibrate`, `opc-compact` and `opc-rehydrate` do the
+  same ([ADR-0082](docs/adr/0082-exit-code-141-on-a-closed-pipe.md)).
+- The commands refuse a connection URI whose password holds a plain `@` or `/`, and say to write it as
+  `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it. A
+  plain `@` in the database name is refused too, as the two look the same: write it as `%40`.
 - `opc archive --max-threads N` no longer counts a thread that fails, nor `opc sweep --max-threads N` one
   that fails or is locked. `N` such threads kept every run from reaching another one, since they stay the
   longest idle. `opc sweep --dry-run` counts the same way.

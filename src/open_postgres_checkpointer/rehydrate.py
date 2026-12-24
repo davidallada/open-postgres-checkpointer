@@ -430,6 +430,7 @@ def rehydrate_sync(
         )
 
 
+@_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-rehydrate`` or ``python -m open_postgres_checkpointer.rehydrate``."""
     prog = (

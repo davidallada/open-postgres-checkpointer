@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
+from psycopg_pool import PoolTimeout
 
 from open_postgres_checkpointer import OpenPostgresCheckpointer
 from open_postgres_checkpointer.ext import get_channel_history
@@ -344,6 +345,58 @@ def test_a_sync_history_hands_out_the_entries_before_a_value_it_cannot_read(
         assert next(history).value == [4]
         with pytest.raises(ValueError, match="cannot be read"):
             next(history)
+
+
+async def _exits(_: object) -> None:
+    sys.exit(3)
+
+
+async def _fails(_: object) -> None:
+    msg = "not configured"
+    raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("callbacks", "outcome"),
+    [
+        ({"configure": _exits, "timeout": 0.5}, "PoolTimeout"),
+        ({"reset": _exits}, "answered"),
+        (
+            {
+                "configure": _fails,
+                "reconnect_failed": sys.exit,
+                "reconnect_timeout": 0,
+                "timeout": 0.5,
+            },
+            "PoolTimeout",
+        ),
+    ],
+    ids=["configure", "reset", "reconnect_failed"],
+)
+def test_an_exit_in_a_callback_of_the_pools_own_tasks_strands_no_call(
+    db: str, callbacks: dict[str, Any], outcome: str
+) -> None:
+    """The pool treats it as any other error of the callback. It must not end the loop's
+    thread, or one of the pool's three workers each time."""
+    outcomes: list[str] = []
+
+    def use() -> None:
+        with OpenPostgresCheckpointer.from_conn_string(
+            db, min_size=1, max_size=1, pool_kwargs=callbacks
+        ) as saver:
+            for _ in range(5):
+                try:
+                    saver.get_tuple(config("t"))
+                    outcomes.append("answered")
+                except PoolTimeout:
+                    outcomes.append("PoolTimeout")
+        outcomes.append("left")
+
+    # a daemon thread, joined with a limit: a hang must fail the test, not the run
+    user = threading.Thread(target=use, daemon=True)
+    user.start()
+    user.join(timeout=20)
+    assert outcomes == [outcome] * 5 + ["left"]
 
 
 @pytest.mark.skipif(

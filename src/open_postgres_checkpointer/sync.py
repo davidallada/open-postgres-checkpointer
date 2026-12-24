@@ -20,6 +20,8 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from concurrent.futures import CancelledError
 from contextlib import AsyncExitStack, contextmanager, suppress
+from functools import wraps
+from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -67,6 +69,8 @@ _DONE: Final = object()
 #: server to cancel a statement as long: cancelled again before that, it drops the request
 #: and the statement may still commit.
 _CLOSE_WAIT_S: Final = 5.0
+#: The callbacks in ``pool_kwargs`` that the pool runs in tasks of its own, not in a call.
+_POOL_TASK_CALLBACKS: Final = ("configure", "reset", "reconnect_failed")
 #: The phases of Python's garbage collection, the latest one last.
 _gc_phases: Final[OrderedDict[str, None]] = OrderedDict(start=None, stop=None)
 # Any allocation can start a collection, so a finalizer runs with whatever locks its thread
@@ -156,6 +160,8 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         [`AsyncOpenPostgresCheckpointer.from_conn_string`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.from_conn_string].
         Any callback in `pool_kwargs` (such as `check`, `configure`, or `reset`) runs on
         the internal `AsyncConnectionPool`'s event loop and must be an async callable.
+        `SystemExit` raised in `configure`, `reset` or `reconnect_failed`, which run outside any
+        call, does not end the program: the pool logs it, as any other error there.
         """
         creator_pid = os.getpid()
         loop = new_event_loop()
@@ -180,7 +186,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 patch_config=patch_config,
                 min_size=min_size,
                 max_size=max_size,
-                pool_kwargs=pool_kwargs,
+                pool_kwargs=_contain_exits(pool_kwargs),
                 conn_kwargs=conn_kwargs,
             )
             saver = _run_on(loop, stack.enter_async_context(async_block), gate)
@@ -360,8 +366,33 @@ class _Exit(Exception):
     thread, and no call would ever return."""
 
     def __init__(self, exit_: BaseException) -> None:
-        super().__init__()
+        super().__init__(repr(exit_))  # what the pool logs
         self.exit = exit_
+
+
+def _contain_exits(pool_kwargs: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``pool_kwargs`` with the callbacks of ``_POOL_TASK_CALLBACKS`` raising ``_Exit``, which
+    the pool handles as any ``Exception``, in place of ``SystemExit``, which it lets through."""
+
+    def contained(name: str, callback: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        @wraps(callback)  # the pool names it in an error
+        async def run(arg: Any) -> None:
+            try:
+                result = callback(arg)
+                # the pool takes a sync reconnect_failed, and no other sync callback
+                if name != "reconnect_failed" or isawaitable(result):
+                    await result
+            except (SystemExit, KeyboardInterrupt) as e:
+                raise _Exit(e) from None
+
+        return run
+
+    return {
+        name: contained(name, value)
+        if name in _POOL_TASK_CALLBACKS and value is not None
+        else value
+        for name, value in (pool_kwargs or {}).items()
+    }
 
 
 def _must_not_wait(loop: asyncio.AbstractEventLoop, gate: _LoopGate) -> bool:

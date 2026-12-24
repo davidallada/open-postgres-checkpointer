@@ -1613,6 +1613,7 @@ def calibrate_sync(
         )
 
 
+@_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-calibrate`` or ``python -m open_postgres_checkpointer.calibrate``."""
     prog = (
