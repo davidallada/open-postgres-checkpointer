@@ -136,6 +136,14 @@ Upstream's client CPU is 9.8 ms and its loop lag p99 35 ms in the same runs. On 
 takes ours from 0.97× to 1.05× at K=8 and to 1.04× at K=32 (three repetitions). Tables and cells are in
 [`fixes.out`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-23-3671346-delta-cost).
 
+`four_arm.py` on a second host gains as much but ends lower: 0.84× → 0.97× at K=8 and 0.74× → 0.87× at K=32
+([figures](upstream-3-3-0.md#after-adr-0075)). Two checks on the difference (`harness.out`, beside `fixes.out`):
+
+- **The harness is a small part.** It times four inner methods of our saver that upstream has no match for. On
+  this note's host that costs ours about 2 %: 0.96× with them, 0.98× without (K=8, nine repetitions).
+- **The rest is the host and the compression.** The second host gives 0.89× where this one gives 0.98×, same
+  code and driver. Without compression our saver is level with upstream there too (1.05× and 0.97×).
+
 ## Changes, ranked
 
 As written before the change above. The prototypes are three commits that were never merged (`f4f21cd`, `75b33c1`, `511b2a2`).
@@ -176,8 +184,8 @@ looks for the comment above and passes with it kept.
 `test_differential_reports_a_sabotaged_saver[regular-writes-take-the-last-value]` edits the
 statement by a line break that is gone, and needs the new spelling.
 
-Not run: `four_arm.py`, the harness the bar is read from, with the prototypes. Its `put` p50, the
-other half of the bar, is therefore unknown for them.
+Not run: `four_arm.py`, the harness the bar is read from, with the prototypes. What was merged has been
+through it ([What was done](#what-was-done)).
 
 ## Ruled out
 
