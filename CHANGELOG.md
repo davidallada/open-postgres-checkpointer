@@ -23,6 +23,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `statement_timeout` or `lock_timeout`, or that holds a value Postgres cannot read, and count it as
   failed. The error ended the pass, and as every pass starts from the first thread, those after it were
   never thinned ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+- `ext.aarchive_expired` counts a thread that changed during its export as kept also when the connection
+  is lost just then. It raised `psycopg.Rollback`, which is no `psycopg.Error`, and `opc archive` ended
+  with a traceback.
 
 ## [1.5.2] - 2026-12-24
 

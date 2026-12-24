@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing, closing
+from contextlib import aclosing, closing, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -289,19 +289,22 @@ async def _delete_unchanged(
         "idle_for": idle_for,
     }
     deleted = False
-    async with (
-        saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
-        _connection.read_committed(conn),
-        conn.cursor(row_factory=tuple_row) as cur,
-    ):
-        await cur.execute(_core_sql.SWEEP_LOCK_SQL, params)
-        if await cur.fetchone() is None:
-            return False  # a writer holds the head row, or moved it since the pick
-        await cur.execute(_ext_sql.ARCHIVE_DELETE_SQL, params)
-        gone, deleted_rows = cast("tuple[bool, str | None]", await cur.fetchone())
-        if gone and deleted_rows != rows:
-            raise psycopg.Rollback
-        deleted = gone
+    # the transaction lets Rollback out when the connection is lost before the ROLLBACK
+    # ends; the server then rolls back by itself
+    with suppress(psycopg.Rollback):
+        async with (
+            saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
+            _connection.read_committed(conn),
+            conn.cursor(row_factory=tuple_row) as cur,
+        ):
+            await cur.execute(_core_sql.SWEEP_LOCK_SQL, params)
+            if await cur.fetchone() is None:
+                return False  # a writer holds the head row, or moved it since the pick
+            await cur.execute(_ext_sql.ARCHIVE_DELETE_SQL, params)
+            gone, deleted_rows = cast("tuple[bool, str | None]", await cur.fetchone())
+            if gone and deleted_rows != rows:
+                raise psycopg.Rollback
+            deleted = gone
     if deleted:
         saver._base_cache.drop_threads({candidate["thread_id"]})  # pyright: ignore[reportPrivateUsage]
     return deleted
