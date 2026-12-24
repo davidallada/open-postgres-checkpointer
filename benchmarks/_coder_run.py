@@ -102,7 +102,7 @@ def _alive(pid: int) -> bool:
     # Linux /proc: a zombie (state Z) has exited but still answers os.kill(pid, 0).
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # the second: gone once opened
         return False
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 

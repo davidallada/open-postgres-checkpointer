@@ -5,6 +5,7 @@ the repository it runs in (as on a workspace), with ``HOME`` in a temporary dire
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -22,6 +23,8 @@ pytestmark = [
 ]
 
 SCRIPT = Path(__file__).resolve().parents[1] / "benchmarks" / "_coder_run.py"
+sys.path.insert(0, str(SCRIPT.parent))
+_coder_run = importlib.import_module("_coder_run")
 
 
 def _repo(tmp_path: Path, run_all: str) -> Path:
@@ -168,6 +171,21 @@ def test_wait_reports_a_run_killed_before_its_exit_record(tmp_path: Path) -> Non
     gone.wait()
     _manifest_with_pid(tmp_path / "home", gone.pid)
     assert _wait_record(tmp_path, tmp_path / "home")["exit_code"] is None
+
+
+def test_a_run_that_ends_while_its_state_is_read_is_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = subprocess.Popen([sys.executable, "-c", ""])
+
+    def read_text(path: Path) -> str:
+        with path.open() as stat:
+            run.wait()
+            return stat.read()
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    assert not _coder_run._alive(run.pid)
 
 
 def test_wait_treats_a_zombie_run_as_over(tmp_path: Path) -> None:
