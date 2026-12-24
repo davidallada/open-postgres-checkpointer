@@ -60,6 +60,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rehydrate` and `compact` no longer read a whole table again for each page of rows when the planner
   statistics say that few rows are left to rewrite, as on a large adopted database.
 - `compact` no longer raises a bare `psycopg.Rollback` when its connection dies as a batch rolls back.
+- A serializer sees the caller's context variables also for stored values, as with
+  `langgraph-checkpoint-postgres`. The saver called it on a thread without them. So a cipher that takes
+  the tenant's key from a `ContextVar` encrypted values with the variable's default and pending writes
+  with the tenant's key, and a run could not resume from an interrupt or go on from a thread
+  `langgraph-checkpoint-postgres` wrote. **If your cipher reads such a variable and the variable has a
+  default:** values stored by earlier releases are encrypted with that default, and are now read with the
+  caller's key. Before you upgrade, let the cipher's `decrypt` try the default key when the caller's does
+  not fit: by the cipher name it is given, if that names the key, or when the authentication of an
+  authenticated cipher such as AES-GCM fails. Keep it until those threads are deleted. A cipher whose key
+  is fixed when it is created is not affected.
 
 ## [1.5.2] - 2026-12-24
 

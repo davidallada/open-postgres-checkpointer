@@ -88,6 +88,7 @@ import warnings
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
@@ -678,12 +679,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         return typ, bytes(raw)  # no copy when it is `bytes` already
 
     async def _on_codec_thread(self, fn: Callable[[], _T]) -> _T:
-        """Run ``fn`` on the saver's codec thread and return its result."""
+        """Run ``fn`` on the saver's codec thread, with the caller's context variables, and
+        return its result. A serializer may read them: a cipher its tenant's key, say."""
         # After from_conn_string exits, the pool and codec thread are shut down: raise
         # PoolClosed, as a database call would, before checking saver-closed.
         self._check_open(check_pool=True)
         return await asyncio.get_running_loop().run_in_executor(
-            self._codec_state.executor, fn
+            self._codec_state.executor, copy_context().run, fn
         )
 
     async def setup(self) -> None:
