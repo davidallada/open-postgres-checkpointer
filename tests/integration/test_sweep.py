@@ -1516,6 +1516,88 @@ async def test_a_thread_whose_delete_times_out_is_counted_and_the_pass_goes_on(
     assert "'bad'" in record.getMessage()
 
 
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_the_documented_loop_over_threads_that_time_out_ends(
+    ours: AsyncOpenPostgresCheckpointer, db: str, sync: bool
+) -> None:
+    """Callers wrote `while ....more: pass`. A call that only timed out picks the same threads
+    the next time, so it raises instead of returning ``more``."""
+    for thread in ("bad", "b"):
+        await put_checkpoint(ours, config(thread), "01")
+    uri = make_conninfo(db, options="-c lock_timeout=100ms")
+
+    def loop_sync() -> None:
+        with OpenPostgresCheckpointer.from_conn_string(uri) as saver:
+            while saver.sweep_expired(timedelta(0), max_threads=1).more:
+                pass
+
+    async def loop() -> None:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+            while (await saver.asweep_expired(timedelta(0), max_threads=1)).more:
+                pass
+
+    # leaving the block releases the thread, so a loop that hangs ends once the test failed
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_HOLD_BAD)
+        looping = asyncio.to_thread(loop_sync) if sync else loop()
+        with pytest.raises(LockNotAvailable):
+            await asyncio.wait_for(looping, 15)  # a hang guard, not a latency claim
+
+
+async def test_a_sweep_that_only_times_out_tries_every_thread_then_raises_the_first(
+    ours: AsyncOpenPostgresCheckpointer, db: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    for thread in ("bad", "bad2"):
+        await put_checkpoint(ours, config(thread), "01")
+    uri = make_conninfo(db, options="-c lock_timeout=100ms")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+        await AsyncConnection.connect(db) as holder,
+    ):
+        await holder.execute("SELECT FROM checkpoints FOR UPDATE")
+        with pytest.raises(LockNotAvailable) as caught:
+            await saver.asweep_expired(timedelta(0))
+
+    first, second = [r for r in caplog.records if r.name == aio.__name__]
+    assert "'bad'" in first.getMessage()
+    assert "'bad2'" in second.getMessage()
+    assert isinstance(first.args, tuple)
+    assert first.args[1] is caught.value
+
+
+async def test_passes_that_share_what_they_left_alone_go_on_past_a_timeout(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """How ``opc sweep`` runs: no pass picks a thread again, so none has to raise."""
+    for thread in ("bad", "b", "c"):
+        await put_checkpoint(ours, config(thread), "01")
+    uri = make_conninfo(db, options="-c lock_timeout=100ms")
+    left_alone: set[str] = set()
+    reports: list[SweepReport] = []
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+        await AsyncConnection.connect(db) as holder,
+    ):
+        await holder.execute(_HOLD_BAD)
+        while not reports or reports[-1].more:
+            reports.append(
+                await saver._sweep_expired(
+                    timedelta(0),
+                    max_threads=1,
+                    dry_run=False,
+                    filter=None,
+                    left_alone=left_alone,
+                )
+            )
+
+    assert [(r.thread_ids, r.failed) for r in reports] == [
+        ((), 1),
+        (("b",), 0),
+        (("c",), 0),
+    ]
+    assert left_alone == {"bad"}
+
+
 async def test_a_delete_that_is_cancelled_on_the_server_ends_the_sweep(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

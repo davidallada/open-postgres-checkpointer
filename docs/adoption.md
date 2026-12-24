@@ -316,18 +316,12 @@ refuses calls in child processes with `CheckpointerError`.
   Each call deletes at most `max_threads` (100 by default) threads and returns a `SweepReport`;
   call it again while `report.more` is true. Threads counted in `report.failed` are tried again
   on the next call; one whose delete ran into the server's `statement_timeout` or `lock_timeout` is also
-  logged ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)). If `max_threads` threads time out
-  every time, each call picks the same ones and `more` stays true. So end the loop on a report that
-  counts only failed threads:
+  logged. A call in which threads timed out and none was deleted raises the timeout
+  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)).
 
   ```python
-  async def sweep(idle_for, **options):
-      while True:
-          report = await saver.asweep_expired(idle_for, **options)
-          if not report.more or not (report.swept or report.skipped):
-              return
-
-  await sweep(timedelta(days=30))
+  while (await saver.asweep_expired(idle_for)).more:
+      pass
   ```
 
   Or run it from a scheduled job with `opc sweep --older-than 30d` (see
@@ -349,7 +343,8 @@ refuses calls in child processes with `CheckpointerError`.
 
   ```python
   for plan, idle_for in {"free": timedelta(days=30), "paid": timedelta(days=365)}.items():
-      await sweep(idle_for, filter={"plan": plan})
+      while (await saver.asweep_expired(idle_for, filter={"plan": plan})).more:
+          pass
   ```
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
