@@ -82,7 +82,9 @@ async def arewind_thread(
         psycopg.errors.SerializationFailure: a prune of the thread (`aprune`,
             `adelete_for_runs`) changed what the checkpoint reads meanwhile. A prune can fail
             with it too, when the rewind was first.
-        psycopg.errors.DeadlockDetected: a prune of the thread ran at the same moment.
+        psycopg.errors.DeadlockDetected: a prune of the thread ran at the same moment, or,
+            rarely, this saver's first run on a thread only `langgraph-checkpoint-postgres`
+            wrote.
 
     Whatever it raises, nothing was deleted, and a retry is safe.
     """

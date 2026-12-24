@@ -1186,7 +1186,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "idx": [Int4(i) for i in by_idx],
             "channels": [c for c, _ in by_idx.values()],
         }
-        query = _sql.UPSERT_WRITES_SQL if upsert else _sql.INSERT_WRITES_SQL
+        if token is not None and token.seq == 0:
+            query = (
+                _sql.GENERATION_0_UPSERT_WRITES_SQL
+                if upsert
+                else _sql.GENERATION_0_INSERT_WRITES_SQL
+            )
+        else:
+            query = _sql.UPSERT_WRITES_SQL if upsert else _sql.INSERT_WRITES_SQL
         if self._full_copies and not full_copies:
             encoded = [_patch.Encoded(t, raw, None) for t, raw in dumped]
         # Loops at most twice: a call refused because `rehydrate` turned patching off
@@ -1231,19 +1238,20 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         row, so a run that read the thread before is refused at its next put.
 
         One transaction: it first waits for any put or write holding the thread's head row,
-        or for this saver's first put to a thread only `langgraph-checkpoint-postgres` wrote,
+        or for this saver's first run on a thread only `langgraph-checkpoint-postgres` wrote,
         so the delete includes what they commit. Rarely, it can miss one: when this saver's
         first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
         between their two commits does not wait for the second. What that one stored stays,
         and `asweep_expired` does not find it until something writes to the thread again.
-        On a thread only `langgraph-checkpoint-postgres` wrote, writes and subgraph puts that
-        come during the delete can stay too, and a sweep finds those; their run is refused at
-        its next root put. Deleting the thread once more removes either.
+        On a thread only `langgraph-checkpoint-postgres` wrote, what a subgraph or a call
+        without a head token stores during the delete can stay too, and a sweep finds that.
+        Deleting the thread once more removes either.
 
         Raises:
             psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
-                ``adelete_for_runs``) ran at the same moment. Nothing was deleted, and
-                retrying is safe.
+                ``adelete_for_runs``) ran at the same moment, or, rarely, this saver's first
+                run on a thread only `langgraph-checkpoint-postgres` wrote. That run can get
+                the error instead. Nothing was deleted, and retrying is safe.
         """
         await self.aprune([thread_id], strategy="delete")
 

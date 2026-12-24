@@ -103,6 +103,21 @@ _ADMITS: LiteralString = f"""(%(unfenced)s
                                  AND (h.seq = %(token_seq)s OR h.claim_seq < 0)))))))"""  # noqa: S608 -- interpolates only the fragments above
 
 
+# What a run whose token has generation 0 adds to its root puts and writes: it read a thread
+# no put of ours had reached, and keeps that token to its end. A delete that found no head
+# row in the thread had none to lock, and a write, a subgraph or a seed may have made one
+# since. So the run locks the checkpoint it goes on from, which every delete deletes:
+# whichever comes second waits for the first. It locks the head row before that, if there is
+# one, in the order a delete takes them (ADR-0078). The runs after it read a newer generation
+# and send the statements without these.
+_HEAD_LOCK: LiteralString = """head_lock AS (
+    SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s FOR NO KEY UPDATE
+),
+"""
+_PARENT_LOCK: LiteralString = """ AND (SELECT count(*) FROM head_lock) >= 0
+                   FOR KEY SHARE"""
+
+
 # One put. Upstream's two statements (blobs, then the checkpoint) as one, plus each patch's
 # side row and the thread's head row. One statement is one round trip and one transaction,
 # so a put retried after a lost reply is idempotent: it stores the same rows again and
@@ -258,23 +273,8 @@ FROM gate WHERE NOT go
 
 PUT_SQL: LiteralString = _put_sql()
 
-# A put whose token has generation 0: its run read a thread no put of ours had reached, and
-# keeps that token to its end. A delete that found no head row in the thread had none to
-# lock, and the run's own write, a subgraph or a seed may have made one since. So this put
-# locks its parent, which every delete deletes: whichever comes second waits for the first.
-# It locks the head row before that, if there is one, in the order a delete takes them
-# (ADR-0078). The runs after it read a newer generation and send PUT_SQL.
-GENERATION_0_PUT_SQL: LiteralString = _put_sql(
-    head_lock="""head_lock AS (
-    SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s FOR NO KEY UPDATE
-),
-""",
-    parent_lock=""" AND (SELECT count(*) FROM head_lock) >= 0
-                   FOR KEY SHARE""",
-)
+GENERATION_0_PUT_SQL: LiteralString = _put_sql(_HEAD_LOCK, _PARENT_LOCK)
 
-# The thread's head as committed now, for a fenced put's error message: the put's own
-# statement read it in a snapshot older than the writer that won.
 HEAD_SQL: LiteralString = (
     "SELECT head_id FROM opc_thread_head WHERE thread_id = %(thread_id)s"
 )
@@ -446,7 +446,11 @@ SELECT (SELECT count(*) FROM checkpoints WHERE thread_id = %(target)s)
 # Returns `refusal`: 'patching_off', 'fenced', or NULL.
 # The leading comment names the statement in `pg_stat_activity`, which cuts it short; `shorten`
 # keeps it.
-def _put_writes_sql(on_conflict: LiteralString) -> LiteralString:
+def _put_writes_sql(
+    on_conflict: LiteralString,
+    head_lock: LiteralString = "",
+    parent_lock: LiteralString = "",
+) -> LiteralString:
     return f"""/* checkpoint_writes */
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
@@ -456,10 +460,10 @@ next_seq AS MATERIALIZED (
     WHERE %(checkpoint_ns)s = '' AND %(read_id)s::text IS NOT NULL
       AND NOT (SELECT refused FROM refused)
 ),
-parent AS (
+{head_lock}parent AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints
                    WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
-                     AND checkpoint_id = %(token_at)s) AS parent_exists
+                     AND checkpoint_id = %(token_at)s{parent_lock}) AS parent_exists
 ),
 claimed AS (
     UPDATE opc_thread_head h
@@ -523,10 +527,15 @@ FROM gate
 
 # Upstream overwrites only when every write is a special channel (langgraph-checkpoint-postgres
 # 3.2.0, langgraph/checkpoint/postgres/aio.py:328-332).
-UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(
-    "DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type, blob = EXCLUDED.blob"
-)
+_OVERWRITE: LiteralString = "DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type, blob = EXCLUDED.blob"
+UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(_OVERWRITE)
 INSERT_WRITES_SQL: LiteralString = _put_writes_sql("DO NOTHING")
+GENERATION_0_UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(
+    _OVERWRITE, _HEAD_LOCK, _PARENT_LOCK
+)
+GENERATION_0_INSERT_WRITES_SQL: LiteralString = _put_writes_sql(
+    "DO NOTHING", _HEAD_LOCK, _PARENT_LOCK
+)
 
 # The order every checkpoint read returns: newest checkpoint first. Thread and namespace
 # break ties, so the order is total and `AFTER` can continue from any row.

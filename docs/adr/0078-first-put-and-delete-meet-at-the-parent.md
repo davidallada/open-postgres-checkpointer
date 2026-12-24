@@ -19,24 +19,25 @@ still admitted a `put` that started during the delete.
 
 ## Decision
 
-The two meet at a row both already know, the root checkpoint the `put` goes on from:
+The two meet at a row both already know, the root checkpoint the run goes on from:
 
 - **The delete** first deletes the root checkpoints of those of its threads that have no head row
   (`DELETE_ROOTS_SQL`), then locks the head rows, then deletes the rest, in one transaction. In that order
   it also finds the head row of a `put` it waited for, and so waits for that run's next `put`.
-- **A run that read the thread at generation 0** sends its `put`s as `GENERATION_0_PUT_SQL`: the same
-  statement, which also locks the head row, if there is one, and then the parent `FOR KEY SHARE`. That it
-  goes by what the run read, and not by whether the head row exists, matters. The run's own write, a
-  subgraph or a seed can insert the row while the delete runs, and a resumed run writes before its first
-  `put`.
+- **A run that read the thread at generation 0** sends its root `put`s and writes as `GENERATION_0_PUT_SQL`
+  and `GENERATION_0_*_WRITES_SQL`: the same statements, which also lock the head row, if there is one, and
+  then that checkpoint `FOR KEY SHARE`. That a `put` goes by what the run read, and not by whether the head
+  row exists, matters: a subgraph or a seed can insert the row while the delete runs. The writes lock too
+  because a resumed run writes before its first `put`, and a write gives the thread a new generation. A
+  second run that read that generation during the delete would lock nothing.
 - **`ext.arewind_thread`**, which inserts the head row itself, locks the root checkpoints of such a thread
   before that. Otherwise the two would wait for each other.
 
-Whichever comes second waits for the first: the delete then takes the `put` with it, or the `put` finds its
-parent gone and is refused with `ThreadConflictError`.
+Whichever comes second waits for the first: the delete then takes what the run saved with it, or the run
+finds its parent gone and is refused with `ThreadConflictError`.
 
-Every other `put` sends `PUT_SQL`, byte for byte as before. So does the first run on a new thread, whose read
-found nothing.
+Every other `put` and write sends the statement it sent before, byte for byte. So does the first run on a new
+thread, whose read found nothing.
 
 ## Alternatives considered
 
@@ -52,20 +53,22 @@ found nothing.
 
 ## Consequences
 
-- On a thread at generation 0, one upstream created or one adopted by `setup()`, each `put` of our first run
-  writes one more row lock. Later runs read a newer generation.
+- On a thread at generation 0, one upstream created or one adopted by `setup()`, each root `put` and write of
+  our first run also locks its parent's row and the head row: 112 to 140 bytes more WAL per `put`
+  (`measured`, with a script not kept here). Later runs read a newer generation.
 - `GENERATION_0_PUT_SQL` is 4,089 bytes as sent, 7 below the size up to which psycopg remembers how it parsed
   a statement ([ADR-0075](0075-delta-history-client-cpu.md)). A unit test fails when it outgrows it.
 - `adelete_thread` and `aprune(strategy="delete")` send three statements, still in one round trip.
-- Writes and subgraph checkpoints that come during the delete can stay, with a head row. Their run is refused
-  at its next root `put`, and a sweep deletes them.
+- What a subgraph stores during the delete can stay, with a head row. Its run is refused at its next root
+  `put` or write, and a sweep deletes the rest.
 - `adelete_for_runs` on such a thread refuses a `put` that comes while it deletes. One already under way when
   it starts is still missed ([ADR-0076](0076-deleting-the-newest-run-moves-the-fence.md)).
-- A deadlock stays possible when a head row appears between the delete's first two statements and the run's
-  `put` locks it before the delete does. Postgres then fails one of them with `DeadlockDetected`, and nothing
-  is left half-deleted.
-- **Not covered:** a `put` without a token that names values it does not store; and a delete by upstream's
-  saver or by a version of this one before this change, which take no such lock.
+- A deadlock is possible when the thread gets its head row while the delete, the rewind or the run is between
+  its two locks, and another of them then takes that row first. Postgres fails one with `DeadlockDetected`,
+  where all of them went through before, and nothing is left half-deleted. It took a pause to reproduce.
+- **Not covered:** a `put` without a token that names values it does not store, and a run that reads what one
+  without a token stored during the delete; and a delete by upstream's saver or by a version of this one
+  before this change, which take no such lock.
 
 ## References
 
