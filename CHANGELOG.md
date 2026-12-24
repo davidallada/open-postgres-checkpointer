@@ -26,6 +26,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aarchive_expired` counts a thread that changed during its export as kept also when the connection
   is lost just then. It raised `psycopg.Rollback`, which is no `psycopg.Error`, and `opc archive` ended
   with a traceback.
+- `ext.aarchive_expired` and `opc archive` go on past a thread whose export or delete runs into the
+  server's `statement_timeout` or `lock_timeout`: they keep the thread, remove its bundle and list it in
+  `failed`. The error ended the call. As the longest-idle thread goes first, every later call ended there
+  too, and one whose delete timed out left another bundle each time
+  ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+- `asweep_expired` and `opc sweep` go on past a thread whose delete runs into such a timeout and count it
+  in `failed`; `asweep_expired` also logs its ID. The error ended the sweep, and as the longest-idle thread
+  goes first, every later sweep ended at the same thread. A loop on `more` should now stop when a call
+  counts only failed threads ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+- `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
+  already gone in, it returned the thread ID although nothing was stored.
 - `SystemExit` raised in a `configure`, `reset` or `reconnect_failed` callback that the sync saver got in
   `pool_kwargs` no longer makes every call wait forever. The pool logs it and goes on, as with any
   other error in the callback.

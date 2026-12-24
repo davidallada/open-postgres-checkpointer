@@ -315,11 +315,19 @@ refuses calls in child processes with `CheckpointerError`.
   than your longest run; a run whose thread was swept gets `ThreadConflictError` at its next put.
   Each call deletes at most `max_threads` (100 by default) threads and returns a `SweepReport`;
   call it again while `report.more` is true. Threads counted in `report.failed` are tried again
-  on the next call.
+  on the next call; one whose delete ran into the server's `statement_timeout` or `lock_timeout` is also
+  logged ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)). If `max_threads` threads time out
+  every time, each call picks the same ones and `more` stays true. So end the loop on a report that
+  counts only failed threads:
 
   ```python
-  while (await saver.asweep_expired(idle_for)).more:
-      pass
+  async def sweep(idle_for, **options):
+      while True:
+          report = await saver.asweep_expired(idle_for, **options)
+          if not report.more or not (report.swept or report.skipped):
+              return
+
+  await sweep(timedelta(days=30))
   ```
 
   Or run it from a scheduled job with `opc sweep --older-than 30d` (see
@@ -341,8 +349,7 @@ refuses calls in child processes with `CheckpointerError`.
 
   ```python
   for plan, idle_for in {"free": timedelta(days=30), "paid": timedelta(days=365)}.items():
-      while (await saver.asweep_expired(idle_for, filter={"plan": plan})).more:
-          pass
+      await sweep(idle_for, filter={"plan": plan})
   ```
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
@@ -398,7 +405,8 @@ refuses calls in child processes with `CheckpointerError`.
   idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
   the export began. `write` must return only once the bundle is durable, and must not swallow an
   error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
-  change. A thread that cannot be read, or whose bundle an import would refuse, is kept and listed
+  change. A thread that cannot be read, whose bundle an import would refuse, or that ran into a server
+  timeout ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)) is kept and listed
   in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
   thread (see [Command-line operations](#command-line-operations)). To write to an object store:
 
@@ -889,9 +897,10 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
-- **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB), or
-  whose delete collided with another transaction, is left whole and listed under `failed`; the exit code
-  stays 0, and the thread does not count towards `--max-threads`. A full disk ends the
+- **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
+  whose delete collided with another transaction, or whose export or delete ran into the server's
+  `statement_timeout` or `lock_timeout`, is left whole and listed under `failed`; the exit code stays 0,
+  and the thread does not count towards `--max-threads`. A full disk ends the
   run with exit code 1; the threads archived before it stay archived.
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.

@@ -122,6 +122,7 @@ from open_postgres_checkpointer._errors import (
     CheckpointerError,
     PatchError,
     ThreadConflictError,
+    timed_out,
 )
 from open_postgres_checkpointer._migrations import check_head, migrate
 
@@ -258,8 +259,9 @@ class SweepReport:
     failed: int
     """Candidates whose delete failed with ``ForeignKeyViolation`` (a patching writer
     committed against a value it deleted), ``SerializationFailure`` or
-    ``DeadlockDetected`` (a prune of the same thread); the next call tries them
-    again."""
+    ``DeadlockDetected`` (a prune of the same thread), or ran into the server's
+    ``statement_timeout`` or ``lock_timeout``, which is also logged; the next call tries
+    them again."""
     more: bool
     """Whether more idle threads were found than the call's ``max_threads``, or an error
     ended the call after it had deleted some."""
@@ -1674,7 +1676,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         raised only while no thread is deleted yet. Later it ends the call, which returns its
         report with `more` true and logs the error, as no other call can name the threads that
         are gone; an error that lasts is raised by the next call. When a connection is lost
-        while a delete commits, that thread may be gone and not named.
+        while a delete commits, that thread may be gone and not named. A thread whose delete
+        runs into the server's `statement_timeout` or `lock_timeout` does not end the call: it
+        is counted in `failed`. If `max_threads` threads do so every time, each call picks the
+        same ones, deletes nothing and returns `more` true, so end a loop on such a report.
 
         Cancelling a call leaves every thread swept or untouched. A thread swept under a
         running run is gone; that run's next put raises
@@ -1759,6 +1764,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                         ):
                             failed += 1
                             left_alone.add(candidate["thread_id"])
+                        except Error as e:
+                            if not timed_out(e):
+                                raise
+                            failed += 1
+                            left_alone.add(candidate["thread_id"])
+                            _log.warning(  # it can time out on every sweep
+                                "thread %r was not swept: %s", candidate["thread_id"], e
+                            )
                         else:
                             if deleted:
                                 swept.append(candidate["thread_id"])

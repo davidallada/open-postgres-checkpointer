@@ -7,23 +7,20 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from psycopg import DataError
+from psycopg import DataError, Error
 from psycopg.errors import (
     DeadlockDetected,
     ForeignKeyViolation,
-    LockNotAvailable,
-    QueryCanceled,
     SerializationFailure,
 )
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._errors import timed_out
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
-
-    from psycopg import Error
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
@@ -48,11 +45,8 @@ async def prune_each(
             await prune(thread_id)
         except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
             continue
-        except (DataError, LockNotAvailable, QueryCanceled) as e:
-            if isinstance(e, QueryCanceled) and (
-                # pg_cancel_backend raises it too; only the message tells them apart
-                e.diag.message_primary != "canceling statement due to statement timeout"
-            ):
+        except Error as e:
+            if not (isinstance(e, DataError) or timed_out(e)):
                 raise
             warn(thread_id, e)
             continue
