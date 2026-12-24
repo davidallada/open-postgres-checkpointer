@@ -7,6 +7,7 @@ generated: {by: okf-wiki/unknown, at: 2026-12-23T23:51:07Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-23T23:51:07Z, commit: ba61f92ca660}
   - {by: okf-wiki/unknown, at: 2026-12-24T00:13:24Z, commit: c831982846f9}
+  - {by: okf-wiki/unknown, at: 2026-12-24T00:23:54Z, commit: 7e81e2f5b9b1}
 sources:
   - {id: s1, resource: docs/design/delta-concurrency-cost.md, title: "Why the codec thread costs so much: 58 small writes, switches per turn; Two ways: plain storage and decode on the loop"}
   - {id: s2, resource: src/open_postgres_checkpointer/aio.py, title: "_inflate_small_writes docstring: zstd gives up the interpreter lock per value"}

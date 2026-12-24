@@ -1,0 +1,21 @@
+--- t2/src/open_postgres_checkpointer/aio.py
++++ t3/src/open_postgres_checkpointer/aio.py
+@@ -1812,6 +1812,18 @@
+                         if channel in cached_bases:
+                             self._base_cache.get((thread_id, checkpoint_ns, channel))
+                     break
++        left = _INLINE_WRITES_BYTES
++        for i, r in enumerate(rows):
++            if r[0] is None:
++                if r[14] and r[13].startswith(_patch.FULL_PREFIX) and (n := _patch.frame_len(r[14])) <= left:
++                    left -= n
++                    rows[i] = (*r[:13], *_patch.decode(r[13], r[14], None, "value"), r[15])
++            else:
++                for w in r[9] or ():
++                    if w[2].startswith(b"opc:zstd:") and (n := _patch.frame_len(w[3])) <= left:
++                        left -= n
++                        t, w[3] = _patch.decode(w[2].decode(), w[3], None, "pending write")
++                        w[2] = t.encode()
+         try:
+             tuples, primed = await self._on_codec_thread(
+                 lambda: self._load_page(

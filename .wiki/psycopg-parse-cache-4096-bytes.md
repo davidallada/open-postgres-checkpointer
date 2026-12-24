@@ -7,6 +7,7 @@ generated: {by: okf-wiki/unknown, at: 2026-12-23T23:51:06Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-23T23:51:06Z, commit: ba61f92ca660}
   - {by: okf-wiki/unknown, at: 2026-12-24T00:13:24Z, commit: c831982846f9}
+  - {by: okf-wiki/unknown, at: 2026-12-24T00:23:54Z, commit: 7e81e2f5b9b1}
 sources:
   - {id: s1, resource: psycopg/_queries.py in psycopg 3.3.9, title: MAX_CACHED_STATEMENT_LENGTH and MAX_CACHED_STATEMENT_PARAMS; convert() uses the uncached path above either}
   - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: shorten drops comments and line breaks and shortens placeholder names}

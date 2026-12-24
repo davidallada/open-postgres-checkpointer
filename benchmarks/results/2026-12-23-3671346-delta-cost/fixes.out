@@ -1,0 +1,206 @@
+Client-cost probe on the DeltaChannel chat graph (four_arm.py W-delta) and its plain twin, for ADR-0075.
+Saver at 1.5.1 (8bcec83) and four variants of it; upstream 3.3.0. Same scripts as probe.out, beside this file.
+
+@cand/t0: 1.5.1 as released
+@cand/t1: t0 with the statements of a turn shortened under psycopg's parse-cache limit
+@cand/t2: t1 with a delta history's small pending writes decompressed on the event loop. The merged code
+          differs in three details: placeholders are numbered in decimal, not hex; a write over the
+          budget is skipped where t2 stopped at the first one; a damaged write is left to the codec thread
+@cand/t3: t2 with the same in aget_tuple (t2-t3.diff.txt)
+@cand/t4: t2 with aget_tuple pages of at most 16 KiB decoded on the event loop (t2-t4.diff.txt)
++inline_read, +mincomp, +zreuse_d: switches of variants.py.txt
+
+== Tables: paired.py --max-steal 0.5 --max-io 2 (ratios inside a repetition; median [min..max]) ==
+
+-- fix8
+35 cells, 0 left out (steal > 0.5 cores or IO full > 2 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  @cand/t1:ours                                                              n=5 turns/s 97.0 [90.5..97.7]      ratio 0.925 [0.866..0.943]   cpu 11.03 ratio 1.127 diff +1.25 [+1.08..+1.99]   sys 1.11 cores 1.07 server 6.17 ms 0.60 cores WAL 9.8 KB poolwait 3.7 in 6.8 out 45.5 KB lag p50/95/99 [2.89, 22.98, 35.88]
+  @cand/t3:ours                                                              n=5 turns/s 103.6 [98.2..104.5]    ratio 0.988 [0.939..1.008]   cpu  9.96 ratio 1.019 diff +0.19 [+0.01..+0.68]   sys 0.63 cores 1.03 server 6.07 ms 0.63 cores WAL 9.8 KB poolwait 4.7 in 6.8 out 45.5 KB lag p50/95/99 [2.7, 23.4, 36.96]
+  upstream                                                                   n=5 turns/s 104.5 [103.3..106.3]   ratio 1.000 [1.000..1.000]   cpu  9.80 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.94 cores 1.02 server 4.34 ms 0.45 cores WAL 9.1 KB poolwait 12.4 in 12.6 out 111.2 KB lag p50/95/99 [3.55, 21.06, 35.39]
+  @cand/t0:ours                                                              n=5 turns/s 91.8 [90.0..94.4]      ratio 0.879 [0.871..0.891]   cpu 11.59 ratio 1.182 diff +1.78 [+1.63..+1.93]   sys 1.11 cores 1.07 server 6.15 ms 0.56 cores WAL 9.8 KB poolwait 4.4 in 6.8 out 45.5 KB lag p50/95/99 [3.39, 23.21, 35.92]
+  @cand/t1:ours+inline_read                                                  n=5 turns/s 110.2 [103.4..112.3]   ratio 1.056 [1.001..1.060]   cpu  9.21 ratio 0.937 diff -0.61 [-0.63..-0.11]   sys 0.53 cores 1.02 server 6.11 ms 0.67 cores WAL 9.8 KB poolwait 15.2 in 6.8 out 45.5 KB lag p50/95/99 [2.56, 28.7, 48.78]
+  @cand/t2:ours                                                              n=5 turns/s 104.1 [100.5..104.7]   ratio 0.992 [0.945..1.009]   cpu  9.92 ratio 1.014 diff +0.14 [-0.01..+0.58]   sys 0.67 cores 1.03 server 6.15 ms 0.63 cores WAL 9.8 KB poolwait 4.5 in 6.8 out 45.5 KB lag p50/95/99 [2.76, 23.42, 36.47]
+  @cand/t1:ours+mincomp                                                      n=5 turns/s 109.7 [108.3..114.7]   ratio 1.062 [1.023..1.099]   cpu  9.39 ratio 0.949 diff -0.51 [-0.82..-0.20]   sys 0.61 cores 1.03 server 6.09 ms 0.68 cores WAL 10.3 KB poolwait 3.6 in 7.3 out 55.0 KB lag p50/95/99 [2.72, 18.74, 28.74]
+
+-- more8
+25 cells, 0 left out (steal > 0.5 cores or IO full > 2 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  @cand/t4:ours                                                              n=5 turns/s 107.7 [105.5..108.7]   ratio 1.011 [0.970..1.025]   cpu  9.54 ratio 0.993 diff -0.07 [-0.21..+0.29]   sys 0.57 cores 1.03 server 5.91 ms 0.64 cores WAL 9.9 KB poolwait 4.7 in 6.8 out 45.5 KB lag p50/95/99 [2.79, 23.2, 36.02]
+  @cand/t0:ours                                                              n=5 turns/s 95.5 [92.2..98.2]      ratio 0.888 [0.877..0.903]   cpu 11.20 ratio 1.175 diff +1.65 [+1.44..+1.84]   sys 1.04 cores 1.07 server 5.90 ms 0.56 cores WAL 9.9 KB poolwait 4.2 in 6.8 out 45.5 KB lag p50/95/99 [3.38, 23.0, 33.8]
+  @cand/t2:ours                                                              n=5 turns/s 106.9 [100.9..109.9]   ratio 0.995 [0.960..1.012]   cpu  9.66 ratio 1.013 diff +0.12 [-0.05..+0.45]   sys 0.64 cores 1.03 server 5.92 ms 0.62 cores WAL 9.9 KB poolwait 4.7 in 6.8 out 45.5 KB lag p50/95/99 [2.63, 23.3, 38.16]
+  upstream                                                                   n=5 turns/s 107.5 [105.1..109.4]   ratio 1.000 [1.000..1.000]   cpu  9.53 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.93 cores 1.03 server 4.17 ms 0.45 cores WAL 9.1 KB poolwait 12.2 in 12.6 out 111.2 KB lag p50/95/99 [3.53, 20.16, 33.02]
+  @cand/t2:ours+zreuse_d                                                     n=5 turns/s 106.6 [104.4..108.4]   ratio 0.991 [0.960..1.019]   cpu  9.68 ratio 1.018 diff +0.17 [-0.12..+0.42]   sys 0.64 cores 1.03 server 5.79 ms 0.61 cores WAL 9.4 KB poolwait 4.4 in 6.8 out 45.5 KB lag p50/95/99 [2.61, 22.66, 35.49]
+
+-- fix32
+16 cells, 0 left out (steal > 0.5 cores or IO full > 2 %)
+
+K=32 client processes=1 DeltaChannel graph, against upstream
+  @cand/t2:ours                                                              n=4 turns/s 101.3 [100.6..103.3]   ratio 0.999 [0.983..1.016]   cpu 10.17 ratio 1.009 diff +0.09 [-0.09..+0.24]   sys 0.59 cores 1.03 server 5.40 ms 0.55 cores WAL 9.6 KB poolwait 397.8 in 6.8 out 45.5 KB lag p50/95/99 [3.215, 25.78, 37.379999999999995]
+  @cand/t0:ours                                                              n=4 turns/s 91.1 [90.9..92.3]      ratio 0.899 [0.884..0.911]   cpu 11.66 ratio 1.156 diff +1.56 [+1.44..+1.75]   sys 1.00 cores 1.06 server 5.37 ms 0.49 cores WAL 9.5 KB poolwait 425.4 in 6.8 out 45.5 KB lag p50/95/99 [3.665, 28.5, 40.9]
+  upstream                                                                   n=4 turns/s 102.0 [100.0..102.8]   ratio 1.000 [1.000..1.000]   cpu 10.03 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.86 cores 1.02 server 4.31 ms 0.44 cores WAL 8.9 KB poolwait 343.1 in 12.6 out 111.2 KB lag p50/95/99 [3.59, 21.375, 33.94]
+  @cand/t4:ours                                                              n=4 turns/s 102.4 [101.1..104.5]   ratio 1.009 [0.990..1.028]   cpu 10.02 ratio 0.994 diff -0.06 [-0.23..+0.15]   sys 0.56 cores 1.03 server 5.44 ms 0.56 cores WAL 9.6 KB poolwait 392.3 in 6.8 out 45.5 KB lag p50/95/99 [3.485, 21.57, 29.82]
+
+-- plain
+24 cells, 0 left out (steal > 0.5 cores or IO full > 2 %)
+
+K=8 client processes=1 plain graph, against upstream
+  @cand/t0:ours                                                              n=3 turns/s 111.7 [110.2..113.7]   ratio 0.969 [0.953..0.979]   cpu  9.86 ratio 1.096 diff +0.87 [+0.75..+1.02]   sys 0.70 cores 1.10 server 3.36 ms 0.38 cores WAL 17.3 KB poolwait 0.3 in 11.3 out 5.9 KB lag p50/95/99 [5.9, 12.5, 17.42]
+  upstream                                                                   n=3 turns/s 116.0 [113.7..117.2]   ratio 1.000 [1.000..1.000]   cpu  8.94 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.04 cores 1.04 server 6.40 ms 0.75 cores WAL 60.1 KB poolwait 9.9 in 148.8 out 74.4 KB lag p50/95/99 [5.6, 12.46, 17.44]
+  @cand/t4:ours                                                              n=3 turns/s 117.9 [116.3..118.0]   ratio 1.016 [0.992..1.038]   cpu  9.40 ratio 1.051 diff +0.46 [+0.28..+0.67]   sys 0.71 cores 1.11 server 3.58 ms 0.42 cores WAL 17.4 KB poolwait 0.3 in 11.3 out 5.9 KB lag p50/95/99 [5.53, 12.5, 16.98]
+  @cand/t2:ours                                                              n=3 turns/s 123.5 [117.3..124.0]   ratio 1.053 [1.031..1.069]   cpu  8.96 ratio 1.014 diff +0.13 [-0.01..+0.34]   sys 0.68 cores 1.11 server 3.36 ms 0.41 cores WAL 17.5 KB poolwait 0.3 in 11.3 out 5.9 KB lag p50/95/99 [5.31, 11.7, 16.69]
+
+K=32 client processes=1 plain graph, against upstream
+  @cand/t0:ours                                                              n=3 turns/s 106.6 [100.3..109.7]   ratio 0.971 [0.948..0.985]   cpu 10.25 ratio 1.089 diff +0.89 [+0.72..+1.02]   sys 0.72 cores 1.09 server 3.35 ms 0.35 cores WAL 17.2 KB poolwait 318.0 in 11.3 out 5.9 KB lag p50/95/99 [7.02, 25.31, 32.72]
+  upstream                                                                   n=3 turns/s 111.4 [103.3..112.4]   ratio 1.000 [1.000..1.000]   cpu  9.28 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.05 cores 1.03 server 6.50 ms 0.70 cores WAL 60.0 KB poolwait 324.1 in 148.9 out 74.4 KB lag p50/95/99 [4.96, 15.19, 19.85]
+  @cand/t4:ours                                                              n=3 turns/s 113.5 [107.3..114.7]   ratio 1.030 [1.010..1.038]   cpu  9.71 ratio 1.038 diff +0.35 [+0.27..+0.48]   sys 0.70 cores 1.10 server 3.42 ms 0.39 cores WAL 17.4 KB poolwait 300.8 in 11.3 out 5.9 KB lag p50/95/99 [6.24, 22.56, 30.46]
+  @cand/t2:ours                                                              n=3 turns/s 114.1 [107.9..115.5]   ratio 1.037 [1.015..1.044]   cpu  9.66 ratio 1.031 diff +0.29 [+0.19..+0.43]   sys 0.71 cores 1.10 server 3.43 ms 0.39 cores WAL 17.5 KB poolwait 299.1 in 11.3 out 5.9 KB lag p50/95/99 [6.2, 23.51, 31.94]
+
+== Every cell, by job ==
+
+-- fix8
+k=8 rep=0 @cand/t1:ours                  t/s=   90.5 cpu= 11.79 main=  7.48 sys=1.14 cores=1.07 srv=  6.63 srvcores=0.60 wal=9.8KB poolwait=3.4 steal=0.48 io=0.7% psi=0.00/5.60->0.00/9.94 lag p50/95/99=[3.39, 22.95, 36.04]
+k=8 rep=0 @cand/t3:ours                  t/s=   98.2 cpu= 10.48 main=  7.41 sys=0.70 cores=1.03 srv=  6.41 srvcores=0.63 wal=9.8KB poolwait=5.1 steal=0.39 io=0.5% psi=0.00/9.20->0.00/8.79 lag p50/95/99=[2.75, 23.85, 36.96]
+k=8 rep=0 upstream                       t/s=  104.5 cpu=  9.80 main=  9.18 sys=0.95 cores=1.02 srv=  4.34 srvcores=0.45 wal=9.1KB poolwait=12.4 steal=0.16 io=0.5% psi=0.00/8.56->0.00/9.28 lag p50/95/99=[3.55, 20.62, 38.71]
+k=8 rep=0 @cand/t0:ours                  t/s=   91.8 cpu= 11.59 main=  7.69 sys=1.06 cores=1.06 srv=  6.16 srvcores=0.56 wal=9.8KB poolwait=4.1 steal=0.18 io=0.6% psi=0.00/8.71->0.00/9.16 lag p50/95/99=[3.5, 24.37, 35.13]
+k=8 rep=0 @cand/t1:ours+inline_read      t/s=  110.2 cpu=  9.21 main=  8.85 sys=0.54 cores=1.02 srv=  6.11 srvcores=0.67 wal=9.8KB poolwait=16.1 steal=0.19 io=0.6% psi=0.00/9.62->0.00/9.66 lag p50/95/99=[2.54, 30.6, 50.34]
+k=8 rep=0 @cand/t2:ours                  t/s=  104.7 cpu=  9.85 main=  6.95 sys=0.65 cores=1.03 srv=  5.98 srvcores=0.62 wal=9.8KB poolwait=4.4 steal=0.15 io=0.6% psi=0.00/9.04->0.06/8.82 lag p50/95/99=[2.76, 22.2, 36.76]
+k=8 rep=0 @cand/t1:ours+mincomp          t/s=  114.7 cpu=  8.98 main=  6.33 sys=0.59 cores=1.03 srv=  5.96 srvcores=0.68 wal=10.3KB poolwait=3.6 steal=0.17 io=0.5% psi=0.02/8.56->0.00/8.70 lag p50/95/99=[2.71, 18.44, 28.74]
+k=8 rep=1 @cand/t2:ours                  t/s=  102.2 cpu= 10.09 main=  7.24 sys=0.67 cores=1.03 srv=  6.15 srvcores=0.63 wal=9.8KB poolwait=4.2 steal=0.21 io=0.5% psi=0.00/8.32->0.00/7.96 lag p50/95/99=[2.88, 23.85, 36.47]
+k=8 rep=1 @cand/t0:ours                  t/s=   90.7 cpu= 11.75 main=  7.90 sys=1.14 cores=1.06 srv=  6.15 srvcores=0.56 wal=9.8KB poolwait=4.4 steal=0.17 io=0.4% psi=0.00/7.56->0.00/7.61 lag p50/95/99=[3.48, 24.89, 36.5]
+k=8 rep=1 upstream                       t/s=  103.6 cpu=  9.88 main=  9.24 sys=0.94 cores=1.02 srv=  4.44 srvcores=0.46 wal=9.1KB poolwait=12.2 steal=0.20 io=0.5% psi=0.00/7.40->0.00/7.02 lag p50/95/99=[3.59, 20.66, 33.98]
+k=8 rep=1 @cand/t1:ours+inline_read      t/s=  109.9 cpu=  9.24 main=  8.88 sys=0.51 cores=1.02 srv=  6.19 srvcores=0.68 wal=9.8KB poolwait=16.2 steal=0.20 io=0.5% psi=0.00/6.86->0.00/6.84 lag p50/95/99=[2.56, 28.7, 45.46]
+k=8 rep=1 @cand/t1:ours                  t/s=   96.3 cpu= 11.11 main=  7.25 sys=1.07 cores=1.07 srv=  6.35 srvcores=0.61 wal=9.9KB poolwait=3.9 steal=0.23 io=0.5% psi=0.00/7.50->0.00/7.92 lag p50/95/99=[2.85, 23.6, 35.33]
+k=8 rep=1 @cand/t1:ours+mincomp          t/s=  113.9 cpu=  9.05 main=  6.24 sys=0.61 cores=1.03 srv=  6.09 srvcores=0.69 wal=10.3KB poolwait=3.5 steal=0.17 io=0.5% psi=0.00/7.60->0.00/7.36 lag p50/95/99=[2.72, 18.41, 28.68]
+k=8 rep=1 @cand/t3:ours                  t/s=  104.5 cpu=  9.88 main=  6.97 sys=0.62 cores=1.03 srv=  6.07 srvcores=0.63 wal=9.9KB poolwait=4.7 steal=0.18 io=0.5% psi=0.00/6.76->0.00/6.66 lag p50/95/99=[2.7, 23.4, 36.43]
+k=8 rep=2 @cand/t1:ours+inline_read      t/s=  103.4 cpu=  9.79 main=  9.42 sys=0.53 cores=1.01 srv=  6.33 srvcores=0.65 wal=9.9KB poolwait=15.2 steal=0.33 io=0.7% psi=0.00/6.32->0.18/9.85 lag p50/95/99=[2.85, 30.81, 54.72]
+k=8 rep=2 @cand/t2:ours                  t/s=  104.2 cpu=  9.89 main=  7.05 sys=0.67 cores=1.03 srv=  6.20 srvcores=0.64 wal=9.9KB poolwait=4.8 steal=0.17 io=0.5% psi=0.30/9.51->0.09/8.74 lag p50/95/99=[2.63, 22.73, 36.78]
+k=8 rep=2 @cand/t1:ours+mincomp          t/s=  109.7 cpu=  9.39 main=  6.53 sys=0.61 cores=1.03 srv=  6.03 srvcores=0.66 wal=9.9KB poolwait=3.8 steal=0.27 io=0.6% psi=0.04/8.28->0.01/8.48 lag p50/95/99=[2.83, 18.74, 29.91]
+k=8 rep=2 @cand/t1:ours                  t/s=   97.5 cpu= 10.98 main=  7.16 sys=1.13 cores=1.07 srv=  5.93 srvcores=0.58 wal=9.4KB poolwait=3.7 steal=0.19 io=0.5% psi=0.00/8.12->0.00/7.87 lag p50/95/99=[2.95, 22.98, 40.64]
+k=8 rep=2 upstream                       t/s=  103.3 cpu=  9.90 main=  9.26 sys=1.00 cores=1.02 srv=  4.32 srvcores=0.44 wal=8.8KB poolwait=12.6 steal=0.24 io=0.5% psi=0.00/7.56->0.00/7.95 lag p50/95/99=[3.4, 22.41, 37.5]
+k=8 rep=2 @cand/t3:ours                  t/s=  102.3 cpu= 10.09 main=  7.18 sys=0.67 cores=1.03 srv=  6.07 srvcores=0.62 wal=9.4KB poolwait=4.5 steal=0.23 io=0.5% psi=0.00/7.88->0.00/7.75 lag p50/95/99=[2.73, 23.34, 38.27]
+k=8 rep=2 @cand/t0:ours                  t/s=   90.0 cpu= 11.83 main=  7.85 sys=1.12 cores=1.07 srv=  6.28 srvcores=0.56 wal=9.9KB poolwait=4.6 steal=0.23 io=0.5% psi=0.00/7.49->0.14/7.28 lag p50/95/99=[3.34, 23.21, 36.88]
+k=8 rep=3 upstream                       t/s=  104.9 cpu=  9.79 main=  9.16 sys=0.93 cores=1.03 srv=  4.19 srvcores=0.44 wal=8.8KB poolwait=11.7 steal=0.17 io=0.5% psi=0.08/7.02->0.02/6.28 lag p50/95/99=[3.68, 21.06, 33.8]
+k=8 rep=3 @cand/t1:ours+mincomp          t/s=  108.3 cpu=  9.49 main=  6.67 sys=0.66 cores=1.03 srv=  6.11 srvcores=0.66 wal=9.9KB poolwait=4.2 steal=0.22 io=0.5% psi=0.00/6.18->0.00/6.24 lag p50/95/99=[2.58, 20.34, 32.35]
+k=8 rep=3 @cand/t0:ours                  t/s=   93.5 cpu= 11.42 main=  7.74 sys=1.07 cores=1.07 srv=  5.92 srvcores=0.55 wal=9.4KB poolwait=4.5 steal=0.16 io=0.4% psi=0.00/6.06->0.00/6.84 lag p50/95/99=[3.39, 22.93, 35.92]
+k=8 rep=3 @cand/t1:ours                  t/s=   97.0 cpu= 11.03 main=  7.17 sys=1.03 cores=1.07 srv=  6.00 srvcores=0.58 wal=9.4KB poolwait=3.7 steal=0.22 io=0.5% psi=0.00/8.38->0.00/11.73 lag p50/95/99=[2.88, 22.29, 35.88]
+k=8 rep=3 @cand/t3:ours                  t/s=  103.6 cpu=  9.96 main=  7.03 sys=0.61 cores=1.03 srv=  6.00 srvcores=0.62 wal=9.8KB poolwait=4.5 steal=0.18 io=0.5% psi=0.00/12.63->0.00/17.32 lag p50/95/99=[2.69, 22.79, 36.2]
+k=8 rep=3 @cand/t1:ours+inline_read      t/s=  110.9 cpu=  9.17 main=  8.80 sys=0.53 cores=1.02 srv=  6.09 srvcores=0.67 wal=9.8KB poolwait=13.6 steal=0.15 io=0.5% psi=0.00/17.29->0.14/17.96 lag p50/95/99=[2.69, 28.43, 48.6]
+k=8 rep=3 @cand/t2:ours                  t/s=  104.1 cpu=  9.92 main=  7.08 sys=0.68 cores=1.03 srv=  5.97 srvcores=0.62 wal=9.8KB poolwait=4.5 steal=0.18 io=0.4% psi=0.06/19.58->0.01/20.29 lag p50/95/99=[2.83, 23.42, 36.18]
+k=8 rep=4 @cand/t1:ours                  t/s=   97.7 cpu= 10.97 main=  7.09 sys=1.11 cores=1.07 srv=  6.17 srvcores=0.60 wal=9.8KB poolwait=3.9 steal=0.24 io=0.5% psi=0.00/22.39->0.00/21.86 lag p50/95/99=[2.89, 23.79, 35.84]
+k=8 rep=4 @cand/t3:ours                  t/s=  103.6 cpu=  9.96 main=  7.10 sys=0.63 cores=1.03 srv=  6.09 srvcores=0.63 wal=9.8KB poolwait=4.7 steal=0.20 io=0.5% psi=0.00/20.93->0.00/20.04 lag p50/95/99=[2.64, 23.76, 37.41]
+k=8 rep=4 upstream                       t/s=  106.3 cpu=  9.65 main=  9.04 sys=0.88 cores=1.03 srv=  4.34 srvcores=0.46 wal=9.1KB poolwait=12.9 steal=0.17 io=0.5% psi=0.00/19.56->0.00/20.17 lag p50/95/99=[3.37, 21.2, 35.39]
+k=8 rep=4 @cand/t2:ours                  t/s=  100.5 cpu= 10.23 main=  7.20 sys=0.67 cores=1.03 srv=  6.27 srvcores=0.63 wal=9.9KB poolwait=4.7 steal=0.26 io=0.6% psi=0.00/19.67->0.00/21.65 lag p50/95/99=[2.75, 24.59, 35.02]
+k=8 rep=4 @cand/t1:ours+mincomp          t/s=  108.8 cpu=  9.46 main=  6.65 sys=0.59 cores=1.03 srv=  6.30 srvcores=0.68 wal=10.3KB poolwait=3.6 steal=0.30 io=0.6% psi=0.00/20.63->0.00/19.03 lag p50/95/99=[2.92, 19.32, 28.66]
+k=8 rep=4 @cand/t1:ours+inline_read      t/s=  112.3 cpu=  9.04 main=  8.69 sys=0.51 cores=1.02 srv=  6.01 srvcores=0.67 wal=9.9KB poolwait=14.2 steal=0.17 io=0.5% psi=0.00/18.47->0.00/16.89 lag p50/95/99=[2.51, 28.13, 48.78]
+k=8 rep=4 @cand/t0:ours                  t/s=   94.4 cpu= 11.31 main=  7.53 sys=1.11 cores=1.07 srv=  5.98 srvcores=0.56 wal=9.9KB poolwait=4.4 steal=0.18 io=0.5% psi=0.00/14.76->0.00/13.49 lag p50/95/99=[3.36, 22.41, 34.52]
+MED k=8   @cand/t1:ours                  t/s=   97.0 [90.5..97.7] x0.93 cpu=11.03 [10.97..11.79] x1.13 main=7.17 sys=1.11 cores=1.07 srv=6.17 srvcores=0.60 wal=9.8
+MED k=8   @cand/t3:ours                  t/s=  103.6 [98.2..104.5] x0.99 cpu=9.96 [9.88..10.48] x1.02 main=7.10 sys=0.63 cores=1.03 srv=6.07 srvcores=0.63 wal=9.8
+MED k=8   upstream                       t/s=  104.5 [103.3..106.3] x1.00 cpu=9.80 [9.65..9.90] x1.00 main=9.18 sys=0.94 cores=1.02 srv=4.34 srvcores=0.45 wal=9.1
+MED k=8   @cand/t0:ours                  t/s=   91.8 [90.0..94.4] x0.88 cpu=11.59 [11.31..11.83] x1.18 main=7.74 sys=1.11 cores=1.07 srv=6.15 srvcores=0.56 wal=9.8
+MED k=8   @cand/t1:ours+inline_read      t/s=  110.2 [103.4..112.3] x1.05 cpu=9.21 [9.04..9.79] x0.94 main=8.85 sys=0.53 cores=1.02 srv=6.11 srvcores=0.67 wal=9.8
+MED k=8   @cand/t2:ours                  t/s=  104.1 [100.5..104.7] x1.00 cpu=9.92 [9.85..10.23] x1.01 main=7.08 sys=0.67 cores=1.03 srv=6.15 srvcores=0.63 wal=9.8
+MED k=8   @cand/t1:ours+mincomp          t/s=  109.7 [108.3..114.7] x1.05 cpu=9.39 [8.98..9.49] x0.96 main=6.53 sys=0.61 cores=1.03 srv=6.09 srvcores=0.68 wal=10.3
+rc=0
+
+-- more8
+k=8 rep=0 @cand/t4:ours                  t/s=  107.7 cpu=  9.54 main=  6.75 sys=0.55 cores=1.03 srv=  5.96 srvcores=0.64 wal=9.9KB poolwait=4.7 steal=0.13 io=0.5% psi=0.00/12.28->0.00/10.93 lag p50/95/99=[2.77, 23.8, 38.13]
+k=8 rep=0 @cand/t0:ours                  t/s=   92.2 cpu= 11.59 main=  7.77 sys=1.00 cores=1.07 srv=  6.07 srvcores=0.56 wal=9.9KB poolwait=4.2 steal=0.17 io=0.5% psi=0.00/10.86->0.00/9.41 lag p50/95/99=[3.48, 23.0, 33.8]
+k=8 rep=0 @cand/t2:ours                  t/s=  100.9 cpu= 10.20 main=  7.16 sys=0.67 cores=1.03 srv=  6.29 srvcores=0.63 wal=9.9KB poolwait=4.7 steal=0.29 io=0.5% psi=0.00/11.86->0.00/12.76 lag p50/95/99=[2.66, 23.22, 38.08]
+k=8 rep=0 upstream                       t/s=  105.1 cpu=  9.75 main=  9.12 sys=0.93 cores=1.02 srv=  4.45 srvcores=0.47 wal=9.2KB poolwait=11.1 steal=0.27 io=0.5% psi=0.00/12.46->0.00/13.47 lag p50/95/99=[3.65, 20.7, 33.02]
+k=8 rep=0 @cand/t2:ours+zreuse_d         t/s=  106.6 cpu=  9.68 main=  6.92 sys=0.64 cores=1.03 srv=  5.99 srvcores=0.64 wal=9.9KB poolwait=4.3 steal=0.16 io=0.5% psi=0.00/13.59->0.00/13.52 lag p50/95/99=[2.75, 23.54, 34.54]
+k=8 rep=1 @cand/t4:ours                  t/s=  106.6 cpu=  9.64 main=  6.86 sys=0.58 cores=1.03 srv=  5.99 srvcores=0.64 wal=9.9KB poolwait=4.7 steal=0.13 io=0.6% psi=0.00/12.99->0.00/13.62 lag p50/95/99=[2.91, 23.29, 36.02]
+k=8 rep=1 @cand/t0:ours                  t/s=   96.9 cpu= 11.02 main=  7.49 sys=1.04 cores=1.07 srv=  5.90 srvcores=0.57 wal=9.9KB poolwait=4.2 steal=0.13 io=0.5% psi=0.00/12.98->0.00/12.61 lag p50/95/99=[3.29, 23.04, 34.25]
+k=8 rep=1 upstream                       t/s=  109.4 cpu=  9.38 main=  8.78 sys=0.93 cores=1.03 srv=  4.17 srvcores=0.45 wal=9.2KB poolwait=12.6 steal=0.13 io=0.5% psi=0.00/11.98->0.00/10.75 lag p50/95/99=[3.34, 21.45, 34.74]
+k=8 rep=1 @cand/t2:ours                  t/s=  104.9 cpu=  9.83 main=  7.04 sys=0.66 cores=1.03 srv=  5.92 srvcores=0.62 wal=9.9KB poolwait=4.7 steal=0.15 io=0.5% psi=0.00/9.97->0.00/8.47 lag p50/95/99=[2.73, 23.54, 41.04]
+k=8 rep=1 @cand/t2:ours+zreuse_d         t/s=  108.4 cpu=  9.54 main=  6.82 sys=0.62 cores=1.03 srv=  5.65 srvcores=0.61 wal=9.4KB poolwait=4.4 steal=0.11 io=0.5% psi=0.00/8.03->0.00/7.74 lag p50/95/99=[2.61, 22.54, 35.49]
+k=8 rep=2 upstream                       t/s=  106.1 cpu=  9.68 main=  9.06 sys=0.93 cores=1.03 srv=  4.16 srvcores=0.44 wal=8.7KB poolwait=10.7 steal=0.21 io=0.4% psi=0.00/7.60->0.00/7.36 lag p50/95/99=[3.56, 20.06, 32.69]
+k=8 rep=2 @cand/t2:ours                  t/s=  107.3 cpu=  9.62 main=  6.90 sys=0.62 cores=1.03 srv=  5.67 srvcores=0.61 wal=9.4KB poolwait=4.3 steal=0.11 io=0.5% psi=0.00/6.85->0.00/6.02 lag p50/95/99=[2.63, 23.3, 38.16]
+k=8 rep=2 @cand/t2:ours+zreuse_d         t/s=  108.0 cpu=  9.56 main=  6.71 sys=0.65 cores=1.03 srv=  5.71 srvcores=0.61 wal=9.4KB poolwait=4.2 steal=0.14 io=0.5% psi=0.00/5.79->0.00/5.36 lag p50/95/99=[2.56, 22.66, 33.35]
+k=8 rep=2 @cand/t4:ours                  t/s=  108.1 cpu=  9.50 main=  6.91 sys=0.57 cores=1.03 srv=  5.91 srvcores=0.64 wal=9.9KB poolwait=4.3 steal=0.15 io=0.5% psi=0.00/5.17->0.00/5.67 lag p50/95/99=[2.84, 22.55, 35.37]
+k=8 rep=2 @cand/t0:ours                  t/s=   94.6 cpu= 11.29 main=  7.61 sys=1.14 cores=1.07 srv=  5.90 srvcores=0.56 wal=9.9KB poolwait=4.0 steal=0.16 io=0.6% psi=0.00/5.61->0.00/5.73 lag p50/95/99=[3.44, 22.14, 30.64]
+k=8 rep=3 @cand/t4:ours                  t/s=  108.7 cpu=  9.47 main=  6.81 sys=0.61 cores=1.03 srv=  5.91 srvcores=0.64 wal=9.9KB poolwait=4.7 steal=0.13 io=0.5% psi=0.00/5.51->0.00/5.30 lag p50/95/99=[2.69, 23.17, 34.04]
+k=8 rep=3 @cand/t2:ours+zreuse_d         t/s=  106.3 cpu=  9.71 main=  6.97 sys=0.62 cores=1.03 srv=  6.02 srvcores=0.64 wal=9.9KB poolwait=4.5 steal=0.15 io=0.5% psi=0.00/5.44->0.00/4.99 lag p50/95/99=[2.61, 23.56, 36.04]
+k=8 rep=3 @cand/t0:ours                  t/s=   95.5 cpu= 11.20 main=  7.57 sys=1.03 cores=1.07 srv=  5.95 srvcores=0.57 wal=9.9KB poolwait=4.2 steal=0.12 io=0.4% psi=0.00/5.08->0.00/5.29 lag p50/95/99=[3.38, 23.09, 35.59]
+k=8 rep=3 upstream                       t/s=  107.5 cpu=  9.53 main=  8.91 sys=0.92 cores=1.03 srv=  4.34 srvcores=0.46 wal=9.1KB poolwait=12.2 steal=0.16 io=0.5% psi=0.00/5.34->0.00/5.22 lag p50/95/99=[3.53, 19.18, 34.2]
+k=8 rep=3 @cand/t2:ours                  t/s=  106.9 cpu=  9.66 main=  6.94 sys=0.64 cores=1.03 srv=  6.05 srvcores=0.64 wal=9.9KB poolwait=4.8 steal=0.16 io=0.5% psi=0.00/5.20->0.00/5.02 lag p50/95/99=[2.63, 23.82, 36.91]
+k=8 rep=4 @cand/t2:ours                  t/s=  109.9 cpu=  9.40 main=  6.78 sys=0.62 cores=1.03 srv=  5.64 srvcores=0.62 wal=9.4KB poolwait=4.4 steal=0.12 io=0.5% psi=0.00/4.94->0.00/5.31 lag p50/95/99=[2.52, 21.68, 39.2]
+k=8 rep=4 upstream                       t/s=  108.7 cpu=  9.44 main=  8.84 sys=0.93 cores=1.03 srv=  4.06 srvcores=0.44 wal=8.7KB poolwait=12.2 steal=0.12 io=0.5% psi=0.00/5.04->0.00/5.04 lag p50/95/99=[3.5, 20.16, 31.97]
+k=8 rep=4 @cand/t2:ours+zreuse_d         t/s=  104.4 cpu=  9.87 main=  7.08 sys=0.65 cores=1.03 srv=  5.79 srvcores=0.60 wal=9.4KB poolwait=4.4 steal=0.20 io=0.5% psi=0.00/4.81->0.00/4.75 lag p50/95/99=[2.93, 21.66, 36.36]
+k=8 rep=4 @cand/t0:ours                  t/s=   98.2 cpu= 10.89 main=  7.42 sys=1.04 cores=1.07 srv=  5.50 srvcores=0.54 wal=9.4KB poolwait=4.0 steal=0.11 io=0.5% psi=0.00/4.41->0.00/4.34 lag p50/95/99=[3.3, 22.42, 33.73]
+k=8 rep=4 @cand/t4:ours                  t/s=  105.5 cpu=  9.73 main=  6.90 sys=0.57 cores=1.03 srv=  5.75 srvcores=0.60 wal=9.4KB poolwait=5.2 steal=0.21 io=0.6% psi=0.00/4.23->0.00/4.44 lag p50/95/99=[2.79, 23.2, 38.77]
+MED k=8   @cand/t4:ours                  t/s=  107.7 [105.5..108.7] x1.00 cpu=9.54 [9.47..9.73] x1.00 main=6.86 sys=0.57 cores=1.03 srv=5.91 srvcores=0.64 wal=9.9
+MED k=8   @cand/t0:ours                  t/s=   95.5 [92.2..98.2] x0.89 cpu=11.20 [10.89..11.59] x1.17 main=7.57 sys=1.04 cores=1.07 srv=5.90 srvcores=0.56 wal=9.9
+MED k=8   @cand/t2:ours                  t/s=  106.9 [100.9..109.9] x0.99 cpu=9.66 [9.40..10.20] x1.01 main=6.94 sys=0.64 cores=1.03 srv=5.92 srvcores=0.62 wal=9.9
+MED k=8   upstream                       t/s=  107.5 [105.1..109.4] x1.00 cpu=9.53 [9.38..9.75] x1.00 main=8.91 sys=0.93 cores=1.03 srv=4.17 srvcores=0.45 wal=9.1
+MED k=8   @cand/t2:ours+zreuse_d         t/s=  106.6 [104.4..108.4] x0.99 cpu=9.68 [9.54..9.87] x1.01 main=6.92 sys=0.64 cores=1.03 srv=5.79 srvcores=0.61 wal=9.4
+rc=0
+
+-- fix32
+k=32 rep=0 @cand/t2:ours                  t/s=  101.2 cpu= 10.17 main=  7.13 sys=0.62 cores=1.03 srv=  5.35 srvcores=0.54 wal=9.4KB poolwait=398.9 steal=0.11 io=0.5% psi=0.55/7.60->0.04/7.00 lag p50/95/99=[3.11, 25.92, 36.36]
+k=32 rep=0 @cand/t0:ours                  t/s=   91.2 cpu= 11.66 main=  7.69 sys=0.99 cores=1.06 srv=  6.07 srvcores=0.55 wal=9.5KB poolwait=424.7 steal=0.12 io=0.4% psi=0.01/7.19->0.00/5.86 lag p50/95/99=[3.64, 28.07, 40.2]
+k=32 rep=0 upstream                       t/s=  100.0 cpu= 10.22 main=  9.66 sys=0.86 cores=1.02 srv=  4.40 srvcores=0.44 wal=9.0KB poolwait=344.0 steal=0.17 io=0.4% psi=0.00/5.36->0.00/5.06 lag p50/95/99=[3.58, 22.06, 33.82]
+k=32 rep=0 @cand/t4:ours                  t/s=  101.1 cpu= 10.15 main=  7.07 sys=0.53 cores=1.03 srv=  5.59 srvcores=0.56 wal=9.7KB poolwait=397.9 steal=0.18 io=0.6% psi=0.00/6.21->0.18/6.31 lag p50/95/99=[3.4, 21.92, 30.45]
+k=32 rep=1 @cand/t0:ours                  t/s=   91.1 cpu= 11.66 main=  7.80 sys=0.96 cores=1.06 srv=  5.34 srvcores=0.49 wal=9.4KB poolwait=426.2 steal=0.12 io=0.4% psi=0.06/6.48->0.00/5.59 lag p50/95/99=[3.69, 29.29, 40.91]
+k=32 rep=1 @cand/t2:ours                  t/s=  100.6 cpu= 10.23 main=  7.03 sys=0.60 cores=1.03 srv=  5.34 srvcores=0.54 wal=9.4KB poolwait=400.0 steal=0.13 io=0.4% psi=0.00/4.96->0.00/4.72 lag p50/95/99=[3.24, 26.45, 38.63]
+k=32 rep=1 @cand/t4:ours                  t/s=  101.3 cpu= 10.14 main=  7.22 sys=0.57 cores=1.03 srv=  5.54 srvcores=0.56 wal=9.6KB poolwait=399.2 steal=0.17 io=0.5% psi=0.00/4.63->0.00/4.11 lag p50/95/99=[3.46, 23.32, 31.11]
+k=32 rep=1 upstream                       t/s=  102.3 cpu=  9.99 main=  9.44 sys=0.85 cores=1.02 srv=  4.41 srvcores=0.45 wal=8.9KB poolwait=346.4 steal=0.13 io=0.4% psi=0.14/4.17->0.01/4.25 lag p50/95/99=[3.6, 20.69, 34.22]
+k=32 rep=2 upstream                       t/s=  101.7 cpu= 10.06 main=  9.52 sys=0.88 cores=1.02 srv=  4.18 srvcores=0.42 wal=8.8KB poolwait=342.2 steal=0.10 io=0.5% psi=0.00/4.07->0.00/3.79 lag p50/95/99=[3.55, 22.22, 34.06]
+k=32 rep=2 @cand/t4:ours                  t/s=  104.5 cpu=  9.83 main=  7.00 sys=0.56 cores=1.03 srv=  5.32 srvcores=0.55 wal=9.6KB poolwait=382.0 steal=0.09 io=0.4% psi=0.00/3.61->0.00/3.46 lag p50/95/99=[3.58, 21.22, 28.94]
+k=32 rep=2 @cand/t0:ours                  t/s=   92.3 cpu= 11.51 main=  7.64 sys=1.01 cores=1.06 srv=  5.40 srvcores=0.50 wal=9.6KB poolwait=417.3 steal=0.12 io=0.4% psi=0.00/3.33->0.00/3.44 lag p50/95/99=[3.57, 28.27, 41.67]
+k=32 rep=2 @cand/t2:ours                  t/s=  103.3 cpu=  9.98 main=  7.03 sys=0.59 cores=1.03 srv=  5.44 srvcores=0.56 wal=9.7KB poolwait=384.8 steal=0.11 io=0.5% psi=0.00/3.44->0.00/3.15 lag p50/95/99=[3.39, 24.72, 35.56]
+k=32 rep=3 @cand/t0:ours                  t/s=   90.9 cpu= 11.70 main=  7.77 sys=1.05 cores=1.06 srv=  5.34 srvcores=0.48 wal=9.4KB poolwait=429.3 steal=0.13 io=0.5% psi=0.00/3.42->0.01/4.39 lag p50/95/99=[3.69, 28.73, 40.89]
+k=32 rep=3 upstream                       t/s=  102.8 cpu=  9.95 main=  9.41 sys=0.86 cores=1.02 srv=  4.22 srvcores=0.43 wal=8.9KB poolwait=342.0 steal=0.11 io=0.5% psi=0.00/4.03->0.00/4.02 lag p50/95/99=[3.7, 20.65, 33.45]
+k=32 rep=3 @cand/t2:ours                  t/s=  101.3 cpu= 10.17 main=  7.13 sys=0.57 cores=1.03 srv=  5.47 srvcores=0.55 wal=9.7KB poolwait=396.7 steal=0.16 io=0.5% psi=0.00/3.70->0.00/4.11 lag p50/95/99=[3.19, 25.64, 38.4]
+k=32 rep=3 @cand/t4:ours                  t/s=  103.5 cpu=  9.91 main=  6.95 sys=0.56 cores=1.03 srv=  5.34 srvcores=0.55 wal=9.4KB poolwait=386.6 steal=0.10 io=0.4% psi=0.00/4.89->0.00/4.99 lag p50/95/99=[3.51, 21.09, 29.19]
+MED k=32  @cand/t2:ours                  t/s=  101.3 [100.6..103.3] x0.99 cpu=10.17 [9.98..10.23] x1.01 main=7.08 sys=0.59 cores=1.03 srv=5.40 srvcores=0.55 wal=9.6
+MED k=32  @cand/t0:ours                  t/s=   91.1 [90.9..92.3] x0.89 cpu=11.66 [11.51..11.70] x1.16 main=7.73 sys=1.00 cores=1.06 srv=5.37 srvcores=0.49 wal=9.5
+MED k=32  upstream                       t/s=  102.0 [100.0..102.8] x1.00 cpu=10.03 [9.95..10.22] x1.00 main=9.48 sys=0.86 cores=1.02 srv=4.31 srvcores=0.44 wal=8.9
+MED k=32  @cand/t4:ours                  t/s=  102.4 [101.1..104.5] x1.00 cpu=10.02 [9.83..10.15] x1.00 main=7.03 sys=0.56 cores=1.03 srv=5.44 srvcores=0.56 wal=9.6
+rc=0
+
+-- plain
+k=8 rep=0 @cand/t0:ours                  t/s=  111.7 cpu=  9.86 main=  5.57 sys=0.72 cores=1.10 srv=  3.28 srvcores=0.37 wal=17.3KB poolwait=0.2 steal=0.14 io=0.5% psi=0.00/4.99->0.00/5.29 lag p50/95/99=[5.9, 12.38, 17.42]
+k=8 rep=0 upstream                       t/s=  117.2 cpu=  8.84 main=  6.88 sys=1.03 cores=1.04 srv=  6.40 srvcores=0.75 wal=60.1KB poolwait=9.9 steal=0.28 io=0.6% psi=0.00/5.02->0.03/5.72 lag p50/95/99=[5.5, 12.42, 17.44]
+k=8 rep=0 @cand/t4:ours                  t/s=  116.3 cpu=  9.51 main=  5.04 sys=0.71 cores=1.11 srv=  3.64 srvcores=0.42 wal=17.5KB poolwait=0.2 steal=0.18 io=0.8% psi=0.01/5.58->0.16/5.27 lag p50/95/99=[5.7, 12.41, 16.95]
+k=8 rep=0 @cand/t2:ours                  t/s=  123.5 cpu=  8.96 main=  4.89 sys=0.67 cores=1.11 srv=  3.36 srvcores=0.41 wal=17.5KB poolwait=0.3 steal=0.10 io=0.6% psi=0.07/5.49->0.01/4.71 lag p50/95/99=[5.31, 11.7, 16.15]
+k=8 rep=1 @cand/t2:ours                  t/s=  124.0 cpu=  8.93 main=  4.86 sys=0.68 cores=1.11 srv=  3.34 srvcores=0.41 wal=17.5KB poolwait=0.2 steal=0.14 io=0.6% psi=0.00/4.91->0.00/4.49 lag p50/95/99=[5.3, 11.61, 16.71]
+k=8 rep=1 @cand/t0:ours                  t/s=  113.7 cpu=  9.69 main=  5.39 sys=0.70 cores=1.10 srv=  3.36 srvcores=0.38 wal=17.3KB poolwait=0.3 steal=0.12 io=0.6% psi=0.00/5.06->0.00/5.36 lag p50/95/99=[5.74, 12.5, 17.18]
+k=8 rep=1 @cand/t4:ours                  t/s=  117.9 cpu=  9.40 main=  5.06 sys=0.68 cores=1.11 srv=  3.43 srvcores=0.40 wal=17.1KB poolwait=0.4 steal=0.23 io=0.7% psi=0.18/4.93->0.03/5.51 lag p50/95/99=[5.53, 12.54, 16.98]
+k=8 rep=1 upstream                       t/s=  116.0 cpu=  8.94 main=  6.96 sys=1.04 cores=1.04 srv=  6.50 srvcores=0.75 wal=60.5KB poolwait=9.4 steal=0.22 io=0.6% psi=0.01/5.63->0.00/5.58 lag p50/95/99=[5.6, 12.85, 17.32]
+k=8 rep=2 @cand/t4:ours                  t/s=  118.0 cpu=  9.39 main=  5.02 sys=0.71 cores=1.11 srv=  3.58 srvcores=0.42 wal=17.4KB poolwait=0.3 steal=0.18 io=0.7% psi=0.00/5.29->0.09/5.61 lag p50/95/99=[5.46, 12.5, 18.07]
+k=8 rep=2 @cand/t0:ours                  t/s=  110.2 cpu=  9.98 main=  5.75 sys=0.69 cores=1.10 srv=  3.52 srvcores=0.39 wal=17.4KB poolwait=0.3 steal=0.17 io=0.6% psi=0.04/5.62->0.00/7.52 lag p50/95/99=[6.03, 12.74, 17.69]
+k=8 rep=2 upstream                       t/s=  113.7 cpu=  9.11 main=  7.09 sys=1.08 cores=1.04 srv=  6.34 srvcores=0.72 wal=59.7KB poolwait=10.5 steal=0.29 io=0.6% psi=0.00/7.48->0.00/7.61 lag p50/95/99=[5.66, 12.46, 18.48]
+k=8 rep=2 @cand/t2:ours                  t/s=  117.3 cpu=  9.45 main=  4.98 sys=0.71 cores=1.11 srv=  3.70 srvcores=0.43 wal=17.5KB poolwait=0.3 steal=0.17 io=0.7% psi=0.00/7.97->0.00/7.15 lag p50/95/99=[5.5, 12.76, 16.69]
+k=32 rep=0 @cand/t2:ours                  t/s=  114.1 cpu=  9.66 main=  5.20 sys=0.70 cores=1.10 srv=  3.40 srvcores=0.39 wal=17.4KB poolwait=298.3 steal=0.12 io=0.5% psi=0.00/6.75->0.00/6.76 lag p50/95/99=[6.08, 23.51, 31.94]
+k=32 rep=0 upstream                       t/s=  112.4 cpu=  9.23 main=  7.35 sys=0.98 cores=1.04 srv=  6.24 srvcores=0.70 wal=59.8KB poolwait=324.1 steal=0.19 io=0.5% psi=0.00/6.26->0.00/5.78 lag p50/95/99=[5.08, 14.21, 18.88]
+k=32 rep=0 @cand/t0:ours                  t/s=  106.6 cpu= 10.25 main=  5.84 sys=0.68 cores=1.09 srv=  3.35 srvcores=0.36 wal=17.3KB poolwait=318.0 steal=0.13 io=0.5% psi=0.00/8.02->0.00/6.47 lag p50/95/99=[7.02, 25.31, 34.44]
+k=32 rep=0 @cand/t4:ours                  t/s=  113.5 cpu=  9.71 main=  5.03 sys=0.70 cores=1.10 srv=  3.42 srvcores=0.39 wal=17.5KB poolwait=299.3 steal=0.15 io=0.5% psi=0.00/6.18->0.00/5.08 lag p50/95/99=[6.22, 22.56, 30.46]
+k=32 rep=1 @cand/t4:ours                  t/s=  114.7 cpu=  9.63 main=  4.99 sys=0.68 cores=1.10 srv=  3.33 srvcores=0.38 wal=17.1KB poolwait=300.8 steal=0.13 io=0.6% psi=0.00/4.69->0.00/4.56 lag p50/95/99=[6.24, 22.52, 30.39]
+k=32 rep=1 @cand/t2:ours                  t/s=  115.5 cpu=  9.57 main=  5.16 sys=0.71 cores=1.10 srv=  3.43 srvcores=0.39 wal=17.5KB poolwait=299.1 steal=0.15 io=0.6% psi=0.00/4.17->0.18/4.26 lag p50/95/99=[6.2, 20.85, 28.73]
+k=32 rep=1 @cand/t0:ours                  t/s=  109.7 cpu= 10.00 main=  5.68 sys=0.72 cores=1.10 srv=  3.18 srvcores=0.35 wal=17.2KB poolwait=308.5 steal=0.09 io=0.5% psi=0.06/4.46->0.00/3.55 lag p50/95/99=[6.84, 23.32, 30.79]
+k=32 rep=1 upstream                       t/s=  111.4 cpu=  9.28 main=  7.38 sys=1.05 cores=1.03 srv=  6.50 srvcores=0.72 wal=60.2KB poolwait=323.7 steal=0.26 io=0.9% psi=0.00/3.48->0.53/4.81 lag p50/95/99=[4.52, 15.19, 19.85]
+k=32 rep=2 @cand/t0:ours                  t/s=  100.3 cpu= 10.89 main=  6.18 sys=0.73 cores=1.09 srv=  3.52 srvcores=0.35 wal=17.2KB poolwait=340.6 steal=0.20 io=0.5% psi=0.40/6.63->0.03/6.05 lag p50/95/99=[7.62, 25.71, 32.72]
+k=32 rep=2 @cand/t4:ours                  t/s=  107.3 cpu= 10.26 main=  5.24 sys=0.76 cores=1.10 srv=  3.64 srvcores=0.39 wal=17.4KB poolwait=310.7 steal=0.29 io=0.7% psi=0.01/5.58->0.08/7.05 lag p50/95/99=[6.42, 24.73, 36.03]
+k=32 rep=2 @cand/t2:ours                  t/s=  107.9 cpu= 10.18 main=  5.16 sys=0.73 cores=1.10 srv=  3.68 srvcores=0.40 wal=17.5KB poolwait=309.7 steal=0.40 io=1.1% psi=0.02/6.74->0.44/9.21 lag p50/95/99=[6.37, 24.94, 35.01]
+k=32 rep=2 upstream                       t/s=  103.3 cpu=  9.99 main=  7.93 sys=1.08 cores=1.03 srv=  6.67 srvcores=0.69 wal=60.0KB poolwait=350.4 steal=0.27 io=0.5% psi=0.16/8.95->0.01/8.59 lag p50/95/99=[4.96, 16.19, 23.41]
+MED k=8   @cand/t0:ours                  t/s=  111.7 [110.2..113.7] x0.96 cpu=9.86 [9.69..9.98] x1.10 main=5.57 sys=0.70 cores=1.10 srv=3.36 srvcores=0.38 wal=17.3
+MED k=8   upstream                       t/s=  116.0 [113.7..117.2] x1.00 cpu=8.94 [8.84..9.11] x1.00 main=6.96 sys=1.04 cores=1.04 srv=6.40 srvcores=0.75 wal=60.1
+MED k=8   @cand/t4:ours                  t/s=  117.9 [116.3..118.0] x1.02 cpu=9.40 [9.39..9.51] x1.05 main=5.04 sys=0.71 cores=1.11 srv=3.58 srvcores=0.42 wal=17.4
+MED k=8   @cand/t2:ours                  t/s=  123.5 [117.3..124.0] x1.06 cpu=8.96 [8.93..9.45] x1.00 main=4.89 sys=0.68 cores=1.11 srv=3.36 srvcores=0.41 wal=17.5
+MED k=32  @cand/t2:ours                  t/s=  114.1 [107.9..115.5] x1.02 cpu=9.66 [9.57..10.18] x1.04 main=5.16 sys=0.71 cores=1.10 srv=3.43 srvcores=0.39 wal=17.5
+MED k=32  upstream                       t/s=  111.4 [103.3..112.4] x1.00 cpu=9.28 [9.23..9.99] x1.00 main=7.38 sys=1.05 cores=1.03 srv=6.50 srvcores=0.70 wal=60.0
+MED k=32  @cand/t0:ours                  t/s=  106.6 [100.3..109.7] x0.96 cpu=10.25 [10.00..10.89] x1.10 main=5.84 sys=0.72 cores=1.09 srv=3.35 srvcores=0.35 wal=17.2
+MED k=32  @cand/t4:ours                  t/s=  113.5 [107.3..114.7] x1.02 cpu=9.71 [9.63..10.26] x1.05 main=5.03 sys=0.70 cores=1.10 srv=3.42 srvcores=0.39 wal=17.4
+rc=0
+
+== Cells the probe repeated because the host was disturbed (not in the tables) ==
+
+-- fix32.jsonl.disturbed
+{"arm": "@cand/t2:ours", "k": 32, "rep": 0, "procs": 1, "steps": 100, "plain": false, "turns_s": 85.24262916872537, "wall": 28.154926982009783, "cpu_ms": 11.925657683333334, "main_ms": 8.097999929999999, "sys_ms": 0.7333333333333335, "csw": [21.302083333333332, 0.5479166666666667], "cores": 1.0165744154935439, "srv_ms": 6.555716249999932, "srv_cores": 0.5569754783014238, "wal_kb": 9.59951171875, "
+{"arm": "@cand/t2:ours", "k": 32, "rep": 0, "procs": 1, "steps": 100, "plain": false, "turns_s": 97.59838073665453, "wall": 24.590571912005544, "cpu_ms": 10.538699294999999, "main_ms": 7.454140564166665, "sys_ms": 0.6375, "csw": [21.04, 0.08], "cores": 1.0285599862625228, "srv_ms": 6.066772499999995, "srv_cores": 0.5908250834297257, "wal_kb": 9.635113932291667, "pool_wait_ms": 410.20208333333335, 
+
+-- fix8.jsonl.disturbed
+{"arm": "@cand/t3:ours", "k": 8, "rep": 0, "procs": 1, "steps": 100, "plain": false, "turns_s": 96.26630400299602, "wall": 12.465420921973418, "cpu_ms": 10.619481320833332, "main_ms": 7.5822754324999995, "sys_ms": 0.6916666666666667, "csw": [22.31, 0.21333333333333335], "cores": 1.0222982171854793, "srv_ms": 6.6228858333336875, "srv_cores": 0.6342866943847243, "wal_kb": 9.883860677083334, "pool_wa

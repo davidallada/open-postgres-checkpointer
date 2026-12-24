@@ -132,7 +132,9 @@ not come with it. Turns/s against upstream 3.3.0, same probe, five repetitions a
 | change 1, every read decoded on the event loop | 1.06× | not run | 9.2 ms | 49 ms |
 | change 1 and `min_compress_bytes=1024` | 1.06× | not run | 9.4 ms | 29 ms |
 
-Upstream's client CPU is 9.8 ms and its loop lag p99 35 ms in the same runs.
+Upstream's client CPU is 9.8 ms and its loop lag p99 35 ms in the same runs. On the plain graph change 1
+takes ours from 0.97× to 1.05× at K=8 and to 1.04× at K=32 (three repetitions). Tables and cells are in
+[`fixes.out`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-23-3671346-delta-cost).
 
 ## Changes, ranked
 

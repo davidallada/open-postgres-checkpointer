@@ -48,6 +48,9 @@ threads and four at 32, with the range over the repetitions:
 A second series at 8 threads gave 0.89× for 1.5.1 and 1.00× for both changes. Its loop lag p99 was 34 ms
 for 1.5.1 and 38 ms for both changes; at 32 threads it was 41 and 37 ms.
 
+On the plain graph, which only the shorter statements touch, three repetitions each: 0.97× to 1.05× at 8
+threads and 0.97× to 1.04× at 32.
+
 ## Alternatives considered
 
 - **Decode reads whole on the event loop** — rejected: 1.06× upstream's turns/s, but the event loop's
