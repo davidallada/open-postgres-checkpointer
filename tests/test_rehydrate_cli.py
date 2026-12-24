@@ -113,7 +113,7 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
     scan_calls = 0
 
     async def fake_scan(
-        _conn: Any, query: Any, first_block: int
+        _conn: Any, query: Any, first_block: int, _end_block: int
     ) -> list[dict[str, Any]]:
         nonlocal scan_calls
         scan_calls += 1
@@ -141,7 +141,7 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
             return context
 
     monkeypatch.setattr(rehydrate_module, "_scan", fake_scan)
-    two_scans = AsyncMock(return_value=rehydrate_module._SCAN_BLOCKS + 1)
+    two_scans = AsyncMock(return_value=range(0, 300, 256))
     monkeypatch.setattr(rehydrate_module, "_blocks", two_scans)
     monkeypatch.setattr(rehydrate_module, "_rewrite", AsyncMock())
     monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", AsyncMock())
@@ -210,7 +210,7 @@ def test_rehydrate_forwards_conn_kwargs_and_rejects_autocommit_false(
         connect_kwargs.append(kwargs)
         return _FakeConn()
 
-    monkeypatch.setattr(rehydrate_module, "_blocks", AsyncMock(return_value=1))
+    monkeypatch.setattr(rehydrate_module, "_blocks", AsyncMock(return_value=range(1)))
     monkeypatch.setattr(rehydrate_module, "_scan", AsyncMock(return_value=[]))
     monkeypatch.setattr(rehydrate_module, "check_head", AsyncMock())
     monkeypatch.setattr(

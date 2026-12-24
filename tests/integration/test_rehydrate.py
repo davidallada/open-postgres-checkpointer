@@ -10,8 +10,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import random
 import textwrap
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
@@ -989,6 +991,86 @@ async def test_a_batch_bound_past_one_statements_limit_still_rehydrates(
 
     assert report.rewritten_bytes == 9 * size > 1024**3
     assert await _ours_left(db) == (0, 0)
+
+
+async def _partition(uri: str, table: LiteralString) -> None:
+    """Replace the empty ``table`` with one of four hash partitions and the same keys."""
+    await execute(uri, f"CREATE TABLE plain (LIKE {table} INCLUDING ALL)")
+    await execute(uri, f"DROP TABLE {table}")
+    await execute(
+        uri,
+        f"""CREATE TABLE {table} (LIKE plain INCLUDING ALL)
+            PARTITION BY HASH (thread_id)""",
+    )
+    await execute(uri, "DROP TABLE plain")
+    for i in ("0", "1", "2", "3"):
+        await execute(
+            uri,
+            f"""CREATE TABLE {table}_{i} PARTITION OF {table}
+                FOR VALUES WITH (MODULUS 4, REMAINDER {i})""",
+        )
+
+
+@pytest.mark.parametrize("ours", ["patches", "patches, full copies and writes"])
+async def test_rehydrate_of_partitioned_tables_rewrites_each_row_of_ours_and_no_other(
+    fresh_db: str, ours: str
+) -> None:
+    """An adopter's own partitions: each has a row at the ``ctid`` of the row a batch
+    rewrites, and the parent that rehydrate names has no blocks."""
+    rng = random.Random(1)
+
+    def body() -> bytes:
+        if ours == "patches":  # their bases do not compress, so they stay upstream's
+            return rng.randbytes(3000)
+        return " ".join(rng.choices(["lorem", "ipsum", "dolor", "sit"], k=600)).encode()
+
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await upstream.setup()
+        await _partition(fresh_db, "checkpoint_blobs")
+        await _partition(fresh_db, "checkpoint_writes")
+        for i in range(6):
+            value = rng.randbytes(300)
+            at = await put_values(upstream, "plain", f"c{i}", {"m": value})
+            await upstream.aput_writes(at, [("m", value)], "task")
+    plain = """SELECT b, w FROM checkpoint_blobs b FULL JOIN checkpoint_writes w
+               ON w.thread_id = b.thread_id AND w.checkpoint_id = split_part(version, '-', 2)
+               WHERE b.thread_id = 'plain' ORDER BY version"""
+    plain_rows = await fetch(fresh_db, plain)
+    assert len(plain_rows) == 6
+    threads = [f"t{i}" for i in range(8)]
+    saved: dict[str, bytes] = {}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        await saver.setup()
+        for thread in threads:
+            base = body()
+            for i in range(5):
+                value = saved[f"{thread} c{i}"] = base + b" step %d" % i
+                parent = f"c{i - 1}" if i else None
+                at = await put_values(
+                    saver, thread, f"c{i}", {"m": value}, parent=parent
+                )
+                if ours != "patches":
+                    await saver.aput_writes(at, [("m", value)], "task")
+
+    dry_run = await rehydrate(fresh_db, dry_run=True)
+    report = await rehydrate(fresh_db)
+
+    assert await fetch(fresh_db, plain) == plain_rows
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        read = {
+            f"{thread} {tup.checkpoint['id']}": tup
+            for thread in threads
+            async for tup in upstream.alist(config(thread))
+        }
+    values = {k: tup.checkpoint["channel_values"]["m"] for k, tup in read.items()}
+    assert values == saved
+    counts = (8 * 4, 0, 0)
+    if ours != "patches":
+        counts = (8 * 4, 8, 8 * 5)
+        writes = {k: (tup.pending_writes or [])[0][2] for k, tup in read.items()}
+        assert writes == saved
+    assert (report.patches, report.full_copies, report.writes) == counts
+    assert dry_run == replace(report, batches=0)
 
 
 async def test_a_batch_locks_a_bounded_number_of_small_rows(db: str) -> None:

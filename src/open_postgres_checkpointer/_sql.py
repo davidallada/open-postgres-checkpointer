@@ -1269,12 +1269,20 @@ SELECT count(*) AS deleted FROM gone
 #: is one statement, and Postgres closes the connection on one of 1 GiB.
 MAX_BATCH_BYTES: Final = 512 * 1024 * 1024
 
-# How many blocks a table has. A scan below reads one range of them (`ctid`), so a pass reads
-# its table once, whatever the statistics say. A page in key order did not: where few rows are
-# ours, the planner read and sorted the whole table for each page.
-REHYDRATE_BLOCKS_SQL: LiteralString = (
-    "SELECT pg_relation_size(%s::regclass) / current_setting('block_size')::int"
-)
+# How many blocks a table has, and in how many tables. A scan below reads one range of them
+# (`ctid`), so a pass reads its table once, whatever the statistics say. A page in key order
+# did not: where few rows are ours, the planner read and sorted the whole table for each page.
+# An adopter can have partitioned the table: it then has no blocks of its own, and a scan
+# reads the range in each partition, so the largest one's blocks cover them all.
+# `pg_partition_tree` returns no row for a table that is not partitioned.
+REHYDRATE_BLOCKS_SQL: LiteralString = """
+SELECT max(pg_relation_size(t.oid)) / current_setting('block_size')::int, count(*)
+FROM (
+    SELECT %(table)s::regclass
+    UNION
+    SELECT relid FROM pg_partition_tree(%(table)s::regclass)
+) t(oid)
+"""
 
 # The patches in a range of blocks, with the first 18 bytes (the largest zstd frame header)
 # and the stored size of each patch and of its base. A frame's header records its decoded
@@ -1331,7 +1339,8 @@ JOIN checkpoint_blobs b
 # delete, lock a thread's rows in the order their plans read them, and not under its head row.
 # So `{locked}` is `SKIP LOCKED` for a batch, and rehydrate sends each row left out again,
 # alone, with `{locked}` empty: that one waits, and holds no row meanwhile. The update finds
-# the locked rows by `ctid`: a second probe by key would double the cost.
+# the locked rows by `ctid`, as a second probe by key would double the cost, and still compares
+# the key: each partition of a partitioned table has a row at that `ctid`.
 REHYDRATE_REWRITE_SQL: LiteralString = """
 WITH rewritten AS (
     UPDATE checkpoint_blobs b SET type = n.type, blob = n.blob
@@ -1346,6 +1355,8 @@ WITH rewritten AS (
         FOR NO KEY UPDATE OF b {locked}
     ) n
     WHERE b.ctid = n.at
+      AND b.thread_id = n.thread_id AND b.checkpoint_ns = n.checkpoint_ns
+      AND b.channel = n.channel AND b.version = n.version
     RETURNING b.thread_id, b.checkpoint_ns, b.channel, b.version
 ),
 unpatched AS (
@@ -1400,6 +1411,8 @@ FROM (
     FOR NO KEY UPDATE OF w {locked}
 ) n
 WHERE w.ctid = n.at
+  AND w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
+  AND w.checkpoint_id = n.checkpoint_id AND w.task_id = n.task_id AND w.idx = n.idx
 RETURNING w.thread_id, w.checkpoint_ns, w.checkpoint_id, w.task_id, w.idx
 """
 

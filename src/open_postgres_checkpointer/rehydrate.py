@@ -114,22 +114,21 @@ def _write_key(r: DictRow) -> tuple[str, str, str, str, int]:
     )
 
 
-async def _blocks(conn: AsyncConnection[Any], table: str) -> int:
-    """How many blocks ``table`` has now."""
+async def _blocks(conn: AsyncConnection[Any], table: str) -> range:
+    """The first block of each scan of ``table``, which reads ``step`` blocks from there on:
+    ``_SCAN_BLOCKS`` in all, shared among the partitions of a partitioned table."""
     async with conn.cursor(row_factory=tuple_row) as cur:
-        await cur.execute(_sql.REHYDRATE_BLOCKS_SQL, (table,))
-        (blocks,) = cast("tuple[int]", await cur.fetchone())
-    return blocks
+        await cur.execute(_sql.REHYDRATE_BLOCKS_SQL, {"table": table})
+        blocks, tables = cast("tuple[int, int]", await cur.fetchone())
+    return range(0, blocks, max(1, _SCAN_BLOCKS // tables))
 
 
 async def _scan(
-    conn: AsyncConnection[Any], query: LiteralString, first_block: int
+    conn: AsyncConnection[Any], query: LiteralString, first_block: int, end_block: int
 ) -> list[DictRow]:
-    """The rows ``query`` finds in the ``_SCAN_BLOCKS`` blocks from ``first_block`` on."""
+    """The rows ``query`` finds from ``first_block`` up to and without ``end_block``."""
     async with conn.cursor(binary=True, row_factory=dict_row) as cur:
-        await cur.execute(
-            query, (f"({first_block},0)", f"({first_block + _SCAN_BLOCKS},0)")
-        )
+        await cur.execute(query, (f"({first_block},0)", f"({end_block},0)"))
         return await cur.fetchall()
 
 
@@ -364,8 +363,11 @@ async def rehydrate(
         for counter, table, query, rewrite in passes:
             # After step 2 no row of ours is added, so these blocks hold them all, unless the
             # whole table is rewritten meanwhile (VACUUM FULL): step 4 finds what that moved.
-            for first_block in range(0, await _blocks(conn, table), _SCAN_BLOCKS):
-                pending = await _scan(conn, query, first_block)
+            blocks = await _blocks(conn, table)
+            for first_block in blocks:
+                pending = await _scan(
+                    conn, query, first_block, first_block + blocks.step
+                )
                 while pending:
                     if dry_run:
                         # a dry run decodes nothing, so it needs no bound on bytes held
