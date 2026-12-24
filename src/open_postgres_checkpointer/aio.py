@@ -1103,9 +1103,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     f"this run read it; the put from {params['parent_checkpoint_id']!r} was "
                     f"refused and wrote nothing (the head is now "
                     f"{head[0]['head_id'] if head else None!r}). Under the default "
-                    'durability="async" the run\'s nodes have already run and their side '
-                    'effects are lost from the thread; durability="sync" stops a run at its '
-                    "refused put. Read the thread again to run on top of the winner."
+                    'durability="async" the run\'s nodes may already have run, and their '
+                    'side effects are lost from the thread; durability="sync" stops a run at '
+                    "its refused put. Read the thread again to run on top of the winner."
                 )
             self._codec_state.thread_conflicts += 1
             raise ThreadConflictError(msg)
