@@ -213,10 +213,10 @@ patch's side row in the same statement ([compatibility.md](../compatibility.md))
    value goes alone); a base its patches share is fetched once. A batch skips the rows another
    transaction has locked and rewrites each of them alone afterwards: a delete or prune locks a
    thread's rows in the order its plan reads them, so a batch that waited for one row while it held
-   others could deadlock with it. That raises, and a rerun finishes, when the other transaction
-   updated the row without changing its type, or deleted it on a database that defaults to
-   `repeatable read` or `serializable`. Peak memory is about 4× the batch (measured with batches of
-   32 to 475 MiB), from the decoded values, psycopg's joined array parameter and libpq's send
+   others could deadlock with it. The run raises, and a rerun finishes, when the other transaction
+   updated the row without changing its type, or deleted or replaced it on a database that defaults
+   to `repeatable read` or `serializable`. Peak memory is 4× the batch, or 6× where the values
+   compress poorly (measured with batches of 32 to 475 MiB), from the decoded values, psycopg's joined array parameter and libpq's send
    buffer. A row a put or delete changed since the scan is left for the next run. An interrupted run
    leaves every value readable; a rerun continues.
 4. It checks that no side row and no tagged value or pending write is left. Our tables (`opc_*`),

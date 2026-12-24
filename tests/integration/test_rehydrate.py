@@ -1011,6 +1011,19 @@ async def _partition(uri: str, table: LiteralString) -> None:
         )
 
 
+async def test_partitions_share_the_blocks_of_one_scan(fresh_db: str) -> None:
+    """A scan reads its range of blocks in every partition, and holds all the rows it finds."""
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await upstream.setup()
+    await _partition(fresh_db, "checkpoint_blobs")
+
+    async with await AsyncConnection.connect(fresh_db) as conn:
+        blocks = await rehydrate_module._blocks(conn, "checkpoint_blobs")
+
+    parent_and_partitions = 5
+    assert blocks.step == rehydrate_module._SCAN_BLOCKS // parent_and_partitions
+
+
 @pytest.mark.parametrize("ours", ["patches", "patches, full copies and writes"])
 async def test_rehydrate_of_partitioned_tables_rewrites_each_row_of_ours_and_no_other(
     fresh_db: str, ours: str
