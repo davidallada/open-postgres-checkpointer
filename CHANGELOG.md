@@ -36,8 +36,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The commands refuse a connection URI whose password holds a plain `@` or `/`, and say to write it as
   `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it. A
   plain `@` in the database name is refused too, as the two look the same: write it as `%40`.
-- `opc archive --max-threads N` no longer counts a thread that fails. `N` such threads kept every run from
-  reaching another one, since they stay the longest idle.
+- `opc archive --max-threads N` no longer counts a thread that fails, nor `opc sweep --max-threads N` one
+  that fails or is locked. `N` such threads kept every run from reaching another one, since they stay the
+  longest idle.
 - `opc thin` names a thread on stderr whose prune ran into a server timeout, as `opc prune` does.
 
 ## [1.5.2] - 2026-12-24
