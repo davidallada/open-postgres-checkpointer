@@ -25,7 +25,6 @@ from open_postgres_checkpointer.ext import (
     AgeSweepReport,
     aseed_thread_heads,
     asweep_older_than,
-    asweep_thin,
     sweep_older_than,
 )
 
@@ -195,9 +194,6 @@ async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
         )
         (record,) = caplog.records
         assert "'bad'" in record.getMessage()
-        # the thinning sweep, which shares the loop, still ends on a timeout
-        with pytest.raises(error):
-            await asweep_thin(saver, timedelta(0), keep_last=1)
         await holder.rollback()
 
         # outside a thread's prune, a timeout ends the pass

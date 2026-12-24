@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, AsyncCursor, OperationalError
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -449,7 +449,6 @@ async def test_a_write_that_does_not_store_the_whole_bundle_deletes_nothing(
 
 async def test_a_connection_lost_in_the_delete_keeps_the_bundle(db: str) -> None:
     """The delete may have committed, so the bundle may be the only copy."""
-    from psycopg import AsyncCursor, OperationalError
 
     class Lost(AsyncCursor[Any]):
         async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
@@ -466,6 +465,44 @@ async def test_a_connection_lost_in_the_delete_keeps_the_bundle(db: str) -> None
         with pytest.raises(OperationalError, match="connection lost"):
             await aarchive_expired(saver, HOUR, store.write, discard=store.discard)
     assert (list(store.bundles), store.discarded) == (["t"], [])
+
+
+async def test_a_connection_lost_while_a_changed_thread_is_put_back_keeps_it_and_goes_on(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """psycopg then raises the ``Rollback`` that it otherwise takes for itself. It is no
+    ``psycopg.Error``."""
+
+    class Killed(AsyncCursor[Any]):
+        async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            got = await super().execute(query, *args, **kwargs)
+            if query is ext_sql.ARCHIVE_DELETE_SQL and not killed:
+                killed.append(self.connection.info.backend_pid)
+                await execute(db, "SELECT pg_terminate_backend(%s, 5000)", killed)
+            return got
+
+    killed: list[int] = []
+    for thread in ("next", "changed"):
+        await grow(ours, thread, 1)
+        await backdate(db, thread)
+    await execute(
+        db,
+        """UPDATE opc_thread_head SET touched_at = touched_at - interval '1 hour'
+           WHERE thread_id = 'changed'""",
+    )
+
+    async def change() -> None:
+        if not killed:
+            await ours.aput_writes(config("changed", "c01"), [("m", ["w"])], "late")
+
+    store = Store(change)
+    async with saver_with_cursor(db, Killed) as saver:
+        report = await aarchive_expired(saver, HOUR, store.write, discard=store.discard)
+
+    assert killed
+    assert report == ArchiveReport(("next",), ("changed",), (), more=False)
+    assert store.discarded == ["changed"]
+    assert await root_ids(db, "changed") == ["c01"]
 
 
 async def test_the_sync_twin_archives_and_discards(
