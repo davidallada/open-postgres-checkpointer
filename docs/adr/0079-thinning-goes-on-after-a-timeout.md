@@ -46,6 +46,10 @@ in which threads timed out and none was deleted raises the first timeout once it
 - A caller that relied on the timeout being raised now finds it in `failed`, and for thinning and expiry in
   the log.
 - A `lock_timeout` or `statement_timeout` set too low no longer stops a pass: each thread waits for it.
+- A failed thread does not count towards the archive's `max_threads`. So while every delete times out, as
+  under a plain `CREATE INDEX` with a `lock_timeout` set, one call can write and discard the bundle of every
+  idle thread. Nothing is lost, and the call archives again once the lock is gone. Counting failed threads
+  would bring the stall back.
 - `asweep_expired` has no cursor. If `max_threads` threads time out on every call, each call picks the
   same ones and raises, as before. A larger `max_threads` gets past them.
 

@@ -114,7 +114,8 @@ class SweepSummary:
     """Candidates left alone (locked by a put, changed, or holding a newer root checkpoint)."""
     failed: int
     """Candidates whose delete failed with ``ForeignKeyViolation``, ``SerializationFailure``
-    or ``DeadlockDetected``."""
+    or ``DeadlockDetected``, or ran into the server's ``statement_timeout`` or
+    ``lock_timeout``."""
     more: bool
     """Whether more idle threads remain past this invocation."""
     batches: int

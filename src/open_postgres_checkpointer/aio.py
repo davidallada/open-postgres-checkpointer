@@ -1679,7 +1679,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         while a delete commits, that thread may be gone and not named. A thread whose delete
         runs into the server's `statement_timeout` or `lock_timeout` does not end the call: it
         is counted in `failed` and logged, and the call goes on. If it then deleted none, it
-        raises the first timeout at its end, since the next call would pick the same threads.
+        raises the first timeout at its end, since the next call can pick the same threads.
 
         Cancelling a call leaves every thread swept or untouched. A thread swept under a
         running run is gone; that run's next put raises

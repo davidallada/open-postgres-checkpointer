@@ -1232,7 +1232,6 @@ async def test_a_sweep_that_gets_no_connection_back_still_names_what_it_deleted(
         paused_before(db, _sql.SWEEP_DELETE_SQL, pool_size=1) as (saver, arrived, go),
         asyncio.timeout(30),
     ):
-        saver.pool.timeout = 0.2
 
         async def keep_the_connection() -> None:
             async with saver.pool.connection(timeout=30):
@@ -1240,6 +1239,8 @@ async def test_a_sweep_that_gets_no_connection_back_still_names_what_it_deleted(
 
         sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
         await arrived.wait()
+        # not earlier: the sweep's first connection can take longer
+        saver.pool.timeout = 0.2
         client = asyncio.create_task(keep_the_connection())
         while not saver.pool.get_stats()["requests_waiting"]:
             await asyncio.sleep(0.01)
