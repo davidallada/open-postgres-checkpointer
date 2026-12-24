@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-24
+
 ### Changed
 
 - The async saver uses less client CPU per turn, most of all on a `DeltaChannel` graph: a history
