@@ -160,9 +160,9 @@ _PARENT_LOCK: LiteralString = """ AND (SELECT count(*) FROM head_lock) >= 0
 # `%(blobs)b`, not `%(blobs)s`: psycopg sends a `%s` list of bytes as a text array,
 # hex-escaped at twice the blob's size, which the client spends CPU encoding and the
 # server spends time parsing.
-def _put_sql(
-    head_lock: LiteralString = "", parent_lock: LiteralString = ""
-) -> LiteralString:
+def _put_sql(*, locks_parent: bool = False) -> LiteralString:
+    head_lock = _HEAD_LOCK if locks_parent else ""
+    parent_lock = _PARENT_LOCK if locks_parent else ""
     return f"""
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
@@ -272,8 +272,7 @@ FROM gate WHERE NOT go
 
 
 PUT_SQL: LiteralString = _put_sql()
-
-GENERATION_0_PUT_SQL: LiteralString = _put_sql(_HEAD_LOCK, _PARENT_LOCK)
+GENERATION_0_PUT_SQL: LiteralString = _put_sql(locks_parent=True)
 
 # The thread's head as committed now, for a fenced put's error message: the put's own
 # statement read it in a snapshot older than the writer that won.
@@ -449,10 +448,10 @@ SELECT (SELECT count(*) FROM checkpoints WHERE thread_id = %(target)s)
 # The leading comment names the statement in `pg_stat_activity`, which cuts it short; `shorten`
 # keeps it.
 def _put_writes_sql(
-    on_conflict: LiteralString,
-    head_lock: LiteralString = "",
-    parent_lock: LiteralString = "",
+    on_conflict: LiteralString, *, locks_parent: bool = False
 ) -> LiteralString:
+    head_lock = _HEAD_LOCK if locks_parent else ""
+    parent_lock = _PARENT_LOCK if locks_parent else ""
     return f"""/* checkpoint_writes */
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
@@ -533,10 +532,10 @@ _OVERWRITE: LiteralString = "DO UPDATE SET channel = EXCLUDED.channel, type = EX
 UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(_OVERWRITE)
 INSERT_WRITES_SQL: LiteralString = _put_writes_sql("DO NOTHING")
 GENERATION_0_UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(
-    _OVERWRITE, _HEAD_LOCK, _PARENT_LOCK
+    _OVERWRITE, locks_parent=True
 )
 GENERATION_0_INSERT_WRITES_SQL: LiteralString = _put_writes_sql(
-    "DO NOTHING", _HEAD_LOCK, _PARENT_LOCK
+    "DO NOTHING", locks_parent=True
 )
 
 # The order every checkpoint read returns: newest checkpoint first. Thread and namespace
