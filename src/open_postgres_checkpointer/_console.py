@@ -61,7 +61,9 @@ def quiet_on_closed_pipe() -> Generator[None]:
     except SystemExit as e:
         code = e.code
     except BrokenPipeError as e:
-        code = 1 if e.__context__ else CLOSED_PIPE  # 1: it was reporting an error
+        # with a context, it was reporting that error
+        interrupted = isinstance(e.__context__, KeyboardInterrupt)
+        code = 130 if interrupted else 1 if e.__context__ else CLOSED_PIPE
     for stream in filter(None, (sys.stdout, sys.stderr)):
         # any other error, such as a full disk, stays Python's to report at exit
         with suppress(OSError):

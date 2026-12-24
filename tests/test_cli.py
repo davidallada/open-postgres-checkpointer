@@ -9,7 +9,12 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import asynccontextmanager, contextmanager, redirect_stdout
+from contextlib import (
+    asynccontextmanager,
+    contextmanager,
+    redirect_stderr,
+    redirect_stdout,
+)
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -900,13 +905,13 @@ def test_a_thread_id_the_console_cannot_encode_does_not_fail_finished_work(
 
 
 @contextmanager
-def _unread_stdout() -> Generator[None]:
+def _unread_stdout() -> Generator[io.TextIOWrapper]:
     """Stdout is a pipe nobody reads. Closing it fails, as Python's own flush at exit does,
     unless the command took care of what is left in it."""
     reader, writer = os.pipe()
     os.close(reader)
     with open(writer, "w") as stdout, redirect_stdout(stdout):  # noqa: PTH123 -- a file descriptor
-        yield
+        yield stdout
 
 
 @pytest.mark.parametrize("threads", [1, 1000], ids=["fits-the-buffer", "does-not"])
@@ -938,6 +943,23 @@ def test_a_result_nobody_reads_is_no_success_and_hides_no_failure(
     with _unread_stdout(), pytest.raises(SystemExit) as exited:
         cli_module.main(["delete", "--thread-id=t", *arguments])
     assert (exited.value.code, capsys.readouterr().err) == (code, said)
+
+
+@pytest.mark.parametrize(("error", "code"), [(KeyboardInterrupt, 130), (ValueError, 1)])
+def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
+    monkeypatch: pytest.MonkeyPatch, error: type[BaseException], code: int
+) -> None:
+    """Ctrl-C also ends the ``tee`` in ``opc threads 2>&1 | tee log``."""
+
+    async def threads(_conninfo: str, **_kwargs: Any) -> dict[str, Any]:
+        raise error
+
+    monkeypatch.setattr(cli_module, "_threads", threads)
+    with _unread_stdout() as pipe, redirect_stderr(pipe):
+        pipe.reconfigure(line_buffering=True)  # as stderr is
+        with pytest.raises(SystemExit) as exited:
+            cli_module.main(["threads"])
+    assert exited.value.code == code
 
 
 @pytest.mark.parametrize("command", ["status", "verify"])
