@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from psycopg import DataError
+from psycopg import DataError, Error
 from psycopg.errors import (
     DeadlockDetected,
     ForeignKeyViolation,
@@ -23,12 +23,20 @@ from open_postgres_checkpointer.ext import _sql as _ext_sql
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from psycopg import Error
-
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
 _log = logging.getLogger(__name__)
+
+
+def timed_out(e: Error) -> bool:
+    """Whether the server's ``statement_timeout`` or ``lock_timeout`` ended the statement,
+    and not ``pg_cancel_backend``, which has the first one's SQLSTATE: only the message, in
+    the server's ``lc_messages``, tells the two apart."""
+    return isinstance(e, LockNotAvailable) or (
+        isinstance(e, QueryCanceled)
+        and e.diag.message_primary == "canceling statement due to statement timeout"
+    )
 
 
 async def prune_each(
@@ -48,11 +56,8 @@ async def prune_each(
             await prune(thread_id)
         except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
             continue
-        except (DataError, LockNotAvailable, QueryCanceled) as e:
-            if isinstance(e, QueryCanceled) and (
-                # pg_cancel_backend raises it too; only the message tells them apart
-                e.diag.message_primary != "canceling statement due to statement timeout"
-            ):
+        except Error as e:
+            if not (isinstance(e, DataError) or timed_out(e)):
                 raise
             warn(thread_id, e)
             continue

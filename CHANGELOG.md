@@ -26,6 +26,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aarchive_expired` counts a thread that changed during its export as kept also when the connection
   is lost just then. It raised `psycopg.Rollback`, which is no `psycopg.Error`, and `opc archive` ended
   with a traceback.
+- `ext.aarchive_expired` and `opc archive` go on past a thread whose export or delete runs into the
+  server's `statement_timeout` or `lock_timeout`: they keep the thread, remove its bundle and list it in
+  `failed`. The error ended the call. As the longest-idle thread goes first, every later call ended there
+  too, and one whose delete timed out left another bundle each time
+  ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
 - `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
   already gone in, it returned the thread ID although nothing was stored.
 

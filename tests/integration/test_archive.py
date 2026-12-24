@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, OperationalError
+from psycopg.conninfo import make_conninfo
+from psycopg.errors import QueryCanceled
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -27,6 +29,7 @@ from open_postgres_checkpointer.ext import (
     aexport_thread,
     aimport_thread_stream,
     archive_expired,
+    portability,
 )
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
@@ -445,6 +448,154 @@ async def test_a_write_that_does_not_store_the_whole_bundle_deletes_nothing(
     ):
         await aarchive_expired(ours, HOUR, write, discard=Store().discard)
     assert len(await root_ids(db, "t")) == 3
+
+
+async def _bad_is_longest_idle(saver: AsyncOpenPostgresCheckpointer, uri: str) -> None:
+    for thread in ("bad", "b", "c"):
+        await grow(saver, thread, 3)
+        await backdate(uri, thread)
+
+
+_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+
+
+@pytest.mark.parametrize("where", ["statement_timeout", "lock_timeout", "commit"])
+async def test_a_thread_whose_delete_times_out_fails_alone_and_loses_its_bundle(
+    ours: AsyncOpenPostgresCheckpointer, db: str, where: str
+) -> None:
+    """It stays the longest idle, so a call that ended here would end here every time, and
+    leave one more bundle of a thread that still exists."""
+    await _bad_is_longest_idle(ours, db)
+    setting, hold = where, _HOLD_BAD
+    if where == "commit":  # statement_timeout does not run during a commit
+        setting, hold = "lock_timeout", "LOCK TABLE test_gate"
+        await execute(db, "CREATE TABLE test_gate ()")
+        await execute(
+            db,
+            """CREATE FUNCTION test_wait() RETURNS trigger AS $$
+               BEGIN LOCK TABLE test_gate; RETURN NULL; END $$ LANGUAGE plpgsql""",
+        )
+        await execute(
+            db,
+            """CREATE CONSTRAINT TRIGGER test_wait AFTER DELETE ON checkpoints
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+               WHEN (OLD.thread_id = 'bad') EXECUTE FUNCTION test_wait()""",
+        )
+    uri = make_conninfo(db, options=f"-c {setting}=1s")
+    store = Store()
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+        await AsyncConnection.connect(db) as holder,
+    ):
+        await holder.execute(hold)
+        report = await aarchive_expired(
+            saver, HOUR, store.write, discard=store.discard, max_threads=2
+        )
+
+    assert report == ArchiveReport(("b", "c"), (), ("bad",), more=False)
+    assert (sorted(store.bundles), store.discarded) == (["b", "c"], ["bad"])
+    assert len(await read_back(ours, "bad")) == 3
+
+
+@pytest.mark.parametrize("where", ["rows", "export", "export, sync"])
+async def test_a_thread_whose_reads_time_out_fails_alone(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+) -> None:
+    for thread in ("bad", "good"):
+        for checkpoint_id in ("01", "02"):
+            value = os.urandom(300_000).hex()
+            await put_checkpoint(ours, config(thread), checkpoint_id, value)
+        await backdate(db, thread)
+    if where == "rows":
+        monkeypatch.setattr(
+            ext_sql,
+            "ARCHIVE_ROWS_SQL",
+            f"""SELECT CASE WHEN %(thread_id)s::text = 'bad' THEN pg_sleep(60)::text
+                ELSE ({ext_sql.ARCHIVE_ROWS_SQL}) END""",
+        )
+    else:  # at the second checkpoint, when `write` already has a chunk
+        monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 1)
+        fetch_batch = portability._fetch_batch
+
+        async def slow(cur: Any, table: Any, thread: str, batch: Any) -> Any:
+            if thread == "bad" and batch[0]["checkpoint_id"] == "02":
+                await cur.execute("SELECT pg_sleep(60)")
+            return await fetch_batch(cur, table, thread, batch)
+
+        monkeypatch.setattr(portability, "_fetch_batch", slow)
+    uri = make_conninfo(db, options="-c statement_timeout=1s")
+    taken: list[str] = []
+
+    async def write(thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        async for _ in chunks:
+            taken.append(thread_id)
+
+    def write_sync(thread_id: str, chunks: Iterator[bytes]) -> None:
+        for _ in chunks:
+            taken.append(thread_id)
+
+    def archive_sync() -> ArchiveReport:
+        with OpenPostgresCheckpointer.from_conn_string(uri) as saver:
+            return archive_expired(saver, HOUR, write_sync, discard=pytest.fail)
+
+    if where == "export, sync":
+        report = await asyncio.to_thread(archive_sync)
+    else:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+            # `write` raised for "bad", so it stored nothing to discard
+            report = await aarchive_expired(saver, HOUR, write, discard=Store().discard)
+
+    assert report == ArchiveReport(("good",), (), ("bad",), more=False)
+    assert ("bad" in taken) == (where != "rows")
+    assert await root_ids(db, "bad") == ["01", "02"]
+
+
+async def test_a_delete_that_is_cancelled_on_the_server_ends_the_call(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``pg_cancel_backend`` has the SQLSTATE of a statement timeout."""
+    await _bad_is_longest_idle(ours, db)
+    store = Store()
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_HOLD_BAD)
+        archive = asyncio.create_task(
+            aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+        )
+        await wait_for_lock(db, marker="checkpoints")
+        cancelled = await fetch(
+            db,
+            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+        )
+        assert cancelled == [(True,)]
+        with pytest.raises(QueryCanceled, match="user request"):
+            await archive
+
+    assert [len(await root_ids(db, t)) for t in ("bad", "b", "c")] == [3, 3, 3]
+
+
+async def test_a_timeout_of_the_callers_own_write_ends_the_call(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A store that is too slow is no fault of the thread."""
+    await _bad_is_longest_idle(ours, db)
+    asked: list[str] = []
+
+    async def write(thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        asked.append(thread_id)
+        async for _ in chunks:
+            pass
+        uri = make_conninfo(db, options="-c statement_timeout=50ms")
+        await fetch(uri, "SELECT pg_sleep(60)")
+
+    with pytest.raises(QueryCanceled, match="statement timeout"):
+        await aarchive_expired(ours, HOUR, write, discard=Store().discard)
+
+    assert asked == ["bad"]
+    assert [len(await root_ids(db, t)) for t in ("bad", "b", "c")] == [3, 3, 3]
 
 
 async def test_a_connection_lost_in_the_delete_keeps_the_bundle(db: str) -> None:
