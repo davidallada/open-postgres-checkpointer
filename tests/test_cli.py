@@ -821,14 +821,24 @@ def test_a_malformed_conninfo_is_refused_without_its_password(
     assert not leaked, "stderr holds the password"
 
 
+@pytest.mark.parametrize("database", ["", "/db"])
 @pytest.mark.parametrize(
-    "password", ["a@b", "a@b@c", "@a", "a@b:c", "a:b@c", "a@b/c", "a/b@c", "a@b#c"]
+    "password",
+    ["a@b", "a@b@c", "@a", "a@b:c", "a:b@c", "a/b", "a@b/c", "a/b@c", "a@b#c", "a?b@c"],
 )
-def test_a_uri_libpq_splits_inside_the_password_is_refused(password: str) -> None:
+def test_a_uri_libpq_splits_inside_the_password_is_refused(
+    password: str, database: str
+) -> None:
     """Else libpq looks for a host named after the rest of the password, and says so."""
     with pytest.raises(psycopg.ProgrammingError, match="write an '@'") as refused:
-        _console.check_conninfo(f"postgresql://u:{password}@h.invalid/db")
+        _console.check_conninfo(f"postgresql://u:{password}@h.invalid{database}")
     assert "h.invalid" not in str(refused.value)
+
+
+def test_a_plain_at_in_a_uris_database_name_is_refused() -> None:
+    """It cannot be told from a password with a "/"."""
+    with pytest.raises(psycopg.ProgrammingError, match="database name as %40"):
+        _console.check_conninfo("postgresql://u:p" + "@h/db@x")
 
 
 @pytest.mark.parametrize(
@@ -840,7 +850,7 @@ def test_a_uri_libpq_splits_inside_the_password_is_refused(password: str) -> Non
         "postgresql://u@h:5432,[::1]:5433/db",
         "postgresql://u:a%40b%2Fc@h/db",
         "postgresql://u:a?b@h/db",
-        "postgresql://u:p@h/db@x",
+        "postgresql://u:p%40ss@h/db%40x",
         "postgresql://u:p@h/a%40b%2Fc",
         "postgresql://u:p@h/db?application_name=a@b/c",
         "postgresql://u:p@/db?host=/a@b/c",

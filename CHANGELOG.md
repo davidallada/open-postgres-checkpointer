@@ -33,7 +33,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with exit code 141 in place of 0. It used to exit with 120 or 1, also after its work was committed. A
   command that failed keeps its own exit code.
 - The commands refuse a connection URI whose password holds a plain `@` or `/`, and say to write it as
-  `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it.
+  `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it. A
+  plain `@` in the database name is refused too, as the two look the same: write it as `%40`.
 - `opc archive --max-threads N` no longer counts a thread that fails. `N` such threads kept every run from
   reaching another one, since they stay the longest idle.
 - `opc thin` names a thread on stderr whose prune ran into a server timeout, as `opc prune` does.

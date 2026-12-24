@@ -26,19 +26,20 @@ _AFTER_PASSWORD: Final = re.compile(r"postgres(?:ql)?://(?:[^@/]*@)?([^?]*)")
 
 def check_conninfo(conninfo: str) -> None:
     """Refuse a connection string libpq cannot parse, without quoting it as libpq does: it
-    can hold a password, and a job's log keeps stderr. Refuse as well a URI whose password
-    holds a plain "@" or "/": libpq takes the rest of it for the host, and names that."""
+    can hold a password, and a job's log keeps stderr. Refuse as well a URI with a plain "@"
+    where libpq reads the hosts or the database name: they can be the rest of a password that
+    holds an "@" or a "/", and libpq's errors name them."""
     msg = "the connection string is malformed (not shown: it can hold a password)"
     try:
         conninfo_to_dict(conninfo)
     except ProgrammingError:
         raise ProgrammingError(msg) from None
-    if uri := _AFTER_PASSWORD.match(conninfo):
-        hosts, _, database = uri[1].partition("/")
-        # not for one "@" after the last "/": a database name may hold it, as in u:p@h/db@x
-        if "@" in hosts or "/" in database.partition("@")[2]:
-            msg += ": in a URI, write an '@' in the password as %40 and a '/' as %2F"
-            raise ProgrammingError(msg)
+    if (uri := _AFTER_PASSWORD.match(conninfo)) and "@" in uri[1]:
+        msg += (
+            ": in a URI, write an '@' in the password or the database name as %40, "
+            "and a '/' in the password as %2F"
+        )
+        raise ProgrammingError(msg)
 
 
 def escape_stdout() -> None:
