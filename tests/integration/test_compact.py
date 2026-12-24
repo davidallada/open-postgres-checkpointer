@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import AsyncClientCursor, AsyncConnection, sql
+from psycopg import AsyncClientCursor, AsyncConnection, OperationalError, sql
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -32,6 +32,7 @@ from ._lifecycle import (
     id_versioned_checkpoint,
     messages,
     put_step,
+    put_values,
     rows_read,
     rows_scanned,
     step_value,
@@ -842,3 +843,28 @@ async def test_compact_rolls_back_a_seeded_head_row_when_nothing_compresses(
     assert await fetch(
         fresh_db, "SELECT count(*) FROM opc_thread_head WHERE thread_id = 't-small'"
     ) == [(0,)]
+
+
+async def test_compact_raises_the_connections_error_when_it_dies_in_a_rollback(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The batch of a thread whose seeded head row is rolled back ends in a
+    ``psycopg.Rollback``, which psycopg swallows only once the server has rolled back."""
+    real = compact_module._compact_step
+
+    async def then_the_server_ends_it(
+        conn: AsyncConnection[Any], table: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        step = await real(conn, table, *args, **kwargs)
+        if table is compact_module._WRITES:  # a batch's last statement
+            pid = conn.info.backend_pid
+            await execute(db, "SELECT pg_terminate_backend(%s, 10000)", (pid,))
+        return step
+
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        for thread in ("t1", "t2"):
+            await put_values(upstream, thread, "c1", {"m": b"small"})
+    monkeypatch.setattr(compact_module, "_compact_step", then_the_server_ends_it)
+
+    with pytest.raises(OperationalError):
+        await compact(db, thread_ids=["t1", "t2"])

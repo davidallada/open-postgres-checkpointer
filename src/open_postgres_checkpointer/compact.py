@@ -33,6 +33,7 @@ import asyncio
 import json
 import shlex
 import sys
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple, cast
 
@@ -526,50 +527,54 @@ async def _compact_thread(
     try:
         while not (blobs.done and writes.done):
             blob_tally, write_tally = _Tally(), _Tally()
-            async with conn.transaction():
-                lock_status: _LockStatus = "locked"
-                if dry_run:
-                    await conn.execute("SET TRANSACTION READ ONLY")
-                else:
-                    lock_status = await _lock_thread(conn, thread_id)
-                    if lock_status == "busy":
-                        if not thread_modified:
-                            counts.threads_skipped_locked += 1
-                        return
-                    if lock_status == "missing":
-                        return
-                await conn.execute(_sql.COMPACT_KEY_ORDER_SQL)
+            modified = False
+            # psycopg lets the Rollback below through when the connection dies meanwhile; the
+            # next statement then raises why
+            with suppress(psycopg.Rollback):
+                async with conn.transaction():
+                    lock_status: _LockStatus = "locked"
+                    if dry_run:
+                        await conn.execute("SET TRANSACTION READ ONLY")
+                    else:
+                        lock_status = await _lock_thread(conn, thread_id)
+                        if lock_status == "busy":
+                            if not thread_modified:
+                                counts.threads_skipped_locked += 1
+                            return
+                        if lock_status == "missing":
+                            return
+                    await conn.execute(_sql.COMPACT_KEY_ORDER_SQL)
 
-                remaining = batch_bytes
-                if not blobs.done:
-                    blob_tally, used = await _compact_step(
-                        conn,
-                        _BLOBS,
-                        thread_id,
-                        blobs,
-                        budget=remaining,
-                        config=config,
-                        dry_run=dry_run,
-                    )
-                    remaining -= used
+                    remaining = batch_bytes
+                    if not blobs.done:
+                        blob_tally, used = await _compact_step(
+                            conn,
+                            _BLOBS,
+                            thread_id,
+                            blobs,
+                            budget=remaining,
+                            config=config,
+                            dry_run=dry_run,
+                        )
+                        remaining -= used
 
-                # If blobs are finished and budget remains, compact writes in the
-                # same transaction (keeps normal threads to 1 transaction total).
-                if blobs.done and not writes.done and remaining > 0:
-                    write_tally, _ = await _compact_step(
-                        conn,
-                        _WRITES,
-                        thread_id,
-                        writes,
-                        budget=remaining,
-                        config=config,
-                        dry_run=dry_run,
-                    )
+                    # If blobs are finished and budget remains, compact writes in the
+                    # same transaction (keeps normal threads to 1 transaction total).
+                    if blobs.done and not writes.done and remaining > 0:
+                        write_tally, _ = await _compact_step(
+                            conn,
+                            _WRITES,
+                            thread_id,
+                            writes,
+                            budget=remaining,
+                            config=config,
+                            dry_run=dry_run,
+                        )
 
-                modified = bool(blob_tally.compressed or write_tally.compressed)
-                # Avoid persisting a newly seeded head row if this batch changed nothing.
-                if lock_status == "seeded" and not modified:
-                    raise psycopg.Rollback
+                    modified = bool(blob_tally.compressed or write_tally.compressed)
+                    # Avoid persisting a newly seeded head row if this batch changed nothing.
+                    if lock_status == "seeded" and not modified:
+                        raise psycopg.Rollback
 
             counts.add(blob_tally, write_tally)
             thread_modified = thread_modified or modified
