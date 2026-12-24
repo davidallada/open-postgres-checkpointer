@@ -133,3 +133,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0076](0076-deleting-the-newest-run-moves-the-fence.md) | Deleting a thread's newest run moves the fence | Accepted |
 | [0077](0077-a-subgraphs-own-history-outlives-its-run.md) | A subgraph's own history outlives the run that stored it | Accepted |
 | [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |
+| [0080](0080-a-patch-names-the-row-it-was-made-against.md) | A patch is stored only on the row it was made against | Accepted |

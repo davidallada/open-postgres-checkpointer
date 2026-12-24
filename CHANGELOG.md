@@ -17,6 +17,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without the values that run had not changed. Now the delete takes what the run saved with it, or the run
   raises `ThreadConflictError`; rarely, one of the two raises `psycopg.errors.DeadlockDetected`, and
   nothing is half-deleted ([ADR-0078](docs/adr/0078-first-put-and-delete-meet-at-the-parent.md)).
+- A saver no longer stores a value nobody can read when another process deleted its thread and created or
+  copied it again. If the channel versions coincided, the saver patched the next value against the value it
+  still held. The save succeeded, and later reads of the thread raised `PatchError`. This took a subgraph, a
+  save without the fence token, or a run that had read the new thread
+  ([ADR-0080](docs/adr/0080-a-patch-names-the-row-it-was-made-against.md)).
 
 ## [1.5.2] - 2026-12-24
 

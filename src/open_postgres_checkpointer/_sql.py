@@ -99,12 +99,12 @@ _FROM: LiteralString = "coalesce(%(parent_checkpoint_id)s, %(token_at)s)"
 # Whether head row `h` admits a root put; the rule is explained above PUT_SQL.
 _ADMITS: LiteralString = f"""(%(unfenced)s
            OR h.head_id = %(checkpoint_id)s
-           OR ((SELECT parent_exists FROM parent)
+           OR ((TABLE parent)
                AND (%(token_seq)s::bigint IS NULL
                     OR ((h.seq = %(token_seq)s OR {_OWN})
                         AND (h.head_id = %(parent_checkpoint_id)s
                              OR ({_FROM} = %(token_at)s
-                                 AND (h.seq = %(token_seq)s OR h.claim_seq < 0)))))))"""  # noqa: S608 -- interpolates only the fragments above
+                                 AND (h.seq = %(token_seq)s OR h.claim_seq < 0)))))))"""
 
 
 # What a run whose token has generation 0 adds to its root puts and writes: it read a thread
@@ -128,7 +128,8 @@ _PARENT_LOCK: LiteralString = """ AND (SELECT count(*) FROM head_lock) >= 0
 # keeps the head's generation. Conflict rules are upstream's.
 #
 # Returns one row per stored value this statement inserted (none for a put with no stored
-# value). A refused put writes nothing and returns one row whose `refusal` says why:
+# value), with the `xmin` its row got (`RETURNING xmin` fails on a partitioned table). A
+# refused put writes nothing and returns one row whose `refusal` says why:
 # - `patching_off`: `rehydrate` has turned patching off and the put holds a row of ours
 #   (`ours`). The switch is read in the snapshot the inserts use, so a put either sees it
 #   or started before it was set (rehydrate waits those out).
@@ -175,7 +176,7 @@ WITH refused AS (
 -- active (and diverge if an older replica moves `seq` without knowing `claim_seq`).
 next_seq AS MATERIALIZED (
     SELECT nextval('opc_head_seq') AS v
-    WHERE %(checkpoint_ns)s = '' AND NOT (SELECT refused FROM refused)
+    WHERE %(checkpoint_ns)s = '' AND NOT (TABLE refused)
 ),
 -- A head row cannot tell a thread from one deleted under it (upstream's delete_thread
 -- leaves the row; generation 0 is also every adopted thread's); the put's parent still
@@ -190,33 +191,33 @@ moved AS (
     SET head_id = %(checkpoint_id)s,
         -- a retry of the put that made this the head leaves the head as it is
         seq = CASE WHEN h.head_id = %(checkpoint_id)s THEN h.seq
-                   ELSE (SELECT v FROM next_seq) END,
+                   ELSE (TABLE next_seq) END,
         claim_id = CASE WHEN h.head_id = %(checkpoint_id)s THEN h.claim_id
                         ELSE %(read_id)s::text END,
         claim_seq = CASE WHEN h.head_id = %(checkpoint_id)s THEN h.claim_seq
                          WHEN %(read_id)s::text IS NULL THEN NULL
-                         ELSE (SELECT v FROM next_seq) END,
+                         ELSE (TABLE next_seq) END,
         touched_at = now()
     WHERE h.thread_id = %(thread_id)s AND %(checkpoint_ns)s = ''
-      AND NOT (SELECT refused FROM refused)
+      AND NOT (TABLE refused)
       AND {_ADMITS}
     RETURNING 1
 ),
 created AS (
     INSERT INTO opc_thread_head AS h (thread_id, head_id, seq, claim_id, claim_seq)
-    SELECT %(thread_id)s, %(checkpoint_id)s, (SELECT v FROM next_seq),
+    SELECT %(thread_id)s, %(checkpoint_id)s, (TABLE next_seq),
            %(read_id)s::text,
-           CASE WHEN %(read_id)s::text IS NULL THEN NULL ELSE (SELECT v FROM next_seq) END
-    WHERE %(checkpoint_ns)s = '' AND NOT (SELECT refused FROM refused)
+           CASE WHEN %(read_id)s::text IS NULL THEN NULL ELSE (TABLE next_seq) END
+    WHERE %(checkpoint_ns)s = '' AND NOT (TABLE refused)
       AND (%(unfenced)s
            OR ((%(token_seq)s::bigint IS NULL
                 OR (%(token_seq)s = 0 AND {_FROM} = %(token_at)s))
-               AND (SELECT parent_exists FROM parent)))
+               AND (TABLE parent)))
       AND (NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)
            -- moved admits every unfenced put, so moving nothing means the row this
            -- snapshot shows was deleted under it (a sweep): the thread needs a new one. A
            -- tokenless put that needs its parent lost it there, and is refused
-           OR (%(unfenced)s AND NOT EXISTS (SELECT 1 FROM moved)))
+           OR (%(unfenced)s AND NOT EXISTS (TABLE moved)))
     -- A row committed after this statement's snapshot (`moved` cannot see it): the run's
     -- own writes made it, or a racing put. The rule meets its newest version under its
     -- row lock.
@@ -238,26 +239,38 @@ gate AS (
     SELECT refused,
            NOT refused AND (%(checkpoint_ns)s <> ''
                             OR %(unfenced)s
-                            OR EXISTS (SELECT 1 FROM moved)
-                            OR EXISTS (SELECT 1 FROM created)) AS go
+                            OR EXISTS (TABLE moved)
+                            OR EXISTS (TABLE created)) AS go
     FROM refused
 ),
+-- `unnest` gets its first array from a subselect, here and in `patches`, so that a custom
+-- plan guesses 10 elements as a generic one does. A plan that saw the real length priced one
+-- lookup per patch far below the generic plan's 10, and every put was planned again
 blobs AS (
     INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
     SELECT %(thread_id)s, %(checkpoint_ns)s, b.channel, b.version, b.type, b.blob
-    FROM unnest(%(channels)s::text[], %(versions)s::text[], %(types)s::text[],
+    FROM unnest((SELECT %(channels)s::text[]), %(versions)s::text[], %(types)s::text[],
                 %(blobs)b::bytea[]) AS b(channel, version, type, blob)
     WHERE (SELECT go FROM gate) AND b.channel IS NOT NULL
     ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO NOTHING
     RETURNING channel, version
 ),
--- only for a patch row inserted above: a retry finds its blob row and inserts neither
+-- only for a patch row inserted above: a retry finds its blob row and inserts neither.
+-- `base_version` is NULL, which the column refuses, unless the base's row is still the one
+-- the patch was made against (ADR-0080): `xmin` is the transaction that wrote the row
 patches AS (
     INSERT INTO opc_blob_patch (thread_id, checkpoint_ns, channel, version, base_version)
-    SELECT %(thread_id)s, %(checkpoint_ns)s, b.channel, b.version, p.base_version
+    SELECT %(thread_id)s, %(checkpoint_ns)s, b.channel, b.version, (
+        SELECT version FROM checkpoint_blobs
+        WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+          AND channel = p.channel AND version = p.base AND xmin::text = p.xid
+          -- A put that waited for a delete still sees the deleted base in its snapshot. It
+          -- sees the thread's head row there too, but could not lock it
+          AND NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s
+                          EXCEPT TABLE moved EXCEPT TABLE held))
     FROM blobs b
-    JOIN unnest(%(patch_channels)s::text[], %(base_versions)s::text[])
-        AS p(channel, base_version) ON p.channel = b.channel
+    JOIN unnest((SELECT %(patch_channels)s::text[]), %(base_versions)s::text[],
+                %(base_xids)s::text[]) AS p(channel, base, xid) ON p.channel = b.channel
 ),
 checkpoint AS (
     INSERT INTO checkpoints
@@ -268,9 +281,9 @@ checkpoint AS (
     ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id)
     DO UPDATE SET checkpoint = EXCLUDED.checkpoint, metadata = EXCLUDED.metadata
 )
-SELECT channel, version, NULL AS refusal FROM blobs
+SELECT channel, version, pg_current_xact_id()::xid::text AS xid, NULL AS refusal FROM blobs
 UNION ALL
-SELECT NULL, NULL, CASE WHEN refused THEN 'patching_off' ELSE 'fenced' END
+SELECT NULL, NULL, NULL, CASE WHEN refused THEN 'patching_off' ELSE 'fenced' END
 FROM gate WHERE NOT go
 """  # noqa: S608 -- interpolates only this module's fixed fragments
 
@@ -287,9 +300,10 @@ HEAD_SQL: LiteralString = (
 # The full copy each named channel's value rests on in one checkpoint: the value itself, or
 # a patch's base. A writer that does not hold a base fetches it here; a channel the
 # checkpoint holds no stored value for (the run's input) gets none, and neither does one
-# whose base is stored larger than the writer could use (``limits``).
+# whose base is stored larger than the writer could use (``limits``). ``xid`` is the row's
+# `xmin`, which a patch on it names (PUT_SQL).
 BASES_SQL: LiteralString = """
-SELECT w.channel, f.version, f.type, f.blob
+SELECT w.channel, f.version, f.type, f.blob, f.xid
 FROM checkpoints c
 CROSS JOIN unnest(%(channels)s::text[], %(limits)s::bigint[]) AS w(channel, max_len)
 CROSS JOIN LATERAL (
@@ -303,7 +317,7 @@ CROSS JOIN LATERAL (
         v.version) AS version
 ) b
 CROSS JOIN LATERAL (
-    SELECT version, type, blob FROM checkpoint_blobs
+    SELECT version, type, blob, xmin::text AS xid FROM checkpoint_blobs
     WHERE thread_id = c.thread_id AND checkpoint_ns = c.checkpoint_ns
       AND channel = w.channel AND version = b.version AND type <> 'empty'
       AND octet_length(blob) <= w.max_len
@@ -312,6 +326,21 @@ CROSS JOIN LATERAL (
 WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = %(checkpoint_ns)s
   AND c.checkpoint_id = %(checkpoint_id)s
   AND v.version IS NOT NULL
+"""
+
+# The stored rows a writer holds as bases, by version, for a put whose patches PUT_SQL
+# refused. A row stored larger than ``limits`` is not the base held.
+HELD_BASES_SQL: LiteralString = """
+SELECT w.channel, f.type, f.blob, f.xid
+FROM unnest(%(channels)s::text[], %(versions)s::text[], %(limits)s::bigint[])
+    AS w(channel, version, max_len)
+CROSS JOIN LATERAL (
+    SELECT type, blob, xmin::text AS xid FROM checkpoint_blobs
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
+      AND channel = w.channel AND version = w.version
+      AND octet_length(blob) <= w.max_len
+    LIMIT 1
+) f
 """
 
 # ── copy_thread ─────────────────────────────────────────────────────────────────────────
@@ -678,17 +707,17 @@ SELECT row_number() OVER (ORDER BY {ORDER}) AS n,
              AND w.checkpoint_id = p.parent_checkpoint_id AND w.channel = '{TASKS}'
            ORDER BY w.task_id, w.idx) w) AS pending_sends,
     NULL::text AS channel, NULL::text AS version, NULL::text AS type, NULL::bytea AS blob,
-    NULL::text AS base_version
+    NULL::text AS base_version, NULL::text AS xid
 FROM page p
 UNION ALL
 -- 2. one row per wanted value, with n NULL
 SELECT NULL, k.thread_id, k.checkpoint_ns, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-    bl.channel, bl.version, bl.type, {blob}, k.base_version
+    bl.channel, bl.version, bl.type, {blob}, k.base_version, bl.xid
 FROM wanted k
 -- a primary-key probe per key whatever the estimates: jsonb_each_text is guessed at 100
 -- rows a checkpoint, which can otherwise plan a scan of the whole table
 CROSS JOIN LATERAL (
-    SELECT channel, version, type, blob FROM checkpoint_blobs
+    SELECT channel, version, type, blob, xmin::text AS xid FROM checkpoint_blobs
     WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
       AND channel = k.channel AND version = k.version
     LIMIT 1

@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import sys
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, NamedTuple, cast
 
 if sys.version_info >= (3, 14):
@@ -280,8 +280,9 @@ def decode(
 
 
 class StaleCachedBaseError(Exception):
-    """Raised internally by :meth:`Stored.raw` when a wire-skipped cached base fails
-    zstd's content checksum, signalling the caller to drop it and re-fetch from Postgres."""
+    """Raised internally when a cached base is not the stored one: its row has another
+    `xmin`, or a patch on it fails zstd's content checksum. The caller drops it and fetches
+    the row from Postgres."""
 
 
 #: (thread_id, checkpoint_ns, channel, version): one stored value's key.
@@ -494,11 +495,25 @@ class Base:
     raw_len: int
     stored_len: int
     """The length of the stored blob, compressed or not."""
+    xid: str | None = None
+    """The `xmin` of the stored row: the transaction that wrote it. Another process can
+    store another row under the same version, but never with the same `xmin`. None until the
+    row is stored, and the database accepts no patch on such a base (ADR-0080)."""
 
     @classmethod
-    def from_raw(cls, version: str, raw: bytes, stored_len: int) -> Base:
+    def from_raw(
+        cls, version: str, raw: bytes, stored_len: int, xid: str | None = None
+    ) -> Base:
         """Build a :class:`Base` from raw serde bytes (call on the codec thread)."""
-        return cls(version, zstd.ZstdDict(raw, is_raw=True), len(raw), stored_len)
+        return cls(version, zstd.ZstdDict(raw, is_raw=True), len(raw), stored_len, xid)
+
+    def on_new_row(self, raw: bytes, xid: str | None) -> Base | None:
+        """This base in the row that replaced its own; None when that holds another value.
+
+        ``compact`` rewrites a row and keeps its value. The base then keeps its
+        ``stored_len``, which decides which values become patches on it.
+        """
+        return replace(self, xid=xid) if raw == self.prefix.dict_content else None
 
 
 #: A channel of one thread and namespace: ``(thread_id, checkpoint_ns, channel)``.
