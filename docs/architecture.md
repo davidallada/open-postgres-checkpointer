@@ -185,7 +185,9 @@ newest ([ADR-0014](adr/0014-thinning.md)). `delete_for_runs` matches the `run_id
 checkpoint metadata. That key is present only when the caller put it in config metadata or
 `configurable`; a plain `invoke` does not store it (estimated from upstream's metadata merge), so
 callers who thin or delete by run must pass it there. `delete_for_runs` logs how many checkpoints
-matched and how many it deleted. It is not an erasure guarantee
+matched and how many it deleted. While the thread's newest root checkpoint stays, so does the newest
+checkpoint of a subgraph with a history of its own (`checkpointer=True`), which its next call goes on
+from ([ADR-0077](adr/0077-a-subgraphs-own-history-outlives-its-run.md)). It is not an erasure guarantee
 ([ADR-0012](adr/0012-delete-for-runs-not-erasure.md)).
 
 `ext.arewind_thread` goes the other way: it keeps the older checkpoints and deletes what was saved
