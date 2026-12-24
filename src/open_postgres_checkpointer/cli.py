@@ -42,7 +42,7 @@ import sys
 import tempfile
 import threading
 from collections import defaultdict
-from contextlib import aclosing, contextmanager, nullcontext, suppress
+from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import chain
@@ -1154,7 +1154,10 @@ async def _digest(
                     # stdout then escapes with its encoding
                     try:
                         sys.stdout.write(f"{line}  {thread_id!a}\n")
-                    except BrokenPipeError:  # not the connection's, which is an error
+                    except OSError as e:
+                        if not _console.is_closed_pipe(e):
+                            raise
+                        # not the connection's, which is an error
                         sys.exit(_console.CLOSED_PIPE if complete else 1)
                 elif thread_ids is not None:  # a listed one was deleted since
                     missed(thread_id, "it has no rows")
@@ -1805,7 +1808,7 @@ def _warnings_on_stderr(label: str, logger: str) -> Generator[None]:
 def _print(text: str, *, failed: bool) -> None:
     """Write the result of a command. One that ``failed`` still says so in its exit code when
     nobody reads the result."""
-    with suppress(BrokenPipeError) if failed else nullcontext():
+    with _console.ignore_closed_pipe() if failed else nullcontext():
         sys.stdout.write(f"{text}\n")
 
 
@@ -2179,11 +2182,11 @@ def _run_delete(args: argparse.Namespace) -> None:
     _print(text, failed=bool(failed) or refused)
     if failed:
         names = ", ".join(map(repr, failed))
-        with suppress(BrokenPipeError):
+        with _console.ignore_closed_pipe():
             sys.stderr.write(f"opc delete: not deleted, run it again: {names}\n")
         sys.exit(1)
     if refused:
-        with suppress(BrokenPipeError):
+        with _console.ignore_closed_pipe():
             sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
         sys.exit(2)
 

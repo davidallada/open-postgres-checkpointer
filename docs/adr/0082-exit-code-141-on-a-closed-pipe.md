@@ -8,9 +8,9 @@
 ## Context
 
 In `opc threads | head -1`, `head` closes the pipe before the command has written everything. Python turns
-that into a `BrokenPipeError`. The command ended with a traceback and exit code 1, or with 120 when the
-error came only in Python's own flush at exit. A command that deletes ended the same way after its delete
-was committed, so a job took finished work for a failure.
+that into a `BrokenPipeError`, or on Windows into an `OSError` with `EINVAL`. The command ended with a
+traceback and exit code 1, or with 120 when the error came only in Python's own flush at exit. A command
+that deletes ended the same way after its delete was committed, so a job took finished work for a failure.
 
 ## Decision
 

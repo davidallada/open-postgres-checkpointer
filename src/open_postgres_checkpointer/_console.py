@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import sys
@@ -51,6 +52,24 @@ def escape_stdout() -> None:
             stdout.reconfigure(errors="backslashreplace")
 
 
+def is_closed_pipe(e: OSError) -> bool:
+    """Whether ``e`` is from a write to a pipe nobody reads. Windows reports that as
+    ``EINVAL``, as it does a bad file name, but ``open`` puts the name in the error."""
+    return isinstance(e, BrokenPipeError) or (
+        os.name == "nt" and e.errno == errno.EINVAL and e.filename is None
+    )
+
+
+@contextmanager
+def ignore_closed_pipe() -> Generator[None]:
+    """For a message whose loss must not change the exit code."""
+    try:
+        yield
+    except OSError as e:
+        if not is_closed_pipe(e):
+            raise
+
+
 @contextmanager
 def quiet_on_closed_pipe() -> Generator[None]:
     """End a command whose reader has gone, as with ``| head -1``, without a traceback, and
@@ -60,19 +79,21 @@ def quiet_on_closed_pipe() -> Generator[None]:
         yield
     except SystemExit as e:
         code = e.code
-    except BrokenPipeError as e:
+    except OSError as e:
+        if not is_closed_pipe(e):
+            raise
         # with a context, it was reporting that error
         interrupted = isinstance(e.__context__, KeyboardInterrupt)
         code = 130 if interrupted else 1 if e.__context__ else CLOSED_PIPE
     for stream in filter(None, (sys.stdout, sys.stderr)):
-        # any other error, such as a full disk, stays Python's to report at exit
-        with suppress(OSError):
-            try:
-                stream.flush()
-            except BrokenPipeError:
-                code = code or CLOSED_PIPE
-                # else Python tries again at exit, reports the error and exits with 120
-                with Path(os.devnull).open("wb") as null:
-                    os.dup2(null.fileno(), stream.fileno())
+        try:
+            stream.flush()
+        except OSError as e:
+            if not is_closed_pipe(e):
+                continue  # such as a full disk: Python's to report at exit
+            code = code or CLOSED_PIPE
+            # else Python tries again at exit, reports the error and exits with 120
+            with suppress(OSError), Path(os.devnull).open("wb") as null:
+                os.dup2(null.fileno(), stream.fileno())
     if code is not None:
         sys.exit(code)
