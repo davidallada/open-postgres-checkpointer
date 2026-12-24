@@ -143,7 +143,8 @@ async def aarchive_expired(
             as `asweep_expired` matches.
         max_threads: Most threads to archive or keep in this call. One that fails does not
             count: it stays the longest idle, so it would take the place of another thread in
-            every call.
+            every call. While every delete times out, as under a lock on a whole table, one
+            call can thus write and discard the bundle of every idle thread.
 
     Raises:
         ValueError: `idle_for` is negative, `max_threads` is below 1, or `write` returned
