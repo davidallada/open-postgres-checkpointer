@@ -1799,6 +1799,20 @@ def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
         sys.exit(130)
 
 
+@contextmanager
+def _warnings_on_stderr(label: str, logger: str) -> Generator[None]:
+    """Print the warnings of ``logger``, which the library's own handler drops."""
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(logging.Formatter(f"opc {label}: %(message)s"))
+    log = logging.getLogger(logger)
+    log.addHandler(handler)
+    try:
+        yield
+    finally:
+        log.removeHandler(handler)
+
+
 def _forward(
     subcommand: str,
     entry: Callable[[Sequence[str] | None], None],
@@ -1817,15 +1831,8 @@ def _forward(
 
 def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) -> None:
     conn_kwargs = _conn_kwargs_from_args(args, setup_parser)
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.WARNING)
-    handler.setFormatter(logging.Formatter("opc setup: %(message)s"))
-    migration_log = logging.getLogger(_migrations.__name__)
-    migration_log.addHandler(handler)
-    try:
+    with _warnings_on_stderr("setup", _migrations.__name__):
         result = _run_async("setup", _setup(args.conninfo, conn_kwargs=conn_kwargs))
-    finally:
-        migration_log.removeHandler(handler)
 
     if args.as_json:
         sys.stdout.write(f"{json.dumps(result, indent=2)}\n")
@@ -2072,6 +2079,8 @@ def _run_archive(args: argparse.Namespace) -> None:
 
 
 def _run_thin(args: argparse.Namespace) -> None:
+    from open_postgres_checkpointer.ext import retention
+
     parser: argparse.ArgumentParser = args.parser
     try:
         older_than = parse_duration(args.older_than)
@@ -2081,18 +2090,18 @@ def _run_thin(args: argparse.Namespace) -> None:
         parser.error("--keep-last must be at least 1")
     if args.max_threads is not None and args.max_threads < 1:
         parser.error("--max-threads must be at least 1")
-    summary = _run_async(
-        "thin",
-        _thin(
-            args.conninfo,
-            older_than=older_than,
-            keep_last=args.keep_last,
-            metadata_filter=_filter_from_args(args, parser),
-            max_threads=args.max_threads,
-            after_thread=args.after_thread,
-            conn_kwargs=_conn_kwargs_from_args(args, parser),
-        ),
+    coro = _thin(
+        args.conninfo,
+        older_than=older_than,
+        keep_last=args.keep_last,
+        metadata_filter=_filter_from_args(args, parser),
+        max_threads=args.max_threads,
+        after_thread=args.after_thread,
+        conn_kwargs=_conn_kwargs_from_args(args, parser),
     )
+    # names the threads that can fail again on every run
+    with _warnings_on_stderr("thin", retention.__name__):
+        summary = _run_async("thin", coro)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
     )
@@ -2128,14 +2137,8 @@ def _run_prune(args: argparse.Namespace) -> None:
         conn_kwargs=_conn_kwargs_from_args(args, parser),
     )
     # names the threads that will fail again on every run
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("opc prune: %(message)s"))
-    log = logging.getLogger(age.__name__)
-    log.addHandler(handler)
-    try:
+    with _warnings_on_stderr("prune", age.__name__):
         summary = _run_async("prune", coro)
-    finally:
-        log.removeHandler(handler)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
     )
