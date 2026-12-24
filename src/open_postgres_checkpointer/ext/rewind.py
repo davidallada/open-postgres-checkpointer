@@ -82,7 +82,9 @@ async def arewind_thread(
         psycopg.errors.SerializationFailure: a prune of the thread (`aprune`,
             `adelete_for_runs`) changed what the checkpoint reads meanwhile. A prune can fail
             with it too, when the rewind was first.
-        psycopg.errors.DeadlockDetected: a prune of the thread ran at the same moment.
+        psycopg.errors.DeadlockDetected: a prune of the thread ran at the same moment, or,
+            rarely, this saver's first run on a thread only `langgraph-checkpoint-postgres`
+            wrote.
 
     Whatever it raises, nothing was deleted, and a retry is safe.
     """
@@ -102,8 +104,10 @@ async def arewind_thread(
         conn.cursor(row_factory=tuple_row) as cur,
     ):
         # 1. Lock the head row, as a delete does: every writer of ours needs it, so each has
-        # committed before the next statement's snapshot, or waits for this transaction.
+        # committed before the next statement's snapshot, or waits for this transaction. A
+        # thread with none is locked by its root checkpoints until it has one.
         async with _connection.one_round_trip(conn):
+            await conn.execute(_ext_sql.REWIND_ROOTS_SQL, params)
             await conn.execute(_ext_sql.REWIND_HEAD_SQL, params)
             await cur.execute(_core_sql.DELETE_LOCK_SQL, {"thread_ids": [thread_id]})
         locked = await cur.fetchone() is not None

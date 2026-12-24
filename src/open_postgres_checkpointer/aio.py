@@ -238,6 +238,13 @@ def _head_token(configurable: Mapping[str, Any], thread_id: str) -> _HeadToken |
     return _HeadToken(seq, checkpoint_id, read_id)
 
 
+def _locks_its_parent(params: Mapping[str, Any]) -> bool:
+    """Whether a put or write also locks the checkpoint it goes on from: a root one of a run
+    that read generation 0 (ADR-0078)."""
+    generation: str | None = params["token_seq"]
+    return params["checkpoint_ns"] == "" and generation == "0"
+
+
 @dataclass(frozen=True, slots=True)
 class SweepReport:
     """What one [`asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]
@@ -1050,7 +1057,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             )
             patched = [(v, e) for v, e in to_write if e.base_version is not None]
             rows = await self._fetch(
-                _sql.PUT_SQL,
+                _sql.GENERATION_0_PUT_SQL
+                if _locks_its_parent(params)
+                else _sql.PUT_SQL,
                 {
                     **params,
                     "types": [e.typ for _, e in to_write],
@@ -1184,7 +1193,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "idx": [Int4(i) for i in by_idx],
             "channels": [c for c, _ in by_idx.values()],
         }
-        query = _sql.UPSERT_WRITES_SQL if upsert else _sql.INSERT_WRITES_SQL
+        if _locks_its_parent(params):
+            query = (
+                _sql.GENERATION_0_UPSERT_WRITES_SQL
+                if upsert
+                else _sql.GENERATION_0_INSERT_WRITES_SQL
+            )
+        else:
+            query = _sql.UPSERT_WRITES_SQL if upsert else _sql.INSERT_WRITES_SQL
         if self._full_copies and not full_copies:
             encoded = [_patch.Encoded(t, raw, None) for t, raw in dumped]
         # Loops at most twice: a call refused because `rehydrate` turned patching off
@@ -1229,18 +1245,20 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         row, so a run that read the thread before is refused at its next put.
 
         One transaction: it first waits for any put or write holding the thread's head row,
+        or for this saver's first run on a thread only `langgraph-checkpoint-postgres` wrote,
         so the delete includes what they commit. Rarely, it can miss one: when this saver's
         first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
         between their two commits does not wait for the second. What that one stored stays,
         and `asweep_expired` does not find it until something writes to the thread again.
-        And when only `langgraph-checkpoint-postgres` had written the thread, this saver's
-        first put to it can stay if it ran at the same time as the delete, without the
-        values it had not changed. Deleting the thread once more removes either.
+        On a thread only `langgraph-checkpoint-postgres` wrote, what a subgraph or a call
+        without a head token stores during the delete can stay too, and a sweep finds that.
+        Deleting the thread once more removes either.
 
         Raises:
             psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
-                ``adelete_for_runs``) ran at the same moment. Nothing was deleted, and
-                retrying is safe.
+                ``adelete_for_runs``) ran at the same moment, or, rarely, this saver's first
+                run on a thread only `langgraph-checkpoint-postgres` wrote. That run can get
+                the error instead. Nothing was deleted, and retrying is safe.
         """
         await self.aprune([thread_id], strategy="delete")
 
@@ -1320,6 +1338,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 _connection.read_committed(conn),
                 _connection.one_round_trip(conn),
             ):
+                await conn.execute(_sql.DELETE_ROOTS_SQL, params)
                 await conn.execute(_sql.DELETE_LOCK_SQL, params)
                 await conn.execute(_sql.DELETE_THREADS_SQL, params)
             return
@@ -1383,7 +1402,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
           refused at its next root put or write with ``ThreadConflictError``, whichever
           checkpoint it read. On a thread `langgraph-checkpoint-postgres` created after
           ``setup()``, and this saver has neither written nor seeded, a run whose first put
-          comes during the delete is not refused, and can lose its ``DeltaChannel`` values.
+          or write comes just before the delete, or is under way, may not be refused, nor one
+          that reads the thread then. Either can lose its ``DeltaChannel`` values.
         - A subgraph with a history of its own is not refused. When the thread's newest root
           checkpoint goes under a run that has saved none of its own yet, as with
           ``durability="exit"`` or in the first step after a resume, that run is refused,

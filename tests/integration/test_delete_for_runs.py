@@ -470,6 +470,30 @@ async def test_deleting_an_older_run_leaves_the_head_row_so_a_live_run_goes_on(
     assert (await root_ids(db, "t"))[-1] == "010"
 
 
+async def test_our_first_put_to_upstreams_thread_is_refused_by_a_delete_under_way(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The thread has no head row (ADR-0020), so the put waits on the checkpoint it goes on
+    from (ADR-0078)."""
+    first = new_checkpoint("01", {"m": ["v"]}, {"m": "01"})
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), first, {**META, "run_id": "A"}, {"m": "01"})
+    read = await read_config(saver, "t")
+    await install_barrier(db, "checkpoints", "t", "DELETE")
+    async with barrier(db) as held:
+        deleting = asyncio.create_task(saver.adelete_for_runs(["A"]))
+        await held.reached()
+        put = asyncio.create_task(put_checkpoint(saver, read, "02", ["v"]))
+        await held.reached(2)
+        await held.release()
+        await deleting
+
+        with pytest.raises(ThreadConflictError):
+            await put
+
+    assert await root_ids(db, "t") == []
+
+
 @pytest.mark.parametrize(
     ("first_run", "left"), [("kept", ["01"]), ("A", [])], ids=["one-left", "none-left"]
 )

@@ -117,7 +117,7 @@ async def _table_rows(uri: str) -> dict[str, list[tuple[Any, ...]]]:
 # ── feature 2: one round trip, safe to retry ───────────────────────────────
 
 
-async def test_each_operation_is_one_statement_but_delete_thread_takes_two(
+async def test_each_operation_is_one_statement_but_delete_thread_takes_three(
     counted: tuple[AsyncOpenPostgresCheckpointer, Statements],
 ) -> None:
     saver, statements = counted
@@ -142,9 +142,9 @@ async def test_each_operation_is_one_statement_but_delete_thread_takes_two(
     await saver.adelete_thread("t")
     counted_call()
 
-    # delete_thread locks the head row, then deletes: one statement would miss a racing
-    # writer's rows
-    assert per_call == [1, 1, 1, 1, 1, 2]
+    # delete_thread deletes the root checkpoints of a thread without a head row, locks the
+    # head row, then deletes the rest: one statement would miss a racing writer's rows
+    assert per_call == [1, 1, 1, 1, 1, 3]
 
 
 async def test_empty_put_writes_sends_no_statements_and_creates_no_head_row(

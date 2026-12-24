@@ -367,6 +367,15 @@ FORK_THREAD_SHALLOW_SQL: LiteralString = _fork_sql(
 # core's DELETE_LOCK_SQL, then REWIND_HOLD_SQL, REWIND_DELETE_SQL and core's
 # RETAIN_DELETE_SQL.
 
+# Sent first. On a thread without a head row, a run's first put holds the checkpoint it goes
+# on from while it adds the row (core's GENERATION_0_PUT_SQL). Adding the row first and deleting
+# that checkpoint after would deadlock with it.
+REWIND_ROOTS_SQL: LiteralString = """
+SELECT 1 FROM checkpoints WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
+    AND NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s)
+FOR UPDATE
+"""
+
 # So a thread only upstream wrote has a row to lock, and to refuse stale runs with.
 REWIND_HEAD_SQL: LiteralString = """
 INSERT INTO opc_thread_head (thread_id, head_id, seq) VALUES (%(thread_id)s, NULL, 0)
