@@ -31,7 +31,8 @@ as the row upstream's saver would have written, and deletes the side rows naming
    on writes only upstream's rows. It waits until every transaction that started before the switch
    has ended (a session left idle in a transaction holds it there; every 10 seconds of waiting it
    logs a warning naming each such session's pid and `application_name`), then rewrites rows in batches
-   of at most `--batch-bytes` decoded bytes (64 MiB by default). That bounds a batch's values, not
+   of at most `--batch-bytes` decoded bytes (64 MiB by default, and never over 512 MiB, as
+   Postgres refuses a statement of 1 GiB). That bounds a batch's values, not
    the process: while a batch is sent the values are held about three times over (estimated from
    the copies the code makes), so size `--batch-bytes` at about a third of the
    memory the job may use. Each batch is one statement, and a row that a delete or another

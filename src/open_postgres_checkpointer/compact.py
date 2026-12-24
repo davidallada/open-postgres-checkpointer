@@ -622,6 +622,7 @@ async def compact(
             [`PatchConfig`][open_postgres_checkpointer.PatchConfig]; defaults to
             ``DEFAULT_PATCH_CONFIG``).
         batch_bytes: Maximum payload bytes fetched and encoded per batch (default 64 MiB).
+            More than 512 MiB counts as 512 MiB: Postgres refuses a statement of 1 GiB.
         max_threads: Optional cap on candidate threads scanned in this call; when more
             candidate threads exist, ``report.has_more`` is ``True``. ``None`` (default)
             pages through all candidate threads.
@@ -663,6 +664,7 @@ async def compact(
         msg = f"max_threads must be at least 1; got {max_threads!r}"
         raise ValueError(msg)
 
+    budget = min(batch_bytes, _sql.MAX_BATCH_BYTES)
     cfg = _patch.DEFAULT_PATCH_CONFIG if patch_config is None else patch_config
     merged_conn_kwargs = _connection.merge_conn_kwargs(conn_string, conn_kwargs or {})
     counts = _Counts()
@@ -680,7 +682,7 @@ async def compact(
                     conn,
                     tid,
                     config=cfg,
-                    batch_bytes=batch_bytes,
+                    batch_bytes=budget,
                     dry_run=dry_run,
                     counts=counts,
                 )
@@ -798,7 +800,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         type=int,
         default=DEFAULT_BATCH_BYTES,
         help="maximum payload bytes fetched per batch (default: %(default)s, "
-        + f"{_format_bytes(DEFAULT_BATCH_BYTES)})",
+        + f"{_format_bytes(DEFAULT_BATCH_BYTES)}; at most "
+        + f"{_format_bytes(_sql.MAX_BATCH_BYTES)})",
     )
     parser.add_argument(
         "--max-threads",

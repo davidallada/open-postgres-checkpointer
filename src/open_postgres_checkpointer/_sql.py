@@ -1265,6 +1265,9 @@ SELECT count(*) AS deleted FROM gone
 
 # ── rehydrate (rehydrate.py) ────────────────────────────────────────────────────────────
 
+#: The most bytes a batch of rehydrate or compact holds, whatever its `batch_bytes`: a batch
+#: is one statement, and Postgres closes the connection on one of 1 GiB.
+MAX_BATCH_BYTES: Final = 512 * 1024 * 1024
 
 # Patches in key order, with the first 18 bytes (the largest zstd frame header) and the
 # stored size of each patch and of its base. A frame's header records its decoded size,

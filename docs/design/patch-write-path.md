@@ -208,7 +208,7 @@ patch's side row in the same statement ([compatibility.md](../compatibility.md))
    logs a warning naming each such session's pid and `application_name`.
 3. It rewrites patches first, then full copies, then compressed pending writes, so a base is
    rewritten only after every patch on it. Each batch is one statement and holds at
-   most `--batch-bytes` decoded (default 64 MiB; a single larger
+   most `--batch-bytes` decoded (default 64 MiB, at most 512 MiB; a single larger
    value goes alone); a base its patches share is fetched once. A batch skips the rows another transaction has locked
    and rewrites each of them alone afterwards: a delete or prune locks a thread's rows in the order
    its plan reads them, so a batch that waited for one row while it held others could deadlock with

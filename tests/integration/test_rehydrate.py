@@ -967,3 +967,24 @@ async def test_a_batch_and_a_delete_of_its_thread_never_wait_for_each_other(
         assert isinstance(deleted, SerializationFailure)
     else:
         assert deleted is None
+
+
+async def test_a_batch_bound_past_one_statements_limit_still_rehydrates(
+    db: str,
+) -> None:
+    """The guide sizes ``--batch-bytes`` by the job's memory, and Postgres closes the
+    connection on a message of 1 GiB: a rerun would stop at the same batch every time."""
+    size = 128 * 1024 * 1024
+    stored = _patch.compress(bytes(size))
+    for i in range(9):
+        await execute(
+            db,
+            """INSERT INTO checkpoint_blobs
+               VALUES ('t', '', 'm', %s, 'opc:zstd:bytes', %s)""",
+            (f"{i}", stored),
+        )
+
+    report = await rehydrate(db, batch_bytes=2 * 1024**3)
+
+    assert report.rewritten_bytes == 9 * size > 1024**3
+    assert await _ours_left(db) == (0, 0)

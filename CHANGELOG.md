@@ -19,6 +19,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing is half-deleted ([ADR-0078](docs/adr/0078-first-put-and-delete-meet-at-the-parent.md)).
 - `rehydrate` no longer deadlocks with a delete or prune of a thread it is rewriting. One of the two
   failed with `psycopg.errors.DeadlockDetected`.
+- `rehydrate` and `compact` no longer lose the connection when `batch_bytes` is about 1 GiB or more.
+  More than 512 MiB now counts as 512 MiB.
 
 ## [1.5.2] - 2026-12-24
 

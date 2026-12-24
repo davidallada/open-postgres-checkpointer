@@ -315,7 +315,8 @@ async def rehydrate(
     Args:
         conn_string: libpq connection string or URI (default `""`, using `PG*`
             environment variables or `.pgpass`).
-        batch_bytes: Maximum decoded bytes rewritten per batch (default 64 MiB).
+        batch_bytes: Maximum decoded bytes rewritten per batch (default 64 MiB). More than
+            512 MiB counts as 512 MiB: Postgres refuses a statement of 1 GiB.
         dry_run: When True, report rows and bytes to rewrite without modifying the database.
         conn_kwargs: Extra keyword arguments passed to `psycopg.AsyncConnection.connect`
             (for example `{"prepare_threshold": None}` behind an older PgBouncer).
@@ -333,6 +334,7 @@ async def rehydrate(
     if batch_bytes < 1:
         msg = f"batch_bytes must be at least 1; got {batch_bytes!r}"
         raise ValueError(msg)
+    budget = min(batch_bytes, _sql.MAX_BATCH_BYTES)
     merged_conn_kwargs = _connection.merge_conn_kwargs(conn_string, conn_kwargs or {})
     report = RehydrateReport()
     async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
@@ -381,7 +383,7 @@ async def rehydrate(
                     pending = []
                     batch_rewritten = sum(_patch.frame_len(r["head"]) for r in batch)
                 else:
-                    batch, batch_rewritten = _batch(pending, batch_bytes)
+                    batch, batch_rewritten = _batch(pending, budget)
                     del pending[: len(batch)]
                 report.stored_bytes += sum(r["stored"] for r in batch)
                 report.rewritten_bytes += batch_rewritten
@@ -481,7 +483,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=DEFAULT_BATCH_BYTES,
         help=(
             "bound on the decoded bytes one batch rewrites (default: %(default)s, "
-            "64 MiB); peak memory is several times this, about 3x"
+            "64 MiB; at most 512 MiB); peak memory is several times this, about 3x"
         ),
     )
     args = parser.parse_args(argv)

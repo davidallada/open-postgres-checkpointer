@@ -18,6 +18,7 @@ from open_postgres_checkpointer import (
     _sql,
     alist_threads,
 )
+from open_postgres_checkpointer import compact as compact_module
 from open_postgres_checkpointer.compact import compact
 from open_postgres_checkpointer.rehydrate import rehydrate
 
@@ -659,6 +660,32 @@ async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
 
     assert seen_last == ["t-00", "t-01", "t-02"]
     assert total_compacted == 2
+
+
+async def test_compact_bounds_a_batch_below_one_statements_limit(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Postgres closes the connection on a statement of 1 GiB, which ``batch_bytes`` alone
+    would allow. The bound is lowered here: rows of 1 GiB would take minutes."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await _seed_upstream_steps(upstream, "t", 6)
+    ((largest,),) = await fetch(
+        db, "SELECT max(octet_length(blob)) FROM checkpoint_blobs"
+    )
+    monkeypatch.setattr(_sql, "MAX_BATCH_BYTES", largest)
+    real = compact_module._fetch_rows
+    batches: list[int] = []
+
+    async def record(*args: Any) -> Any:
+        rows = await real(*args)
+        batches.append(sum(len(blob) for _, blob in rows.values()))
+        return rows
+
+    monkeypatch.setattr(compact_module, "_fetch_rows", record)
+    report = await compact(db, batch_bytes=2 * 1024**3)
+
+    assert report.blobs_compressed == 6
+    assert max(batches) <= largest
 
 
 async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -> None:
