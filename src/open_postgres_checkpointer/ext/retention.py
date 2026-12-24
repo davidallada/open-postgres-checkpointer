@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
+from psycopg import DataError
+from psycopg.errors import (
+    DeadlockDetected,
+    ForeignKeyViolation,
+    LockNotAvailable,
+    QueryCanceled,
+    SerializationFailure,
+)
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
@@ -20,28 +28,33 @@ if TYPE_CHECKING:
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
-
-#: What a prune raises when another transaction changed the thread meanwhile.
-CONFLICTS: tuple[type[Error], ...] = (
-    ForeignKeyViolation,
-    SerializationFailure,
-    DeadlockDetected,
-)
+_log = logging.getLogger(__name__)
 
 
 async def prune_each(
     thread_ids: Sequence[str],
     prune: Callable[[str], Awaitable[object]],
-    *,
-    failures: tuple[type[Error], ...] = CONFLICTS,
+    warn: Callable[[str, Error], None],
 ) -> list[str]:
-    """``prune`` each thread, going on past one that raises one of ``failures``. Returns the
-    threads that did not. One per call: a prune of several stops at the first that fails."""
+    """``prune`` each thread, going on past one that fails for a reason of its own. Returns
+    the threads that did not. One per call: a prune of several stops at the first that fails.
+
+    ``warn`` is called for one that can fail on every pass, unlike one that another
+    transaction changed meanwhile: a stored value Postgres cannot read, and a statement or
+    lock timeout that a long history or a held row runs into."""
     pruned: list[str] = []
     for thread_id in thread_ids:
         try:
             await prune(thread_id)
-        except failures:
+        except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
+            continue
+        except (DataError, LockNotAvailable, QueryCanceled) as e:
+            if isinstance(e, QueryCanceled) and (
+                # pg_cancel_backend raises it too; only the message tells them apart
+                e.diag.message_primary != "canceling statement due to statement timeout"
+            ):
+                raise
+            warn(thread_id, e)
             continue
         pruned.append(thread_id)
     return pruned
@@ -55,9 +68,11 @@ class ThinReport:
     """Threads pruned, in `thread_id` order. One whose every checkpoint is the latest of a
     run lost nothing and is named all the same."""
     failed: int
-    """Threads whose prune failed with `ForeignKeyViolation`, `SerializationFailure` or
-    `DeadlockDetected`, as `aprune` does when a writer changed the thread or a delete of it
-    ran meanwhile; the next pass tries them again."""
+    """Threads left as they were: a writer changed the thread or a delete of it ran meanwhile
+    (see `aprune`), the prune ran into the server's `statement_timeout` or `lock_timeout`, or
+    a checkpoint's `v` is not a number. The last three are also logged as a warning, since
+    they can fail on every pass. The next pass tries them all again. A prune cancelled on the
+    server (`pg_cancel_backend`) is not counted: it ends the pass."""
     more: bool
     """Whether more threads were found than the call's `max_threads`."""
     last_thread_id: str | None
@@ -91,6 +106,10 @@ async def asweep_thin(
     A thread a run resumes after this call picked it is thinned all the same, which is
     safe for a run appending to it, but not for one forking or replaying from an old
     checkpoint (see `aprune`).
+
+    A thread whose prune fails is counted and the call goes on, as in
+    [`asweep_older_than`][open_postgres_checkpointer.ext.asweep_older_than]: see there for the
+    errors that are raised instead.
 
     One call prunes at most `max_threads` threads, in `thread_id` order. To cover them all:
 
@@ -137,7 +156,11 @@ async def asweep_thin(
     picked = [row["thread_id"] for row in rows[:max_threads]]
     # 2. Prune them.
     pruned = await prune_each(
-        picked, lambda thread_id: saver.aprune([thread_id], keep_last=keep_last)
+        picked,
+        lambda thread_id: saver.aprune([thread_id], keep_last=keep_last),
+        lambda thread_id, e: _log.warning(
+            "thread %r was not thinned: %s", thread_id, e
+        ),
     )
     return ThinReport(
         thread_ids=tuple(pruned),

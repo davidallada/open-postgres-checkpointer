@@ -19,6 +19,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing is half-deleted ([ADR-0078](docs/adr/0078-first-put-and-delete-meet-at-the-parent.md)).
 - `ext.arewind_thread` no longer refuses a checkpoint of a pruned thread whose `DeltaChannel` values are
   stored whole. It took them for lost when a step since had left the channel alone.
+- `ext.asweep_thin` and `opc thin` go on past a thread whose prune runs into the server's
+  `statement_timeout` or `lock_timeout`, or that holds a value Postgres cannot read, and count it as
+  failed. The error ended the pass, and as every pass starts from the first thread, those after it were
+  never thinned ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
 
 ## [1.5.2] - 2026-12-24
 

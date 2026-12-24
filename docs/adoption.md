@@ -381,7 +381,9 @@ refuses calls in child processes with `CheckpointerError`.
 - **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
   holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
-  back, since a thinned thread is still idle:
+  back, since a thinned thread is still idle. A thread whose prune fails is counted in `failed`, and
+  one that ran into a server timeout is also logged
+  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)):
 
   ```python
   from open_postgres_checkpointer.ext import asweep_thin
@@ -809,8 +811,9 @@ command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
 ```
 
 `opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
-100 to a batch, and tries each once. Threads whose prune failed are counted in `failed`, leave the
-exit code at 0, and are tried again by the next run. With `--max-threads` it prints the
+100 to a batch, and tries each once. Threads whose prune failed, also by running into the server's
+`statement_timeout` or `lock_timeout`, are counted in `failed`, leave the exit code at 0, and are tried
+again by the next run. Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
 `--after-thread` argument that goes on from where it stopped (`last_thread_id` with `--json`).
 Leave `--max-threads` out of a scheduled job: every run starts from the first thread, and a thread
 that keeps more than `N` checkpoints, for its runs or its `DeltaChannel` history, is picked again
