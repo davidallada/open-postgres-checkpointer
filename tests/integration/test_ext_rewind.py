@@ -26,6 +26,7 @@ from open_postgres_checkpointer.ext import (
     arewind_thread,
     rewind_thread,
 )
+from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
@@ -44,6 +45,7 @@ from ._lifecycle import (
     messages,
     namespaces,
     newest_root_id,
+    paused_before,
     put_checkpoint,
     put_step,
     put_values,
@@ -53,6 +55,7 @@ from ._lifecycle import (
     run_turns,
     step_value,
     user_message,
+    wait_for_lock,
 )
 from .conftest import (
     _Chat,
@@ -512,6 +515,28 @@ async def test_a_put_that_commits_first_is_deleted_by_the_rewind(
     assert report.checkpoint_ids == ("c04", "c03")
     assert await all_read_back(ours, "t") == 2
     assert await _unread_rows(db, "t") == []
+
+
+async def test_a_put_to_upstreams_thread_that_comes_second_does_not_deadlock(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """On a thread without a head row, the put locks the checkpoint it goes on from and then
+    adds the row, and the rewind adds the row and then deletes that checkpoint."""
+    await grow(ours, "t", 3)
+    await execute(db, "DELETE FROM opc_thread_head")
+    run = await read_config(ours, "t")
+    async with paused_before(db, _ext_sql.REWIND_HOLD_SQL) as (rewinder, arrived, go):
+        rewind = asyncio.create_task(arewind_thread(rewinder, config("t", "c02")))
+        await arrived.wait()
+        put = asyncio.create_task(put_step(ours, run, 4, step_value(4)))
+        await wait_for_lock(db, marker="opc_patching_off")  # the put
+        go.set()
+        await rewind
+
+        with pytest.raises(ThreadConflictError):
+            await put
+
+    assert await root_ids(db, "t") == ["c01", "c02"]
 
 
 @pytest.mark.parametrize("head", [True, False], ids=["head", "no-head"])

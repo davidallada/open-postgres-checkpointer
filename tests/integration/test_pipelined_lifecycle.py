@@ -78,7 +78,7 @@ OPERATIONS = [
     ),
     pytest.param(
         _rewind,
-        (_ext_sql.REWIND_HEAD_SQL, _sql.DELETE_LOCK_SQL),
+        (_ext_sql.REWIND_ROOTS_SQL, _ext_sql.REWIND_HEAD_SQL, _sql.DELETE_LOCK_SQL),
         (3, 0),
         id="rewind",
     ),

@@ -131,4 +131,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0074](0074-fence-by-what-the-run-saw.md) | The fence admits a run only on what it has seen | Accepted (amended by [ADR-0076](0076-deleting-the-newest-run-moves-the-fence.md)) |
 | [0075](0075-delta-history-client-cpu.md) | A delta history's small writes decompress on the event loop | Accepted |
 | [0076](0076-deleting-the-newest-run-moves-the-fence.md) | Deleting a thread's newest run moves the fence | Accepted |
-| [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first put to upstream's thread and its delete meet at the parent | Accepted |
+| [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |

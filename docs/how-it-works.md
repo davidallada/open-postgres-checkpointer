@@ -502,9 +502,10 @@ to application-level hope.
      `parent_checkpoint_id = token_at` (or no parent), and `token_at` exists (nothing of ours moved the
      head since the read); or
   4. **First write on an adopted / new thread:** no head row exists, `token_seq = 0`,
-     `parent_checkpoint_id = token_at` (or no parent), and `token_at` exists. This arm locks `token_at`,
-     so that a delete of the thread, which finds no head row to lock, waits for it
-     ([ADR-0078](adr/0078-first-put-and-delete-meet-at-the-parent.md)).
+     `parent_checkpoint_id = token_at` (or no parent), and `token_at` exists.
+- **A run that read generation 0:** its puts also lock their parent. A delete of a thread that had no
+  head row finds none to lock, and takes the thread's root checkpoints first instead, so the two still
+  wait for each other ([ADR-0078](adr/0078-first-put-and-delete-meet-at-the-parent.md)).
 - **Admission inside the `aput_writes` statement:** A root-namespace write carrying a `read_id`
   is admitted only if its run already holds the claim (`claim_id = read_id` and
   `abs(claim_seq) = seq`), or it is the run's first write and claims the head:

@@ -1050,7 +1050,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             )
             patched = [(v, e) for v, e in to_write if e.base_version is not None]
             rows = await self._fetch(
-                _sql.PUT_SQL,
+                _sql.GENERATION_0_PUT_SQL
+                if params["token_seq"] == "0"  # noqa: S105 -- a generation, no secret
+                else _sql.PUT_SQL,
                 {
                     **params,
                     "types": [e.typ for _, e in to_write],
@@ -1229,12 +1231,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         row, so a run that read the thread before is refused at its next put.
 
         One transaction: it first waits for any put or write holding the thread's head row,
-        or for this saver's first put to a thread `langgraph-checkpoint-postgres` wrote, so
-        the delete includes what they commit. Rarely, it can miss one: when this saver's
+        or for this saver's first put to a thread only `langgraph-checkpoint-postgres` wrote,
+        so the delete includes what they commit. Rarely, it can miss one: when this saver's
         first writes to a thread are two parallel unfenced ones (or subgraph puts), a delete
         between their two commits does not wait for the second. What that one stored stays,
         and `asweep_expired` does not find it until something writes to the thread again.
-        Deleting the thread once more removes it.
+        On a thread only `langgraph-checkpoint-postgres` wrote, writes and subgraph puts that
+        come during the delete can stay too, and a sweep finds those; their run is refused at
+        its next root put. Deleting the thread once more removes either.
 
         Raises:
             psycopg.errors.DeadlockDetected: a prune of the same thread (``aprune``,
@@ -1379,7 +1383,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
           refused at its next root put or write with ``ThreadConflictError``, whichever
           checkpoint it read. On a thread `langgraph-checkpoint-postgres` created after
           ``setup()``, and this saver has neither written nor seeded, a run whose first put
-          is under way when the delete comes is not refused, and can lose its
+          comes just before the delete, or is under way, may not be refused, and can lose its
           ``DeltaChannel`` values.
         - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
           deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
