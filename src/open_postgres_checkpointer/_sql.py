@@ -1135,6 +1135,16 @@ RETAIN_CHAINS_SQL = (
     + "SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk"
 )
 
+# Before a thread's newest root checkpoint goes. A new generation under the head row's lock:
+# a run that read the thread before is refused, also by a put or write that waits for this
+# transaction, whose own snapshot still shows the checkpoint it goes on from (ADR-0076). A put
+# or write that committed since the transaction's snapshot makes this fail with
+# SerializationFailure, before anything is deleted. Neither the head's checkpoint nor its time
+# changes: a delete is not activity.
+RETAIN_HEAD_SQL: LiteralString = """
+UPDATE opc_thread_head SET seq = nextval('opc_head_seq') WHERE thread_id = %(thread_id)s
+"""
+
 # Everything of a thread but the kept checkpoints and the rows they read: their writes,
 # every stored value they name and each named patch's base (a base is always a full copy,
 # never a patch (`_patch.encode`), so one step closes the set), and likewise the values of

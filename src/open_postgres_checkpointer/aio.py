@@ -1365,21 +1365,30 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         - A copied thread (``acopy_thread``) carries its source's run ids, so its
           checkpoints match too.
         - The stored values each namespace's newest checkpoint names stay even when that
-          checkpoint goes: a run still writing, or one that starts from that checkpoint, may
-          commit a checkpoint after the thread's snapshot that names them without writing
-          them again. They stay until a later prune or delete deletes a checkpoint of the
-          thread, or the thread is deleted; a thread left with no checkpoint keeps them
-          until ``adelete_thread``, and ``acopy_thread`` refuses it as a target until then.
-        - A fork from an older deleted checkpoint during the delete is unsafe, as for
-          ``aprune``.
-        - Once the delete commits, a run holding its read's token that goes on from a
-          checkpoint the delete removed is refused at its next put with
-          ``ThreadConflictError``.
+          checkpoint goes: a subgraph's put, or one without a token, may commit a checkpoint
+          after the thread's snapshot that names them without writing them again. They stay
+          until a later prune or delete deletes a checkpoint of the thread, or the thread is
+          deleted; a thread left with no checkpoint keeps them until ``adelete_thread``, and
+          ``acopy_thread`` refuses it as a target until then.
+
+        Beside a live run:
+
+        - Deleting a run that is not a thread's newest leaves a run going on from the newest
+          alone. A fork from an older checkpoint being deleted is unsafe, as for ``aprune``.
+        - When a thread's newest root checkpoint goes, a run that read the thread before is
+          refused at its next root put or write with ``ThreadConflictError``, whichever
+          checkpoint it read.
+        - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
+          deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
 
         The count matched and deleted is logged at INFO.
 
         Raises:
             TypeError: ``run_ids`` is a single string.
+            psycopg.errors.SerializationFailure: a run wrote to a thread while its newest
+                root checkpoint was being deleted. It also raises what ``aprune`` raises when
+                another transaction changes the thread. That thread is left as it was, those
+                before it stay done, and calling again is safe.
         """
         if isinstance(run_ids, str):
             msg = "run_ids must be a sequence of run IDs, not a str"
@@ -1485,6 +1494,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # count: kept can hold a sends parent that has writes but no checkpoint row.
             if {(r["checkpoint_ns"], r["checkpoint_id"]) for r in rows} <= kept:
                 return 0
+            # Every run going on from the newest root checkpoint is refused when it goes.
+            root = newest_by_ns.get("")
+            if root is not None and ("", root["checkpoint_id"]) not in kept:
+                await cur.execute(_sql.RETAIN_HEAD_SQL, params)
             params["kept_ns"] = [ns for ns, _ in kept]
             params["kept_ids"] = [i for _, i in kept]
             params["calls"] = list(dropped_calls)
