@@ -687,7 +687,15 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   in the database, so do not schedule it with every sweep.
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
-or `.pgpass`, avoiding credentials in process arguments.
+or `.pgpass`, avoiding credentials in process arguments. In a URI, write an `@` in the password or the
+database name as `%40`, and a `/` in the password as `%2F`. libpq would take the rest of such a password
+for the host, so the commands refuse a URI with a plain `@` there, without printing it.
+
+When the reader of a command's output goes away, as in `opc threads | head -1`, the command ends without
+a message and with exit code 141 in place of 0, the code a shell gives a program that `SIGPIPE` ended. A
+command that changes data has done all its work by then, and only its result was not read; `opc digest`
+stops early. A command that failed keeps its own exit code, and `opc export --output -` exits with 1,
+since the bundle is incomplete ([ADR-0082](adr/0082-exit-code-141-on-a-closed-pipe.md)).
 
 ### Checking a database (`opc status`)
 

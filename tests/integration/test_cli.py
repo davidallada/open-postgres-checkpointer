@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import pytest
 from psycopg import AsyncConnection
@@ -33,6 +34,9 @@ from ._lifecycle import (
     tagged,
 )
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 pytestmark = pytest.mark.integration
 
 
@@ -48,6 +52,30 @@ def _run_opc(
         env=env,
         timeout=60,
     )
+
+
+def _run_unread(
+    *args: str,
+    unbuffered: str,
+    stderr_too: bool = False,
+    module: str = "open_postgres_checkpointer",
+) -> subprocess.CompletedProcess[str]:
+    """Run a command as ``| head -0`` would leave it, with ``stderr_too`` as after ``2>&1``."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
+            [sys.executable, "-m", module, *args],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=writer,
+            stderr=writer if stderr_too else subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONUNBUFFERED": unbuffered},
+            timeout=60,
+        )
+    finally:
+        os.close(writer)
 
 
 async def test_opc_setup_is_idempotent_on_a_fresh_database(fresh_db: str) -> None:
@@ -558,3 +586,120 @@ async def test_opc_threads_is_bounded_by_default(db: str) -> None:
     ]
     rest = _run_opc("threads", db, "--json", "--before", page["next_before"])
     assert [t["thread_id"] for t in json.loads(rest.stdout)["threads"]] == ["t0"]
+
+
+# the write itself fails, or, for output that fits Python's buffer, only the flush after it
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+async def test_a_command_nobody_reads_finishes_its_work_and_exits_with_141(
+    db: str, tmp_path: Path, unbuffered: str
+) -> None:
+    await _put_idle(db, "t", "gone", "swept", "archived")
+    bundle = tmp_path / "t.bundle"
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    idle = "--older-than=1h"
+    commands = {
+        "setup": [db],
+        "status": [db],
+        "threads": [db],
+        "digest": [db],
+        "verify": [db],
+        "usage": [db, "--top=9"],
+        "calibrate": [db],
+        "export": [db, "--thread-id=t", f"--output={bundle}"],
+        "inspect": [str(bundle)],
+        "import": [db, f"--input={bundle}", "--target-thread-id=copy"],
+        "delete": [db, "--thread-id=gone", "--yes"],
+        "sweep": [db, idle, '--filter={"tenant": "s"}'],
+        "archive": [db, idle, '--filter={"tenant": "a"}', f"--output-dir={archive}"],
+        "thin": [db, idle, "--keep-last=1"],
+        "prune": [db, idle],
+        "seed-heads": [db],
+        "compact": [db],
+        "rehydrate": [db],
+    }
+    (subcommands,) = (
+        action.choices
+        for action in cli_module._build_parser()[0]._actions
+        if action.dest == "command"
+    )
+    assert subcommands is not None
+    assert set(commands) == set(subcommands)
+
+    ended = {
+        command: _run_unread(command, *args, unbuffered=unbuffered)
+        for command, args in commands.items()
+    }
+
+    assert {
+        c: (done.returncode, done.stderr) for c, done in ended.items()
+    } == dict.fromkeys(commands, (141, ""))
+    left = await fetch(db, "SELECT DISTINCT thread_id FROM checkpoints ORDER BY 1")
+    assert left == [("copy",), ("t",)]
+    assert len(list(archive.iterdir())) == 1
+
+
+_UNREACHABLE = "host=127.0.0.1 port=1"
+
+
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("import", _UNREACHABLE, "--input=-"),
+        ("compact", _UNREACHABLE),
+        ("rehydrate", _UNREACHABLE),
+        ("threads", "postgresql://u:a@b@h/db"),
+    ],
+    ids=["import", "compact", "rehydrate", "malformed"],
+)
+def test_a_failure_nobody_reads_exits_with_1(
+    command: tuple[str, ...], unbuffered: str
+) -> None:
+    done = _run_unread(*command, stderr_too=True, unbuffered=unbuffered)
+    assert done.returncode == 1
+
+
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+@pytest.mark.parametrize("command", ["calibrate", "compact", "rehydrate"])
+async def test_a_command_with_a_script_of_its_own_ends_the_same_way(
+    db: str, command: str, unbuffered: str
+) -> None:
+    """``opc-compact`` and the others: they end as ``opc compact`` does."""
+    await _put_idle(db, "t")
+    module = f"open_postgres_checkpointer.{command}"
+
+    done = _run_unread(db, module=module, unbuffered=unbuffered)
+    assert (done.returncode, done.stderr) == (141, "")
+
+    failed = _run_unread(_UNREACHABLE, module=module, unbuffered=unbuffered)
+    assert failed.returncode == 1
+    assert failed.stderr.startswith(f"{command}: ")
+    assert "Traceback" not in failed.stderr
+
+    unheard = _run_unread(
+        _UNREACHABLE, module=module, stderr_too=True, unbuffered=unbuffered
+    )
+    assert unheard.returncode == 1
+
+
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+def test_a_delete_without_yes_nobody_reads_exits_with_2(
+    db: str, unbuffered: str
+) -> None:
+    done = _run_unread(
+        "delete", db, "--thread-id=t", stderr_too=True, unbuffered=unbuffered
+    )
+    assert done.returncode == 2
+
+
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+async def test_a_digest_nobody_reads_exits_with_1_after_a_thread_it_missed(
+    db: str, unbuffered: str
+) -> None:
+    await _put_idle(db, "t")
+    done = _run_unread(
+        "digest", db, "--thread-id=none", "--thread-id=t", unbuffered=unbuffered
+    )
+    assert done.returncode == 1
+    assert done.stderr == "opc digest: thread 'none': it has no rows\n"

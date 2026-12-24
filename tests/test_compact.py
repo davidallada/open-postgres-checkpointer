@@ -343,6 +343,9 @@ async def test_compact_thread_counts_compacted_when_later_batch_is_busy(
         async def transaction(self) -> AsyncGenerator[None]:
             yield
 
+        async def execute(self, *_args: Any) -> None:
+            return None
+
     async def fake_lock(_conn: Any, _tid: str) -> str:
         return next(lock_responses)
 

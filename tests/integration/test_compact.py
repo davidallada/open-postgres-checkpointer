@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import random
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from psycopg import AsyncClientCursor, AsyncConnection, sql
+from psycopg import AsyncClientCursor, AsyncConnection, OperationalError, sql
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -18,6 +19,7 @@ from open_postgres_checkpointer import (
     _sql,
     alist_threads,
 )
+from open_postgres_checkpointer import compact as compact_module
 from open_postgres_checkpointer.compact import compact
 from open_postgres_checkpointer.rehydrate import rehydrate
 
@@ -30,7 +32,9 @@ from ._lifecycle import (
     id_versioned_checkpoint,
     messages,
     put_step,
+    put_values,
     rows_read,
+    rows_scanned,
     step_value,
 )
 from .conftest import (
@@ -660,8 +664,6 @@ async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
 ) -> None:
     """Passing after_thread=report.last_thread_id lets bounded max_threads loops
     advance past incompressible threads and terminate cleanly."""
-    import random
-
     rng = random.Random(42)
     # Random high-entropy bytes cannot be compressed by zstd, so thread "t-00" remains a
     # candidate row in checkpoint_blobs after compaction.
@@ -702,6 +704,32 @@ async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
 
     assert seen_last == ["t-00", "t-01", "t-02"]
     assert total_compacted == 2
+
+
+async def test_compact_bounds_a_batch_below_one_statements_limit(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Postgres closes the connection on a statement of 1 GiB, which ``batch_bytes`` alone
+    would allow. The bound is lowered here: rows of 1 GiB would take minutes."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await _seed_upstream_steps(upstream, "t", 6)
+    ((largest,),) = await fetch(
+        db, "SELECT max(octet_length(blob)) FROM checkpoint_blobs"
+    )
+    monkeypatch.setattr(_sql, "MAX_BATCH_BYTES", largest)
+    real = compact_module._fetch_rows
+    batches: list[int] = []
+
+    async def record(*args: Any) -> Any:
+        rows = await real(*args)
+        batches.append(sum(len(blob) for _, blob in rows.values()))
+        return rows
+
+    monkeypatch.setattr(compact_module, "_fetch_rows", record)
+    report = await compact(db, batch_bytes=2 * 1024**3)
+
+    assert report.blobs_compressed == 6
+    assert max(batches) <= largest
 
 
 async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -> None:
@@ -758,6 +786,33 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
     assert trunc.has_more is True
     assert trunc.last_thread_id is None
     assert "--after-thread" not in trunc.format_text()
+
+
+@pytest.mark.parametrize(
+    ("thread", "threads"),
+    [("md5(%s || i / 20)", 51), ("left(%s, 0) || 't'", 1)],
+    ids=["many threads", "one thread"],
+)
+async def test_compact_reads_a_mostly_compacted_table_once(
+    db: str, thread: LiteralString, threads: int
+) -> None:
+    """A rerun, once the statistics say every value is ours: the values it still finds do
+    not compress, and stay plain for good."""
+    insert: LiteralString = f"""INSERT INTO checkpoint_blobs
+            (thread_id, channel, version, type, blob)
+        SELECT {thread}, 'm', %s || i, %s, %s FROM generate_series(1, %s) i"""  # noqa: S608 -- fixed expressions
+    incompressible = random.Random(1).randbytes(600)
+    ours_row = ("ours", "v2-", "opc:zstd:msgpack", incompressible, 20_000)
+    await execute(db, insert, ours_row)
+    await execute(db, "ANALYZE")
+    await execute(db, insert, ("plain", "v1-", "msgpack", incompressible, 1_000))
+    before = await rows_scanned(db, "checkpoint_blobs")
+
+    report = await compact(db, dry_run=True)
+
+    assert (report.threads_scanned, report.blobs_unchanged) == (threads, 1_000)
+    # once to find the threads, once to read each one's rows
+    assert await rows_scanned(db, "checkpoint_blobs") - before <= 2.1 * 21_000
 
 
 async def test_compact_never_fences_a_live_run(fresh_db: str) -> None:
@@ -831,3 +886,27 @@ async def test_compact_rolls_back_a_seeded_head_row_when_nothing_compresses(
     assert await fetch(
         fresh_db, "SELECT count(*) FROM opc_thread_head WHERE thread_id = 't-small'"
     ) == [(0,)]
+
+
+async def test_compact_raises_the_connections_error_when_it_dies_in_a_rollback(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """psycopg only logs that a rollback failed, here that of a thread's seeded head row."""
+    real = compact_module._compact_step
+
+    async def then_the_server_ends_it(
+        conn: AsyncConnection[Any], table: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        step = await real(conn, table, *args, **kwargs)
+        if table is compact_module._WRITES:  # a batch's last statement
+            pid = conn.info.backend_pid
+            await execute(db, "SELECT pg_terminate_backend(%s, 10000)", (pid,))
+        return step
+
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        for thread in ("t1", "t2"):
+            await put_values(upstream, thread, "c1", {"m": b"small"})
+    monkeypatch.setattr(compact_module, "_compact_step", then_the_server_ends_it)
+
+    with pytest.raises(OperationalError):
+        await compact(db, thread_ids=["t1", "t2"])

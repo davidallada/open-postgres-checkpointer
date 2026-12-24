@@ -1298,11 +1298,29 @@ SELECT count(*) AS deleted FROM gone
 
 # ── rehydrate (rehydrate.py) ────────────────────────────────────────────────────────────
 
+#: The most bytes a batch of rehydrate or compact holds, whatever its `batch_bytes`: a batch
+#: is one statement, and Postgres closes the connection on one of 1 GiB.
+MAX_BATCH_BYTES: Final = 512 * 1024 * 1024
 
-# Patches in key order, with the first 18 bytes (the largest zstd frame header) and the
-# stored size of each patch and of its base. A frame's header records its decoded size,
-# which rehydrate budgets a batch by. `{after}` is TRUE for the first scan, else
-# `REHYDRATE_AFTER`. A rewritten patch loses its side row, so a rerun starts over without
+# How many blocks a table has, and in how many tables. A scan below reads one range of them
+# (`ctid`), so a pass reads its table once, whatever the statistics say. A page in key order
+# did not: where few rows are ours, the planner read and sorted the whole table for each page.
+# An adopter can have partitioned the table: it then has no blocks of its own, and a scan
+# reads the range in each partition, so the largest one's blocks cover them all.
+# `pg_partition_tree` returns no row for a table that is not partitioned.
+REHYDRATE_BLOCKS_SQL: LiteralString = """
+SELECT max(pg_relation_size(t.oid)) / current_setting('block_size')::int, count(*)
+FROM (
+    SELECT %(table)s::regclass
+    UNION
+    SELECT relid FROM pg_partition_tree(%(table)s::regclass)
+) t(oid)
+"""
+
+# The patches in a range of blocks, with the first 18 bytes (the largest zstd frame header)
+# and the stored size of each patch and of its base. A frame's header records its decoded
+# size, which rehydrate budgets a batch by. In key order, so the patches that share a base
+# meet in one batch. A rewritten patch loses its side row, so a rerun starts over without
 # repeating work.
 REHYDRATE_PATCHES_SQL: LiteralString = """
 SELECT p.thread_id, p.checkpoint_ns, p.channel, p.version, p.base_version,
@@ -1324,26 +1342,18 @@ CROSS JOIN LATERAL (
       AND channel = p.channel AND version = p.base_version
     LIMIT 1
 ) f
-WHERE {after}
+WHERE p.ctid >= %s::tid AND p.ctid < %s::tid
 ORDER BY p.thread_id, p.checkpoint_ns, p.channel, p.version
-LIMIT %s
 """
 
-# Full copies the saver compressed, in key order, with the patch scan's first columns
-# (`base_version` NULL: a full copy has no base).
+# The full copies the saver compressed in a range of blocks, with the patch scan's first
+# columns (`base_version` NULL: a full copy has no base).
 REHYDRATE_FULL_COPIES_SQL: LiteralString = """
 SELECT thread_id, checkpoint_ns, channel, version, NULL AS base_version,
        substring(blob FROM 1 FOR 18) AS head, octet_length(blob) AS stored
-FROM checkpoint_blobs p
-WHERE {after} AND type LIKE 'opc:zstd:%%'
-ORDER BY thread_id, checkpoint_ns, channel, version
-LIMIT %s
+FROM checkpoint_blobs
+WHERE ctid >= %s::tid AND ctid < %s::tid AND type LIKE 'opc:zstd:%%'
 """
-# Continues a scan of stored values past its last key. Both scans name their table `p`,
-# so one predicate serves both.
-REHYDRATE_AFTER: LiteralString = (
-    "(p.thread_id, p.checkpoint_ns, p.channel, p.version) > (%s, %s, %s, %s)"
-)
 
 # The stored values at the keys in the four arrays: a batch's rows and their bases. A key
 # deleted since the scan returns no row.
@@ -1355,23 +1365,39 @@ JOIN checkpoint_blobs b
 """
 
 # One batch as one statement: each row only if it still holds what was decoded (a put or a
-# delete may have changed it since), and each rewritten patch's side row with it.
+# delete may have changed it since), and each rewritten patch's side row with it. Returns the
+# keys it rewrote.
+# A statement that holds a row's lock must not wait for another's, or it and a delete of the
+# same thread can wait for each other. No lock order prevents that: a prune, and upstream's
+# delete, lock a thread's rows in the order their plans read them, and not under its head row.
+# So `{locked}` is `SKIP LOCKED` for a batch, and rehydrate sends each row left out again,
+# alone, with `{locked}` empty: that one waits, and holds no row meanwhile. The update finds
+# the locked rows by `ctid`, as a second probe by key would double the cost, and still compares
+# the key: each partition of a partitioned table has a row at that `ctid`.
 REHYDRATE_REWRITE_SQL: LiteralString = """
-WITH new AS (
-    SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[],
-                         %s::text[], %b::bytea[])
-        AS n(thread_id, checkpoint_ns, channel, version, old_type, type, blob)
-),
-rewritten AS (
+WITH rewritten AS (
     UPDATE checkpoint_blobs b SET type = n.type, blob = n.blob
-    FROM new n
-    WHERE b.thread_id = n.thread_id AND b.checkpoint_ns = n.checkpoint_ns
-      AND b.channel = n.channel AND b.version = n.version AND b.type = n.old_type
+    FROM (
+        SELECT n.*, b.ctid AS at
+        FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[],
+                    %s::text[], %b::bytea[])
+            AS n(thread_id, checkpoint_ns, channel, version, old_type, type, blob)
+        JOIN checkpoint_blobs b
+          ON b.thread_id = n.thread_id AND b.checkpoint_ns = n.checkpoint_ns
+         AND b.channel = n.channel AND b.version = n.version AND b.type = n.old_type
+        FOR NO KEY UPDATE OF b {locked}
+    ) n
+    WHERE b.ctid = n.at
+      AND b.thread_id = n.thread_id AND b.checkpoint_ns = n.checkpoint_ns
+      AND b.channel = n.channel AND b.version = n.version
     RETURNING b.thread_id, b.checkpoint_ns, b.channel, b.version
+),
+unpatched AS (
+    DELETE FROM opc_blob_patch p USING rewritten r
+    WHERE p.thread_id = r.thread_id AND p.checkpoint_ns = r.checkpoint_ns
+      AND p.channel = r.channel AND p.version = r.version
 )
-DELETE FROM opc_blob_patch p USING rewritten r
-WHERE p.thread_id = r.thread_id AND p.checkpoint_ns = r.checkpoint_ns
-  AND p.channel = r.channel AND p.version = r.version
+SELECT thread_id, checkpoint_ns, channel, version FROM rewritten
 """
 
 # What is still in this saver's format at the end: the patch side rows, and the stored
@@ -1382,21 +1408,14 @@ SELECT (SELECT count(*) FROM opc_blob_patch),
        + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%%')
 """
 
-# Pending writes the saver compressed, in key order; the same shape as the stored values'
-# scan, with the write's five-column key.
+# The pending writes the saver compressed in a range of blocks; the same shape as the stored
+# values' scan, with the write's five-column key.
 REHYDRATE_WRITES_SQL: LiteralString = """
 SELECT thread_id, checkpoint_ns, checkpoint_id, task_id, idx, NULL AS base_version,
        substring(blob FROM 1 FOR 18) AS head, octet_length(blob) AS stored
-FROM checkpoint_writes p
-WHERE {after} AND type LIKE 'opc:zstd:%%'
-ORDER BY thread_id, checkpoint_ns, checkpoint_id, task_id, idx
-LIMIT %s
+FROM checkpoint_writes
+WHERE ctid >= %s::tid AND ctid < %s::tid AND type LIKE 'opc:zstd:%%'
 """
-# Continues the scan of pending writes past its last key.
-REHYDRATE_WRITES_AFTER: LiteralString = (
-    "(p.thread_id, p.checkpoint_ns, p.checkpoint_id, p.task_id, p.idx)"
-    " > (%s, %s, %s, %s, %s)"
-)
 
 # The pending writes at the keys in the five arrays. A key deleted since the scan returns
 # no row.
@@ -1409,15 +1428,25 @@ JOIN checkpoint_writes w
  AND w.task_id = k.task AND w.idx = k.i
 """
 
-# One batch of writes as one statement, each only if it still holds what was decoded.
+# One batch of writes as one statement, each only if it still holds what was decoded, with
+# `{locked}` and the keys returned as in REHYDRATE_REWRITE_SQL.
 REHYDRATE_REWRITE_WRITES_SQL: LiteralString = """
 UPDATE checkpoint_writes w SET type = n.type, blob = n.blob
-FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[], %s::text[],
-            %s::text[], %b::bytea[])
-    AS n(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, old_type, type, blob)
-WHERE w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
+FROM (
+    SELECT n.*, w.ctid AS at
+    FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[], %s::text[],
+                %s::text[], %b::bytea[])
+        AS n(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, old_type, type, blob)
+    JOIN checkpoint_writes w
+      ON w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
+     AND w.checkpoint_id = n.checkpoint_id AND w.task_id = n.task_id AND w.idx = n.idx
+     AND w.type = n.old_type
+    FOR NO KEY UPDATE OF w {locked}
+) n
+WHERE w.ctid = n.at
+  AND w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
   AND w.checkpoint_id = n.checkpoint_id AND w.task_id = n.task_id AND w.idx = n.idx
-  AND w.type = n.old_type
+RETURNING w.thread_id, w.checkpoint_ns, w.checkpoint_id, w.task_id, w.idx
 """
 
 # rehydrate's switch: from its commit on, every put writes only upstream's rows
@@ -1527,6 +1556,15 @@ ORDER BY checkpoint_id, checkpoint_ns, task_id, idx
 # Whether rehydrate's patching-off switch is set; compact refuses whenever it holds a row.
 COMPACT_PATCHING_OFF_SQL: LiteralString = (
     "SELECT EXISTS (SELECT 1 FROM opc_patching_off)"
+)
+
+# Sent in each transaction of compact's before its scans, which are to walk an index in key
+# order and stop at their LIMIT. Where the statistics say that few rows are left to compress,
+# the planner reads and sorts all the rows after the last key instead, once for each page and
+# each candidate thread. Without jit: the one sort left, which merges the candidates, would
+# then look so expensive that Postgres compiles the statement.
+COMPACT_KEY_ORDER_SQL: LiteralString = (
+    "SELECT set_config('enable_sort', 'off', true), set_config('jit', 'off', true)"
 )
 
 # Candidate threads holding at least one plain, non-internal blob or pending write large

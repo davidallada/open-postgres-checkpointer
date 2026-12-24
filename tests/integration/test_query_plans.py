@@ -525,8 +525,10 @@ async def _long_thread_among_many(
             id="CHANNEL_VALUES_LATEST_OF_THREADS_SQL",
         ),
         pytest.param(
-            _sql.REHYDRATE_PATCHES_SQL.format(after="TRUE").replace("%s", "%(limit)s"),
-            {"limit": 500},
+            _sql.REHYDRATE_PATCHES_SQL.replace("%s", "%(first)s", 1).replace(
+                "%s", "%(end)s"
+            ),
+            {"first": "(0,0)", "end": "(4,0)"},
             "checkpoint_blobs",
             id="REHYDRATE_PATCHES_SQL",
         ),

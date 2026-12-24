@@ -207,12 +207,18 @@ patch's side row in the same statement ([compatibility.md](../compatibility.md))
    holds it there until that transaction ends; every `_WARN_EVERY_S` (10 s) of waiting it
    logs a warning naming each such session's pid and `application_name`.
 3. It rewrites patches first, then full copies, then compressed pending writes, so a base is
-   rewritten only after every patch on it. Each batch is one statement and holds at most
-   `--batch-bytes` decoded (default 64 MiB; a single larger value goes alone); a base its patches
-   share is fetched once. Peak memory is about 3× that, from the decoded values, psycopg's joined
-   array parameter and libpq's send buffer (`inferred` from the code, not measured). A row a put
-   or delete changed since the scan is left for the next run. An interrupted run leaves every value
-   readable; a rerun continues.
+   rewritten only after every patch on it. Each of the three scans its table once, 2 MiB of
+   blocks at a time, whatever the planner statistics say. Each batch is one statement and holds
+   at most 500 rows and `--batch-bytes` decoded (default 64 MiB, at most 512 MiB; a single larger
+   value goes alone); a base its patches share is fetched once. A batch skips the rows another
+   transaction has locked and rewrites each of them alone afterwards: a delete or prune locks a
+   thread's rows in the order its plan reads them, so a batch that waited for one row while it held
+   others could deadlock with it. The run raises, and a rerun finishes, when the other transaction
+   updated the row without changing its type, or deleted or replaced it on a database that defaults
+   to `repeatable read` or `serializable`. Peak memory is 4× the batch, or 6× where the values
+   compress poorly (measured with batches of 32 to 475 MiB), from the decoded values, psycopg's joined array parameter and libpq's send
+   buffer. A row a put or delete changed since the scan is left for the next run. An interrupted run
+   leaves every value readable; a rerun continues.
 4. It checks that no side row and no tagged value or pending write is left. Our tables (`opc_*`),
    sequence (`opc_head_seq`) and listing index (`opc_checkpoints_root_latest`) stay until dropped
    by hand ([Rolling back](../rollback.md#dropping-our-tables)). Nothing turns the switch off; a
