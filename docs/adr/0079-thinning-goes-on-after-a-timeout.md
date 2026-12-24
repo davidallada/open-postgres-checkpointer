@@ -28,21 +28,26 @@ delete did, `discard` removes the bundle. That is safe: `statement_timeout` does
 and a `lock_timeout` there, in a deferred trigger, aborts the transaction. The same error from the caller's
 own `write` still ends the call, since it says nothing about the thread.
 
-`asweep_expired`, which had the archive's fault, counts such a thread in `failed` and logs its ID.
+`asweep_expired`, which had the archive's fault, counts such a thread in `failed` and logs its ID. A call
+in which threads timed out and none was deleted raises the first timeout once it has tried them all.
+`opc sweep` tries each thread once in a run, so it goes on to the next batch instead.
 
 ## Alternatives considered
 
 - **Leave it to the caller**, who can pass `after_thread` — rejected: the call raised, so its report, which
   names the last thread, was lost. `opc thin` cannot do it either.
+- **Expiry: return a report of failures only** — rejected: `more` would stay true, and the loop on it that
+  the documentation shows would never end.
 - **Archive: keep the bundle after a timeout**, as after a lost connection — rejected: here the thread is
   known to exist, and each call would add a bundle.
 
 ## Consequences
 
-- A caller that relied on the timeout being raised now finds it in `failed`, and for thinning in the log.
+- A caller that relied on the timeout being raised now finds it in `failed`, and for thinning and expiry in
+  the log.
 - A `lock_timeout` or `statement_timeout` set too low no longer stops a pass: each thread waits for it.
 - `asweep_expired` has no cursor. If `max_threads` threads time out on every call, each call picks the
-  same ones and `more` stays true, where it used to raise. A loop has to stop on such a report.
+  same ones and raises, as before. A larger `max_threads` gets past them.
 
 ## References
 

@@ -33,8 +33,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
 - `asweep_expired` and `opc sweep` go on past a thread whose delete runs into such a timeout and count it
   in `failed`; `asweep_expired` also logs its ID. The error ended the sweep, and as the longest-idle thread
-  goes first, every later sweep ended at the same thread. A loop on `more` should now stop when a call
-  counts only failed threads ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+  goes first, every later sweep ended at the same thread. A call of `asweep_expired` that deleted no
+  thread still raises the timeout, once it has tried them all
+  ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
 - `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
   already gone in, it returned the thread ID although nothing was stored.
 - `SystemExit` raised in a `configure`, `reset` or `reconnect_failed` callback that the sync saver got in
