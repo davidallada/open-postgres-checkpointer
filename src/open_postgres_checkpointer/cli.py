@@ -32,7 +32,6 @@ import argparse
 import asyncio
 import hashlib
 import json
-import logging
 import math
 import os
 import re
@@ -1788,23 +1787,6 @@ def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
         sys.exit(130)
 
 
-@contextmanager
-def _warnings_on_stderr(label: str, logger: str) -> Generator[None]:
-    """Print the warnings of ``logger``, which the library's own handler drops. An error
-    that one carries is printed without its traceback, as ``_run_async`` prints errors."""
-    formatter = logging.Formatter(f"opc {label}: %(message)s")
-    formatter.formatException = lambda ei: f"opc {label}: {ei[1]}"
-    handler = logging.StreamHandler()
-    handler.setLevel(logging.WARNING)
-    handler.setFormatter(formatter)
-    log = logging.getLogger(logger)
-    log.addHandler(handler)
-    try:
-        yield
-    finally:
-        log.removeHandler(handler)
-
-
 def _print(text: str, *, failed: bool) -> None:
     """Write the result of a command. One that ``failed`` still says so in its exit code when
     nobody reads the result."""
@@ -1830,7 +1812,7 @@ def _forward(
 
 def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) -> None:
     conn_kwargs = _conn_kwargs_from_args(args, setup_parser)
-    with _warnings_on_stderr("setup", _migrations.__name__):
+    with _console.warnings_on_stderr("opc setup", _migrations.__name__):
         result = _run_async("setup", _setup(args.conninfo, conn_kwargs=conn_kwargs))
 
     if args.as_json:
@@ -1857,7 +1839,7 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
     metadata_filter = _filter_from_args(args, sweep_parser)
     conn_kwargs = _conn_kwargs_from_args(args, sweep_parser)
 
-    with _warnings_on_stderr("sweep", aio.__name__):
+    with _console.warnings_on_stderr("opc sweep", aio.__name__):
         summary = _run_async(
             "sweep",
             _sweep(
@@ -2102,7 +2084,7 @@ def _run_thin(args: argparse.Namespace) -> None:
         conn_kwargs=_conn_kwargs_from_args(args, parser),
     )
     # names the threads that can fail again on every run
-    with _warnings_on_stderr("thin", retention.__name__):
+    with _console.warnings_on_stderr("opc thin", retention.__name__):
         summary = _run_async("thin", coro)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
@@ -2139,7 +2121,7 @@ def _run_prune(args: argparse.Namespace) -> None:
         conn_kwargs=_conn_kwargs_from_args(args, parser),
     )
     # names the threads that will fail again on every run
-    with _warnings_on_stderr("prune", age.__name__):
+    with _console.warnings_on_stderr("opc prune", age.__name__):
         summary = _run_async("prune", coro)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
@@ -2168,7 +2150,7 @@ def _run_delete(args: argparse.Namespace) -> None:
         )
     )
     # says why a thread failed that can fail again on every run
-    with _warnings_on_stderr("delete", matching.__name__):
+    with _console.warnings_on_stderr("opc delete", matching.__name__):
         result = _run_async("delete", coro)
     verb = "Deleted" if args.yes else "Would delete"
     text = (

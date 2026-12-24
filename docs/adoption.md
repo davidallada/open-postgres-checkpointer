@@ -1145,6 +1145,12 @@ channels and already-compacted `opc:` rows untouched, and writes rows that
 run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and `checkpoint_writes` afterwards to give the
 space back.
 
+A thread that deadlocks with another transaction or runs into the server's `statement_timeout` or
+`lock_timeout` does not end the run. It is counted in `threads_failed` and named on stderr, and the exit
+code stays 0 ([ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). What was already
+rewritten of it stays and reads back the same, and a run from the start tries the rest again. If it times
+out every time, give that run a longer timeout or a smaller `--batch-bytes`.
+
 From Python ([API reference](api-reference.md#open_postgres_checkpointer.compact)):
 
 ```python

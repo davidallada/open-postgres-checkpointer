@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import re
 import sys
@@ -68,6 +69,23 @@ def ignore_closed_pipe() -> Generator[None]:
     except OSError as e:
         if not is_closed_pipe(e):
             raise
+
+
+@contextmanager
+def warnings_on_stderr(command: str, logger: str) -> Generator[None]:
+    """Print the warnings of ``logger``, which the library's own handler drops, after the
+    name of ``command``. An error that one carries is printed without its traceback."""
+    formatter = logging.Formatter(f"{command}: %(message)s")
+    formatter.formatException = lambda ei: f"{command}: {ei[1]}"
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(formatter)
+    log = logging.getLogger(logger)
+    log.addHandler(handler)
+    try:
+        yield
+    finally:
+        log.removeHandler(handler)
 
 
 @contextmanager

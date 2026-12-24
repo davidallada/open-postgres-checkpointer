@@ -64,6 +64,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server's `statement_timeout` or `lock_timeout`, list it in `failed` and say why. The error ended the call
   with no thread named, and every later call ended there too
   ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `compact` and `opc compact` go on past a thread that runs into such a timeout or deadlocks. They count it
+  in the new `threads_failed` and name it in the log or on stderr. `opc compact` then exits with 0, as
+  `opc sweep` does; it used to end at that thread with exit code 1
+  ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
 - `adelete_thread`, `aprune(strategy="delete")` and `asweep_expired` lock the tables in the order that a
   prune and upstream's `delete_thread` use. In their old order, one of them and a prune or upstream delete
   of the same thread could deadlock, and one of the two failed with `psycopg.errors.DeadlockDetected`.
