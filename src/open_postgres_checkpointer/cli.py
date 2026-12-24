@@ -790,7 +790,8 @@ async def _archive(
         conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
     ) as saver:
         while True:
-            tried = len(archived) + len(kept) + len(failed)
+            # one that failed stays the longest idle: counted, it would take a place each run
+            done = len(archived) + len(kept)
             report = await archive._archive_expired(  # pyright: ignore[reportPrivateUsage]
                 saver,
                 older_than,
@@ -799,7 +800,7 @@ async def _archive(
                 filter=metadata_filter,
                 max_threads=DEFAULT_SWEEP_BATCH_SIZE
                 if max_threads is None
-                else min(DEFAULT_SWEEP_BATCH_SIZE, max_threads - tried),
+                else min(DEFAULT_SWEEP_BATCH_SIZE, max_threads - done),
                 left_alone=left_alone,
             )
             archived += [
@@ -808,8 +809,7 @@ async def _archive(
             kept += report.kept
             failed += report.failed
             batches += 1
-            tried = len(archived) + len(kept) + len(failed)
-            if not report.more or tried == max_threads:
+            if not report.more or len(archived) + len(kept) == max_threads:
                 return {
                     "archived": archived,
                     "kept": kept,
@@ -1543,7 +1543,10 @@ def _add_archive_parser(
         type=int,
         default=None,
         metavar="N",
-        help="maximum idle threads to process in this invocation (default: unlimited)",
+        help=(
+            "maximum idle threads to archive or keep in this invocation; one that fails "
+            + "does not count (default: unlimited)"
+        ),
     )
     archive_parser.set_defaults(run=_run_archive, parser=archive_parser)
 
