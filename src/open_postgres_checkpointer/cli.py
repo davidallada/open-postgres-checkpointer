@@ -1255,10 +1255,9 @@ def _build_parser() -> tuple[
         "--dry-run",
         action="store_true",
         help=(
-            "preview eligible idle threads in a single pass capped at --max-threads "
-            + f"(or --batch-size, default {DEFAULT_SWEEP_BATCH_SIZE}, when --max-threads "
-            + "is omitted) without deleting anything; more=true means additional eligible "
-            + "threads remain beyond that count"
+            "count the threads a sweep would delete, up to --max-threads (or --batch-size, "
+            + f"default {DEFAULT_SWEEP_BATCH_SIZE}, when --max-threads is omitted), without "
+            + "deleting anything; more=true means additional idle threads remain beyond those"
         ),
     )
     sweep_parser.add_argument(
