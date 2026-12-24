@@ -610,7 +610,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         every checkout. ``conn_kwargs`` are forwarded to each connection (and the
         startup probe), keeping ``prepare_threshold=0``, TCP keepalives
         (``keepalives=1``, ``keepalives_idle=30``, ``keepalives_interval=10``,
-        ``keepalives_count=3``), ``connect_timeout=10``, and
+        ``keepalives_count=3``), ``tcp_user_timeout=60000``, ``connect_timeout=10``, and
         ``application_name="open-postgres-checkpointer"`` by default (respecting values
         already set in ``conn_string``, ``conn_kwargs``, or ``PGCONNECT_TIMEOUT`` /
         ``PGAPPNAME``), and requiring ``autocommit=True``.

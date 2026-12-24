@@ -18,10 +18,13 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   `AsyncConnectionPool.check_connection` on EOF/RST/activity and sweeping remaining dead sockets
   on failure, so a Postgres restart does not fail the next turn; [ADR-0041](adr/0041-default-pool-connection-check.md)),
   along with TCP keepalives (`keepalives=1`, `keepalives_idle=30`, `keepalives_interval=10`,
-  `keepalives_count=3`), `connect_timeout=10`, and `application_name="open-postgres-checkpointer"`
-  when not already set in the connection string, `conn_kwargs`, or `PGCONNECT_TIMEOUT` /
+  `keepalives_count=3`), `tcp_user_timeout=60000`, `connect_timeout=10`, and
+  `application_name="open-postgres-checkpointer"` when not already set in the connection string, `conn_kwargs`, or `PGCONNECT_TIMEOUT` /
   `PGAPPNAME`. A value set only in a `pg_service.conf` entry is not seen and loses to these
   defaults: repeat it in `conn_kwargs`.
+  On Linux over TCP, a host that stops answering fails a call after about 60 s, also one that
+  vanishes just before a save ([ADR-0084](adr/0084-tcp-user-timeout-default.md)); libpq ignores
+  `tcp_user_timeout` on Unix sockets, macOS and Windows.
   Pass `pool_kwargs={"check": AsyncConnectionPool.check_connection}` to ping on every checkout
   (for stricter immediate verification) or `pool_kwargs={"check": None}` to disable it. An async
   application that wants to own its checkpointer pool's lifecycle — for example in a web framework

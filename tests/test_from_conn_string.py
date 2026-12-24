@@ -527,6 +527,7 @@ def test_merge_conn_kwargs_defaults_and_precedence(
         "keepalives_idle": 30,
         "keepalives_interval": 10,
         "keepalives_count": 3,
+        "tcp_user_timeout": 60000,
         "connect_timeout": 10,
         "application_name": "open-postgres-checkpointer",
         "autocommit": True,
@@ -567,6 +568,28 @@ def test_merge_conn_kwargs_defaults_and_precedence(
     assert override["connect_timeout"] == 2
     assert override["application_name"] == "from-kwarg"
     assert override["autocommit"] is True
+
+
+def test_merge_conn_kwargs_tcp_user_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from psycopg import pq
+
+    from open_postgres_checkpointer import _connection
+
+    def merged(conn_string: str, extra: dict[str, Any]) -> dict[str, Any]:
+        return _connection.merge_conn_kwargs(conn_string, extra)
+
+    monkeypatch.setattr(pq, "version", lambda: 120000)
+    assert merged("host=h", {})["tcp_user_timeout"] == 60000
+    # A value of the caller's is left alone, 0 (the system's own) included.
+    assert "tcp_user_timeout" not in merged("host=h tcp_user_timeout=5000", {})
+    assert "tcp_user_timeout" not in merged("postgresql://h/db?tcp_user_timeout=0", {})
+    assert merged("host=h", {"tcp_user_timeout": 0})["tcp_user_timeout"] == 0
+    # It goes with the keepalive defaults when keepalives are turned off.
+    assert "tcp_user_timeout" not in merged("host=h keepalives=0", {})
+    assert "tcp_user_timeout" not in merged("host=h", {"keepalives": 0})
+    # libpq 11 fails a connection that names the option.
+    monkeypatch.setattr(pq, "version", lambda: 110022)
+    assert "tcp_user_timeout" not in merged("host=h", {})
 
 
 async def test_open_pool_probe_uses_custom_connection_class(
