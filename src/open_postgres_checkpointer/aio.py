@@ -1377,9 +1377,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
           alone. A fork from an older checkpoint being deleted is unsafe, as for ``aprune``.
         - When a thread's newest root checkpoint goes, a run that read the thread before is
           refused at its next root put or write with ``ThreadConflictError``, whichever
-          checkpoint it read. On a thread that only `langgraph-checkpoint-postgres` has
-          written, a run whose first put comes during the delete is not refused, and can lose
-          its ``DeltaChannel`` values.
+          checkpoint it read. On a thread `langgraph-checkpoint-postgres` created after
+          ``setup()``, a run whose first put comes during the delete is not refused, and can
+          lose its ``DeltaChannel`` values.
         - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
           deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
 

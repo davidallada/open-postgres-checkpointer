@@ -87,6 +87,7 @@ if TYPE_CHECKING:
         Coroutine,
     )
 
+    from langgraph.checkpoint.base import CheckpointMetadata
     from psycopg.abc import Query
 
 pytestmark = pytest.mark.integration
@@ -183,6 +184,37 @@ async def test_e2_9_a_thread_upstream_wrote_a_newer_root_checkpoint_to_is_not_sw
 
     assert report == SweepReport(swept=0, skipped=1, failed=0, more=False)
     assert await root_ids(db, "t") == ["01", "02"]
+
+
+async def test_e2_9_holds_after_a_delete_moved_the_head_to_what_upstream_wrote(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The head then names upstream's newest checkpoint, so none is newer than it."""
+    await put_checkpoint(ours, config("t"), "01")
+    run_a: CheckpointMetadata = {**META, "run_id": "A"}
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t", "01"), id_versioned_checkpoint("02"), META, {})
+        await upstream.aput(config("t", "02"), id_versioned_checkpoint("03"), run_a, {})
+    await backdate(db, "t")
+    await ours.adelete_for_runs(["A"])
+
+    await ours.asweep_expired(timedelta(hours=1))
+
+    assert await root_ids(db, "t") == ["01", "02"]
+
+
+async def test_deleting_the_newest_run_of_an_idle_thread_does_not_put_off_its_sweep(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    first = await put_checkpoint(ours, config("t"), "01")
+    run_a: CheckpointMetadata = {**META, "run_id": "A"}
+    await ours.aput(first, id_versioned_checkpoint("02"), run_a, {})
+    await backdate(db, "t")
+    await ours.adelete_for_runs(["A"])
+
+    await ours.asweep_expired(timedelta(hours=1))
+
+    assert await root_ids(db, "t") == []
 
 
 async def test_a_thread_upstream_still_writes_is_not_picked_again_by_the_next_sweep(

@@ -212,8 +212,8 @@ async def test_a_fork_from_a_checkpoint_upstreams_delete_thread_removed_is_refus
 async def test_a_run_whose_parent_delete_for_runs_removed_is_refused_at_its_next_put(
     racing: Racing, db: str
 ) -> None:
-    """The head row stays when ``adelete_for_runs`` deletes the head, so the forward arm
-    also needs the parent: the run goes on only onto a checkpoint that still exists."""
+    """The head row stays when ``adelete_for_runs`` deletes the head, under a new
+    generation: the run goes on only onto a checkpoint that still exists."""
     cp = id_versioned_checkpoint("01")
     await racing.aput(
         config("t"), cp, {**META, "run_id": "A"}, dict(cp["channel_versions"])
