@@ -136,3 +136,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed |
 | [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Proposed |
 | [0085](0085-resend-once-at-read-committed.md) | A statement that loses to another transaction is sent once more at READ COMMITTED | Proposed |
+| [0086](0086-values-jsonb-refuses-go-to-blobs.md) | Text with a NUL and floats that are not finite are stored as blobs | Proposed |

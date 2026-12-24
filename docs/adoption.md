@@ -312,6 +312,8 @@ refuses calls in child processes with `CheckpointerError`.
   no node runs after a refused put. Because the fence is optimistic, applications whose interrupt
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
+- **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
+  them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
   `sweep_expired` on the sync saver) on a schedule: it deletes whole threads that no root put or
   fenced root write of ours touched for `idle_for`, on the database's clock. Make `idle_for` longer

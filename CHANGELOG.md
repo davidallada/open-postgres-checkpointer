@@ -76,6 +76,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `read committed` ([ADR-0085](docs/adr/0085-resend-once-at-read-committed.md)).
 - On such a database `ext.arewind_thread` no longer leaves a subgraph's checkpoint behind that was being
   saved when the rewind began.
+- A plain channel can hold text with a NUL character, `NaN` or an infinity. The save failed with
+  `psycopg.errors.UntranslatableCharacter` or `InvalidTextRepresentation`, and so did every resume. A
+  thread stuck on such a value goes on at its next resume. `langgraph-checkpoint-postgres` reads what is
+  stored, but still cannot save such a value itself
+  ([ADR-0086](docs/adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 
 ## [1.5.2] - 2026-12-24
 

@@ -91,6 +91,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
 
 from langgraph.checkpoint.base import (
@@ -327,6 +328,14 @@ class _CodecState:
     fk_retries: int = 0
 
 
+def _fits_jsonb(value: str | float) -> bool:
+    """Whether jsonb can hold ``value``: it takes no NUL character and no NaN or infinity
+    (ADR-0086)."""
+    if isinstance(value, str):
+        return "\0" not in value
+    return not isinstance(value, float) or isfinite(value)
+
+
 def _is_cacheable_channel(channel: str) -> bool:
     """Whether a channel's full copy should be cached as a patch base.
 
@@ -428,8 +437,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     come from one allocator arena instead of one per worker thread. Pending writes
     serialize on the event loop, and a call's small writes compress there
     too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)). The checkpoint's
-    inline JSON (primitive channel values of any size stay there) and its metadata are
-    encoded and decoded by psycopg on the event loop, as upstream's are. glibc may still keep freed buffers
+    inline JSON (primitive channel values of any size stay there, if JSON can hold them)
+    and its metadata are encoded and decoded by psycopg on the event loop, as upstream's
+    are. glibc may still keep freed buffers
     in the process; an operator who needs the resident size close to the cache bound can
     set `MALLOC_MMAP_THRESHOLD_=131072` in the environment (the saver never changes
     allocator settings itself).
@@ -803,7 +813,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         # 1. Split the values. As upstream: primitives stay inline in the checkpoint
         # row, everything else goes to checkpoint_blobs, and a _DeltaSnapshot leaves a
-        # `true` marker inline. Copies, so the caller's checkpoint is never changed.
+        # `true` marker inline. Unlike upstream, a primitive that jsonb cannot hold is
+        # stored as a blob too. Copies, so the caller's checkpoint is never changed.
         inline_values: dict[str, Any] = {}
         blob_values: dict[str, Any] = {}
         for k, v in checkpoint["channel_values"].items():
@@ -811,7 +822,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 inline_values[k] = True
                 if k in new_versions:
                     blob_values[k] = v
-            elif v is None or isinstance(v, (str, int, float, bool)):
+            elif v is None or (
+                isinstance(v, (str, int, float, bool)) and _fits_jsonb(v)
+            ):
                 inline_values[k] = v
             elif isinstance(v, _TRANSCRIPT_TYPES):
                 # It carries only the entries this checkpoint adds, so stored as a value
