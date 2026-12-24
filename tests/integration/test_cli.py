@@ -266,6 +266,23 @@ async def test_opc_sweep_tries_each_thread_once_when_it_can_delete_none(
     assert tried == summary.skipped + summary.failed == len(threads)
 
 
+async def test_opc_sweep_names_a_thread_whose_delete_times_out(db: str) -> None:
+    """It takes no place of ``--max-threads``, and the exit code stays 0."""
+    await _put_idle(db, "bad", "b", "c")  # the longest idle first
+    uri = make_conninfo(db, options="-c lock_timeout=1s")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(
+            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+        )
+        proc = _run_opc("sweep", uri, "--older-than=1h", "--max-threads=2", "--json")
+
+    assert proc.stderr.startswith("opc sweep: thread 'bad' was not swept: ")
+    assert proc.stderr.count("'bad'") == 1  # tried once
+    summary = json.loads(proc.stdout)
+    assert (proc.returncode, summary["swept"], summary["failed"]) == (0, 2, 1)
+    assert await root_ids(db, "bad") == ["01"]
+
+
 async def test_opc_sweep_goes_past_a_batch_of_locked_threads(db: str) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         for thread in ("a", "b", "c", "d"):
