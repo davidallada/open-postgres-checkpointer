@@ -1717,8 +1717,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         """One ``asweep_expired`` pass over the idle threads not in ``left_alone``.
 
         The threads this pass skips or fails to delete are added to ``left_alone``, so a
-        caller that passes the same set to its next pass tries each thread once. With None the
-        next pass can pick them again, so one that timed out and deleted none raises.
+        caller that passes the same set to its next pass tries each thread once; a dry run
+        adds every thread it reports. With None the next pass can pick them again, so one that
+        timed out and deleted none raises.
         """
         raise_timeout = left_alone is None
         if left_alone is None:
@@ -1737,6 +1738,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         more = len(candidates) > max_threads
         candidates = candidates[:max_threads]
         if dry_run:
+            left_alone.update(c["thread_id"] for c in candidates)
             sweepable = [c["thread_id"] for c in candidates if not c["has_newer_root"]]
             return SweepReport(
                 swept=len(sweepable),

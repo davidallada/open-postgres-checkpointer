@@ -740,9 +740,9 @@ initContainers:
 
 ### Kubernetes `CronJob` (`opc sweep`)
 
-Bound each invocation with `--max-threads` so a large backlog drains steadily across runs without
-overlapping schedules. It limits the threads a run deletes. One that is locked or fails does not count:
-it stays the longest idle, so enough of them would keep every run from reaching another thread. The exit
+Bound each invocation with `--max-threads` so a large backlog drains steadily across runs. It limits
+the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
+it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
 code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout` is
 named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
 transaction mode:
@@ -779,9 +779,9 @@ spec:
 ```
 
 Preview what a schedule would delete without mutating anything using
-`opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` runs a single
-preview pass capped at `--max-threads` (or `--batch-size`, default `100`, when `--max-threads`
-is omitted); `more=true` means additional eligible threads remain beyond that count.
+`opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` counts at most
+`--max-threads` threads to delete (or `--batch-size`, default `100`, when `--max-threads`
+is omitted); `more=true` means additional idle threads remain beyond those.
 
 For a period per tenant or plan, run one job for each, every one with its own `--filter`: a sweep
 without it takes every idle thread.

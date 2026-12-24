@@ -324,6 +324,51 @@ async def test_opc_sweep_filter_deletes_only_the_matching_threads(db: str) -> No
     assert await fetch(db, "SELECT DISTINCT thread_id FROM checkpoints") == [("b1",)]
 
 
+async def test_opc_sweep_dry_run_names_as_many_threads_as_the_sweep_deletes(
+    db: str,
+) -> None:
+    """The longest idle threads hold a root checkpoint newer than their head, so they are
+    skipped. Those do not count towards --max-threads, with --dry-run no more than without."""
+    await _put_idle(db, "a", "b", "c", "d", "e")
+    await execute(
+        db, "UPDATE opc_thread_head SET head_id = '00' WHERE thread_id IN ('a', 'b')"
+    )
+    sweep = ("sweep", db, "--older-than", "1h", "--max-threads", "2", "--json")
+
+    preview = _run_opc(*sweep, "--dry-run")
+    swept = _run_opc(*sweep)
+
+    assert (preview.returncode, swept.returncode) == (0, 0)
+    assert json.loads(swept.stdout) == json.loads(preview.stdout) | {"dry_run": False}
+    assert json.loads(swept.stdout)["swept"] == 2
+    assert await fetch(
+        db, "SELECT DISTINCT thread_id FROM checkpoints ORDER BY thread_id"
+    ) == [("a",), ("b",), ("e",)]
+
+
+async def test_opc_sweep_prints_an_error_after_a_delete_without_a_traceback(
+    db: str,
+) -> None:
+    await _put_idle(db, "a", "bad", "c")
+    await execute(
+        db,
+        """CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'kept by the app'; END $$""",
+    )
+    await execute(
+        db,
+        """CREATE TRIGGER keep BEFORE DELETE ON checkpoints FOR EACH ROW
+           WHEN (OLD.thread_id = 'bad') EXECUTE FUNCTION no()""",
+    )
+
+    proc = _run_opc("sweep", db, "--older-than", "1h")
+
+    assert proc.returncode == 1
+    assert "opc sweep: asweep_expired stopped after it deleted 1 threads" in proc.stderr
+    assert "opc sweep: kept by the app" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
 async def test_opc_thin_keeps_the_latest_checkpoints_of_matching_idle_threads(
     db: str,
 ) -> None:
