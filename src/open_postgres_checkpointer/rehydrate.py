@@ -476,7 +476,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=DEFAULT_BATCH_BYTES,
         help=(
             "bound on the decoded bytes one batch rewrites (default: %(default)s, "
-            "64 MiB; at most 512 MiB); peak memory is several times this, about 3x"
+            "64 MiB; at most 512 MiB); peak memory is about 4x this"
         ),
     )
     args = parser.parse_args(argv)
