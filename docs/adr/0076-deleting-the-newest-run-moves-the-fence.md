@@ -67,7 +67,8 @@ no longer see one, so the time starts again, as when the sweep moves the head it
   `USAGE` on `opc_head_seq`.
 - **Not covered:**
   - a `put` without a token: a thread's first run, when it is itself the run being deleted;
-  - a subgraph with a history of its own (`checkpointer=True`), whose puts the fence does not see;
+  - a subgraph with a history of its own (`checkpointer=True`), whose puts the fence does not see
+    ([ADR-0077](0077-a-subgraphs-own-history-outlives-its-run.md));
   - a thread upstream created after `setup()` and our saver has not written or seeded, which has no head
     row to lock;
   - a fork from an older checkpoint that is being deleted while the newest stays, as before.

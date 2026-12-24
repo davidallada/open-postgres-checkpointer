@@ -526,7 +526,8 @@ to application-level hope.
   (`aprune(keep_latest)`, `aprune(..., keep_last=N)`, `adelete_for_runs`) runs inside one
   `REPEATABLE READ` transaction per thread:
   1. Selects the policy's kept checkpoints (`keep_latest`, `keep_last=N` + latest per `run_id`, or
-     all checkpoints not matching `run_ids`).
+     all checkpoints not matching `run_ids` + the newest of a `checkpointer=True` subgraph, if the
+     thread's newest root checkpoint stays).
   2. For any kept checkpoint whose metadata holds `counters_since_delta_snapshot`, runs
      `RETAIN_CHAINS_SQL` — the exact same `WITH RECURSIVE` parent walk used by
      `aget_delta_channel_history` — and adds every visited ancestor back to each channel's snapshot
