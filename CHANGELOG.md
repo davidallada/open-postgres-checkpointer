@@ -41,7 +41,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc archive --max-threads N` no longer counts a thread that fails, nor `opc sweep --max-threads N` one
   that fails or is locked. `N` such threads kept every run from reaching another one, since they stay the
   longest idle.
-- `opc thin` names a thread on stderr whose prune ran into a server timeout, as `opc prune` does.
+- `opc thin` and `opc sweep` name a thread on stderr whose prune or delete ran into a server timeout, as
+  `opc prune` does.
 
 ## [1.5.2] - 2026-12-24
 

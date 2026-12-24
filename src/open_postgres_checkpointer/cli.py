@@ -1846,6 +1846,8 @@ def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) 
 
 
 def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) -> None:
+    from open_postgres_checkpointer import aio
+
     try:
         older_than = parse_duration(args.older_than)
     except ValueError as e:
@@ -1857,18 +1859,19 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
     metadata_filter = _filter_from_args(args, sweep_parser)
     conn_kwargs = _conn_kwargs_from_args(args, sweep_parser)
 
-    summary = _run_async(
-        "sweep",
-        _sweep(
-            args.conninfo,
-            older_than=older_than,
-            batch_size=args.batch_size,
-            max_threads=args.max_threads,
-            dry_run=args.dry_run,
-            metadata_filter=metadata_filter,
-            conn_kwargs=conn_kwargs,
-        ),
-    )
+    with _warnings_on_stderr("sweep", aio.__name__):
+        summary = _run_async(
+            "sweep",
+            _sweep(
+                args.conninfo,
+                older_than=older_than,
+                batch_size=args.batch_size,
+                max_threads=args.max_threads,
+                dry_run=args.dry_run,
+                metadata_filter=metadata_filter,
+                conn_kwargs=conn_kwargs,
+            ),
+        )
     if args.as_json:
         sys.stdout.write(f"{json.dumps(summary.to_dict(), indent=2)}\n")
     else:
