@@ -17,6 +17,32 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without the values that run had not changed. Now the delete takes what the run saved with it, or the run
   raises `ThreadConflictError`; rarely, one of the two raises `psycopg.errors.DeadlockDetected`, and
   nothing is half-deleted ([ADR-0078](docs/adr/0078-first-put-and-delete-meet-at-the-parent.md)).
+- `ext.arewind_thread` no longer refuses a checkpoint of a pruned thread whose `DeltaChannel` values are
+  stored whole. It took them for lost when a step since had left the channel alone.
+- `ext.asweep_thin` and `opc thin` go on past a thread whose prune runs into the server's
+  `statement_timeout` or `lock_timeout`, or that holds a value Postgres cannot read, and count it as
+  failed. The error ended the pass, and as every pass starts from the first thread, those after it were
+  never thinned ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+- `ext.aarchive_expired` counts a thread that changed during its export as kept also when the connection
+  is lost just then. It raised `psycopg.Rollback`, which is no `psycopg.Error`, and `opc archive` ended
+  with a traceback.
+- `ext.aarchive_expired` and `opc archive` go on past a thread whose export or delete runs into the
+  server's `statement_timeout` or `lock_timeout`: they keep the thread, remove its bundle and list it in
+  `failed`. The error ended the call. As the longest-idle thread goes first, every later call ended there
+  too, and one whose delete timed out left another bundle each time
+  ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+- `asweep_expired` and `opc sweep` go on past a thread whose delete runs into such a timeout and count it
+  in `failed`; `asweep_expired` also logs its ID. The error ended the sweep, and as the longest-idle thread
+  goes first, every later sweep ended at the same thread. A call of `asweep_expired` that deleted no
+  thread still raises the timeout, once it has tried them all
+  ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+- `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
+  already gone in, it returned the thread ID although nothing was stored.
+- `opc archive --max-threads N` no longer counts a thread that fails, nor `opc sweep --max-threads N` one
+  that fails or is locked. `N` such threads kept every run from reaching another one, since they stay the
+  longest idle. `opc sweep --dry-run` counts the same way.
+- `opc thin` and `opc sweep` name a thread on stderr whose prune or delete ran into a server timeout, as
+  `opc prune` does.
 - `rehydrate` no longer deadlocks with a delete or prune of a thread it is rewriting. One of the two
   failed with `psycopg.errors.DeadlockDetected`.
 - `rehydrate` and `compact` no longer lose the connection when `batch_bytes` is about 1 GiB or more.

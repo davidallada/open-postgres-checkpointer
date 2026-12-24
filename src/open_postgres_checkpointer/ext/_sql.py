@@ -400,8 +400,30 @@ _REWIND_TIPS: LiteralString = f"""
       AND NOT {_SAVED_AFTER}
     ORDER BY c.checkpoint_ns, c.checkpoint_id DESC"""  # noqa: S608 -- this module's fixed fragments
 
-# The DeltaChannels a checkpoint's state is replayed for, as a prune picks them.
-_REPLAYED_CHANNELS: LiteralString = _core_sql._RETAIN_CHANNELS  # pyright: ignore[reportPrivateUsage]
+# The DeltaChannels a prune walks for from checkpoint `c`.
+_COUNTED_CHANNELS: LiteralString = _core_sql._RETAIN_CHANNELS  # pyright: ignore[reportPrivateUsage]
+
+# The ones whose value at `c` is replayed from its ancestors: not those `c` itself has a
+# readable value for. A step that leaves a channel alone keeps the version stored whole
+# before it, and still counts as a step since. The `true` a snapshot leaves inline is no
+# value.
+_REPLAYED_CHANNELS: LiteralString = f"""ARRAY(
+               SELECT ch FROM unnest({_COUNTED_CHANNELS}) ch
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM checkpoint_blobs b
+                   WHERE b.thread_id = %(thread_id)s AND b.checkpoint_ns = c.checkpoint_ns
+                     AND b.channel = ch AND b.type <> 'empty'
+                     AND b.version = c.checkpoint -> 'channel_versions' ->> ch
+                     AND (b.type NOT LIKE 'opc:zstd-patch:%%' OR EXISTS (
+                         SELECT 1 FROM opc_blob_patch p
+                         JOIN checkpoint_blobs base
+                           ON base.thread_id = p.thread_id
+                          AND base.checkpoint_ns = p.checkpoint_ns
+                          AND base.channel = p.channel AND base.version = p.base_version
+                         WHERE p.thread_id = b.thread_id
+                           AND p.checkpoint_ns = b.checkpoint_ns
+                           AND p.channel = b.channel AND p.version = b.version))
+                   OFFSET 0))"""  # noqa: S608 -- core's and this module's fixed fragments
 
 # Rewrites the tips and the ancestors their DeltaChannel history walks through with what
 # they hold. A prune takes no head lock, and one whose snapshot is older than this

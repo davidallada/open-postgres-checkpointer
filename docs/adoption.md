@@ -315,7 +315,9 @@ refuses calls in child processes with `CheckpointerError`.
   than your longest run; a run whose thread was swept gets `ThreadConflictError` at its next put.
   Each call deletes at most `max_threads` (100 by default) threads and returns a `SweepReport`;
   call it again while `report.more` is true. Threads counted in `report.failed` are tried again
-  on the next call.
+  on the next call; one whose delete ran into the server's `statement_timeout` or `lock_timeout` is also
+  logged. A call in which threads timed out and none was deleted raises the timeout
+  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)).
 
   ```python
   while (await saver.asweep_expired(idle_for)).more:
@@ -381,7 +383,9 @@ refuses calls in child processes with `CheckpointerError`.
 - **Thinning idle threads.** `ext.asweep_thin(saver, idle_for, keep_last=N)` prunes every idle
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
   holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
-  back, since a thinned thread is still idle:
+  back, since a thinned thread is still idle. A thread whose prune fails is counted in `failed`, and
+  one that ran into a server timeout is also logged
+  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)):
 
   ```python
   from open_postgres_checkpointer.ext import asweep_thin
@@ -396,7 +400,8 @@ refuses calls in child processes with `CheckpointerError`.
   idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
   the export began. `write` must return only once the bundle is durable, and must not swallow an
   error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
-  change. A thread that cannot be read, or whose bundle an import would refuse, is kept and listed
+  change. A thread that cannot be read, whose bundle an import would refuse, or that ran into a server
+  timeout ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)) is kept and listed
   in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
   thread (see [Command-line operations](#command-line-operations)). To write to an object store:
 
@@ -727,9 +732,12 @@ initContainers:
 
 ### Kubernetes `CronJob` (`opc sweep`)
 
-Bound each invocation with `--max-threads` so a large backlog drains steadily across runs without
-overlapping schedules. Pass `--prepare-threshold none` if the job connects through an older
-PgBouncer in transaction mode:
+Bound each invocation with `--max-threads` so a large backlog drains steadily across runs. It limits
+the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
+it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
+code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout` is
+named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
+transaction mode:
 
 ```yaml
 apiVersion: batch/v1
@@ -763,9 +771,9 @@ spec:
 ```
 
 Preview what a schedule would delete without mutating anything using
-`opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` runs a single
-preview pass capped at `--max-threads` (or `--batch-size`, default `100`, when `--max-threads`
-is omitted); `more=true` means additional eligible threads remain beyond that count.
+`opc sweep --older-than 30d --max-threads 1000 --dry-run --json`. `--dry-run` counts at most
+`--max-threads` threads to delete (or `--batch-size`, default `100`, when `--max-threads`
+is omitted); `more=true` means additional idle threads remain beyond those.
 
 For a period per tenant or plan, run one job for each, every one with its own `--filter`: a sweep
 without it takes every idle thread.
@@ -809,8 +817,10 @@ command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
 ```
 
 `opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
-100 to a batch, and tries each once. Threads whose prune failed are counted in `failed`, leave the
-exit code at 0, and are tried again by the next run. With `--max-threads` it prints the
+100 to a batch, and tries each once. Threads whose prune failed, also by running into the server's
+`statement_timeout` or `lock_timeout`, are counted in `failed`, leave the exit code at 0, and are tried
+again by the next run. One that ran into a timeout, or holds a value Postgres cannot read, can fail on
+every run and is named on stderr. Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
 `--after-thread` argument that goes on from where it stopped (`last_thread_id` with `--json`).
 Leave `--max-threads` out of a scheduled job: every run starts from the first thread, and a thread
 that keeps more than `N` checkpoints, for its runs or its `DeltaChannel` history, is picked again
@@ -876,8 +886,10 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   of the ID, the time and a random part, then `.bundle`. No file is ever replaced. `--json` lists each
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
-- **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB), or
-  whose delete collided with another transaction, is left whole and listed under `failed`; the exit code stays 0. A full disk ends the
+- **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
+  whose delete collided with another transaction, or whose export or delete ran into the server's
+  `statement_timeout` or `lock_timeout`, is left whole and listed under `failed`; the exit code stays 0,
+  and the thread does not count towards `--max-threads`. A full disk ends the
   run with exit code 1; the threads archived before it stay archived.
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
