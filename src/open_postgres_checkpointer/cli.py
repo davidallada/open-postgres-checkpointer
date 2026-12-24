@@ -453,17 +453,17 @@ async def _sweep(
         total_skipped = 0
         total_failed = 0
         batches = 0
-        processed = 0
         more = False
         # skipped or failed once; a locked thread stays the longest idle, so without
         # this every batch would pick it again
         left_alone: set[str] = set()
 
         while True:
+            # one left alone does not count: it would take the same place in every run
             limit = (
                 batch_size
                 if max_threads is None
-                else min(batch_size, max_threads - processed)
+                else min(batch_size, max_threads - total_swept)
             )
             report = await saver._sweep_expired(  # pyright: ignore[reportPrivateUsage]
                 older_than,
@@ -477,11 +477,8 @@ async def _sweep(
             total_failed += report.failed
             batches += 1
             more = report.more
-            processed += report.swept + report.skipped + report.failed
 
-            if not more:
-                break
-            if max_threads is not None and processed >= max_threads:
+            if not more or total_swept == max_threads:
                 break
 
         return SweepSummary(
@@ -1263,8 +1260,9 @@ def _build_parser() -> tuple[
         default=None,
         metavar="N",
         help=(
-            "maximum idle threads to process in this invocation (default: unlimited; "
-            + "in --dry-run mode, caps the single preview pass instead of --batch-size)"
+            "maximum idle threads to delete in this invocation; one that is skipped or "
+            + "fails does not count (default: unlimited; in --dry-run mode, caps the "
+            + "single preview pass instead of --batch-size)"
         ),
     )
     sweep_parser.add_argument(

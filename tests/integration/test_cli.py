@@ -179,7 +179,8 @@ async def test_opc_forwards_calibrate_and_rehydrate_subcommands(db: str) -> None
 
 @pytest.mark.parametrize("fate", ["locked", "failing"])
 @pytest.mark.parametrize(
-    ("max_threads", "swept", "more"), [(None, 13, False), (12, 11, True)]
+    ("max_threads", "swept", "more"),
+    [(None, 13, False), (13, 13, False), (12, 12, True), (1, 1, True)],
 )
 async def test_opc_sweep_tries_a_thread_it_cannot_delete_once(
     db: str, fate: str, max_threads: int | None, swept: int, more: bool
@@ -205,6 +206,36 @@ async def test_opc_sweep_tries_a_thread_it_cannot_delete_once(
     assert summary.failed == (1 if fate == "failing" else 0)
     assert summary.more is more
     assert await root_ids(db, "t00") == ["01"]
+
+
+@pytest.mark.parametrize("fate", ["locked", "failing"])
+async def test_opc_sweep_tries_each_thread_once_when_it_can_delete_none(
+    db: str, fate: str
+) -> None:
+    threads = ["t0", "t1", "t2", "t3", "t4"]
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for thread in threads:
+            await put_checkpoint(saver, config(thread), "01")
+    if fate == "failing":  # as with a table of the application's own
+        await execute(
+            db,
+            """CREATE TABLE app (t text, ns text, id text,
+                                 FOREIGN KEY (t, ns, id) REFERENCES checkpoints)""",
+        )
+        await execute(
+            db,
+            """INSERT INTO app
+               SELECT thread_id, checkpoint_ns, checkpoint_id FROM checkpoints""",
+        )
+
+    async with await AsyncConnection.connect(db) as holder:
+        if fate == "locked":
+            await holder.execute("SELECT FROM opc_thread_head FOR UPDATE")
+        summary = await _sweep(db, older_than=timedelta(0), batch_size=3, max_threads=2)
+
+    assert (summary.swept, summary.more, summary.batches) == (0, False, 3)
+    tried = summary.skipped if fate == "locked" else summary.failed
+    assert tried == summary.skipped + summary.failed == len(threads)
 
 
 async def test_opc_sweep_goes_past_a_batch_of_locked_threads(db: str) -> None:

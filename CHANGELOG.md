@@ -38,8 +38,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
 - `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
   already gone in, it returned the thread ID although nothing was stored.
-- `opc archive --max-threads N` no longer counts a thread that fails. `N` such threads kept every run from
-  reaching another one, since they stay the longest idle.
+- `opc archive --max-threads N` no longer counts a thread that fails, nor `opc sweep --max-threads N` one
+  that fails or is locked. `N` such threads kept every run from reaching another one, since they stay the
+  longest idle.
 - `opc thin` names a thread on stderr whose prune ran into a server timeout, as `opc prune` does.
 
 ## [1.5.2] - 2026-12-24

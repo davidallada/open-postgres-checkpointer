@@ -733,8 +733,9 @@ initContainers:
 ### Kubernetes `CronJob` (`opc sweep`)
 
 Bound each invocation with `--max-threads` so a large backlog drains steadily across runs without
-overlapping schedules. Pass `--prepare-threshold none` if the job connects through an older
-PgBouncer in transaction mode:
+overlapping schedules. It limits the threads a run deletes. One that is locked or fails does not count:
+it stays the longest idle, so enough of them would keep every run from reaching another thread. Pass
+`--prepare-threshold none` if the job connects through an older PgBouncer in transaction mode:
 
 ```yaml
 apiVersion: batch/v1
