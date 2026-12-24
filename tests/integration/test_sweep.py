@@ -186,19 +186,42 @@ async def test_e2_9_a_thread_upstream_wrote_a_newer_root_checkpoint_to_is_not_sw
     assert await root_ids(db, "t") == ["01", "02"]
 
 
-async def test_e2_9_holds_after_a_delete_moved_the_head_to_what_upstream_wrote(
-    ours: AsyncOpenPostgresCheckpointer, db: str
+async def _upstream_writes_after(
+    ours: AsyncOpenPostgresCheckpointer, db: str, head: str | None, touched_at: str
 ) -> None:
-    """The head then names upstream's newest checkpoint, so none is newer than it."""
+    """Thread ``t``: our head row as given, then upstream's ``02`` and run A's ``03``."""
     await put_checkpoint(ours, config("t"), "01")
     run_a: CheckpointMetadata = {**META, "run_id": "A"}
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t", "01"), id_versioned_checkpoint("02"), META, {})
         await upstream.aput(config("t", "02"), id_versioned_checkpoint("03"), run_a, {})
-    await backdate(db, "t")
+    await execute(
+        db,
+        "UPDATE opc_thread_head SET head_id = %s, touched_at = %s",
+        (head, touched_at),
+    )
+
+
+@pytest.mark.parametrize("head", ["01", None], ids=["older-head", "no-head-yet"])
+async def test_e2_9_holds_after_a_delete_moved_the_head_to_what_upstream_wrote(
+    ours: AsyncOpenPostgresCheckpointer, db: str, head: str | None
+) -> None:
+    """The head then names upstream's newest checkpoint, so none is newer than it."""
+    await _upstream_writes_after(ours, db, head, "2020-01-01")
     await ours.adelete_for_runs(["A"])
 
     await ours.asweep_expired(timedelta(hours=1))
+
+    assert await root_ids(db, "t") == ["01", "02"]
+
+
+async def test_a_thread_pinned_at_infinity_stays_pinned_when_a_delete_moves_its_head(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await _upstream_writes_after(ours, db, "01", "infinity")
+    await ours.adelete_for_runs(["A"])
+
+    await ours.asweep_expired(timedelta(0))
 
     assert await root_ids(db, "t") == ["01", "02"]
 

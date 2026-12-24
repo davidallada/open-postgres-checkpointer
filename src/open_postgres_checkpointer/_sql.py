@@ -1141,14 +1141,14 @@ RETAIN_CHAINS_SQL = (
 # from (ADR-0076). The generation refuses it in this version; savers before 1.5.1 go by the
 # head's id, and so does a retry of the put that stored the deleted checkpoint. A put or write
 # committed since the transaction's snapshot makes this fail with SerializationFailure, before
-# anything is deleted. A delete is not activity, so the time stays, unless the head moves up to
-# a checkpoint upstream wrote: that is activity, as in SWEEP_DELETE_SQL, which could no longer
-# see it.
+# anything is deleted. A delete is not activity, so the time stays, unless the head moves up:
+# a root checkpoint newer than the head is activity to SWEEP_DELETE_SQL, which could no longer
+# see it. `greatest` keeps a thread pinned at infinity.
 RETAIN_HEAD_SQL: LiteralString = """
 UPDATE opc_thread_head
 SET head_id = %(head_id)s, seq = nextval('opc_head_seq'),
-    touched_at = CASE WHEN %(head_id)s::text > coalesce(head_id, '') THEN now()
-                      ELSE touched_at END
+    touched_at = CASE WHEN %(head_id)s::text > coalesce(head_id, '')
+                      THEN greatest(touched_at, now()) ELSE touched_at END
 WHERE thread_id = %(thread_id)s
 """
 

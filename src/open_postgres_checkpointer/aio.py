@@ -1378,8 +1378,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         - When a thread's newest root checkpoint goes, a run that read the thread before is
           refused at its next root put or write with ``ThreadConflictError``, whichever
           checkpoint it read. On a thread `langgraph-checkpoint-postgres` created after
-          ``setup()``, a run whose first put comes during the delete is not refused, and can
-          lose its ``DeltaChannel`` values.
+          ``setup()``, and this saver has neither written nor seeded, a run whose first put
+          comes during the delete is not refused, and can lose its ``DeltaChannel`` values.
         - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
           deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
 

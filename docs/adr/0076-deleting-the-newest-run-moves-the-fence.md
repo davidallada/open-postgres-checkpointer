@@ -36,9 +36,9 @@ newest one that stays, under a new generation, in its own transaction (`RETAIN_H
 Two things go by the head's checkpoint id and not its generation, so it moves too: the fence of a saver
 before 1.5.1, during a rolling deploy, and a retry of the `put` that stored the deleted checkpoint, which
 used to bring it back. The row keeps its time: a delete is not activity, so expiry does not start
-again. The exception is a head that moves up, to a checkpoint upstream wrote after our last `put`. A sweep
-spares a thread with a checkpoint newer than its head, and would no longer see one, so the time starts
-again, as when the sweep moves the head itself.
+again. The exception is a head that moves up, to a checkpoint upstream wrote after our last `put`, or one
+of ours stored out of id order. A sweep spares a thread with a checkpoint newer than its head, and would
+no longer see one, so the time starts again, as when the sweep moves the head itself.
 
 ## Alternatives considered
 
