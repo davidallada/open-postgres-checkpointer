@@ -55,14 +55,17 @@ def _run_opc(
 
 
 def _run_unread(
-    *args: str, unbuffered: str, stderr_too: bool = False
+    *args: str,
+    unbuffered: str,
+    stderr_too: bool = False,
+    module: str = "open_postgres_checkpointer",
 ) -> subprocess.CompletedProcess[str]:
     """Run a command as ``| head -0`` would leave it, with ``stderr_too`` as after ``2>&1``."""
     reader, writer = os.pipe()
     os.close(reader)
     try:
         return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-            [sys.executable, "-m", "open_postgres_checkpointer", *args],
+            [sys.executable, "-m", module, *args],
             check=False,
             stdin=subprocess.DEVNULL,
             stdout=writer,
@@ -562,6 +565,29 @@ def test_a_failure_nobody_reads_exits_with_1(
 ) -> None:
     done = _run_unread(*command, stderr_too=True, unbuffered=unbuffered)
     assert done.returncode == 1
+
+
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+@pytest.mark.parametrize("command", ["calibrate", "compact", "rehydrate"])
+async def test_a_command_with_a_script_of_its_own_ends_the_same_way(
+    db: str, command: str, unbuffered: str
+) -> None:
+    """``opc-compact`` and the others: they end as ``opc compact`` does."""
+    await _put_idle(db, "t")
+    module = f"open_postgres_checkpointer.{command}"
+
+    done = _run_unread(db, module=module, unbuffered=unbuffered)
+    assert (done.returncode, done.stderr) == (141, "")
+
+    failed = _run_unread(_UNREACHABLE, module=module, unbuffered=unbuffered)
+    assert failed.returncode == 1
+    assert failed.stderr.startswith(f"{command}: ")
+    assert "Traceback" not in failed.stderr
+
+    unheard = _run_unread(
+        _UNREACHABLE, module=module, stderr_too=True, unbuffered=unbuffered
+    )
+    assert unheard.returncode == 1
 
 
 @pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
