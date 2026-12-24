@@ -6,10 +6,12 @@ import argparse
 import asyncio
 import io
 import json
+import os
 import subprocess
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import psycopg
@@ -29,7 +31,7 @@ from open_postgres_checkpointer import rehydrate as rehydrate_module
 from open_postgres_checkpointer.ext import SeedReport
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Generator
 
 
 # ── Duration parsing ────────────────────────────────────────────────────────────────────
@@ -885,3 +887,63 @@ def test_a_thread_id_the_console_cannot_encode_does_not_fail_finished_work(
 
     sys.stdout.flush()
     assert b"\\u65e5" in printed.getvalue()
+
+
+@contextmanager
+def _unread_stdout() -> Generator[None]:
+    """Stdout is a pipe nobody reads. Closing it fails, as Python's own flush at exit does,
+    unless the command took care of what is left in it."""
+    reader, writer = os.pipe()
+    os.close(reader)
+    with open(writer, "w") as stdout, redirect_stdout(stdout):  # noqa: PTH123 -- a file descriptor
+        yield
+
+
+@pytest.mark.parametrize("threads", [1, 1000], ids=["fits-the-buffer", "does-not"])
+@pytest.mark.parametrize(
+    ("arguments", "failed", "code", "said"),
+    [
+        (["--yes"], False, 141, ""),
+        (["--dry-run"], False, 141, ""),
+        (["--yes"], True, 1, "opc delete: not deleted, run it again: 'kept'\n"),
+        ([], False, 2, "opc delete: nothing was deleted; pass --yes to delete\n"),
+    ],
+    ids=["deleted", "dry-run", "failed", "refused"],
+)
+def test_a_result_nobody_reads_is_no_success_and_hides_no_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    threads: int,
+    code: int,
+    said: str,
+    *,
+    failed: bool,
+) -> None:
+    async def delete(_conninfo: str, **_kwargs: Any) -> dict[str, Any]:
+        rows = [{"thread_id": f"t{i}", "rows": 1} for i in range(threads)]
+        return {"threads": rows, "failed": ["kept"] if failed else []}
+
+    monkeypatch.setattr(cli_module, "_delete", delete)
+    with _unread_stdout(), pytest.raises(SystemExit) as exited:
+        cli_module.main(["delete", "--thread-id=t", *arguments])
+    assert (exited.value.code, capsys.readouterr().err) == (code, said)
+
+
+@pytest.mark.parametrize("command", ["status", "verify"])
+def test_a_failed_check_nobody_reads_still_exits_with_1(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    found = {"problems": ["x" * 100_000]}  # more than stdout buffers
+
+    async def status(_conninfo: str, **_kwargs: Any) -> object:
+        return SimpleNamespace(ok=False, to_dict=lambda: found)
+
+    async def verify(_conninfo: str, **_kwargs: Any) -> object:
+        return found
+
+    monkeypatch.setattr(cli_module, "_status", status)
+    monkeypatch.setattr(cli_module, "_verify", verify)
+    with _unread_stdout(), pytest.raises(SystemExit) as exited:
+        cli_module.main([command, "--json"])
+    assert exited.value.code == 1

@@ -42,7 +42,7 @@ import sys
 import tempfile
 import threading
 from collections import defaultdict
-from contextlib import aclosing, contextmanager, nullcontext
+from contextlib import aclosing, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import chain
@@ -1171,7 +1171,10 @@ async def _digest(
                 if line is not None:
                     # not repr: what it escapes varies with the Python version, and what
                     # stdout then escapes with its encoding
-                    sys.stdout.write(f"{line}  {thread_id!a}\n")
+                    try:
+                        sys.stdout.write(f"{line}  {thread_id!a}\n")
+                    except BrokenPipeError:  # not the connection's, which is an error
+                        sys.exit(_console.CLOSED_PIPE if complete else 1)
                 elif thread_ids is not None:  # a listed one was deleted since
                     missed(thread_id, "it has no rows")
             done += len(page)
@@ -1799,6 +1802,13 @@ def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
         sys.exit(130)
 
 
+def _print(text: str, *, failed: bool) -> None:
+    """Write the result of a command. One that ``failed`` still says so in its exit code when
+    nobody reads the result."""
+    with suppress(BrokenPipeError) if failed else nullcontext():
+        sys.stdout.write(f"{text}\n")
+
+
 def _forward(
     subcommand: str,
     entry: Callable[[Sequence[str] | None], None],
@@ -2010,7 +2020,7 @@ def _run_verify(args: argparse.Namespace) -> None:
     text = (
         json.dumps(report, indent=2) if args.as_json else _format_verification(report)
     )
-    sys.stdout.write(f"{text}\n")
+    _print(text, failed=bool(report["problems"]))
     if report["problems"]:
         sys.exit(1)
 
@@ -2172,13 +2182,17 @@ def _run_delete(args: argparse.Namespace) -> None:
         )
         or "No thread matches."
     )
-    sys.stdout.write(f"{text}\n")
-    if failed := result.get("failed"):
+    failed = result.get("failed")
+    refused = not (args.yes or args.dry_run)
+    _print(text, failed=bool(failed) or refused)
+    if failed:
         names = ", ".join(map(repr, failed))
-        sys.stderr.write(f"opc delete: not deleted, run it again: {names}\n")
+        with suppress(BrokenPipeError):
+            sys.stderr.write(f"opc delete: not deleted, run it again: {names}\n")
         sys.exit(1)
-    if not (args.yes or args.dry_run):
-        sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
+    if refused:
+        with suppress(BrokenPipeError):
+            sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
         sys.exit(2)
 
 
@@ -2192,7 +2206,7 @@ def _run_status(args: argparse.Namespace) -> None:
         if args.as_json
         else _format_status(status)
     )
-    sys.stdout.write(f"{text}\n")
+    _print(text, failed=not status.ok)
     if not status.ok:
         sys.exit(1)
 
@@ -2239,6 +2253,7 @@ def _run_threads(args: argparse.Namespace) -> None:
         )
 
 
+@_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``opc`` and ``python -m open_postgres_checkpointer``."""
     _console.escape_stdout()

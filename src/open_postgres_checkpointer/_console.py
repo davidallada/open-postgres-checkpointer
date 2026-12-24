@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
+from contextlib import contextmanager, suppress
 from io import TextIOWrapper
-from typing import Final, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+#: Exit code of a command whose reader closed the pipe: the one a shell gives a command that
+#: SIGPIPE ended, as 130 is the one for Ctrl-C.
+CLOSED_PIPE: Final = 141
 #: A URI's hosts, ports and database name. The user and password before them end at the first
 #: "@", unless a "/" comes first: then libpq reads none.
 _AFTER_PASSWORD: Final = re.compile(r"postgres(?:ql)?://(?:[^@/]*@)?([^?]*)")
@@ -39,3 +48,28 @@ def escape_stdout() -> None:
         stdout = cast("TextIOWrapper", sys.stdout)
         if stdout.errors == "strict":
             stdout.reconfigure(errors="backslashreplace")
+
+
+@contextmanager
+def quiet_on_closed_pipe() -> Generator[None]:
+    """End a command whose reader has gone, as with ``| head -1``, without a traceback, and
+    with ``CLOSED_PIPE`` in place of 0. An exit code of its own stays."""
+    code: str | int | None = None
+    try:
+        yield
+    except SystemExit as e:
+        code = e.code
+    except BrokenPipeError as e:
+        code = 1 if e.__context__ else CLOSED_PIPE  # 1: it was reporting an error
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        # any other error, such as a full disk, stays Python's to report at exit
+        with suppress(OSError):
+            try:
+                stream.flush()
+            except BrokenPipeError:
+                code = code or CLOSED_PIPE
+                # else Python tries again at exit, reports the error and exits with 120
+                with Path(os.devnull).open("wb") as null:
+                    os.dup2(null.fileno(), stream.fileno())
+    if code is not None:
+        sys.exit(code)

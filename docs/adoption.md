@@ -686,6 +686,12 @@ or `.pgpass`, avoiding credentials in process arguments. In a URI, write an `@` 
 and a `/` as `%2F`: otherwise libpq takes the rest of the password for the host, so the commands refuse
 a URI that looks like that, without printing it.
 
+When the reader of a command's output goes away, as in `opc threads | head -1`, the command ends without
+a message and with exit code 141 in place of 0, the code a shell gives a program that `SIGPIPE` ended. A
+command that changes data has done all its work by then, and only its result was not read; `opc digest`
+stops early. A command that failed keeps its own exit code, and `opc export --output -` exits with 1,
+since the bundle is incomplete.
+
 ### Checking a database (`opc status`)
 
 `opc status` reads the two migration ledgers and Postgres's catalogs, scans no table that holds

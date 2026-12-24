@@ -15,6 +15,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `SystemExit` raised in a `configure`, `reset` or `reconnect_failed` callback that the sync saver got in
   `pool_kwargs` no longer makes every call wait forever. The pool logs it and goes on, as with any
   other error in the callback.
+- An `opc` command whose reader goes away, as in `opc threads | head -1`, ends without a traceback and
+  with exit code 141 in place of 0. It used to exit with 120 or 1, also after its work was committed. A
+  command that failed keeps its own exit code.
 - The commands refuse a connection URI whose password holds a plain `@` or `/`, and say to write it as
   `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it.
 
