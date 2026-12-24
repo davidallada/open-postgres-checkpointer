@@ -1377,7 +1377,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
           alone. A fork from an older checkpoint being deleted is unsafe, as for ``aprune``.
         - When a thread's newest root checkpoint goes, a run that read the thread before is
           refused at its next root put or write with ``ThreadConflictError``, whichever
-          checkpoint it read.
+          checkpoint it read. On a thread that only `langgraph-checkpoint-postgres` has
+          written, a run whose first put comes during the delete is not refused, and can lose
+          its ``DeltaChannel`` values.
         - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
           deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
 
@@ -1494,9 +1496,11 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # count: kept can hold a sends parent that has writes but no checkpoint row.
             if {(r["checkpoint_ns"], r["checkpoint_id"]) for r in rows} <= kept:
                 return 0
-            # Every run going on from the newest root checkpoint is refused when it goes.
-            root = newest_by_ns.get("")
-            if root is not None and ("", root["checkpoint_id"]) not in kept:
+            # When the newest root checkpoint goes, a run going on from it is refused.
+            roots = [r["checkpoint_id"] for r in rows if r["checkpoint_ns"] == ""]
+            roots_left = [i for i in roots if ("", i) in kept]
+            if roots[:1] != roots_left[:1]:
+                params["head_id"] = roots_left[0] if roots_left else None
                 await cur.execute(_sql.RETAIN_HEAD_SQL, params)
             params["kept_ns"] = [ns for ns, _ in kept]
             params["kept_ids"] = [i for _, i in kept]

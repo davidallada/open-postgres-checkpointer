@@ -21,6 +21,7 @@ sources:
   - {id: s8, resource: tests/integration/test_fence.py, title: test_checkpoints_copied_newest_first_need_no_parent}
   - {id: s9, resource: docs/adr/0074-fence-by-what-the-run-saw.md, title: "ADR-0074: a first run's tokenless root put, and a restored thread's head id"}
   - {id: s10, resource: src/open_postgres_checkpointer/aio.py, title: "aput's unfenced parameter: no token, and no parent or only versions in new_versions"}
+  - {id: s11, resource: docs/adr/0076-deleting-the-newest-run-moves-the-fence.md, title: "ADR-0076: RETAIN_HEAD_SQL, and what it does not cover"}
 ---
 
 # A run that read a deleted thread can still write to it
@@ -60,8 +61,11 @@ under the deleted id[^s6]. That token fences puts, not writes[^s5].
 
 Upstream's delete leaves the head row, so the fence needs the parent check. Without the re-check, an
 insert that meets a row committed after the snapshot can overwrite it. Without the recount, a put
-committed during a copy can have its head row overwritten. A put that commits while a delete runs
-is still admitted[^s4];
+committed during a copy can have its head row overwritten.
+
+A put under way during a delete still sees its parent, in its own snapshot. What stops it is the head
+row: `adelete_thread` deletes it, and `adelete_for_runs` moves it when the newest root checkpoint
+goes[^s11]. A thread without a head row has nothing to stop at, and
 [the fix tried for a first put was rejected](./delete-lock-does-not-insert-head-row.md).
 
 See also [the other way a run is treated as re-entry, by run_id](./repeated-run-id-is-reentry.md), and

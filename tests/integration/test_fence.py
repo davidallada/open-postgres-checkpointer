@@ -230,8 +230,7 @@ async def test_a_run_whose_parent_delete_for_runs_removed_is_refused_at_its_next
 async def test_a_runs_pending_writes_are_refused_once_the_checkpoint_it_read_is_deleted(
     racing: Racing, db: str
 ) -> None:
-    """The head row keeps its generation when ``adelete_for_runs`` deletes the head, so the
-    claim also needs the checkpoint the run read; stored, its writes would have none."""
+    """Stored, its writes would have no checkpoint."""
     cp = id_versioned_checkpoint("01")
     await racing.aput(
         config("t"), cp, {**META, "run_id": "A"}, dict(cp["channel_versions"])

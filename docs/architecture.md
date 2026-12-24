@@ -168,8 +168,9 @@ in one snapshot per thread:
   `delete_thread`, and `copy_thread` refuses it as a target until then. `prune` always keeps the
   newest, so this changes nothing for it.
 
-When `delete_for_runs` deletes the newest root checkpoint, it first gives the head row (§8) a new
-generation: it waits for a `put` under way, and a run that read the thread before is refused. A
+When `delete_for_runs` deletes the newest root checkpoint, it first moves the head row (§8) to the
+newest one that stays, under a new generation: it waits for a `put` under way, and a run that read the
+thread before is refused. A thread that only upstream has written has no such row, and is not covered. A
 `DeltaChannel` history cannot be kept as the values are, since it is made of the checkpoints being
 deleted ([ADR-0076](adr/0076-deleting-the-newest-run-moves-the-fence.md)).
 

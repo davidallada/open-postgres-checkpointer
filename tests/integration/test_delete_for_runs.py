@@ -280,7 +280,7 @@ async def test_a_delete_a_run_from_its_head_overtook_deletes_nothing_until_it_is
     assert state.values["messages"] == returned["messages"]
 
 
-async def test_a_put_from_a_deleted_head_reads_back_after_a_second_delete_ran_under_it(
+async def test_a_put_under_way_when_its_head_is_deleted_reads_back_after_another_delete(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     """A put that goes on from the head is uncommitted while two deletes come: one of its
@@ -325,11 +325,29 @@ async def test_deleting_an_older_run_leaves_the_head_row_so_a_live_run_goes_on(
     assert (await root_ids(db, "t"))[-1] == "010"
 
 
+async def test_a_retry_of_the_put_that_stored_a_deleted_head_does_not_bring_it_back(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await put_checkpoint(saver, config("t"), "01", ["kept"])
+    read = await read_config(saver, "t")
+    cp = new_checkpoint("02", {"m": ["gone"]}, {"m": "02"})
+    await saver.aput(read, cp, {**META, "run_id": "A"}, {"m": "02"})
+    await saver.adelete_for_runs(["A"])
+
+    with pytest.raises(ThreadConflictError):
+        await saver.aput(read, cp, {**META, "run_id": "A"}, {"m": "02"})
+
+    assert await root_ids(db, "t") == ["01"]
+
+
 async def test_a_run_that_reads_after_its_head_was_deleted_goes_on_from_the_newest_left(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     await _severed_thread(saver)
     await saver.adelete_for_runs(["D"])
+    head = await head_row(db, "t")
+    assert head is not None
+    assert head[0] == "008"
 
     read = await read_config(saver, "t")
     await put_checkpoint(saver, read, "010", ["goes on"])

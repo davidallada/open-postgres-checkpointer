@@ -20,8 +20,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it. That run could commit during the delete and read back without its older `DeltaChannel` messages,
   or, when a second delete followed, without its stored values. Now the delete raises
   `psycopg.errors.SerializationFailure` when that run wrote first (retrying is safe), and the run raises
-  `ThreadConflictError` when the delete was first. A role that only runs `adelete_for_runs` needs `UPDATE`
-  on `opc_thread_head` and `USAGE` on `opc_head_seq`
+  `ThreadConflictError` when the delete was first. A retry of the save that stored a
+  deleted newest checkpoint no longer brings it back. A role that only runs `adelete_for_runs` needs
+  `SELECT` and `UPDATE` on `opc_thread_head` and `USAGE` on `opc_head_seq`
   ([ADR-0076](docs/adr/0076-deleting-the-newest-run-moves-the-fence.md)).
 
 ## [1.5.1] - 2026-12-23
