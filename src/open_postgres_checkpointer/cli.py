@@ -435,41 +435,24 @@ async def _sweep(
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
     ) as saver:
-        if dry_run:
-            # A dry run never clears `more`, so it must run once rather than loop.
-            limit = batch_size if max_threads is None else max_threads
-            report = await saver.asweep_expired(
-                older_than, max_threads=limit, dry_run=True, filter=metadata_filter
-            )
-            return SweepSummary(
-                swept=report.swept,
-                skipped=report.skipped,
-                failed=report.failed,
-                more=report.more,
-                batches=1,
-                dry_run=True,
-            )
-
+        # without --max-threads, a dry run previews one batch and a sweep takes them all
+        bound = batch_size if dry_run and max_threads is None else max_threads
         total_swept = 0
         total_skipped = 0
         total_failed = 0
         batches = 0
         more = False
-        # skipped or failed once; a locked thread stays the longest idle, so without
-        # this every batch would pick it again
+        # skipped or failed once, or previewed; a locked thread stays the longest idle, so
+        # without this every batch would pick it again
         left_alone: set[str] = set()
 
         while True:
             # one left alone does not count: it would take the same place in every run
-            limit = (
-                batch_size
-                if max_threads is None
-                else min(batch_size, max_threads - total_swept)
-            )
+            left = batch_size if bound is None else bound - total_swept
             report = await saver._sweep_expired(  # pyright: ignore[reportPrivateUsage]
                 older_than,
-                max_threads=limit,
-                dry_run=False,
+                max_threads=left if dry_run else min(batch_size, left),
+                dry_run=dry_run,
                 filter=metadata_filter,
                 left_alone=left_alone,
             )
@@ -479,7 +462,7 @@ async def _sweep(
             batches += 1
             more = report.more
 
-            if not more or total_swept == max_threads:
+            if not more or total_swept == bound:
                 break
 
         return SweepSummary(
@@ -488,7 +471,7 @@ async def _sweep(
             failed=total_failed,
             more=more,
             batches=batches,
-            dry_run=False,
+            dry_run=dry_run,
         )
 
 
@@ -1262,8 +1245,7 @@ def _build_parser() -> tuple[
         metavar="N",
         help=(
             "maximum idle threads to delete in this invocation; one that is skipped or "
-            + "fails does not count (default: unlimited; in --dry-run mode, caps the "
-            + "single preview pass instead of --batch-size)"
+            + "fails does not count (default: unlimited; --batch-size with --dry-run)"
         ),
     )
     sweep_parser.add_argument(
@@ -1803,10 +1785,13 @@ def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
 
 @contextmanager
 def _warnings_on_stderr(label: str, logger: str) -> Generator[None]:
-    """Print the warnings of ``logger``, which the library's own handler drops."""
+    """Print the warnings of ``logger``, which the library's own handler drops. An error
+    that one carries is printed without its traceback, as ``_run_async`` prints errors."""
+    formatter = logging.Formatter(f"opc {label}: %(message)s")
+    formatter.formatException = lambda ei: f"opc {label}: {ei[1]}"
     handler = logging.StreamHandler()
     handler.setLevel(logging.WARNING)
-    handler.setFormatter(logging.Formatter(f"opc {label}: %(message)s"))
+    handler.setFormatter(formatter)
     log = logging.getLogger(logger)
     log.addHandler(handler)
     try:

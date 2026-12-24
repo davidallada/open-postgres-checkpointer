@@ -40,7 +40,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   already gone in, it returned the thread ID although nothing was stored.
 - `opc archive --max-threads N` no longer counts a thread that fails, nor `opc sweep --max-threads N` one
   that fails or is locked. `N` such threads kept every run from reaching another one, since they stay the
-  longest idle.
+  longest idle. `opc sweep --dry-run` counts the same way.
 - `opc thin` and `opc sweep` name a thread on stderr whose prune or delete ran into a server timeout, as
   `opc prune` does.
 
