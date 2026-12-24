@@ -370,7 +370,10 @@ expires. Unlike the sweep, delete
 waits: the user asked for this thread to go. Tests:
 `test_a_put_racing_the_delete_of_its_thread_is_deleted_too` and
 `test_writes_racing_the_delete_of_their_thread_are_deleted_too`, each for both callers, all failing
-before the change (`measured`).
+before the change (`measured`). A thread upstream created has no head row until something of ours writes
+to it. So the delete takes such a thread's root checkpoints first, and a run that read the thread at
+generation 0 locks the checkpoint each of its puts and writes goes on from
+([ADR-0078](../adr/0078-first-put-and-delete-meet-at-the-parent.md)).
 
 **A write committing inside the sweep's statement.** The
 sweep ran one statement per thread: its snapshot was taken when it started, then it locked the

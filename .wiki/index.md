@@ -8,6 +8,7 @@ okf_version: "0.3"
 * [A repeated run_id in config metadata makes LangGraph re-enter the run and write no checkpoints](./repeated-run-id-is-reentry.md) - Repeated ainvoke with one config metadata run_id writes too few checkpoints: LangGraph treats it as re-entry; give each invocation its own run_id.
 * [A run that read a deleted thread can still write to it](./stale-run-admitted-after-thread-delete.md) - A run that read a deleted thread, or a first run with no token, can still write into it. Keep the parent checks (_ADMITS, copy_thread's recount) or the delete is undone.
 * [A second cancel while psycopg is still cancelling lets the write commit](./psycopg-second-cancel-abandons-statement.md) - Cancelling a psycopg task twice in quick succession closes the connection but leaves the statement running, so a write commits after its caller got an error; keep cancels 5 s apart.
+* [A WHERE-clause row lock can be taken before a cheap namespace check](./row-lock-in-cte-runs-before-cheap-condition.md) - Subgraph write waits on a root checkpoint lock under a generic plan: a FOR KEY SHARE subquery in WHERE can run before the namespace check, so choose the lock statement in Python.
 * [A/B runs on a Coder workspace can still be contended; check each run before quoting](./coder-ab-runs-can-be-contended.md) - just bench-ab on a Coder workspace can table contended runs, and contended ignores CPU steal: check each run's contended, the steal and the upstream arm before quoting.
 * [aput fails on a parent value under 8 bytes when fetching a base](./zstd-prefix-under-8-bytes-fails-aput.md) - aput raises 'Zstandard dictionary content too short' on a parent value under 8 bytes; fetched bases need the 256-byte floor too, checked in Python on full_len, since zstd refuses short prefixes.
 * [basedpyright on 3.14 reports missing backports import](./pyright-venv-masks-py314-import.md) - basedpyright on Python 3.14 fails with `Import backports could not be resolved`: pyrightconfig pins 3.11, so the backports.zstd branch is checked; CI type-checks on 3.13 only.
@@ -46,7 +47,7 @@ okf_version: "0.3"
 
 # Decision
 
-* [A delete does not insert the head row it locks](./delete-lock-does-not-insert-head-row.md) - adelete_thread misses our first put to a thread with no opc_thread_head row. Do not fix it by inserting the row in DELETE_LOCK_SQL: that deadlocks and needs INSERT. Fix PUT_SQL.
+* [A delete locks the root checkpoints, not an inserted head row](./delete-lock-does-not-insert-head-row.md) - Puts and root writes of a run that read generation 0 lock their parent; adelete_thread locks root checkpoints, not an inserted head row, since inserting deadlocks and needs INSERT.
 * [alist without a namespace reads keys once, then pages by primary key](./alist-without-namespace-chunks-keys.md) - alist with no namespace reads matching keys once, then loads 100 per page by primary-key probe; no index orders checkpoints across namespaces, so keyset paging re-reads rows.
 * [Compatibility is one-way (adopt in place, roll back by rehydrate); convenience reads cut to thread listing, a function taking the saver](./compatibility-one-way-read-only-companion.md) - Upstream cannot read our rows, loudly; rollback is rehydrate, not an import. No companion class: only alist_threads(saver), since the other reads re-do aget_state for no measured gain.
 

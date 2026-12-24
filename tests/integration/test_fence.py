@@ -912,7 +912,7 @@ async def test_a_run_whose_writes_give_an_upstream_thread_its_head_row_first_is_
     await install_barrier(db, "checkpoint_writes", "t")
 
     async with (
-        paused_before(db, _sql.PUT_SQL) as (ours, arrived, go),
+        paused_before(db, _sql.GENERATION_0_PUT_SQL) as (ours, arrived, go),
         barrier(db) as held,
     ):
         run = asyncio.create_task(
@@ -922,7 +922,7 @@ async def test_a_run_whose_writes_give_an_upstream_thread_its_head_row_first_is_
             await arrived.wait()  # the run's first put, not yet sent
         await held.reached()  # a write holds the new head row, not committed
         go.set()
-        # the put, past its snapshot, waits on that row: `moved AS` is only in PUT_SQL
+        # the put, past its snapshot, waits on that row: `moved AS` is only in a put
         await wait_for_lock(db, marker="moved AS")
         await held.release()
         await run

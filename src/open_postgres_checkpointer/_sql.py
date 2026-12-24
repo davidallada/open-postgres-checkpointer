@@ -103,6 +103,21 @@ _ADMITS: LiteralString = f"""(%(unfenced)s
                                  AND (h.seq = %(token_seq)s OR h.claim_seq < 0)))))))"""  # noqa: S608 -- interpolates only the fragments above
 
 
+# What a run whose token has generation 0 adds to its root puts and writes: it read a thread
+# no put of ours had reached, and keeps that token to its end. A delete that found no head
+# row in the thread had none to lock, and a write, a subgraph or a seed may have made one
+# since. So the run locks the checkpoint it goes on from, which every delete deletes:
+# whichever comes second waits for the first. It locks the head row before that, if there is
+# one, in the order a delete takes them (ADR-0078). The runs after it read a newer generation
+# and send the statements without these.
+_HEAD_LOCK: LiteralString = """head_lock AS (
+    SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s FOR NO KEY UPDATE
+),
+"""
+_PARENT_LOCK: LiteralString = """ AND (SELECT count(*) FROM head_lock) >= 0
+                   FOR KEY SHARE"""
+
+
 # One put. Upstream's two statements (blobs, then the checkpoint) as one, plus each patch's
 # side row and the thread's head row. One statement is one round trip and one transaction,
 # so a put retried after a lost reply is idempotent: it stores the same rows again and
@@ -145,7 +160,10 @@ _ADMITS: LiteralString = f"""(%(unfenced)s
 # `%(blobs)b`, not `%(blobs)s`: psycopg sends a `%s` list of bytes as a text array,
 # hex-escaped at twice the blob's size, which the client spends CPU encoding and the
 # server spends time parsing.
-PUT_SQL: LiteralString = f"""
+def _put_sql(*, locks_parent: bool = False) -> LiteralString:
+    head_lock = _HEAD_LOCK if locks_parent else ""
+    parent_lock = _PARENT_LOCK if locks_parent else ""
+    return f"""
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
 ),
@@ -158,10 +176,10 @@ next_seq AS MATERIALIZED (
 -- A head row cannot tell a thread from one deleted under it (upstream's delete_thread
 -- leaves the row; generation 0 is also every adopted thread's); the put's parent still
 -- being there can. The forward and from-the-read arms build on the parent, so both need it.
-parent AS (
+{head_lock}parent AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints
                    WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
-                     AND checkpoint_id = {_FROM}) AS parent_exists
+                     AND checkpoint_id = {_FROM}{parent_lock}) AS parent_exists
 ),
 moved AS (
     UPDATE opc_thread_head h
@@ -251,6 +269,10 @@ UNION ALL
 SELECT NULL, NULL, CASE WHEN refused THEN 'patching_off' ELSE 'fenced' END
 FROM gate WHERE NOT go
 """  # noqa: S608 -- interpolates only this module's fixed fragments
+
+
+PUT_SQL: LiteralString = _put_sql()
+GENERATION_0_PUT_SQL: LiteralString = _put_sql(locks_parent=True)
 
 # The thread's head as committed now, for a fenced put's error message: the put's own
 # statement read it in a snapshot older than the writer that won.
@@ -425,7 +447,11 @@ SELECT (SELECT count(*) FROM checkpoints WHERE thread_id = %(target)s)
 # Returns `refusal`: 'patching_off', 'fenced', or NULL.
 # The leading comment names the statement in `pg_stat_activity`, which cuts it short; `shorten`
 # keeps it.
-def _put_writes_sql(on_conflict: LiteralString) -> LiteralString:
+def _put_writes_sql(
+    on_conflict: LiteralString, *, locks_parent: bool = False
+) -> LiteralString:
+    head_lock = _HEAD_LOCK if locks_parent else ""
+    parent_lock = _PARENT_LOCK if locks_parent else ""
     return f"""/* checkpoint_writes */
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
@@ -435,10 +461,10 @@ next_seq AS MATERIALIZED (
     WHERE %(checkpoint_ns)s = '' AND %(read_id)s::text IS NOT NULL
       AND NOT (SELECT refused FROM refused)
 ),
-parent AS (
+{head_lock}parent AS (
     SELECT EXISTS (SELECT 1 FROM checkpoints
                    WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
-                     AND checkpoint_id = %(token_at)s) AS parent_exists
+                     AND checkpoint_id = %(token_at)s{parent_lock}) AS parent_exists
 ),
 claimed AS (
     UPDATE opc_thread_head h
@@ -502,10 +528,15 @@ FROM gate
 
 # Upstream overwrites only when every write is a special channel (langgraph-checkpoint-postgres
 # 3.2.0, langgraph/checkpoint/postgres/aio.py:328-332).
-UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(
-    "DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type, blob = EXCLUDED.blob"
-)
+_OVERWRITE: LiteralString = "DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type, blob = EXCLUDED.blob"
+UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(_OVERWRITE)
 INSERT_WRITES_SQL: LiteralString = _put_writes_sql("DO NOTHING")
+GENERATION_0_UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(
+    _OVERWRITE, locks_parent=True
+)
+GENERATION_0_INSERT_WRITES_SQL: LiteralString = _put_writes_sql(
+    "DO NOTHING", locks_parent=True
+)
 
 # The order every checkpoint read returns: newest checkpoint first. Thread and namespace
 # break ties, so the order is total and `AFTER` can continue from any row.
@@ -915,10 +946,22 @@ DELTA_HISTORY_LATEST_SQL = delta_history_sql(" ORDER BY checkpoint_id DESC LIMIT
 
 
 # ── delete_thread, prune "delete" ───────────────────────────────────────────────────────
-# One READ COMMITTED transaction: lock the threads' head rows, then delete.
+# One READ COMMITTED transaction: delete the root checkpoints of threads without a head row,
+# lock the others' head rows, then delete the rest.
+
+# A thread only upstream has written has no head row to lock. Its root checkpoints stand in:
+# our first put to it locks the one it goes on from (GENERATION_0_PUT_SQL), so deleting them waits
+# for that put, or the put for this transaction. Sent before DELETE_LOCK_SQL, which then
+# finds the head row of a put this waited for. A delete and not a FOR UPDATE, which would
+# need the UPDATE privilege. It touches no thread with a head row.
+DELETE_ROOTS_SQL: LiteralString = """
+DELETE FROM checkpoints WHERE checkpoint_ns = '' AND thread_id IN (
+    SELECT t FROM unnest(%(thread_ids)s::text[]) t
+    WHERE NOT EXISTS (SELECT 1 FROM opc_thread_head WHERE thread_id = t))
+"""
 
 # Waits out every writer holding a head row (a put's head move, a write's FOR KEY SHARE),
-# taking the rows in one order so two deletes never deadlock.
+# taking the rows in one order so two deletes never deadlock over them.
 DELETE_LOCK_SQL: LiteralString = """
 SELECT 1 FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s)
 ORDER BY thread_id FOR UPDATE

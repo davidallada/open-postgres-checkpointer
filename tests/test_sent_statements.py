@@ -14,9 +14,12 @@ from open_postgres_checkpointer import _sql
     "name",
     [
         "PUT_SQL",
+        "GENERATION_0_PUT_SQL",
         "BASES_SQL",
         "INSERT_WRITES_SQL",
         "UPSERT_WRITES_SQL",
+        "GENERATION_0_INSERT_WRITES_SQL",
+        "GENERATION_0_UPSERT_WRITES_SQL",
         "GET_LATEST_SQL",
         "GET_BY_ID_SQL",
         "GET_LATEST_SKIP_SQL",
