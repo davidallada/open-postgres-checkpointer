@@ -28,11 +28,13 @@ from psycopg import (
     sql,
 )
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg_pool import AsyncConnectionPool
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     CheckpointerError,
+    OpenPostgresCheckpointer,
     SweepReport,
     ThreadConflictError,
     _sql,
@@ -1476,6 +1478,78 @@ async def test_a_thread_whose_delete_deadlocks_is_counted_and_the_pass_goes_on(
     assert report.thread_ids == ("good",)
     assert await root_ids(db, "bad") == ["01"]
     assert await root_ids(db, "good") == []
+
+
+_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("setting", ["statement_timeout", "lock_timeout"])
+async def test_a_thread_whose_delete_times_out_is_counted_and_the_pass_goes_on(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    setting: str,
+    sync: bool,
+) -> None:
+    """It stays the longest idle, so a sweep that ended here would end here every time."""
+    for thread in ("bad", "b", "c"):
+        await put_checkpoint(ours, config(thread), "01")
+    uri = make_conninfo(db, options=f"-c {setting}=1s")
+
+    def sweep_sync() -> SweepReport:
+        with OpenPostgresCheckpointer.from_conn_string(uri) as saver:
+            return saver.sweep_expired(timedelta(0))
+
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_HOLD_BAD)
+        if sync:
+            report = await asyncio.to_thread(sweep_sync)
+        else:
+            async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+                report = await saver.asweep_expired(timedelta(0))
+
+    assert report == SweepReport(swept=2, skipped=0, failed=1, more=False)
+    assert report.thread_ids == ("b", "c")
+    assert await root_ids(db, "bad") == ["01"]
+    (record,) = [r for r in caplog.records if r.name == aio.__name__]
+    assert "'bad'" in record.getMessage()
+
+
+async def test_a_delete_that_is_cancelled_on_the_server_ends_the_sweep(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``pg_cancel_backend`` has the SQLSTATE of a statement timeout."""
+    for thread in ("bad", "b"):
+        await put_checkpoint(ours, config(thread), "01")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_HOLD_BAD)
+        sweep = asyncio.create_task(ours.asweep_expired(timedelta(0)))
+        await wait_for_lock(db, marker="checkpoints")
+        cancelled = await fetch(
+            db,
+            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+        )
+        assert cancelled == [(True,)]
+        with pytest.raises(QueryCanceled, match="user request"):
+            await sweep
+
+    assert await root_ids(db, "bad") == await root_ids(db, "b") == ["01"]
+
+
+async def test_a_timeout_while_the_sweep_looks_for_idle_threads_is_raised(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await put_checkpoint(ours, config("t"), "01")
+    uri = make_conninfo(db, options="-c lock_timeout=1s")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+        await AsyncConnection.connect(db) as holder,
+    ):
+        await holder.execute("LOCK TABLE opc_thread_head")
+        with pytest.raises(LockNotAvailable):
+            await saver.asweep_expired(timedelta(0))
 
 
 async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(

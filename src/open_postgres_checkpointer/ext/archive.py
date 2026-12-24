@@ -15,13 +15,16 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
-from open_postgres_checkpointer._errors import CheckpointerError, PatchError
+from open_postgres_checkpointer._errors import (
+    CheckpointerError,
+    PatchError,
+    timed_out,
+)
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.portability import (
     _StreamReader,  # pyright: ignore[reportPrivateUsage]
     aexport_thread_stream,
 )
-from open_postgres_checkpointer.ext.retention import timed_out
 
 if TYPE_CHECKING:
     from collections.abc import (

@@ -31,6 +31,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `failed`. The error ended the call. As the longest-idle thread goes first, every later call ended there
   too, and one whose delete timed out left another bundle each time
   ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
+- `asweep_expired` and `opc sweep` go on past a thread whose delete runs into such a timeout and count it
+  in `failed`; `asweep_expired` also logs its ID. The error ended the sweep, and as the longest-idle thread
+  goes first, every later sweep ended at the same thread. A loop on `more` should now stop when a call
+  counts only failed threads ([ADR-0079](docs/adr/0079-thinning-goes-on-after-a-timeout.md)).
 - `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
   already gone in, it returned the thread ID although nothing was stored.
 

@@ -11,13 +11,12 @@ from psycopg import DataError, Error
 from psycopg.errors import (
     DeadlockDetected,
     ForeignKeyViolation,
-    LockNotAvailable,
-    QueryCanceled,
     SerializationFailure,
 )
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._errors import timed_out
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -27,16 +26,6 @@ if TYPE_CHECKING:
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
 _log = logging.getLogger(__name__)
-
-
-def timed_out(e: Error) -> bool:
-    """Whether the server's ``statement_timeout`` or ``lock_timeout`` ended the statement,
-    and not ``pg_cancel_backend``, which has the first one's SQLSTATE: only the message, in
-    the server's ``lc_messages``, tells the two apart."""
-    return isinstance(e, LockNotAvailable) or (
-        isinstance(e, QueryCanceled)
-        and e.diag.message_primary == "canceling statement due to statement timeout"
-    )
 
 
 async def prune_each(
