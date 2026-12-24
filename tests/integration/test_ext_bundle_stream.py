@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg import Rollback
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -57,7 +58,7 @@ else:
     from backports import zstd
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable
+    from collections.abc import AsyncIterable, Iterator
 
     from langchain_core.runnables import RunnableConfig
 
@@ -335,6 +336,19 @@ async def _stream(
     return data
 
 
+def _count_inserted(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """How many rows an import has sent, after each batch."""
+    inserted: list[int] = []
+    insert = portability._Import.insert
+
+    async def counting(self: Any, *rows: Any) -> None:
+        await insert(self, *rows)
+        inserted.append(self.rows)
+
+    monkeypatch.setattr(portability._Import, "insert", counting)
+    return inserted
+
+
 @pytest.mark.parametrize("damage", ["cut", "trailing"])
 async def test_damage_found_after_rows_went_in_rolls_them_back(
     ours: AsyncOpenPostgresCheckpointer,
@@ -344,14 +358,7 @@ async def test_damage_found_after_rows_went_in_rolls_them_back(
 ) -> None:
     data = await _stream(ours, monkeypatch)
     heads = await fetch(db, _HEADS)
-    inserted: list[int] = []
-    insert = portability._Import.insert
-
-    async def counting(self: Any, *rows: Any) -> None:
-        await insert(self, *rows)
-        inserted.append(self.rows)
-
-    monkeypatch.setattr(portability._Import, "insert", counting)
+    inserted = _count_inserted(monkeypatch)
 
     with pytest.raises(ValueError, match="invalid export bundle"):
         await aimport_thread_stream(
@@ -361,6 +368,42 @@ async def test_damage_found_after_rows_went_in_rolls_them_back(
         )
 
     assert inserted  # the damage came after rows were in, so a rollback removed them
+    assert not any((await counts(db, "dst")).values())
+    assert await fetch(db, _HEADS) == heads
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_rollback_the_source_raises_reaches_the_caller_and_stores_nothing(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    sync: bool,
+) -> None:
+    """A source that reads another database can raise it. The import's own transaction took it
+    for its own, and the call returned the thread's id."""
+    data = await _stream(ours, monkeypatch)
+    heads = await fetch(db, _HEADS)
+    inserted = _count_inserted(monkeypatch)
+    raised = Rollback()
+
+    def source() -> Iterator[bytes]:
+        yield data[:-20]
+        raise raised
+
+    def import_sync() -> str:
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            return import_thread_stream(saver, source(), target_thread_id="dst")
+
+    importing = (
+        asyncio.to_thread(import_sync)
+        if sync
+        else aimport_thread_stream(ours, source(), target_thread_id="dst")
+    )
+    with pytest.raises(Rollback) as caught:
+        await importing
+
+    assert caught.value is raised
+    assert inserted
     assert not any((await counts(db, "dst")).values())
     assert await fetch(db, _HEADS) == heads
 

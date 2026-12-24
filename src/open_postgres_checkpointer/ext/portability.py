@@ -39,6 +39,7 @@ if sys.version_info >= (3, 14):
 else:
     from backports import zstd
 
+from psycopg import Rollback
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
@@ -583,6 +584,7 @@ async def _import_transaction(
     thread a fresh head row and counts its rows: a put that committed during the import
     shows as a row too many. A block that inserted nothing leaves no head row.
     """
+    raised: Rollback | None = None
     raced_msg = (
         f"thread {target!r} was written to during the import, or the bundle repeats a "
         + f"row key; {operation} wrote nothing"
@@ -597,7 +599,11 @@ async def _import_transaction(
                     msg = f"thread {target!r} already exists; {operation} wrote nothing"
                     raise ValueError(msg)
                 rows = _Import(cur, target)
-                yield rows
+                try:
+                    yield rows
+                except Rollback as e:
+                    raised = e
+                    raise
                 if rows.rows == 0:
                     return  # before IMPORT_HEAD_SQL, which would add a head row
                 await cur.execute(_ext_sql.IMPORT_HEAD_SQL, {"target": target})
@@ -607,6 +613,8 @@ async def _import_transaction(
                     raise ValueError(raced_msg)
         except UniqueViolation as e:
             raise ValueError(raced_msg) from e
+    if raised is not None:  # the caller's, which the transaction took for its own
+        raise raised
 
 
 async def aimport_thread(
@@ -1208,7 +1216,7 @@ async def aimport_thread_stream(
             alone fills the 1 GiB Postgres takes in one statement, a checkpoint whose
             `id` differs from its row's or a repeated row key; or the destination
             thread already has rows or is written to during the import. Nothing is
-            written.
+            written. Nor is it when `chunks` raises: its error reaches the caller.
     """
     if isinstance(chunks, (bytes, bytearray, memoryview, str)):
         msg = f"chunks must be an iterable of bytes chunks, not {type(chunks).__name__}"

@@ -26,6 +26,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aarchive_expired` counts a thread that changed during its export as kept also when the connection
   is lost just then. It raised `psycopg.Rollback`, which is no `psycopg.Error`, and `opc archive` ended
   with a traceback.
+- `ext.aimport_thread_stream` raises a `psycopg.Rollback` that its `chunks` raised. When rows had
+  already gone in, it returned the thread ID although nothing was stored.
 
 ## [1.5.2] - 2026-12-24
 
