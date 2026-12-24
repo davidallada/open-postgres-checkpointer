@@ -5,10 +5,12 @@ read it before cannot write to it, and nothing the undone runs stored is left.""
 from __future__ import annotations
 
 import asyncio
+import itertools
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict
 
 import pytest
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
@@ -30,6 +32,7 @@ from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    _log_reducer,
     all_read_back,
     barrier,
     big_graph,
@@ -58,6 +61,7 @@ from ._lifecycle import (
     wait_for_lock,
 )
 from .conftest import (
+    _MESSAGES_DELTA_REDUCER,
     _Chat,
     _chat_graph,
     _DeltaChat,
@@ -957,6 +961,143 @@ async def test_a_checkpoint_whose_delta_history_was_pruned_is_refused(
     assert await _stored(ours, db, "t") == before
     await arewind_thread(ours, config("t", newest))
     assert await _contents(app, "t") == said
+
+
+class _Titled(TypedDict):
+    messages: Annotated[
+        list[Any], DeltaChannel(_MESSAGES_DELTA_REDUCER, snapshot_frequency=4)
+    ]
+    title: str
+
+
+class _Logged(_Titled):
+    log: Annotated[list[str], DeltaChannel(_log_reducer, snapshot_frequency=5)]
+
+
+def _answer(_state: _Titled) -> dict[str, Any]:
+    return {"messages": [("ai", "answer")]}
+
+
+def _answer_and_log(state: _Logged) -> dict[str, Any]:
+    return {**_answer(state), "log": ["answered"]}
+
+
+def _title(state: _Titled) -> dict[str, Any]:
+    return {"title": f"{len(state['messages'])} messages"}
+
+
+def _titled_graph(schema: type[_Titled] = _Titled) -> Any:
+    """Its last step leaves the messages alone. When the step before stored them whole, the
+    last checkpoint names that value and still counts a step since it."""
+    g: Any = StateGraph(schema)
+    g.add_node("model", _answer if schema is _Titled else _answer_and_log)
+    g.add_node("title", _title)
+    g.add_edge(START, "model")
+    g.add_edge("model", "title")
+    g.add_edge("title", END)
+    return g
+
+
+async def test_a_turn_can_run_again_from_an_input_that_a_prune_left_whole(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The messages were stored whole in the turn before, whose last step left them alone.
+    The input's checkpoint has that version, so it needs nothing the prune deleted."""
+    app = _titled_graph().compile(checkpointer=ours)
+    for text in ("one", "two", "three"):
+        await app.ainvoke(user_message(text), config("t"))
+    said = await _contents(app, "t")
+    await ours.aprune(["t"])
+    target, *_ = await root_ids(db, "t")
+    kept = await app.aget_state(config("t", target))
+    assert kept.next == (START,)
+    assert [m.content for m in kept.values["messages"]] == said[:4]
+
+    await arewind_thread(ours, config("t", target))
+
+    assert await _contents(app, "t") == said[:4]
+    await app.ainvoke(None, config("t"))
+    assert await _contents(app, "t") == said
+
+
+async def _going_on(app: Any, uri: str, thread: str) -> dict[str, tuple[Any, Any]]:
+    """By root checkpoint: the state there, and the one a subgraph with a history of its
+    own goes on from, which is its newest checkpoint before that."""
+    children = await fetch(
+        uri,
+        """SELECT checkpoint_id FROM checkpoints
+           WHERE thread_id = %s AND checkpoint_ns = 'child' ORDER BY checkpoint_id""",
+        (thread,),
+    )
+    states: dict[str, tuple[Any, Any]] = {}
+    for root in await root_ids(uri, thread):
+        child = max((i for (i,) in children if i < root), default=None)
+        state = await app.aget_state(config(thread, root))
+        own = child and await app.aget_state(
+            config(thread, child, checkpoint_ns="child")
+        )
+        states[root] = (state.values, own and (child, own.values))
+    return states
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: _titled_graph(_Logged),  # one can be whole where the other is cut
+        _with_child(_titled_graph(), checkpointer=True),
+    ],
+    ids=["two-channels", "own-history-subgraph"],
+)
+async def test_after_a_prune_only_checkpoints_that_read_as_before_are_rewound_to(
+    ours: AsyncOpenPostgresCheckpointer, db: str, build: Callable[[], Any]
+) -> None:
+    app = build().compile(checkpointer=ours)
+    whole: list[bool] = []
+    # each cuts the history at another step
+    for turns, keep_last in itertools.product(range(2, 8), (1, 3, 4)):
+        thread = f"t{turns}-{keep_last}"
+        await run_turns(app, thread, turns)
+        before = await _going_on(app, db, thread)
+        await ours.aprune([thread], keep_last=keep_last)
+        for root, state in (await _going_on(app, db, thread)).items():
+            rewind = arewind_thread(ours, config(thread, root), dry_run=True)
+            whole.append(state == before[root])
+            if whole[-1]:
+                await rewind
+            else:
+                with pytest.raises(CheckpointerError, match="was pruned"):
+                    await rewind
+    assert set(whole) == {True, False}
+
+
+@pytest.mark.parametrize(
+    "loss",
+    [
+        "DELETE FROM checkpoint_blobs WHERE version = '01'",  # the patch's base
+        "DELETE FROM checkpoint_blobs WHERE version = '02'",
+        # what older releases of upstream store for a version without a value
+        "UPDATE checkpoint_blobs SET type = 'empty', blob = NULL WHERE version = '02'",
+    ],
+    ids=["base", "value", "empty"],
+)
+async def test_a_stored_value_stands_in_for_the_history_only_while_it_reads(
+    ours: AsyncOpenPostgresCheckpointer, db: str, loss: LiteralString
+) -> None:
+    await grow(ours, "t", 3, delta=True)
+    await execute(  # as if the step after a snapshot left the channel alone
+        db,
+        """UPDATE checkpoints SET parent_checkpoint_id = NULL, metadata = metadata ||
+             '{"counters_since_delta_snapshot": {"m": [0, 1]}}'
+           WHERE checkpoint_id = 'c02'""",
+    )
+    assert ("", "m", "02", "opc:zstd-patch:msgpack", "01") in await blob_rows(db, "t")
+    await arewind_thread(ours, config("t", "c02"), dry_run=True)
+
+    # a key keeps a patch's base from being deleted, so only damage does it
+    await execute(db, f"SET session_replication_role = replica; {loss}")
+
+    with pytest.raises(CheckpointerError, match="was pruned"):
+        await arewind_thread(ours, config("t", "c02"), dry_run=True)
 
 
 @pytest.mark.parametrize("durability", ["async", "exit"])

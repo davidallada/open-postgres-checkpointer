@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from datetime import timedelta
 
@@ -10,6 +11,7 @@ import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection
 from psycopg.conninfo import make_conninfo
+from psycopg.errors import QueryCanceled
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -35,6 +37,8 @@ from ._lifecycle import (
 )
 
 pytestmark = pytest.mark.integration
+
+_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
 
 
 async def test_only_idle_threads_are_thinned_and_what_stays_reads_back(
@@ -235,6 +239,75 @@ async def test_a_thread_whose_prune_deadlocks_is_counted_and_the_pass_goes_on(
         )
         assert await all_read_back(saver, "bad") == 3
         assert await all_read_back(saver, "good") == 1
+
+
+@pytest.mark.parametrize("setting", ["statement_timeout", "lock_timeout"])
+async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    setting: str,
+) -> None:
+    """Every pass goes in ``thread_id`` order, so one that ended here would never reach the
+    threads after it."""
+    for thread in ("a", "bad", "c"):
+        await grow(ours, thread, 3)
+    uri = make_conninfo(db, options=f"-c {setting}=1s")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+        await AsyncConnection.connect(db) as holder,
+    ):
+        await holder.execute(_HOLD_BAD)
+        with caplog.at_level(
+            logging.WARNING, "open_postgres_checkpointer.ext.retention"
+        ):
+            report = await asweep_thin(saver, timedelta(0), keep_last=1)
+
+    assert report == ThinReport(
+        thread_ids=("a", "c"), failed=1, more=False, last_thread_id="c"
+    )
+    assert await all_read_back(ours, "bad") == 3
+    (record,) = caplog.records
+    assert "'bad'" in record.getMessage()
+
+
+async def test_a_thread_with_a_format_postgres_cannot_read_fails_alone(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread in ("bad", "good"):
+        await grow(ours, thread, 3)
+    await execute(
+        db,
+        """UPDATE checkpoints SET checkpoint = checkpoint || '{"v": "four"}'
+           WHERE thread_id = 'bad'""",
+    )
+
+    report = await asweep_thin(ours, timedelta(0), keep_last=1)
+
+    assert (report.thread_ids, report.failed) == (("good",), 1)
+
+
+async def test_a_prune_that_is_cancelled_on_the_server_ends_the_pass(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``pg_cancel_backend`` has the SQLSTATE of a statement timeout, but someone meant the
+    pass to stop: it prunes no other thread."""
+    for thread in ("a", "bad", "c"):
+        await grow(ours, thread, 3)
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_HOLD_BAD)
+        thin = asyncio.create_task(asweep_thin(ours, timedelta(0), keep_last=1))
+        await wait_for_lock(db, marker="checkpoints")
+        cancelled = await fetch(
+            db,
+            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+        )
+        assert cancelled == [(True,)]
+        with pytest.raises(QueryCanceled, match="user request"):
+            await thin
+
+    assert [len(await root_ids(db, t)) for t in ("a", "bad", "c")] == [1, 3, 3]
 
 
 async def test_the_sync_twin_passes_every_argument_on(
