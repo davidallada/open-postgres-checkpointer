@@ -17,6 +17,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without the values that run had not changed. Now the delete takes what the run saved with it, or the run
   raises `ThreadConflictError`; rarely, one of the two raises `psycopg.errors.DeadlockDetected`, and
   nothing is half-deleted ([ADR-0078](docs/adr/0078-first-put-and-delete-meet-at-the-parent.md)).
+- `ext.arewind_thread` no longer refuses a checkpoint of a pruned thread whose `DeltaChannel` values are
+  stored whole. It took them for lost when a step since had left the channel alone.
 
 ## [1.5.2] - 2026-12-24
 
