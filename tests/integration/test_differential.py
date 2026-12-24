@@ -567,7 +567,7 @@ def _read_a_patch_as_its_base(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _write_no_side_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     """Patches stored without the row that names their base."""
-    old = "JOIN unnest(%(patch_channels)s::text[]"
+    old = "JOIN unnest((SELECT %(patch_channels)s::text[])"
     monkeypatch.setattr(
         _sql,
         "PUT_SQL",
