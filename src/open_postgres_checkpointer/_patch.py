@@ -497,7 +497,7 @@ class Base:
     """The length of the stored blob, compressed or not."""
     xid: str | None = None
     """The `xmin` of the stored row: the transaction that wrote it. Another process can
-    store another row under the same version, but never with the same `xmin`. None until the
+    store another row under the same version, but that one has another `xmin`. None until the
     row is stored, and the database accepts no patch on such a base (ADR-0080)."""
 
     @classmethod

@@ -65,8 +65,8 @@ A refused `put` first reads the base rows again. If they still hold the same byt
   is 3,898.
 - After `compact` or `rehydrate` rewrote a base, a warm saver's next read of the thread takes one more round trip.
 - `SaverStats.fk_retries` counts these refusals too.
-- If a generic plan was cached while an analysed `checkpoint_blobs` fit in one page, the lookup scans the table until its next `ANALYZE`.
-  The foreign key's own check and `GET_LATEST_SQL` already do.
+- Where the last `ANALYZE` saw a table that fits in one page, or one row per thread, the lookup can read the
+  whole table, or every row of the thread, until the next one. The foreign key's own check already does.
 - **Not covered:** a version of this saver from before this change, running beside this one, as in a rolling
   deploy; and a base replaced while the `put` waits or runs, on a thread whose head row the delete left in place or
   that has none. Upstream's delete leaves it, and so do `arewind_thread`, `aprune` and `adelete_for_runs`. The delete

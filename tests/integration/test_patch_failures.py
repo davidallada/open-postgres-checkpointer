@@ -15,7 +15,7 @@ import random
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, LiteralString, TypedDict
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
@@ -44,6 +44,7 @@ from ._lifecycle import (
     PATCH_TYPE,
     all_read_back,
     config,
+    execute,
     fetch,
     grow,
     messages,
@@ -295,6 +296,33 @@ async def test_a_put_that_waited_for_its_threads_replacement_does_not_trust_its_
 
     assert await all_read_back(fresh_reader, "t", ns) == 2
     assert await _patched_on(db, "t") == {}
+
+
+async def test_a_base_replaced_again_while_its_put_is_sent_again_gets_a_full_copy(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The base's row was replaced by one with the same value, so the refused put sends the
+    same patch again. By then the row has been replaced once more."""
+    replace = "UPDATE checkpoint_blobs SET blob = blob WHERE thread_id = 't'"
+    last = await put_step(ours, config("t"), 1, step_value(1))
+    await execute(db, replace)
+    fetch_rows = ours._fetch
+
+    async def then_replaced(query: LiteralString, params: Any) -> Any:
+        rows = await fetch_rows(query, params)
+        if query == _sql.HELD_BASES_SQL:
+            await execute(db, replace)
+        return rows
+
+    monkeypatch.setattr(ours, "_fetch", then_replaced)
+    last = await put_step(ours, last, 2, step_value(2))
+    await put_step(ours, last, 3, step_value(3))
+
+    assert await all_read_back(fresh_reader, "t") == 3
+    assert await _patched_on(db, "t") == {"03": "02"}  # 02 is stored whole
 
 
 async def _thread_to_copy(
