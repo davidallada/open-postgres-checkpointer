@@ -682,7 +682,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   in the database, so do not schedule it with every sweep.
 
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
-or `.pgpass`, avoiding credentials in process arguments.
+or `.pgpass`, avoiding credentials in process arguments. In a URI, write an `@` in the password as `%40`
+and a `/` as `%2F`: otherwise libpq takes the rest of the password for the host, so the commands refuse
+a URI that looks like that, without printing it.
 
 ### Checking a database (`opc status`)
 

@@ -15,6 +15,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `SystemExit` raised in a `configure`, `reset` or `reconnect_failed` callback that the sync saver got in
   `pool_kwargs` no longer makes every call wait forever. The pool logs it and goes on, as with any
   other error in the callback.
+- The commands refuse a connection URI whose password holds a plain `@` or `/`, and say to write it as
+  `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it.
 
 ## [1.5.2] - 2026-12-24
 

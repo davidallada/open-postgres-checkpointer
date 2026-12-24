@@ -19,6 +19,7 @@ from open_postgres_checkpointer import (
     MigrationError,
     SweepReport,
     __version__,
+    _console,
     _migrations,
 )
 from open_postgres_checkpointer import calibrate as calibrate_module
@@ -801,8 +802,9 @@ _DATABASE_COMMANDS = {
         "postgresql://u:not-a-real-pw@[::1/db",
         "postgresql://u:not-a-real-pw@[::1]x/db",
         "host=h password=two not-a-real-pw",
+        "postgresql://u:two@not-a-real-pw@h/db",
     ],
-    ids=["open-bracket", "after-bracket", "unquoted-space"],
+    ids=["open-bracket", "after-bracket", "unquoted-space", "plain-at"],
 )
 def test_a_malformed_conninfo_is_refused_without_its_password(
     capsys: pytest.CaptureFixture[str], command: str, conninfo: str
@@ -815,6 +817,39 @@ def test_a_malformed_conninfo_is_refused_without_its_password(
     assert "the connection string is malformed" in err
     leaked = "not-a-real-pw" in err
     assert not leaked, "stderr holds the password"
+
+
+@pytest.mark.parametrize(
+    "password", ["a@b", "a@b@c", "@a", "a@b:c", "a:b@c", "a@b/c", "a/b@c", "a@b#c"]
+)
+def test_a_uri_libpq_splits_inside_the_password_is_refused(password: str) -> None:
+    """Else libpq looks for a host named after the rest of the password, and says so."""
+    with pytest.raises(psycopg.ProgrammingError, match="write an '@'") as refused:
+        _console.check_conninfo(f"postgresql://u:{password}@h.invalid/db")
+    assert "h.invalid" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "conninfo",
+    [
+        "",
+        "postgresql://",
+        "postgresql://h/db",
+        "postgresql://u@h:5432,[::1]:5433/db",
+        "postgresql://u:a%40b%2Fc@h/db",
+        "postgresql://u:a?b@h/db",
+        "postgresql://u:p@h/db@x",
+        "postgresql://u:p@h/a%40b%2Fc",
+        "postgresql://u:p@h/db?application_name=a@b/c",
+        "postgresql://u:p@/db?host=/a@b/c",
+        "host=h user=u password=a@b/c:d",
+    ],
+)
+def test_a_conninfo_libpq_reads_as_meant_is_taken(
+    monkeypatch: pytest.MonkeyPatch, conninfo: str
+) -> None:
+    monkeypatch.setenv("PGPASSWORD", "a@b/c")
+    _console.check_conninfo(conninfo)
 
 
 @pytest.mark.parametrize("command", _DATABASE_COMMANDS)
