@@ -1,6 +1,14 @@
-"""Errors this package raises on purpose, so a caller can tell them from a database failure."""
+"""Errors this package raises on purpose, so a caller can tell them from a database failure,
+and which of those failures was a timeout."""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from psycopg.errors import LockNotAvailable, QueryCanceled
+
+if TYPE_CHECKING:
+    from psycopg import Error
 
 
 class CheckpointerError(Exception):
@@ -59,3 +67,13 @@ class ThreadConflictError(CheckpointerError):
     ``durability="sync"`` stops the run at the refused put. The application decides
     whether to read the thread again and re-run on top of the winner.
     """
+
+
+def timed_out(e: Error) -> bool:
+    """Whether the server's ``statement_timeout`` or ``lock_timeout`` ended the statement,
+    and not ``pg_cancel_backend``, which has the first one's SQLSTATE: only the message, in
+    the server's ``lc_messages``, tells the two apart."""
+    return isinstance(e, LockNotAvailable) or (
+        isinstance(e, QueryCanceled)
+        and e.diag.message_primary == "canceling statement due to statement timeout"
+    )

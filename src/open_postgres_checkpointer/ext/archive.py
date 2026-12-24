@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing, closing
+from contextlib import aclosing, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
@@ -15,7 +15,11 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
-from open_postgres_checkpointer._errors import CheckpointerError, PatchError
+from open_postgres_checkpointer._errors import (
+    CheckpointerError,
+    PatchError,
+    timed_out,
+)
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.portability import (
     _StreamReader,  # pyright: ignore[reportPrivateUsage]
@@ -48,6 +52,22 @@ class _UnimportableError(CheckpointerError):
     """An import would refuse the bundle, so it must not become the thread's only copy."""
 
 
+class _ThreadTimeoutError(CheckpointerError):
+    """A statement about one thread ran into the server's timeout. A type of its own, since
+    `write` may raise the same `psycopg` error for its own database, which ends the call."""
+
+
+@contextmanager
+def _thread_timeouts() -> Generator[None]:
+    """Raise a server timeout in the block as ``_ThreadTimeoutError``."""
+    try:
+        yield
+    except psycopg.Error as e:
+        if timed_out(e):
+            raise _ThreadTimeoutError(str(e)) from e
+        raise
+
+
 class _ExitError(Exception):
     """Carries a `SystemExit` or `KeyboardInterrupt` that the sync saver's `write` or
     `discard` raised, its only argument, to the caller. Raised on the saver's loop, either
@@ -66,8 +86,9 @@ class ArchiveReport:
     (`langgraph-checkpoint-postgres` wrote it)."""
     failed: tuple[str, ...]
     """Threads left whole because a stored value could not be read (`PatchError`), an import
-    would refuse the bundle (a value of 1 GiB), or the delete failed with
-    `ForeignKeyViolation`, `SerializationFailure` or `DeadlockDetected`."""
+    would refuse the bundle (a value of 1 GiB), the delete failed with
+    `ForeignKeyViolation`, `SerializationFailure` or `DeadlockDetected`, or the export or the
+    delete ran into the server's `statement_timeout` or `lock_timeout`."""
     more: bool
     """Whether idle threads are left that this call did not try."""
 
@@ -104,7 +125,8 @@ async def aarchive_expired(
     used again after its thread was archived.
 
     An error from `write` or `discard` ends the call. The thread it was called for is not
-    deleted; threads archived before it are.
+    deleted; threads archived before it are. A statement cancelled on the server
+    (`pg_cancel_backend`) ends the call too.
 
     Import a bundle with
     [`aimport_thread_stream`][open_postgres_checkpointer.ext.aimport_thread_stream]. A head
@@ -121,7 +143,8 @@ async def aarchive_expired(
             as `asweep_expired` matches.
         max_threads: Most threads to archive or keep in this call. One that fails does not
             count: it stays the longest idle, so it would take the place of another thread in
-            every call.
+            every call. While every delete times out, as under a lock on a whole table, one
+            call can thus write and discard the bundle of every idle thread.
 
     Raises:
         ValueError: `idle_for` is negative, `max_threads` is below 1, or `write` returned
@@ -187,23 +210,29 @@ async def _archive_expired(
         # 1. The rows as they are before the export: its snapshot is later, so a row
         # written in between is in the bundle but not here, and the thread is kept.
         rows: str | None = ""  # no thread's: only refreshes the head row
-        if not candidate["has_newer_root"]:
-            ((rows,),) = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
-                _ext_sql.ARCHIVE_ROWS_SQL, {"thread_id": thread_id}
-            )
-        # 2. The bundle.
-        if rows:
-            try:
-                if not await _write_bundle(saver, thread_id, write):
-                    rows = None  # deleted since: at most its head row is left
-            except (PatchError, _UnimportableError):
-                failed.append(thread_id)
-                continue
+        try:
+            if not candidate["has_newer_root"]:
+                with _thread_timeouts():
+                    ((rows,),) = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
+                        _ext_sql.ARCHIVE_ROWS_SQL, {"thread_id": thread_id}
+                    )
+            # 2. The bundle.
+            if rows and not await _write_bundle(saver, thread_id, write):
+                rows = None  # deleted since: at most its head row is left
+        except (PatchError, _UnimportableError, _ThreadTimeoutError):
+            failed.append(thread_id)
+            continue
         # 3. The delete. Only these errors say it surely did not commit; after any other
         # the bundle may be the last copy, so it stays.
         try:
-            deleted = await _delete_unchanged(saver, candidate, idle_for, rows)
-        except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
+            with _thread_timeouts():
+                deleted = await _delete_unchanged(saver, candidate, idle_for, rows)
+        except (
+            ForeignKeyViolation,
+            SerializationFailure,
+            DeadlockDetected,
+            _ThreadTimeoutError,
+        ):
             deleted = False
             failed.append(thread_id)
         else:
@@ -230,6 +259,10 @@ async def _write_bundle(
     whole = False
     source = aexport_thread_stream(saver, thread_id)
 
+    async def read() -> bytes | None:
+        with _thread_timeouts():
+            return await anext(source, None)
+
     async def bundle(first: bytes) -> AsyncGenerator[bytes]:
         nonlocal whole
         reader = _StreamReader()
@@ -238,12 +271,12 @@ async def _write_bundle(
             while chunk is not None:
                 await _read_back(reader, chunk)
                 yield chunk
-                chunk = await anext(source, None)
+                chunk = await read()
         await _read_back(reader, None)
         whole = True
 
     async with aclosing(source):
-        first = await anext(source, None)
+        first = await read()
         if first is None:
             return False
         async with aclosing(bundle(first)) as chunks:
@@ -289,19 +322,22 @@ async def _delete_unchanged(
         "idle_for": idle_for,
     }
     deleted = False
-    async with (
-        saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
-        _connection.read_committed(conn),
-        conn.cursor(row_factory=tuple_row) as cur,
-    ):
-        await cur.execute(_core_sql.SWEEP_LOCK_SQL, params)
-        if await cur.fetchone() is None:
-            return False  # a writer holds the head row, or moved it since the pick
-        await cur.execute(_ext_sql.ARCHIVE_DELETE_SQL, params)
-        gone, deleted_rows = cast("tuple[bool, str | None]", await cur.fetchone())
-        if gone and deleted_rows != rows:
-            raise psycopg.Rollback
-        deleted = gone
+    # the transaction lets Rollback out when the connection is lost before the ROLLBACK
+    # ends; the server then rolls back by itself
+    with suppress(psycopg.Rollback):
+        async with (
+            saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
+            _connection.read_committed(conn),
+            conn.cursor(row_factory=tuple_row) as cur,
+        ):
+            await cur.execute(_core_sql.SWEEP_LOCK_SQL, params)
+            if await cur.fetchone() is None:
+                return False  # a writer holds the head row, or moved it since the pick
+            await cur.execute(_ext_sql.ARCHIVE_DELETE_SQL, params)
+            gone, deleted_rows = cast("tuple[bool, str | None]", await cur.fetchone())
+            if gone and deleted_rows != rows:
+                raise psycopg.Rollback
+            deleted = gone
     if deleted:
         saver._base_cache.drop_threads({candidate["thread_id"]})  # pyright: ignore[reportPrivateUsage]
     return deleted

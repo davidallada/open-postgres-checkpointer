@@ -124,7 +124,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |
 | [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Proposed |
 | [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Proposed |
-| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Proposed |
+| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Proposed (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md)) |
 | [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |
 | [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Proposed |
 | [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed |
@@ -133,4 +133,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0076](0076-deleting-the-newest-run-moves-the-fence.md) | Deleting a thread's newest run moves the fence | Accepted |
 | [0077](0077-a-subgraphs-own-history-outlives-its-run.md) | A subgraph's own history outlives the run that stored it | Accepted |
 | [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |
+| [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed |
 | [0080](0080-a-patch-names-the-row-it-was-made-against.md) | A patch is stored only on the row it was made against | Accepted |

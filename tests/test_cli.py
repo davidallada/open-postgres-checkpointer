@@ -315,23 +315,28 @@ def test_cli_sweep_loops_batches_respects_max_threads_and_formats_output(
     ]
 
 
-def test_cli_sweep_dry_run_calls_once_without_looping(
+def test_cli_sweep_dry_run_stops_at_its_bound(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """More threads always wait, as nothing is deleted. A pass makes up for skipped ones."""
     calls: list[tuple[timedelta, int, bool]] = []
+    skipped = [2, 0]
 
     class _FakeSaver:
-        async def asweep_expired(
+        async def _sweep_expired(
             self,
             idle_for: timedelta,
             *,
-            max_threads: int = 100,
-            dry_run: bool = False,
-            filter: dict[str, Any] | None = None,  # noqa: A002 -- the saver's name
+            max_threads: int,
+            dry_run: bool,
+            filter: dict[str, Any] | None,  # noqa: A002 -- the saver's name
+            left_alone: set[str] | None,
         ) -> SweepReport:
             assert filter is None
+            assert left_alone is not None
             calls.append((idle_for, max_threads, dry_run))
-            return SweepReport(swept=50, skipped=2, failed=0, more=True)
+            skip = skipped.pop(0) if skipped else 0
+            return SweepReport(max_threads - skip, skipped=skip, failed=0, more=True)
 
     @asynccontextmanager
     async def fake_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_FakeSaver]:
@@ -351,16 +356,16 @@ def test_cli_sweep_dry_run_calls_once_without_looping(
         "skipped": 2,
         "failed": 0,
         "more": True,
-        "batches": 1,
+        "batches": 2,
         "dry_run": True,
     }
-    assert calls == [(timedelta(days=7), 50, True)]
+    assert calls == [(timedelta(days=7), 50, True), (timedelta(days=7), 2, True)]
 
     # Default text formatting for dry-run
     calls.clear()
     cli_module.main(["sweep", "--older-than", "7d", "--dry-run"])
     out = capsys.readouterr().out
-    assert "Dry run: would sweep 50 thread(s)" in out
+    assert "Dry run: would sweep 100 thread(s)" in out
     assert calls == [(timedelta(days=7), cli_module.DEFAULT_SWEEP_BATCH_SIZE, True)]
 
 

@@ -12,6 +12,7 @@ from datetime import timedelta
 
 import pytest
 from psycopg import AsyncConnection
+from psycopg.conninfo import make_conninfo
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -178,7 +179,8 @@ async def test_opc_forwards_calibrate_and_rehydrate_subcommands(db: str) -> None
 
 @pytest.mark.parametrize("fate", ["locked", "failing"])
 @pytest.mark.parametrize(
-    ("max_threads", "swept", "more"), [(None, 13, False), (12, 11, True)]
+    ("max_threads", "swept", "more"),
+    [(None, 13, False), (13, 13, False), (12, 12, True), (1, 1, True)],
 )
 async def test_opc_sweep_tries_a_thread_it_cannot_delete_once(
     db: str, fate: str, max_threads: int | None, swept: int, more: bool
@@ -204,6 +206,53 @@ async def test_opc_sweep_tries_a_thread_it_cannot_delete_once(
     assert summary.failed == (1 if fate == "failing" else 0)
     assert summary.more is more
     assert await root_ids(db, "t00") == ["01"]
+
+
+@pytest.mark.parametrize("fate", ["locked", "failing"])
+async def test_opc_sweep_tries_each_thread_once_when_it_can_delete_none(
+    db: str, fate: str
+) -> None:
+    threads = ["t0", "t1", "t2", "t3", "t4"]
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for thread in threads:
+            await put_checkpoint(saver, config(thread), "01")
+    if fate == "failing":  # as with a table of the application's own
+        await execute(
+            db,
+            """CREATE TABLE app (t text, ns text, id text,
+                                 FOREIGN KEY (t, ns, id) REFERENCES checkpoints)""",
+        )
+        await execute(
+            db,
+            """INSERT INTO app
+               SELECT thread_id, checkpoint_ns, checkpoint_id FROM checkpoints""",
+        )
+
+    async with await AsyncConnection.connect(db) as holder:
+        if fate == "locked":
+            await holder.execute("SELECT FROM opc_thread_head FOR UPDATE")
+        summary = await _sweep(db, older_than=timedelta(0), batch_size=3, max_threads=2)
+
+    assert (summary.swept, summary.more, summary.batches) == (0, False, 3)
+    tried = summary.skipped if fate == "locked" else summary.failed
+    assert tried == summary.skipped + summary.failed == len(threads)
+
+
+async def test_opc_sweep_names_a_thread_whose_delete_times_out(db: str) -> None:
+    """It takes no place of ``--max-threads``, and the exit code stays 0."""
+    await _put_idle(db, "bad", "b", "c")  # the longest idle first
+    uri = make_conninfo(db, options="-c lock_timeout=1s")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(
+            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+        )
+        proc = _run_opc("sweep", uri, "--older-than=1h", "--max-threads=2", "--json")
+
+    assert proc.stderr.startswith("opc sweep: thread 'bad' was not swept: ")
+    assert proc.stderr.count("'bad'") == 1  # tried once
+    summary = json.loads(proc.stdout)
+    assert (proc.returncode, summary["swept"], summary["failed"]) == (0, 2, 1)
+    assert await root_ids(db, "bad") == ["01"]
 
 
 async def test_opc_sweep_goes_past_a_batch_of_locked_threads(db: str) -> None:
@@ -247,6 +296,51 @@ async def test_opc_sweep_filter_deletes_only_the_matching_threads(db: str) -> No
     assert await fetch(db, "SELECT DISTINCT thread_id FROM checkpoints") == [("b1",)]
 
 
+async def test_opc_sweep_dry_run_names_as_many_threads_as_the_sweep_deletes(
+    db: str,
+) -> None:
+    """The longest idle threads hold a root checkpoint newer than their head, so they are
+    skipped. Those do not count towards --max-threads, with --dry-run no more than without."""
+    await _put_idle(db, "a", "b", "c", "d", "e")
+    await execute(
+        db, "UPDATE opc_thread_head SET head_id = '00' WHERE thread_id IN ('a', 'b')"
+    )
+    sweep = ("sweep", db, "--older-than", "1h", "--max-threads", "2", "--json")
+
+    preview = _run_opc(*sweep, "--dry-run")
+    swept = _run_opc(*sweep)
+
+    assert (preview.returncode, swept.returncode) == (0, 0)
+    assert json.loads(swept.stdout) == json.loads(preview.stdout) | {"dry_run": False}
+    assert json.loads(swept.stdout)["swept"] == 2
+    assert await fetch(
+        db, "SELECT DISTINCT thread_id FROM checkpoints ORDER BY thread_id"
+    ) == [("a",), ("b",), ("e",)]
+
+
+async def test_opc_sweep_prints_an_error_after_a_delete_without_a_traceback(
+    db: str,
+) -> None:
+    await _put_idle(db, "a", "bad", "c")
+    await execute(
+        db,
+        """CREATE FUNCTION no() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'kept by the app'; END $$""",
+    )
+    await execute(
+        db,
+        """CREATE TRIGGER keep BEFORE DELETE ON checkpoints FOR EACH ROW
+           WHEN (OLD.thread_id = 'bad') EXECUTE FUNCTION no()""",
+    )
+
+    proc = _run_opc("sweep", db, "--older-than", "1h")
+
+    assert proc.returncode == 1
+    assert "opc sweep: asweep_expired stopped after it deleted 1 threads" in proc.stderr
+    assert "opc sweep: kept by the app" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
 async def test_opc_thin_keeps_the_latest_checkpoints_of_matching_idle_threads(
     db: str,
 ) -> None:
@@ -275,6 +369,20 @@ async def test_opc_thin_keeps_the_latest_checkpoints_of_matching_idle_threads(
     assert await root_ids(db, "a-idle") == ["02", "03"]
     for untouched in ("a-busy", "b-idle"):
         assert await root_ids(db, untouched) == ["01", "02", "03"]
+
+
+async def test_opc_thin_names_a_thread_whose_prune_times_out(db: str) -> None:
+    await _put_idle(db, "a", "bad", "c", checkpoints=2)
+    uri = make_conninfo(db, options="-c lock_timeout=1s")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(
+            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+        )
+        proc = _run_opc("thin", uri, "--older-than=1h", "--keep-last=1", "--json")
+
+    assert proc.stderr.startswith("opc thin: thread 'bad' was not thinned: ")
+    summary = json.loads(proc.stdout)
+    assert (proc.returncode, summary["thinned"], summary["failed"]) == (0, 2, 1)
 
 
 async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(

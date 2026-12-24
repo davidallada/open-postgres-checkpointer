@@ -10,13 +10,11 @@ from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from psycopg import DataError, Error
-from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.retention import CONFLICTS, prune_each
+from open_postgres_checkpointer.ext.retention import prune_each
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -27,15 +25,6 @@ if TYPE_CHECKING:
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
 _log = logging.getLogger(__name__)
-
-
-class _StatementTimeout(Error):
-    """A `QueryCanceled` that was a timeout, not someone cancelling the statement."""
-
-
-#: What can fail one thread's prune on every pass, unlike a conflict: a ``ts`` that is not a
-#: time, and a statement or lock timeout that a long history or a held row runs into.
-_LASTING = (DataError, _StatementTimeout, LockNotAvailable)
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,24 +193,15 @@ async def sweep_threads(
 
     async def prune(thread_id: str) -> None:
         nonlocal deleted
-        try:
-            try:
-                deleted += await aprune_older_than(
-                    saver, [thread_id], age, keep_last=keep_last
-                )
-            except QueryCanceled as e:
-                # pg_cancel_backend raises it too; only the message tells them apart
-                if (
-                    e.diag.message_primary
-                    != "canceling statement due to statement timeout"
-                ):
-                    raise
-                raise _StatementTimeout(*e.args) from e
-        except _LASTING as e:
-            _log.warning("thread %r was not pruned by age: %s", thread_id, e)
-            raise
+        deleted += await aprune_older_than(saver, [thread_id], age, keep_last=keep_last)
 
-    pruned = await prune_each(thread_ids, prune, failures=(*CONFLICTS, *_LASTING))
+    pruned = await prune_each(
+        thread_ids,
+        prune,
+        lambda thread_id, e: _log.warning(
+            "thread %r was not pruned by age: %s", thread_id, e
+        ),
+    )
     return AgeSweepReport(
         threads=len(pruned),
         deleted=deleted,

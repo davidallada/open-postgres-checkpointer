@@ -114,7 +114,8 @@ class SweepSummary:
     """Candidates left alone (locked by a put, changed, or holding a newer root checkpoint)."""
     failed: int
     """Candidates whose delete failed with ``ForeignKeyViolation``, ``SerializationFailure``
-    or ``DeadlockDetected``."""
+    or ``DeadlockDetected``, or ran into the server's ``statement_timeout`` or
+    ``lock_timeout``."""
     more: bool
     """Whether more idle threads remain past this invocation."""
     batches: int
@@ -434,41 +435,24 @@ async def _sweep(
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
     ) as saver:
-        if dry_run:
-            # A dry run never clears `more`, so it must run once rather than loop.
-            limit = batch_size if max_threads is None else max_threads
-            report = await saver.asweep_expired(
-                older_than, max_threads=limit, dry_run=True, filter=metadata_filter
-            )
-            return SweepSummary(
-                swept=report.swept,
-                skipped=report.skipped,
-                failed=report.failed,
-                more=report.more,
-                batches=1,
-                dry_run=True,
-            )
-
+        # without --max-threads, a dry run previews one batch and a sweep takes them all
+        bound = batch_size if dry_run and max_threads is None else max_threads
         total_swept = 0
         total_skipped = 0
         total_failed = 0
         batches = 0
-        processed = 0
         more = False
-        # skipped or failed once; a locked thread stays the longest idle, so without
-        # this every batch would pick it again
+        # skipped or failed once, or previewed; a locked thread stays the longest idle, so
+        # without this every batch would pick it again
         left_alone: set[str] = set()
 
         while True:
-            limit = (
-                batch_size
-                if max_threads is None
-                else min(batch_size, max_threads - processed)
-            )
+            # one left alone does not count: it would take the same place in every run
+            left = batch_size if bound is None else bound - total_swept
             report = await saver._sweep_expired(  # pyright: ignore[reportPrivateUsage]
                 older_than,
-                max_threads=limit,
-                dry_run=False,
+                max_threads=left if dry_run else min(batch_size, left),
+                dry_run=dry_run,
                 filter=metadata_filter,
                 left_alone=left_alone,
             )
@@ -477,11 +461,8 @@ async def _sweep(
             total_failed += report.failed
             batches += 1
             more = report.more
-            processed += report.swept + report.skipped + report.failed
 
-            if not more:
-                break
-            if max_threads is not None and processed >= max_threads:
+            if not more or total_swept == bound:
                 break
 
         return SweepSummary(
@@ -490,7 +471,7 @@ async def _sweep(
             failed=total_failed,
             more=more,
             batches=batches,
-            dry_run=False,
+            dry_run=dry_run,
         )
 
 
@@ -790,7 +771,8 @@ async def _archive(
         conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
     ) as saver:
         while True:
-            tried = len(archived) + len(kept) + len(failed)
+            # one that failed stays the longest idle: counted, it would take a place each run
+            done = len(archived) + len(kept)
             report = await archive._archive_expired(  # pyright: ignore[reportPrivateUsage]
                 saver,
                 older_than,
@@ -799,7 +781,7 @@ async def _archive(
                 filter=metadata_filter,
                 max_threads=DEFAULT_SWEEP_BATCH_SIZE
                 if max_threads is None
-                else min(DEFAULT_SWEEP_BATCH_SIZE, max_threads - tried),
+                else min(DEFAULT_SWEEP_BATCH_SIZE, max_threads - done),
                 left_alone=left_alone,
             )
             archived += [
@@ -808,8 +790,7 @@ async def _archive(
             kept += report.kept
             failed += report.failed
             batches += 1
-            tried = len(archived) + len(kept) + len(failed)
-            if not report.more or tried == max_threads:
+            if not report.more or len(archived) + len(kept) == max_threads:
                 return {
                     "archived": archived,
                     "kept": kept,
@@ -1263,8 +1244,8 @@ def _build_parser() -> tuple[
         default=None,
         metavar="N",
         help=(
-            "maximum idle threads to process in this invocation (default: unlimited; "
-            + "in --dry-run mode, caps the single preview pass instead of --batch-size)"
+            "maximum idle threads to delete in this invocation; one that is skipped or "
+            + "fails does not count (default: unlimited; --batch-size with --dry-run)"
         ),
     )
     sweep_parser.add_argument(
@@ -1540,7 +1521,10 @@ def _add_archive_parser(
         type=int,
         default=None,
         metavar="N",
-        help="maximum idle threads to process in this invocation (default: unlimited)",
+        help=(
+            "maximum idle threads to archive or keep in this invocation; one that fails "
+            + "does not count (default: unlimited)"
+        ),
     )
     archive_parser.set_defaults(run=_run_archive, parser=archive_parser)
 
@@ -1799,6 +1783,23 @@ def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
         sys.exit(130)
 
 
+@contextmanager
+def _warnings_on_stderr(label: str, logger: str) -> Generator[None]:
+    """Print the warnings of ``logger``, which the library's own handler drops. An error
+    that one carries is printed without its traceback, as ``_run_async`` prints errors."""
+    formatter = logging.Formatter(f"opc {label}: %(message)s")
+    formatter.formatException = lambda ei: f"opc {label}: {ei[1]}"
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(formatter)
+    log = logging.getLogger(logger)
+    log.addHandler(handler)
+    try:
+        yield
+    finally:
+        log.removeHandler(handler)
+
+
 def _forward(
     subcommand: str,
     entry: Callable[[Sequence[str] | None], None],
@@ -1817,15 +1818,8 @@ def _forward(
 
 def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) -> None:
     conn_kwargs = _conn_kwargs_from_args(args, setup_parser)
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.WARNING)
-    handler.setFormatter(logging.Formatter("opc setup: %(message)s"))
-    migration_log = logging.getLogger(_migrations.__name__)
-    migration_log.addHandler(handler)
-    try:
+    with _warnings_on_stderr("setup", _migrations.__name__):
         result = _run_async("setup", _setup(args.conninfo, conn_kwargs=conn_kwargs))
-    finally:
-        migration_log.removeHandler(handler)
 
     if args.as_json:
         sys.stdout.write(f"{json.dumps(result, indent=2)}\n")
@@ -1838,6 +1832,8 @@ def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) 
 
 
 def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) -> None:
+    from open_postgres_checkpointer import aio
+
     try:
         older_than = parse_duration(args.older_than)
     except ValueError as e:
@@ -1849,18 +1845,19 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
     metadata_filter = _filter_from_args(args, sweep_parser)
     conn_kwargs = _conn_kwargs_from_args(args, sweep_parser)
 
-    summary = _run_async(
-        "sweep",
-        _sweep(
-            args.conninfo,
-            older_than=older_than,
-            batch_size=args.batch_size,
-            max_threads=args.max_threads,
-            dry_run=args.dry_run,
-            metadata_filter=metadata_filter,
-            conn_kwargs=conn_kwargs,
-        ),
-    )
+    with _warnings_on_stderr("sweep", aio.__name__):
+        summary = _run_async(
+            "sweep",
+            _sweep(
+                args.conninfo,
+                older_than=older_than,
+                batch_size=args.batch_size,
+                max_threads=args.max_threads,
+                dry_run=args.dry_run,
+                metadata_filter=metadata_filter,
+                conn_kwargs=conn_kwargs,
+            ),
+        )
     if args.as_json:
         sys.stdout.write(f"{json.dumps(summary.to_dict(), indent=2)}\n")
     else:
@@ -2072,6 +2069,8 @@ def _run_archive(args: argparse.Namespace) -> None:
 
 
 def _run_thin(args: argparse.Namespace) -> None:
+    from open_postgres_checkpointer.ext import retention
+
     parser: argparse.ArgumentParser = args.parser
     try:
         older_than = parse_duration(args.older_than)
@@ -2081,18 +2080,18 @@ def _run_thin(args: argparse.Namespace) -> None:
         parser.error("--keep-last must be at least 1")
     if args.max_threads is not None and args.max_threads < 1:
         parser.error("--max-threads must be at least 1")
-    summary = _run_async(
-        "thin",
-        _thin(
-            args.conninfo,
-            older_than=older_than,
-            keep_last=args.keep_last,
-            metadata_filter=_filter_from_args(args, parser),
-            max_threads=args.max_threads,
-            after_thread=args.after_thread,
-            conn_kwargs=_conn_kwargs_from_args(args, parser),
-        ),
+    coro = _thin(
+        args.conninfo,
+        older_than=older_than,
+        keep_last=args.keep_last,
+        metadata_filter=_filter_from_args(args, parser),
+        max_threads=args.max_threads,
+        after_thread=args.after_thread,
+        conn_kwargs=_conn_kwargs_from_args(args, parser),
     )
+    # names the threads that can fail again on every run
+    with _warnings_on_stderr("thin", retention.__name__):
+        summary = _run_async("thin", coro)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
     )
@@ -2128,14 +2127,8 @@ def _run_prune(args: argparse.Namespace) -> None:
         conn_kwargs=_conn_kwargs_from_args(args, parser),
     )
     # names the threads that will fail again on every run
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("opc prune: %(message)s"))
-    log = logging.getLogger(age.__name__)
-    log.addHandler(handler)
-    try:
+    with _warnings_on_stderr("prune", age.__name__):
         summary = _run_async("prune", coro)
-    finally:
-        log.removeHandler(handler)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
     )
