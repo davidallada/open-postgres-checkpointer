@@ -821,13 +821,33 @@ async def test_opc_archive_tries_a_thread_it_cannot_delete_once_and_leaves_no_fi
 
     summary = await _archive(db, tmp_path, max_threads)
 
-    archived = ["t1", "t2", "t3", "t4"] if max_threads is None else ["t1", "t2"]
+    # t0 stays the longest idle: counted, it would take a place in every run
+    archived = ["t1", "t2", "t3", "t4"] if max_threads is None else ["t1", "t2", "t3"]
     assert [a["thread_id"] for a in summary["archived"]] == archived
     assert (summary["failed"], summary["kept"]) == (["t0"], [])
     assert summary["more"] is (max_threads is not None)
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
         a["file"] for a in summary["archived"]
     )
+
+
+async def test_opc_archive_tries_each_thread_once_when_all_fail(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    threads = ["t0", "t1", "t2", "t3", "t4"]
+    for thread in threads:
+        await grow(ours, thread, 1)
+        await backdate(db, thread)
+    await execute(db, "UPDATE checkpoint_blobs SET type = 'opc:zstd:x', blob = 'x'")
+    monkeypatch.setattr(cli_module, "DEFAULT_SWEEP_BATCH_SIZE", 2)
+
+    summary = await _archive(db, tmp_path, max_threads=1)
+
+    assert summary["failed"] == threads
+    assert (summary["archived"], summary["more"]) == ([], False)
 
 
 async def test_opc_archive_leaves_no_file_of_a_failed_export(
