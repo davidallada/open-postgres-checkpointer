@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from psycopg import AsyncConnection
+from psycopg.conninfo import make_conninfo
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -300,6 +301,20 @@ async def test_opc_thin_keeps_the_latest_checkpoints_of_matching_idle_threads(
     assert await root_ids(db, "a-idle") == ["02", "03"]
     for untouched in ("a-busy", "b-idle"):
         assert await root_ids(db, untouched) == ["01", "02", "03"]
+
+
+async def test_opc_thin_names_a_thread_whose_prune_times_out(db: str) -> None:
+    await _put_idle(db, "a", "bad", "c", checkpoints=2)
+    uri = make_conninfo(db, options="-c lock_timeout=1s")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(
+            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+        )
+        proc = _run_opc("thin", uri, "--older-than=1h", "--keep-last=1", "--json")
+
+    assert proc.stderr.startswith("opc thin: thread 'bad' was not thinned: ")
+    summary = json.loads(proc.stdout)
+    assert (proc.returncode, summary["thinned"], summary["failed"]) == (0, 2, 1)
 
 
 async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(

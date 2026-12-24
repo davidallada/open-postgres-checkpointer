@@ -821,7 +821,8 @@ command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
 `opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
 100 to a batch, and tries each once. Threads whose prune failed, also by running into the server's
 `statement_timeout` or `lock_timeout`, are counted in `failed`, leave the exit code at 0, and are tried
-again by the next run. Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
+again by the next run. One that ran into a timeout, or holds a value Postgres cannot read, can fail on
+every run and is named on stderr. Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
 `--after-thread` argument that goes on from where it stopped (`last_thread_id` with `--json`).
 Leave `--max-threads` out of a scheduled job: every run starts from the first thread, and a thread
 that keeps more than `N` checkpoints, for its runs or its `DeltaChannel` history, is picked again

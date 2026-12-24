@@ -36,6 +36,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it.
 - `opc archive --max-threads N` no longer counts a thread that fails. `N` such threads kept every run from
   reaching another one, since they stay the longest idle.
+- `opc thin` names a thread on stderr whose prune ran into a server timeout, as `opc prune` does.
 
 ## [1.5.2] - 2026-12-24
 
