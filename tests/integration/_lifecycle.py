@@ -446,6 +446,25 @@ async def fetch(
         return await cur.fetchall()
 
 
+async def rows_scanned(uri: str, table: str) -> int:
+    """Rows every closed session's scans of ``table`` have read. A session reports them as
+    it ends, before it leaves ``pg_stat_activity``, so wait for this package's to be gone."""
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        while await fetch(
+            uri,
+            """SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+               AND application_name = 'open-postgres-checkpointer'""",
+        ):
+            await asyncio.sleep(0.02)
+    ((read,),) = await fetch(
+        uri,
+        """SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables
+           WHERE relname = %s""",
+        (table,),
+    )
+    return read
+
+
 async def blob_rows(uri: str, thread: str) -> list[tuple[Any, ...]]:
     """``(checkpoint_ns, channel, version, type, base version)`` of each stored value of
     ``thread``, by version; the base version is a patch's, else ``None``."""

@@ -1269,10 +1269,17 @@ SELECT count(*) AS deleted FROM gone
 #: is one statement, and Postgres closes the connection on one of 1 GiB.
 MAX_BATCH_BYTES: Final = 512 * 1024 * 1024
 
-# Patches in key order, with the first 18 bytes (the largest zstd frame header) and the
-# stored size of each patch and of its base. A frame's header records its decoded size,
-# which rehydrate budgets a batch by. `{after}` is TRUE for the first scan, else
-# `REHYDRATE_AFTER`. A rewritten patch loses its side row, so a rerun starts over without
+# How many blocks a table has. A scan below reads one range of them (`ctid`), so a pass reads
+# its table once, whatever the statistics say. A page in key order did not: where few rows are
+# ours, the planner read and sorted the whole table for each page.
+REHYDRATE_BLOCKS_SQL: LiteralString = (
+    "SELECT pg_relation_size(%s::regclass) / current_setting('block_size')::int"
+)
+
+# The patches in a range of blocks, with the first 18 bytes (the largest zstd frame header)
+# and the stored size of each patch and of its base. A frame's header records its decoded
+# size, which rehydrate budgets a batch by. In key order, so the patches that share a base
+# meet in one batch. A rewritten patch loses its side row, so a rerun starts over without
 # repeating work.
 REHYDRATE_PATCHES_SQL: LiteralString = """
 SELECT p.thread_id, p.checkpoint_ns, p.channel, p.version, p.base_version,
@@ -1294,26 +1301,18 @@ CROSS JOIN LATERAL (
       AND channel = p.channel AND version = p.base_version
     LIMIT 1
 ) f
-WHERE {after}
+WHERE p.ctid >= %s::tid AND p.ctid < %s::tid
 ORDER BY p.thread_id, p.checkpoint_ns, p.channel, p.version
-LIMIT %s
 """
 
-# Full copies the saver compressed, in key order, with the patch scan's first columns
-# (`base_version` NULL: a full copy has no base).
+# The full copies the saver compressed in a range of blocks, with the patch scan's first
+# columns (`base_version` NULL: a full copy has no base).
 REHYDRATE_FULL_COPIES_SQL: LiteralString = """
 SELECT thread_id, checkpoint_ns, channel, version, NULL AS base_version,
        substring(blob FROM 1 FOR 18) AS head, octet_length(blob) AS stored
-FROM checkpoint_blobs p
-WHERE {after} AND type LIKE 'opc:zstd:%%'
-ORDER BY thread_id, checkpoint_ns, channel, version
-LIMIT %s
+FROM checkpoint_blobs
+WHERE ctid >= %s::tid AND ctid < %s::tid AND type LIKE 'opc:zstd:%%'
 """
-# Continues a scan of stored values past its last key. Both scans name their table `p`,
-# so one predicate serves both.
-REHYDRATE_AFTER: LiteralString = (
-    "(p.thread_id, p.checkpoint_ns, p.channel, p.version) > (%s, %s, %s, %s)"
-)
 
 # The stored values at the keys in the four arrays: a batch's rows and their bases. A key
 # deleted since the scan returns no row.
@@ -1365,21 +1364,14 @@ SELECT (SELECT count(*) FROM opc_blob_patch),
        + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%%')
 """
 
-# Pending writes the saver compressed, in key order; the same shape as the stored values'
-# scan, with the write's five-column key.
+# The pending writes the saver compressed in a range of blocks; the same shape as the stored
+# values' scan, with the write's five-column key.
 REHYDRATE_WRITES_SQL: LiteralString = """
 SELECT thread_id, checkpoint_ns, checkpoint_id, task_id, idx, NULL AS base_version,
        substring(blob FROM 1 FOR 18) AS head, octet_length(blob) AS stored
-FROM checkpoint_writes p
-WHERE {after} AND type LIKE 'opc:zstd:%%'
-ORDER BY thread_id, checkpoint_ns, checkpoint_id, task_id, idx
-LIMIT %s
+FROM checkpoint_writes
+WHERE ctid >= %s::tid AND ctid < %s::tid AND type LIKE 'opc:zstd:%%'
 """
-# Continues the scan of pending writes past its last key.
-REHYDRATE_WRITES_AFTER: LiteralString = (
-    "(p.thread_id, p.checkpoint_ns, p.checkpoint_id, p.task_id, p.idx)"
-    " > (%s, %s, %s, %s, %s)"
-)
 
 # The pending writes at the keys in the five arrays. A key deleted since the scan returns
 # no row.

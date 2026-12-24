@@ -57,8 +57,10 @@ if TYPE_CHECKING:
 DEFAULT_BATCH_BYTES: Final = 64 * 1024 * 1024
 """Default bound on the bytes one batch holds decoded: the rewritten values and the bases
 their patches need."""
-#: Rows read per scan of frame headers; a batch takes the prefix that fits its bytes.
-_SCAN_ROWS: Final = 500
+#: Blocks read per scan of frame headers (2 MiB); a batch takes the prefix that fits its bytes.
+_SCAN_BLOCKS: Final = 256
+#: Rows in a batch at most, however small: its statement holds their locks until it ends.
+_BATCH_ROWS: Final = 500
 _POLL_S: Final = 0.1
 #: Seconds between log lines naming the sessions the wait for older transactions is on.
 _WARN_EVERY_S: Final = 10.0
@@ -112,21 +114,21 @@ def _write_key(r: DictRow) -> tuple[str, str, str, str, int]:
     )
 
 
-async def _scan(
-    conn: AsyncConnection[Any],
-    query: LiteralString,
-    after_sql: LiteralString,
-    last_key: tuple[Any, ...] | None,
-) -> list[DictRow]:
-    """The next ``_SCAN_ROWS`` rows of ``query``, in key order, after ``last_key``.
+async def _blocks(conn: AsyncConnection[Any], table: str) -> int:
+    """How many blocks ``table`` has now."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(_sql.REHYDRATE_BLOCKS_SQL, (table,))
+        (blocks,) = cast("tuple[int]", await cur.fetchone())
+    return blocks
 
-    ``after_sql`` fills the query's ``{after}`` slot: it keeps only keys greater than
-    ``last_key``. With ``last_key`` None, the scan starts at the first row.
-    """
+
+async def _scan(
+    conn: AsyncConnection[Any], query: LiteralString, first_block: int
+) -> list[DictRow]:
+    """The rows ``query`` finds in the ``_SCAN_BLOCKS`` blocks from ``first_block`` on."""
     async with conn.cursor(binary=True, row_factory=dict_row) as cur:
         await cur.execute(
-            query.format(after="TRUE" if last_key is None else after_sql),
-            (*(last_key or ()), _SCAN_ROWS),
+            query, (f"({first_block},0)", f"({first_block + _SCAN_BLOCKS},0)")
         )
         return await cur.fetchall()
 
@@ -290,12 +292,10 @@ class _Pass(NamedTuple):
 
     counter: Literal["patches", "full_copies", "writes"]
     """The ``RehydrateReport`` field that counts these rows."""
+    table: str
+    """The table whose blocks are scanned."""
     query: LiteralString
-    """The scan, in key order, with an ``{after}`` slot."""
-    after_sql: LiteralString
-    """What fills ``{after}`` to continue past a key."""
-    key: Callable[[DictRow], tuple[Any, ...]]
-    """A scanned row's key: the next scan continues past the batch's last one."""
+    """The scan of a range of blocks."""
     rewrite: Callable[[AsyncConnection[Any], Sequence[DictRow]], Awaitable[None]]
     """Rewrites one batch as upstream's rows."""
 
@@ -347,56 +347,47 @@ async def rehydrate(
 
         # 3. Rewrite patches, then full copies, then pending writes, a batch at a time.
         passes: tuple[_Pass, ...] = (
-            _Pass(
-                "patches",
-                _sql.REHYDRATE_PATCHES_SQL,
-                _sql.REHYDRATE_AFTER,
-                _key,
-                _rewrite,
-            ),
+            _Pass("patches", "opc_blob_patch", _sql.REHYDRATE_PATCHES_SQL, _rewrite),
             _Pass(
                 "full_copies",
+                "checkpoint_blobs",
                 _sql.REHYDRATE_FULL_COPIES_SQL,
-                _sql.REHYDRATE_AFTER,
-                _key,
                 _rewrite,
             ),
             _Pass(
                 "writes",
+                "checkpoint_writes",
                 _sql.REHYDRATE_WRITES_SQL,
-                _sql.REHYDRATE_WRITES_AFTER,
-                _write_key,
                 _rewrite_writes,
             ),
         )
-        for counter, query, after_sql, key, rewrite in passes:
-            last_key: tuple[Any, ...] | None = None
-            pending: list[DictRow] = []
-            while True:
-                if not pending:
-                    pending = await _scan(conn, query, after_sql, last_key)
-                    if not pending:
-                        break
-                if dry_run:
-                    # a dry run decodes nothing, so it needs no bound on bytes held
-                    batch = pending
-                    pending = []
-                    batch_rewritten = sum(_patch.frame_len(r["head"]) for r in batch)
-                else:
-                    batch, batch_rewritten = _batch(pending, budget)
-                    del pending[: len(batch)]
-                report.stored_bytes += sum(r["stored"] for r in batch)
-                report.rewritten_bytes += batch_rewritten
-                if counter == "patches":
-                    report.patches += len(batch)
-                elif counter == "full_copies":
-                    report.full_copies += len(batch)
-                else:
-                    report.writes += len(batch)
-                if not dry_run:
-                    await rewrite(conn, batch)
-                    report.batches += 1
-                last_key = key(batch[-1])
+        for counter, table, query, rewrite in passes:
+            # After step 2 no row of ours is added, so these blocks hold them all, unless the
+            # whole table is rewritten meanwhile (VACUUM FULL): step 4 finds what that moved.
+            for first_block in range(0, await _blocks(conn, table), _SCAN_BLOCKS):
+                pending = await _scan(conn, query, first_block)
+                while pending:
+                    if dry_run:
+                        # a dry run decodes nothing, so it needs no bound on bytes held
+                        batch = pending
+                        pending = []
+                        batch_rewritten = sum(
+                            _patch.frame_len(r["head"]) for r in batch
+                        )
+                    else:
+                        batch, batch_rewritten = _batch(pending[:_BATCH_ROWS], budget)
+                        del pending[: len(batch)]
+                    report.stored_bytes += sum(r["stored"] for r in batch)
+                    report.rewritten_bytes += batch_rewritten
+                    if counter == "patches":
+                        report.patches += len(batch)
+                    elif counter == "full_copies":
+                        report.full_copies += len(batch)
+                    else:
+                        report.writes += len(batch)
+                    if not dry_run:
+                        await rewrite(conn, batch)
+                        report.batches += 1
         if dry_run:
             return report
 

@@ -207,8 +207,9 @@ patch's side row in the same statement ([compatibility.md](../compatibility.md))
    holds it there until that transaction ends; every `_WARN_EVERY_S` (10 s) of waiting it
    logs a warning naming each such session's pid and `application_name`.
 3. It rewrites patches first, then full copies, then compressed pending writes, so a base is
-   rewritten only after every patch on it. Each batch is one statement and holds at
-   most `--batch-bytes` decoded (default 64 MiB, at most 512 MiB; a single larger
+   rewritten only after every patch on it. Each of the three scans its table once, 2 MiB of
+   blocks at a time, whatever the planner statistics say. Each batch is one statement and holds
+   at most 500 rows and `--batch-bytes` decoded (default 64 MiB, at most 512 MiB; a single larger
    value goes alone); a base its patches share is fetched once. A batch skips the rows another transaction has locked
    and rewrites each of them alone afterwards: a delete or prune locks a thread's rows in the order
    its plan reads them, so a batch that waited for one row while it held others could deadlock with

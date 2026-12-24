@@ -38,7 +38,8 @@ as the row upstream's saver would have written, and deletes the side rows naming
    memory the job may use. Each batch is one statement, and a row that a delete or another
    transaction has locked is rewritten alone, once that transaction ends. So
    an interrupted run leaves every row readable; run it again to continue. It raises
-   `CheckpointerError` if a row of ours is left at the end.
+   `CheckpointerError` if a row of ours is left at the end. `VACUUM FULL` or `pg_repack` on one of
+   the tables during the run can cause that, as it moves rows: run it again.
 
    ```bash
    opc-rehydrate

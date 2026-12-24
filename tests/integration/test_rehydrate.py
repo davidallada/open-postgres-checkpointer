@@ -42,6 +42,7 @@ from ._lifecycle import (
     messages,
     put_step,
     put_values,
+    rows_scanned,
     step_value,
     wait_for_lock,
 )
@@ -384,25 +385,25 @@ async def _rehydrate_around(
 ) -> bool:
     """Run ``rehydrate(uri)`` while ``open_txn`` holds a transaction open, and commit it
     once rehydrate is either seen polling again for older transactions or scanning. True
-    if no scan started before that commit, which is what rehydrate's wait must ensure."""
-    real_scan, real_wait = (
-        rehydrate_module._scan,
+    if no pass started before that commit, which is what rehydrate's wait must ensure."""
+    real_blocks, real_wait = (
+        rehydrate_module._blocks,  # what each pass asks first
         rehydrate_module._wait_for_older_transactions,
     )
     scanned_while_open: list[bool] = []
     scanned, looping = asyncio.Event(), asyncio.Event()
 
-    async def scan(*args: Any) -> Any:
+    async def blocks(*args: Any) -> Any:
         scanned_while_open.append(
             open_txn.info.transaction_status is TransactionStatus.INTRANS
         )
         scanned.set()
-        return await real_scan(*args)
+        return await real_blocks(*args)
 
     async def wait(conn: AsyncConnection[Any]) -> None:
         await real_wait(cast("AsyncConnection[Any]", _CountingPolls(conn, looping)))
 
-    monkeypatch.setattr(rehydrate_module, "_scan", scan)
+    monkeypatch.setattr(rehydrate_module, "_blocks", blocks)
     monkeypatch.setattr(rehydrate_module, "_wait_for_older_transactions", wait)
     task = asyncio.create_task(rehydrate(uri, conn_kwargs=conn_kwargs))
     signals = [asyncio.create_task(e.wait()) for e in (scanned, looping)]
@@ -988,3 +989,83 @@ async def test_a_batch_bound_past_one_statements_limit_still_rehydrates(
 
     assert report.rewritten_bytes == 9 * size > 1024**3
     assert await _ours_left(db) == (0, 0)
+
+
+async def test_a_batch_locks_a_bounded_number_of_small_rows(db: str) -> None:
+    """A delete waits for the batch that has its rows, so the bytes alone, which let one
+    batch hold tens of thousands of small rows, do not bound a batch."""
+    await execute(
+        db,
+        """INSERT INTO checkpoint_blobs
+           SELECT 't', '', 'm', i::text, 'opc:zstd:bytes', %s
+           FROM generate_series(1, 1200) i""",
+        (_patch.compress(b"x" * 600),),
+    )
+
+    report = await rehydrate(db)
+
+    assert (report.full_copies, report.batches) == (1200, 3)
+
+
+@pytest.mark.parametrize("analysed", [True, False])
+@pytest.mark.parametrize(
+    ("table", "key", "values"),
+    [
+        ("checkpoint_blobs", "version", "i::text"),
+        ("checkpoint_writes", "checkpoint_id, task_id, idx", "i::text, 'task', 0"),
+    ],
+    ids=["values", "writes"],
+)
+async def test_rehydrate_reads_a_mostly_upstream_table_once(
+    db: str,
+    table: LiteralString,
+    key: LiteralString,
+    values: LiteralString,
+    analysed: bool,
+) -> None:
+    """An adopted database: few rows are ours, and the statistics still say none is, since
+    autovacuum analyses a table only once a tenth of it has changed. Thread ids are
+    random, as uuids are, so the table is not stored in key order."""
+    insert: LiteralString = f"""INSERT INTO {table} (thread_id, channel, {key}, type, blob)
+        SELECT md5(%s || i / 20), 'm', {values}, %s, %s
+        FROM generate_series(1, %s) i"""  # noqa: S608 -- fixed names
+    value = b"x" * 600
+    await execute(db, insert, ("upstream", "msgpack", value, 20_000))
+    if analysed:
+        await execute(db, "ANALYZE")
+    ours_row = ("ours", "opc:zstd:msgpack", _patch.compress(value), 1_900)
+    await execute(db, insert, ours_row)
+    before = await rows_scanned(db, table)
+
+    report = await rehydrate(db, dry_run=True)
+
+    assert report.full_copies + report.writes == 1_900
+    assert await rows_scanned(db, table) - before <= 1.5 * (20_000 + 1_900)
+
+
+async def test_rehydrate_reads_the_patch_rows_once(db: str) -> None:
+    """Threads that grew since the statistics were gathered: the planner expects a few
+    hundred rows past any key among them, and there are many pages of them."""
+    # 200 threads that save a step each in turn, each patch against its thread's first value
+    blobs: LiteralString = """INSERT INTO checkpoint_blobs
+            (thread_id, channel, version, type, blob)
+        SELECT %s || md5((i %% 200)::text), 'm', lpad(i::text, 32, '0'),
+               'opc:zstd-patch:msgpack', %s
+        FROM generate_series(%s::int, %s::int) i"""
+    patches: LiteralString = """INSERT INTO opc_blob_patch
+            (thread_id, checkpoint_ns, channel, version, base_version)
+        SELECT %s || md5((i %% 200)::text), '', 'm', lpad(i::text, 32, '0'),
+               lpad((i %% 200)::text, 32, '0')
+        FROM generate_series(greatest(%s::int, 200), %s::int) i"""
+    frame = _patch.compress(b"x" * 600)
+    for prefix, first, last in (("a", 0, 4_999), ("b", 0, 299), ("b", 300, 19_999)):
+        if first:
+            await execute(db, "ANALYZE")
+        await execute(db, blobs, (prefix, frame, first, last))
+        await execute(db, patches, (prefix, first, last))
+    before = await rows_scanned(db, "opc_blob_patch")
+
+    report = await rehydrate(db, dry_run=True)
+
+    assert report.patches == 4_800 + 19_800
+    assert await rows_scanned(db, "opc_blob_patch") - before <= 1.5 * report.patches
