@@ -11,6 +11,9 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   `MigrationError` unless `setup()` has brought it to the head this saver knows.
 - Every pooled connection in autocommit mode. `from_conn_string` sets that up; a pool you build
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
+- Any `default_transaction_isolation`. Where it is `repeatable read` or `serializable`, a save that
+  loses to another one on the same thread is sent once more, at `read committed`
+  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)).
 - A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
   and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
   `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`

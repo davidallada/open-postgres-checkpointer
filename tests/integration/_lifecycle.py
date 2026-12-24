@@ -26,7 +26,7 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, AsyncCursor, sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from open_postgres_checkpointer import _sql
 
@@ -397,6 +397,16 @@ async def execute(
     """Run ``query`` on a connection of its own, autocommitted."""
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         await conn.execute(query, params)
+
+
+async def set_default_isolation(uri: str, level: str) -> None:
+    """Sessions opened on the database from now on default to isolation level ``level``."""
+    await execute(
+        uri,
+        sql.SQL("ALTER DATABASE {} SET default_transaction_isolation = {}").format(
+            sql.Identifier(str(conninfo_to_dict(uri)["dbname"])), sql.Literal(level)
+        ),
+    )
 
 
 async def backdate(uri: str, thread: str) -> None:

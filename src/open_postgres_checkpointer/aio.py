@@ -149,7 +149,7 @@ if TYPE_CHECKING:
         PendingWrite,
     )
     from langgraph.checkpoint.serde.base import SerializerProtocol
-    from psycopg.rows import DictRow
+    from psycopg.rows import AsyncRowFactory, DictRow
 
 # What a `TranscriptChannel` puts in a checkpoint. Looked up by name: langgraph-checkpoint
 # has them from 4.4.0 on, and this package also runs on 4.3.
@@ -727,23 +727,40 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         self, query: LiteralString, params: Mapping[str, Any]
     ) -> list[DictRow]:
         """Run one statement; every row as a dict, bytea as raw bytes."""
-        async with (
-            self._connection() as conn,
-            conn.cursor(binary=True, row_factory=dict_row) as cur,
-        ):
-            await cur.execute(*_sql.shorten(query, params))
-            return await cur.fetchall()
+        return await self._run_statement(query, params, dict_row)
 
     async def _fetch_tuples(
         self, query: LiteralString, params: Mapping[str, Any]
     ) -> list[tuple[Any, ...]]:
         """Run one statement; every row as a positional tuple, bytea as raw bytes."""
-        async with (
-            self._connection() as conn,
-            conn.cursor(binary=True, row_factory=tuple_row) as cur,
-        ):
-            await cur.execute(*_sql.shorten(query, params))
-            return await cur.fetchall()
+        return await self._run_statement(query, params, tuple_row)
+
+    async def _run_statement(
+        self,
+        query: LiteralString,
+        params: Mapping[str, Any],
+        row_factory: AsyncRowFactory[_Row],
+    ) -> list[_Row]:
+        """Run one statement in a transaction of its own.
+
+        Where a database or role defaults to ``repeatable read`` or ``serializable``, a
+        statement that meets a row changed since its snapshot fails, and wrote nothing: a
+        run's own parallel writes share the thread's head row. It is sent once more, at READ
+        COMMITTED, where it waits for the row and checks it again (ADR-0085).
+        """
+        statement = _sql.shorten(query, params)
+
+        async def send(conn: AsyncConnection[Any]) -> list[_Row]:
+            async with conn.cursor(binary=True, row_factory=row_factory) as cur:
+                await cur.execute(*statement)
+                return await cur.fetchall()
+
+        try:
+            async with self._connection() as conn:
+                return await send(conn)
+        except SerializationFailure:
+            async with self._connection() as conn, _connection.read_committed(conn):
+                return await send(conn)
 
     # ── writes ──────────────────────────────────────────────────────────────
 

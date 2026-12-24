@@ -70,6 +70,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not fit: by the cipher name it is given, if that names the key, or when the authentication of an
   authenticated cipher such as AES-GCM fails. Keep it until those threads are deleted. A cipher whose key
   is fixed when it is created is not affected.
+- Graphs run on a database or role whose `default_transaction_isolation` is `repeatable read` or
+  `serializable`. A run's own saves met at the same row, and about half of the runs failed with
+  `psycopg.errors.SerializationFailure`. The statement that lost is now sent once more, at
+  `read committed` ([ADR-0085](docs/adr/0085-resend-once-at-read-committed.md)).
+- On such a database `ext.arewind_thread` no longer leaves a subgraph's checkpoint behind that was being
+  saved when the rewind began.
 
 ## [1.5.2] - 2026-12-24
 

@@ -158,9 +158,12 @@ async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
 
 
 @asynccontextmanager
-async def read_committed(conn: AsyncConnection[Any]) -> AsyncGenerator[None]:
+async def read_committed(
+    conn: AsyncConnection[Any], *, force_rollback: bool = False
+) -> AsyncGenerator[None]:
     """A transaction each of whose statements sees what was committed before it, for one
-    that locks a thread's head row and then deletes what the lock's last holder wrote.
+    that locks a thread's head row and then deletes what the lock's last holder wrote, and
+    for a statement that lost to another transaction (ADR-0085).
 
     A database or role can default to ``repeatable read``, where the delete would read the
     snapshot of the lock's statement. The level goes with ``BEGIN``, not in a statement of
@@ -169,7 +172,7 @@ async def read_committed(conn: AsyncConnection[Any]) -> AsyncGenerator[None]:
     level = conn.isolation_level
     await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
     try:
-        async with conn.transaction():
+        async with conn.transaction(force_rollback=force_rollback):
             yield
     finally:
         # psycopg refuses it on any other connection, such as a lost one

@@ -100,7 +100,7 @@ async def arewind_thread(
     params: dict[str, Any] = {"thread_id": thread_id, "checkpoint_id": checkpoint_id}
     async with (
         saver._connection() as conn,  # pyright: ignore[reportPrivateUsage]
-        conn.transaction(force_rollback=dry_run),
+        _connection.read_committed(conn, force_rollback=dry_run),
         conn.cursor(row_factory=tuple_row) as cur,
     ):
         # 1. Lock the head row, as a delete does: every writer of ours needs it, so each has
