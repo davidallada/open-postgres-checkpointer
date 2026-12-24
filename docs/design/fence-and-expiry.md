@@ -290,9 +290,9 @@ The application calls it (on a schedule of its choosing); the saver starts no ta
    would starve every other candidate (`test_a_thread_upstream_still_writes_is_not_picked_again_by_the_next_sweep` failed before the
    change, `measured`). It also moves `head_id` to the newest root checkpoint and keeps `seq`
    (see "A head behind the newest root checkpoint", below).
-3. Returns counts: swept, skipped because busy or changed, skipped on a `ForeignKeyViolation`,
-   `SerializationFailure` or `DeadlockDetected` (left for the next call), and whether more
-   candidates remain.
+3. Returns counts: swept, skipped because busy or changed, failed on a conflict, a timeout or a foreign
+   key of another table (left for the next call, [ADR-0079](../adr/0079-thinning-goes-on-after-a-timeout.md)
+   and [ADR-0087](../adr/0087-bulk-commands-go-on-past-a-thread.md)), and whether more candidates remain.
 
 | Case (E2, `measured`) | Result |
 |---|---|
@@ -352,9 +352,9 @@ in the same statement (`DELETE_THREADS_SQL` gains a CTE), so a run still holding
 at its next put (E2.5). `_retain` (prune, thinning, `delete_for_runs`) does not touch the row, except
 when `delete_for_runs` deletes the newest root checkpoint: the row then moves to the newest one that
 stays ([ADR-0076](../adr/0076-deleting-the-newest-run-moves-the-fence.md)), and a run continuing from the
-deleted one is refused; see "A head row whose checkpoints were deleted under it". A patching writer racing the sweep's delete of a base makes that one
-thread's statement fail with `ForeignKeyViolation`;
-the sweeper counts it and moves on.
+deleted one is refused; see "A head row whose checkpoints were deleted under it". A patching writer does not
+make the sweep's delete of a base fail with `ForeignKeyViolation`: its put needs the head row, which the
+sweep holds. The error comes from a key of the application's own table.
 
 **Lock order.** Every statement that deletes a whole thread locks its rows in `checkpoints`, then
 `checkpoint_blobs`, then `checkpoint_writes`, as our prune, the archive and upstream's `delete_thread` do.

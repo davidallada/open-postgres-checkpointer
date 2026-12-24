@@ -315,9 +315,12 @@ refuses calls in child processes with `CheckpointerError`.
   than your longest run; a run whose thread was swept gets `ThreadConflictError` at its next put.
   Each call deletes at most `max_threads` (100 by default) threads and returns a `SweepReport`;
   call it again while `report.more` is true. Threads counted in `report.failed` are tried again
-  on the next call; one whose delete ran into the server's `statement_timeout` or `lock_timeout` is also
-  logged. A call in which threads timed out and none was deleted raises the timeout
-  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)).
+  on the next call. One whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
+  that a foreign key of a table of your own refers to, is also logged. A call that met such threads and
+  deleted none raises the first of these errors
+  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md),
+  [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). Delete your own rows that
+  refer to a thread first, or declare the key with `ON DELETE CASCADE`.
 
   ```python
   while (await saver.asweep_expired(idle_for)).more:
@@ -746,8 +749,8 @@ initContainers:
 Bound each invocation with `--max-threads` so a large backlog drains steadily across runs. It limits
 the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
 it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
-code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout` is
-named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
+code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
+that a foreign key of a table of your own refers to, is named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
 transaction mode:
 
 ```yaml

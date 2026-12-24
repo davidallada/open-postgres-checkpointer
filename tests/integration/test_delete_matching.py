@@ -160,7 +160,7 @@ async def test_a_loop_from_the_cursor_reaches_every_thread_once(
         assert await root_ids(db, "a") == ["01"]
 
 
-@pytest.mark.parametrize("sqlstate", ["23503", "40001", "40P01"])
+@pytest.mark.parametrize("sqlstate", ["23001", "23503", "40001", "40P01"])
 async def test_a_thread_whose_delete_fails_is_named_and_the_pass_goes_on(
     ours: AsyncOpenPostgresCheckpointer, db: str, sqlstate: str
 ) -> None:

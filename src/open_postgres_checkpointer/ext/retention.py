@@ -11,6 +11,7 @@ from psycopg import DataError, Error
 from psycopg.errors import (
     DeadlockDetected,
     ForeignKeyViolation,
+    RestrictViolation,
     SerializationFailure,
 )
 from psycopg.types.json import Jsonb
@@ -44,7 +45,12 @@ async def prune_each(
     for thread_id in thread_ids:
         try:
             await prune(thread_id)
-        except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
+        except (
+            ForeignKeyViolation,
+            RestrictViolation,  # Postgres 18, for a key with ON DELETE RESTRICT
+            SerializationFailure,
+            DeadlockDetected,
+        ):
             continue
         except Error as e:
             if not (isinstance(e, DataError) or timed_out(e)):

@@ -68,6 +68,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in the new `threads_failed` and name it in the log or on stderr. `opc compact` then exits with 0, as
   `opc sweep` does; it used to end at that thread with exit code 1
   ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `asweep_expired` logs a thread that a foreign key of the application's own table refers to, and a call that
+  deleted none because of such threads raises the error. The documented loop on `more` never ended when
+  they were the longest idle ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
 - `adelete_thread`, `aprune(strategy="delete")` and `asweep_expired` lock the tables in the order that a
   prune and upstream's `delete_thread` use. In their old order, one of them and a prune or upstream delete
   of the same thread could deadlock, and one of the two failed with `psycopg.errors.DeadlockDetected`.

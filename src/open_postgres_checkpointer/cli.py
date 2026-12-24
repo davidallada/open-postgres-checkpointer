@@ -112,9 +112,7 @@ class SweepSummary:
     skipped: int
     """Candidates left alone (locked by a put, changed, or holding a newer root checkpoint)."""
     failed: int
-    """Candidates whose delete failed with ``ForeignKeyViolation``, ``SerializationFailure``
-    or ``DeadlockDetected``, or ran into the server's ``statement_timeout`` or
-    ``lock_timeout``."""
+    """Candidates whose delete failed, as ``SweepReport.failed`` counts them."""
     more: bool
     """Whether more idle threads remain past this invocation."""
     batches: int
