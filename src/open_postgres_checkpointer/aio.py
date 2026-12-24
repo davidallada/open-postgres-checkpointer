@@ -87,7 +87,7 @@ import uuid
 import warnings
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
@@ -341,16 +341,14 @@ def _inflate_small_writes(rows: Sequence[DictRow]) -> None:
         # a frame is stored only when it is smaller than its value: no need to open it
         if len(row["blob"]) > left:
             continue
-        try:
+        # a write that is damaged or records no size is the codec thread's to read or report
+        with suppress(PatchError):
             size = _patch.frame_len(row["blob"])
-            if size > left:
-                continue
-            row["type"], row["blob"] = _patch.decode(
-                row["type"], row["blob"], None, "pending write"
-            )
-        except PatchError:
-            continue  # damaged, or of unknown size: the codec thread reads or reports it
-        left -= size
+            if size <= left:
+                left -= size
+                row["type"], row["blob"] = _patch.decode(
+                    row["type"], row["blob"], None, "pending write"
+                )
 
 
 def _encode_with_base(
