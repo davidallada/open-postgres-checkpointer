@@ -348,6 +348,8 @@ refuses calls in child processes with `CheckpointerError`.
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
   `acopy_thread` copies a thread. Run-based retention needs `run_id` in config `metadata`.
+  Deleting a thread's newest run while another run writes to it raises `SerializationFailure`, and
+  retrying is safe; a run that read the thread before is refused with `ThreadConflictError`.
 - **Retention by age.** `ext.aprune_older_than(saver, thread_ids, age)` (or `prune_older_than` for
   the sync saver) deletes the checkpoints older than `age`, also in a thread in daily use, and keeps
   the latest `keep_last` (1 by default) of each namespace. `ext.asweep_older_than` does it for every

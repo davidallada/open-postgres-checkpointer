@@ -986,8 +986,8 @@ SWEEP_CANDIDATES_SQL = _sweep_candidates_sql(_IDLE_THREADS)
 # Only threads whose latest root checkpoint's metadata contains the filter, as thread
 # listing matches it. Matched outside the sorted select, so the primary-key probes stop once
 # the call has its threads. The lock need not match again: it skips a thread any put of
-# ours wrote since, and the delete skips one upstream wrote. If adelete_for_runs meanwhile
-# deletes the checkpoint that matched, the thread goes as if swept just before that call.
+# ours wrote since, or whose newest checkpoint adelete_for_runs deleted since, and the delete
+# skips one upstream wrote.
 SWEEP_CANDIDATES_MATCHING_SQL = _sweep_candidates_sql(f"""SELECT i.* FROM (
     {_IDLE_THREADS}) i
     WHERE (SELECT k.metadata FROM checkpoints k
@@ -1134,6 +1134,23 @@ RETAIN_CHAINS_SQL = (
     walk_sql(_RETAIN_ANCHOR, stop=_RETAIN_MERGE)  # noqa: S608 -- this module's fixed fragments
     + "SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk"
 )
+
+# Before a thread's newest root checkpoint goes: the head moves to the newest one that stays,
+# under a new generation. A run that read the thread before is refused, also one whose put or
+# write waits for this transaction, as its own snapshot still shows the checkpoint it goes on
+# from (ADR-0076). The generation refuses it in this version; savers before 1.5.1 go by the
+# head's id, and so does a retry of the put that stored the deleted checkpoint. A put or write
+# committed since the transaction's snapshot makes this fail with SerializationFailure, before
+# anything is deleted. A delete is not activity, so the time stays, unless the head moves up:
+# a root checkpoint newer than the head is activity to SWEEP_DELETE_SQL, which could no longer
+# see it. `greatest` keeps a thread pinned at infinity.
+RETAIN_HEAD_SQL: LiteralString = """
+UPDATE opc_thread_head
+SET head_id = %(head_id)s, seq = nextval('opc_head_seq'),
+    touched_at = CASE WHEN %(head_id)s::text > coalesce(head_id, '')
+                      THEN greatest(touched_at, now()) ELSE touched_at END
+WHERE thread_id = %(thread_id)s
+"""
 
 # Everything of a thread but the kept checkpoints and the rows they read: their writes,
 # every stored value they name and each named patch's base (a base is always a full copy,

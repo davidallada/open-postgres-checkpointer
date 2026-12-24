@@ -166,8 +166,9 @@ arm at a non-zero generation, writing a checkpoint onto the deleted thread. Both
 require that `P` still exists, the probe the generation-0 rule already made for `A` (`P = A` in
 that arm). It covers our own `delete_for_runs` too, which leaves the head row when it deletes the
 head: a run still going from a deleted checkpoint is refused at its next put instead of writing a
-checkpoint with no parent. A put that commits while the delete runs still sees `P` in its snapshot
-and is admitted, as `delete_for_runs` expects (architecture.md §7). The probe moves from `A` to `P`,
+checkpoint with no parent. A put sent while the delete runs still sees `P` in its snapshot, so the
+delete also moves the head row under a new generation, which refuses it
+([ADR-0076](../adr/0076-deleting-the-newest-run-moves-the-fence.md)). The probe moves from `A` to `P`,
 so the forward arm, every put after a run's first, pays one primary-key probe it did not before
 (`inferred`, not benchmarked). Tests:
 `test_a_run_that_read_before_upstreams_delete_thread_is_refused`,
@@ -348,9 +349,10 @@ large thread across statements would show half-deleted threads to readers.
 
 **Composition with stage 4.** `adelete_thread` and `aprune(strategy="delete")` delete the head row
 in the same statement (`DELETE_THREADS_SQL` gains a CTE), so a run still holding a token is refused
-at its next put (E2.5). `_retain` (prune, thinning, `delete_for_runs`) does not touch the row: it
-never moves the head, and a run continuing from a head checkpoint `delete_for_runs` removed is
-admitted, as the [lifecycle rules](../architecture.md#7-lifecycle) intend. Such a run is now refused at its next put; see "A head row whose checkpoints were deleted under it". A patching writer racing the sweep's delete of a base makes that one
+at its next put (E2.5). `_retain` (prune, thinning, `delete_for_runs`) does not touch the row, except
+when `delete_for_runs` deletes the newest root checkpoint: the row then moves to the newest one that
+stays ([ADR-0076](../adr/0076-deleting-the-newest-run-moves-the-fence.md)), and a run continuing from the
+deleted one is refused; see "A head row whose checkpoints were deleted under it". A patching writer racing the sweep's delete of a base makes that one
 thread's statement fail with `ForeignKeyViolation`;
 the sweeper counts it and moves on.
 

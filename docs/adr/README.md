@@ -128,5 +128,6 @@ record three earlier decisions that had no number. The design and its current st
 | [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |
 | [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Proposed |
 | [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed |
-| [0074](0074-fence-by-what-the-run-saw.md) | The fence admits a run only on what it has seen | Accepted |
+| [0074](0074-fence-by-what-the-run-saw.md) | The fence admits a run only on what it has seen | Accepted (amended by [ADR-0076](0076-deleting-the-newest-run-moves-the-fence.md)) |
 | [0075](0075-delta-history-client-cpu.md) | A delta history's small writes decompress on the event loop | Accepted |
+| [0076](0076-deleting-the-newest-run-moves-the-fence.md) | Deleting a thread's newest run moves the fence | Accepted |

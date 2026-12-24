@@ -13,37 +13,75 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import TASKS
+from psycopg.errors import SerializationFailure
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    ThreadConflictError,
+    _sql,
+)
 
 from ._lifecycle import (
+    META,
     PRE_V4_HEAD,
     HandBuiltThread,
+    barrier,
     big_graph,
     blobs,
     blobs_read,
     config,
     counts,
     execute,
+    head_row,
+    install_barrier,
     messages,
     namespaces,
+    new_checkpoint,
     paused_before,
     pre_v4_head,
+    put_checkpoint,
     read_back,
+    read_config,
+    root_ids,
     run_turns,
+    user_message,
+    wait_for_lock,
 )
-from .conftest import _subgraph_graph, checkpoint_key, counted_saver, without_token
+from .conftest import (
+    _Chat,
+    _chat_graph,
+    _DeltaChat,
+    _subgraph_graph,
+    checkpoint_key,
+    counted_saver,
+    without_token,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from .conftest import UpstreamWrittenDb
 
 pytestmark = pytest.mark.integration
+
+
+@asynccontextmanager
+async def _delete_paused_before(
+    db: str, statement: str, run: str
+) -> AsyncGenerator[tuple[asyncio.Task[None], asyncio.Event]]:
+    """``adelete_for_runs([run])`` in a task, stopped where it is about to send
+    ``statement``, and the event that lets it go on."""
+    async with paused_before(db, statement) as (deleter, arrived, go):
+        delete = asyncio.create_task(deleter.adelete_for_runs([run]))
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await arrived.wait()
+        yield delete, go
 
 
 async def _severed_thread(
@@ -174,31 +212,153 @@ async def test_unmatched_runs_and_other_threads_are_untouched(
     assert await read_back(saver, "other") == {}
 
 
-async def test_a_checkpoint_committed_from_the_deleted_head_inside_the_snapshot_reads_its_values(
+async def test_an_unfenced_put_from_the_deleted_head_that_waited_on_the_delete_reads_its_values(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    """A run continues from the deleted run's head after the delete took its snapshot. Its
-    channel did not change, so its checkpoint names the head's stored value and writes none;
-    the delete must keep that value (docs/architecture.md §7), or the channel silently reads as missing."""
+    """A put without a token goes on from the deleted run's head after the delete took its
+    snapshot. Its channel did not change, so its checkpoint names the head's stored value and
+    writes none; the delete must keep that value (docs/architecture.md §7), or the channel
+    silently reads as missing."""
     t = HandBuiltThread(saver, "t")
     head = await t.put(20, checkpoint_id="000", run_id="A")
     for i, n_messages in enumerate((21, 22), start=1):
         head = await t.put(n_messages, parent=head, checkpoint_id=f"{i:03}", run_id="A")
-    async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (deleter, arrived, go):
-        delete = asyncio.create_task(deleter.adelete_for_runs(["A"]))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()
-        cp = empty_checkpoint()
-        cp["id"] = "next"
-        cp["channel_values"] = {"m": messages(22)}
-        cp["channel_versions"] = {"m": t.versions["", head]["m"]}
-        await saver.aput(config("t", head), cp, {"source": "loop", "run_id": "B"}, {})
+    cp = new_checkpoint("next", {"m": messages(22)}, dict(t.versions["", head]))
+    async with _delete_paused_before(db, _sql.RETAIN_DELETE_SQL, "A") as (delete, go):
+        put = asyncio.create_task(saver.aput(config("t", head), cp, META, {}))
+        await wait_for_lock(db, marker="opc_thread_head")
         go.set()
         await delete
+        await put
 
     after = await saver.aget_tuple(config("t", "next"))
     assert after is not None
     assert after.checkpoint["channel_values"] == {"m": messages(22)}
+
+
+@pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
+async def test_a_run_from_the_deleted_head_that_waited_on_the_delete_is_refused(
+    saver: AsyncOpenPostgresCheckpointer, db: str, schema: type[Any]
+) -> None:
+    """Run B read run A's head before the delete committed, and its first put comes while the
+    delete holds the thread. The put's own snapshot still shows A's checkpoint. Admitted, B's
+    `DeltaChannel` would replay a history that is gone (ADR-0076)."""
+    app = _chat_graph(schema).compile(checkpointer=saver)
+    await app.ainvoke(user_message("one"), config("t", run_id="A"))
+    async with _delete_paused_before(db, _sql.RETAIN_DELETE_SQL, "A") as (delete, go):
+        run = asyncio.create_task(
+            app.ainvoke(user_message("two"), config("t", run_id="B"))
+        )
+        await wait_for_lock(db, marker="opc_thread_head")
+        go.set()
+        await delete
+        with pytest.raises(ThreadConflictError):
+            await run
+
+    assert await root_ids(db, "t") == []
+
+
+@pytest.mark.parametrize("schema", [_Chat, _DeltaChat], ids=["plain", "delta"])
+async def test_a_delete_a_run_from_its_head_overtook_deletes_nothing_until_it_is_retried(
+    saver: AsyncOpenPostgresCheckpointer, db: str, schema: type[Any]
+) -> None:
+    """Run B goes on from run A's head and commits after the delete took its snapshot, which
+    does not show B. The delete fails instead of cutting what B reads, and a retry sees B."""
+    app = _chat_graph(schema).compile(checkpointer=saver)
+    await app.ainvoke(user_message("one"), config("t", run_id="A"))
+    async with _delete_paused_before(db, _sql.RETAIN_HEAD_SQL, "A") as (delete, go):
+        returned = await app.ainvoke(user_message("two"), config("t", run_id="B"))
+        before = await read_back(saver, "t")
+        go.set()
+        with pytest.raises(SerializationFailure):
+            await delete
+    assert await read_back(saver, "t") == before
+
+    await saver.adelete_for_runs(["A"])
+
+    state = await app.aget_state(config("t"))
+    assert state.values["messages"] == returned["messages"]
+
+
+async def test_a_put_under_way_when_its_head_is_deleted_reads_back_after_another_delete(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A put that goes on from the head is uncommitted when a delete of that head comes, and
+    a delete of an older run follows. The first must wait for the put. If it did not, it
+    would keep the values that head names, and the second, seeing neither the head nor the
+    put, would take them."""
+    t = HandBuiltThread(saver, "t")
+    parent = await t.put(20, checkpoint_id="000", run_id="old")
+    parent = await t.put(21, parent=parent, checkpoint_id="001", run_id="kept")
+    head = await t.put(22, parent=parent, checkpoint_id="002", run_id="newest")
+    read = await read_config(saver, "t")
+    cp = new_checkpoint("003", {"m": messages(22)}, dict(t.versions["", head]))
+    await install_barrier(db, "checkpoints", "t")
+    async with barrier(db) as held:
+        put = asyncio.create_task(saver.aput(read, cp, META, {}))
+        await held.reached()
+        delete = asyncio.create_task(saver.adelete_for_runs(["newest"]))
+        await held.reached(waiting=2)
+        await held.release()
+        await put
+        with pytest.raises(SerializationFailure):
+            await delete
+    await saver.adelete_for_runs(["newest"])
+    await saver.adelete_for_runs(["old"])
+
+    after = await saver.aget_tuple(config("t", "003"))
+    assert after is not None
+    assert after.checkpoint["channel_values"] == {"m": messages(22)}
+
+
+async def test_deleting_an_older_run_leaves_the_head_row_so_a_live_run_goes_on(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await _severed_thread(saver)
+    before = await head_row(db, "t")
+    read = await read_config(saver, "t")
+
+    await saver.adelete_for_runs(["A", "B"])
+
+    assert await head_row(db, "t") == before
+    await put_checkpoint(saver, read, "010", ["goes on"])
+    assert (await root_ids(db, "t"))[-1] == "010"
+
+
+@pytest.mark.parametrize(
+    ("first_run", "left"), [("kept", ["01"]), ("A", [])], ids=["one-left", "none-left"]
+)
+async def test_a_retry_of_the_put_that_stored_a_deleted_head_does_not_bring_it_back(
+    saver: AsyncOpenPostgresCheckpointer, db: str, first_run: str, left: list[str]
+) -> None:
+    first = new_checkpoint("01", {"m": ["first"]}, {"m": "01"})
+    await saver.aput(config("t"), first, {**META, "run_id": first_run}, {"m": "01"})
+    read = await read_config(saver, "t")
+    second = new_checkpoint("02", {"m": ["gone"]}, {"m": "02"})
+    await saver.aput(read, second, {**META, "run_id": "A"}, {"m": "02"})
+    await saver.adelete_for_runs(["A"])
+
+    with pytest.raises(ThreadConflictError):
+        await saver.aput(read, second, {**META, "run_id": "A"}, {"m": "02"})
+
+    assert await root_ids(db, "t") == left
+
+
+async def test_a_run_that_reads_after_its_head_was_deleted_goes_on_from_the_newest_left(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await _severed_thread(saver)
+    await saver.adelete_for_runs(["D"])
+    head = await head_row(db, "t")
+    assert head is not None
+    assert head[0] == "008"
+
+    read = await read_config(saver, "t")
+    await put_checkpoint(saver, read, "010", ["goes on"])
+
+    after = await saver.aget_tuple(config("t"))
+    assert after is not None
+    assert without_token(after).parent_config == config("t", "008", checkpoint_ns="")
 
 
 async def test_the_matched_and_deleted_counts_are_logged(

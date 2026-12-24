@@ -534,7 +534,10 @@ to application-level hope.
   3. Closes the kept set over pre-v4 `pending_sends` parents, subgraph-call lifetimes, every blob
      version referenced by any kept checkpoint (and by each namespace's newest checkpoint), and
      every kept patch's `base_version` (one hop, because bases are never patches).
-  4. Deletes everything outside that closed set in one statement (`RETAIN_DELETE_SQL`).
+  4. When the newest root checkpoint goes (only `adelete_for_runs` deletes it), moves the thread's
+     head row under a new generation, so a run going on from it is refused, not left without its history
+     ([ADR-0076](adr/0076-deleting-the-newest-run-moves-the-fence.md)).
+  5. Deletes everything outside that closed set in one statement (`RETAIN_DELETE_SQL`).
 
 #### Problem 7: Production thread listing, expiry, and cloning
 
