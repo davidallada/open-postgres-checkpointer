@@ -17,21 +17,25 @@ from langgraph.checkpoint.serde.types import TASKS
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-# a string literal, a run of whitespace and comments, or a placeholder's name
-_TOKEN: Final = re.compile(r"('(?:[^']|'')*')|(?:\s|--[^\n]*)+|%\((\w+)\)")
+# a string literal, a parenthesis or comma with the whitespace and comments around it, a run
+# of whitespace and comments, or a placeholder's name
+_BLANK: Final = r"(?:\s|--[^\n]*(?:\n|\Z))"
+_TOKEN: Final = re.compile(
+    rf"('(?:[^']|'')*')|{_BLANK}*([(),]){_BLANK}*|{_BLANK}+|%\((\w+)\)"
+)
 
 
 @lru_cache(maxsize=256)
 def _shortened(sql: LiteralString) -> tuple[LiteralString, dict[str, str]]:
-    """``sql`` without comments and line breaks, its placeholders numbered, and the number
-    each placeholder name got."""
+    """``sql`` without comments and the whitespace it can do without, its placeholders
+    numbered, and the number each placeholder name got."""
     numbers: dict[str, str] = {}
 
     def replace(token: re.Match[str]) -> str:
-        literal, name = token.groups()
+        literal, mark, name = token.groups()
         if name is not None:
             return f"%({numbers.setdefault(name, str(len(numbers)))})"
-        return literal or " "
+        return literal or mark or " "
 
     return cast("LiteralString", _TOKEN.sub(replace, sql).strip()), numbers
 
