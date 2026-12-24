@@ -1322,23 +1322,36 @@ JOIN checkpoint_blobs b
 """
 
 # One batch as one statement: each row only if it still holds what was decoded (a put or a
-# delete may have changed it since), and each rewritten patch's side row with it.
+# delete may have changed it since), and each rewritten patch's side row with it. Returns the
+# keys it rewrote.
+# A statement that holds a row's lock must not wait for another's, or it and a delete of the
+# same thread can wait for each other. No lock order prevents that: a prune, and upstream's
+# delete, lock a thread's rows in the order their plans read them, and not under its head row.
+# So `{locked}` is `SKIP LOCKED` for a batch, and rehydrate sends each row left out again,
+# alone, with `{locked}` empty: that one waits, and holds no row meanwhile. The update finds
+# the locked rows by `ctid`: a second probe by key would double the cost.
 REHYDRATE_REWRITE_SQL: LiteralString = """
-WITH new AS (
-    SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[],
-                         %s::text[], %b::bytea[])
-        AS n(thread_id, checkpoint_ns, channel, version, old_type, type, blob)
-),
-rewritten AS (
+WITH rewritten AS (
     UPDATE checkpoint_blobs b SET type = n.type, blob = n.blob
-    FROM new n
-    WHERE b.thread_id = n.thread_id AND b.checkpoint_ns = n.checkpoint_ns
-      AND b.channel = n.channel AND b.version = n.version AND b.type = n.old_type
+    FROM (
+        SELECT n.*, b.ctid AS at
+        FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::text[],
+                    %s::text[], %b::bytea[])
+            AS n(thread_id, checkpoint_ns, channel, version, old_type, type, blob)
+        JOIN checkpoint_blobs b
+          ON b.thread_id = n.thread_id AND b.checkpoint_ns = n.checkpoint_ns
+         AND b.channel = n.channel AND b.version = n.version AND b.type = n.old_type
+        FOR NO KEY UPDATE OF b {locked}
+    ) n
+    WHERE b.ctid = n.at
     RETURNING b.thread_id, b.checkpoint_ns, b.channel, b.version
+),
+unpatched AS (
+    DELETE FROM opc_blob_patch p USING rewritten r
+    WHERE p.thread_id = r.thread_id AND p.checkpoint_ns = r.checkpoint_ns
+      AND p.channel = r.channel AND p.version = r.version
 )
-DELETE FROM opc_blob_patch p USING rewritten r
-WHERE p.thread_id = r.thread_id AND p.checkpoint_ns = r.checkpoint_ns
-  AND p.channel = r.channel AND p.version = r.version
+SELECT thread_id, checkpoint_ns, channel, version FROM rewritten
 """
 
 # What is still in this saver's format at the end: the patch side rows, and the stored
@@ -1376,15 +1389,23 @@ JOIN checkpoint_writes w
  AND w.task_id = k.task AND w.idx = k.i
 """
 
-# One batch of writes as one statement, each only if it still holds what was decoded.
+# One batch of writes as one statement, each only if it still holds what was decoded, with
+# `{locked}` and the keys returned as in REHYDRATE_REWRITE_SQL.
 REHYDRATE_REWRITE_WRITES_SQL: LiteralString = """
 UPDATE checkpoint_writes w SET type = n.type, blob = n.blob
-FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[], %s::text[],
-            %s::text[], %b::bytea[])
-    AS n(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, old_type, type, blob)
-WHERE w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
-  AND w.checkpoint_id = n.checkpoint_id AND w.task_id = n.task_id AND w.idx = n.idx
-  AND w.type = n.old_type
+FROM (
+    SELECT n.*, w.ctid AS at
+    FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::int[], %s::text[],
+                %s::text[], %b::bytea[])
+        AS n(thread_id, checkpoint_ns, checkpoint_id, task_id, idx, old_type, type, blob)
+    JOIN checkpoint_writes w
+      ON w.thread_id = n.thread_id AND w.checkpoint_ns = n.checkpoint_ns
+     AND w.checkpoint_id = n.checkpoint_id AND w.task_id = n.task_id AND w.idx = n.idx
+     AND w.type = n.old_type
+    FOR NO KEY UPDATE OF w {locked}
+) n
+WHERE w.ctid = n.at
+RETURNING w.thread_id, w.checkpoint_ns, w.checkpoint_id, w.task_id, w.idx
 """
 
 # rehydrate's switch: from its commit on, every put writes only upstream's rows

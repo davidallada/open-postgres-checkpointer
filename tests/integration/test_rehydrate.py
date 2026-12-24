@@ -19,6 +19,7 @@ import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
+from psycopg.errors import SerializationFailure
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
@@ -40,7 +41,9 @@ from ._lifecycle import (
     listing_index_valid,
     messages,
     put_step,
+    put_values,
     step_value,
+    wait_for_lock,
 )
 from .conftest import (
     _Chat,
@@ -538,19 +541,22 @@ async def test_the_command_line_reports_rows_it_left_without_a_traceback(
     )
 
 
-class _RacingConn:
-    """A connection that runs ``race`` just before the rewriting statement: a put or a
+def _racing(conn: AsyncConnection[Any], race: Any) -> AsyncConnection[Any]:
+    """``conn``, now running ``race`` just before a batch's rewriting statement: a put or a
     delete landing between the batch's fetch and its update."""
+    batches = [
+        statement.format(locked="SKIP LOCKED")
+        for statement in (_sql.REHYDRATE_REWRITE_SQL, _sql.REHYDRATE_REWRITE_WRITES_SQL)
+    ]
 
-    def __init__(self, conn: AsyncConnection[Any], race: Any) -> None:
-        self._conn = conn
-        self._race = race
-        self.cursor = conn.cursor
+    class Racing(AsyncCursor[Any]):
+        async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            if query in batches:
+                await race()
+            return await super().execute(query, *args, **kwargs)
 
-    async def execute(self, query: Any, params: Any = None) -> Any:
-        if query in (_sql.REHYDRATE_REWRITE_SQL, _sql.REHYDRATE_REWRITE_WRITES_SQL):
-            await self._race()
-        return await self._conn.execute(query, params)
+    conn.cursor_factory = Racing
+    return conn
 
 
 async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
@@ -583,7 +589,7 @@ async def test_a_row_rewritten_meanwhile_as_upstreams_keeps_its_new_bytes(
                 )
                 replaced.append(key)
 
-        await real(cast("AsyncConnection[Any]", _RacingConn(conn, race)), batch)
+        await real(_racing(conn, race), batch)
 
     monkeypatch.setattr(rehydrate_module, "_rewrite", replace_first)
     await rehydrate(db, batch_bytes=1)
@@ -613,7 +619,7 @@ async def test_a_pending_write_replaced_meanwhile_keeps_its_new_bytes(
             )
 
     async def racing(conn: Any, batch: Any) -> None:
-        await real(cast("AsyncConnection[Any]", _RacingConn(conn, race)), batch)
+        await real(_racing(conn, race), batch)
 
     monkeypatch.setattr(rehydrate_module, "_rewrite_writes", racing)
     await rehydrate(db)
@@ -894,3 +900,70 @@ async def test_rehydrate_leaves_the_listing_index(
     await rehydrate(db)
 
     assert await listing_index_valid(db) is True
+
+
+@pytest.mark.parametrize("rows", ["values", "writes"])
+@pytest.mark.parametrize("by", ["delete", "upstream's delete", "prune"])
+async def test_a_batch_and_a_delete_of_its_thread_never_wait_for_each_other(
+    db: str, monkeypatch: pytest.MonkeyPatch, by: str, rows: str
+) -> None:
+    """Savers may keep running (docs/rollback.md). Each side locks the thread's rows in the
+    order its plan reads them. Here the delete has the first and waits for the second, while
+    the batch locks the third first and then wants the other two."""
+    name, table, second = {
+        "values": ("_rewrite", "checkpoint_blobs", "version = 'v-c2-m'"),
+        "writes": ("_rewrite_writes", "checkpoint_writes", "checkpoint_id = 'c2'"),
+    }[rows]
+    real = getattr(rehydrate_module, name)
+    # so a prune locks its rows as they are stored, and the batch in the order it is given
+    in_order = {
+        "options": "-c enable_seqscan=off -c enable_hashjoin=off -c enable_mergejoin=off"
+    }
+    outcomes: list[Any] = []
+
+    async def beside_a_delete(conn: AsyncConnection[Any], batch: Any) -> None:
+        async with await AsyncConnection.connect(db) as pace:
+            await pace.execute(
+                sql.SQL("SELECT 1 FROM {} WHERE {} FOR UPDATE").format(
+                    sql.Identifier(table), sql.SQL(cast("LiteralString", second))
+                )
+            )
+            delete = asyncio.create_task(
+                {
+                    "delete": lambda: saver.adelete_thread("t"),
+                    "upstream's delete": lambda: upstream.adelete_thread("t"),
+                    "prune": lambda: saver.aprune(["t"]),
+                }[by]()
+            )
+            # a prune's statement names the table too late for pg_stat_activity to show
+            marker = "WITH kept AS" if by == "prune" else f"DELETE FROM {table}"  # noqa: S608 -- a fixed name
+            await wait_for_lock(db, marker=marker)
+            rewrite = asyncio.create_task(real(conn, batch[::-1]))
+            await wait_for_lock(db, marker=f"UPDATE {table}")
+            await pace.commit()
+            outcomes.extend(
+                await asyncio.gather(rewrite, delete, return_exceptions=True)
+            )
+
+    monkeypatch.setattr(rehydrate_module, name, beside_a_delete)
+    async with (
+        AsyncPostgresSaver.from_conn_string(db) as upstream,
+        # no base in memory, so every value is a compressed full copy
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, base_cache_bytes=0, conn_kwargs=in_order
+        ) as saver,
+    ):
+        for i in (1, 2, 3, 4):
+            # the newest, which a prune keeps, has nothing for rehydrate to rewrite
+            value = b"" if i == 4 else bytes([i]) * 2000
+            at = await put_values(saver, "t", f"c{i}", {"m": value})
+            await saver.aput_writes(at, [("m", value)], "task")
+        await rehydrate(db, conn_kwargs=in_order)
+
+    rewritten, deleted = outcomes
+    assert rewritten is None
+    if by == "prune":
+        # its snapshot is older than the batch: it raises what its docstring says
+        assert isinstance(deleted, SerializationFailure)
+    else:
+        assert deleted is None

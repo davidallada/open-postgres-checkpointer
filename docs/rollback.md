@@ -34,7 +34,8 @@ as the row upstream's saver would have written, and deletes the side rows naming
    of at most `--batch-bytes` decoded bytes (64 MiB by default). That bounds a batch's values, not
    the process: while a batch is sent the values are held about three times over (estimated from
    the copies the code makes), so size `--batch-bytes` at about a third of the
-   memory the job may use. Each batch is one statement, so
+   memory the job may use. Each batch is one statement, and a row that a delete or another
+   transaction has locked is rewritten alone, once that transaction ends. So
    an interrupted run leaves every row readable; run it again to continue. It raises
    `CheckpointerError` if a row of ours is left at the end.
 

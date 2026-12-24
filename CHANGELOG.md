@@ -17,6 +17,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without the values that run had not changed. Now the delete takes what the run saved with it, or the run
   raises `ThreadConflictError`; rarely, one of the two raises `psycopg.errors.DeadlockDetected`, and
   nothing is half-deleted ([ADR-0078](docs/adr/0078-first-put-and-delete-meet-at-the-parent.md)).
+- `rehydrate` no longer deadlocks with a delete or prune of a thread it is rewriting. One of the two
+  failed with `psycopg.errors.DeadlockDetected`.
 
 ## [1.5.2] - 2026-12-24
 

@@ -11,8 +11,8 @@ have written, and each patch's side row is deleted with it. The steps:
    a transaction holds rehydrate here until it ends; a warning names the sessions it waits for.
 3. Rewrite patches, then full copies, then compressed pending writes, in batches bounded by
    the bytes a batch holds in memory.
-   Each batch is one statement, so an interrupted run leaves every row readable and a rerun
-   continues where it stopped.
+   Each batch is one statement, and a row another transaction has locked then goes alone, so
+   an interrupted run leaves every row readable and a rerun continues where it stopped.
 4. Check that no row of ours is left. Our tables stay: the side table empty, the
    ledger, the switch's row, which nothing removes, and the thread head rows, which
    upstream never reads. So does the listing index
@@ -86,8 +86,8 @@ class RehydrateReport:
     """Bytes the same rows take as upstream's plain rows, from each zstd frame header: the
     figure to check against free disk."""
     batches: int = 0
-    """Batches rewritten, one statement each; 0 for a dry run. A batch whose rows were all
-    deleted meanwhile is counted too, though it sends no statement."""
+    """Batches rewritten; 0 for a dry run. A batch whose rows were all deleted meanwhile is
+    counted too, though it sends no statement."""
 
 
 def _key(r: DictRow) -> _patch.Key:
@@ -164,8 +164,25 @@ def _batch(rows: Sequence[DictRow], budget: int) -> tuple[list[DictRow], int]:
     return taken, rewritten_bytes
 
 
+async def _write_back(
+    conn: AsyncConnection[Any],
+    statement: LiteralString,
+    keys: Sequence[tuple[Any, ...]],
+    columns: Sequence[Sequence[Any]],
+) -> None:
+    """Send the decoded rows at ``keys`` to ``statement``, whose parameters are ``columns``:
+    all in one statement, then each row it did not rewrite alone, which waits for the
+    transaction that had it locked. A row deleted or replaced meanwhile stays as it is."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(statement.format(locked="SKIP LOCKED"), columns)
+        rewritten = set(await cur.fetchall())
+        for key, row in zip(keys, zip(*columns, strict=True), strict=True):
+            if key not in rewritten:
+                await cur.execute(statement.format(locked=""), [[v] for v in row])
+
+
 async def _rewrite(conn: AsyncConnection[Any], batch: Sequence[DictRow]) -> None:
-    """Rewrite ``batch`` (patches or full copies) as upstream's rows, in one statement."""
+    """Rewrite ``batch`` (patches or full copies) as upstream's rows."""
     # 1. Fetch each value's current row, and each base a patch names.
     keys = [_key(r) for r in batch]
     # a set: a base many patches share is fetched once, not once per patch
@@ -205,11 +222,11 @@ async def _rewrite(conn: AsyncConnection[Any], batch: Sequence[DictRow]) -> None
     )
     # the stored blobs and decoded bases need not stay alive while the values are sent
     del fetched, rows, stored, decoded
-    await conn.execute(_sql.REHYDRATE_REWRITE_SQL, params)
+    await _write_back(conn, _sql.REHYDRATE_REWRITE_SQL, to_rewrite, params)
 
 
 async def _rewrite_writes(conn: AsyncConnection[Any], batch: Sequence[DictRow]) -> None:
-    """Rewrite ``batch`` (compressed pending writes) as upstream's rows, in one statement."""
+    """Rewrite ``batch`` (compressed pending writes) as upstream's rows."""
     keys = [_write_key(r) for r in batch]
     async with conn.cursor(binary=True, row_factory=dict_row) as cur:
         await cur.execute(_sql.REHYDRATE_FETCH_WRITES_SQL, _columns(keys))
@@ -237,7 +254,7 @@ async def _rewrite_writes(conn: AsyncConnection[Any], batch: Sequence[DictRow]) 
     )
     # the stored blobs and decoded values need not stay alive while the values are sent
     del fetched, blobs, plain
-    await conn.execute(_sql.REHYDRATE_REWRITE_WRITES_SQL, params)
+    await _write_back(conn, _sql.REHYDRATE_REWRITE_WRITES_SQL, done, params)
 
 
 async def _wait_for_older_transactions(conn: AsyncConnection[Any]) -> None:
@@ -280,7 +297,7 @@ class _Pass(NamedTuple):
     key: Callable[[DictRow], tuple[Any, ...]]
     """A scanned row's key: the next scan continues past the batch's last one."""
     rewrite: Callable[[AsyncConnection[Any], Sequence[DictRow]], Awaitable[None]]
-    """Rewrites one batch as upstream's rows, in one statement."""
+    """Rewrites one batch as upstream's rows."""
 
 
 async def rehydrate(
