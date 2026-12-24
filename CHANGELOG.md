@@ -12,6 +12,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   run had called the subgraph, its next call began from nothing, and one already going on from it could lose
   its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest
   root checkpoint does ([ADR-0077](docs/adr/0077-a-subgraphs-own-history-outlives-its-run.md)).
+- `SystemExit` raised in a `configure`, `reset` or `reconnect_failed` callback that the sync saver got in
+  `pool_kwargs` no longer makes every call wait forever. The pool logs it and goes on, as with any
+  other error in the callback.
 
 ## [1.5.2] - 2026-12-24
 
