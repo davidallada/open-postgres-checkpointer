@@ -46,7 +46,7 @@ okf_version: "0.3"
 
 # Decision
 
-* [A delete does not insert the head row it locks](./delete-lock-does-not-insert-head-row.md) - adelete_thread misses our first put to a thread with no opc_thread_head row. Do not fix it by inserting the row in DELETE_LOCK_SQL: that deadlocks and needs INSERT. Fix PUT_SQL.
+* [A delete locks the root checkpoints, not an inserted head row](./delete-lock-does-not-insert-head-row.md) - adelete_thread on a thread with no opc_thread_head row locks its root checkpoints, not an inserted head row: that deadlocks and needs INSERT. Puts lock their parent by the generation they read.
 * [alist without a namespace reads keys once, then pages by primary key](./alist-without-namespace-chunks-keys.md) - alist with no namespace reads matching keys once, then loads 100 per page by primary-key probe; no index orders checkpoints across namespaces, so keyset paging re-reads rows.
 * [Compatibility is one-way (adopt in place, roll back by rehydrate); convenience reads cut to thread listing, a function taking the saver](./compatibility-one-way-read-only-companion.md) - Upstream cannot read our rows, loudly; rollback is rehydrate, not an import. No companion class: only alist_threads(saver), since the other reads re-do aget_state for no measured gain.
 
