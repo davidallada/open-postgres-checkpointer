@@ -6,6 +6,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
+  run had called the subgraph, its next call began from nothing, and one already going on from it could lose
+  its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest
+  root checkpoint does ([ADR-0077](docs/adr/0077-a-subgraphs-own-history-outlives-its-run.md)).
+
+## [1.5.2] - 2026-12-24
+
 ### Changed
 
 - The async saver uses less client CPU per turn, most of all on a `DeltaChannel` graph: a history
@@ -24,10 +33,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   newest checkpoint no longer brings it back, unless that run started on an empty thread. A role that
   only runs `adelete_for_runs` needs `SELECT` and `UPDATE` on `opc_thread_head` and `USAGE` on
   `opc_head_seq` ([ADR-0076](docs/adr/0076-deleting-the-newest-run-moves-the-fence.md)).
-- `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
-  run had called the subgraph, its next call began from nothing, and one already going on from it could lose
-  its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest
-  root checkpoint does ([ADR-0077](docs/adr/0077-a-subgraphs-own-history-outlives-its-run.md)).
 
 ## [1.5.1] - 2026-12-23
 
