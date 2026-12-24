@@ -275,6 +275,8 @@ PUT_SQL: LiteralString = _put_sql()
 
 GENERATION_0_PUT_SQL: LiteralString = _put_sql(_HEAD_LOCK, _PARENT_LOCK)
 
+# The thread's head as committed now, for a fenced put's error message: the put's own
+# statement read it in a snapshot older than the writer that won.
 HEAD_SQL: LiteralString = (
     "SELECT head_id FROM opc_thread_head WHERE thread_id = %(thread_id)s"
 )

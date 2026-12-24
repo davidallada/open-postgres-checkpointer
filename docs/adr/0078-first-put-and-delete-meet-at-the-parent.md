@@ -61,14 +61,15 @@ thread, whose read found nothing.
 - `adelete_thread` and `aprune(strategy="delete")` send three statements, still in one round trip.
 - What a subgraph stores during the delete can stay, with a head row. Its run is refused at its next root
   `put` or write, and a sweep deletes the rest.
-- `adelete_for_runs` on such a thread refuses a `put` that comes while it deletes. One already under way when
-  it starts is still missed ([ADR-0076](0076-deleting-the-newest-run-moves-the-fence.md)).
+- `adelete_for_runs` on such a thread refuses a `put` that comes while it deletes. A `put` or write already
+  under way when it starts is still missed, and so is the `put` of a run that then reads the generation such a
+  write gave the thread ([ADR-0076](0076-deleting-the-newest-run-moves-the-fence.md)).
 - A deadlock is possible when the thread gets its head row while the delete, the rewind or the run is between
   its two locks, and another of them then takes that row first. Postgres fails one with `DeadlockDetected`,
   where all of them went through before, and nothing is left half-deleted. It took a pause to reproduce.
 - **Not covered:** a `put` without a token that names values it does not store, and a run that reads what one
-  without a token stored during the delete; and a delete by upstream's saver or by a version of this one
-  before this change, which take no such lock.
+  without a token stored during the delete; a delete by upstream's saver; and a delete, `put` or write by a
+  version of this saver before this change, as in a rolling deploy. None of those takes the lock.
 
 ## References
 

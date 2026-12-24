@@ -238,6 +238,13 @@ def _head_token(configurable: Mapping[str, Any], thread_id: str) -> _HeadToken |
     return _HeadToken(seq, checkpoint_id, read_id)
 
 
+def _locks_its_parent(params: Mapping[str, Any]) -> bool:
+    """Whether a put or write also locks the checkpoint it goes on from: a root one of a run
+    that read generation 0 (ADR-0078)."""
+    generation: str | None = params["token_seq"]
+    return params["checkpoint_ns"] == "" and generation == "0"
+
+
 @dataclass(frozen=True, slots=True)
 class SweepReport:
     """What one [`asweep_expired`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.asweep_expired]
@@ -1051,7 +1058,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             patched = [(v, e) for v, e in to_write if e.base_version is not None]
             rows = await self._fetch(
                 _sql.GENERATION_0_PUT_SQL
-                if params["token_seq"] == "0"  # noqa: S105 -- a generation, no secret
+                if _locks_its_parent(params)
                 else _sql.PUT_SQL,
                 {
                     **params,
@@ -1186,7 +1193,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             "idx": [Int4(i) for i in by_idx],
             "channels": [c for c, _ in by_idx.values()],
         }
-        if token is not None and token.seq == 0:
+        if _locks_its_parent(params):
             query = (
                 _sql.GENERATION_0_UPSERT_WRITES_SQL
                 if upsert
@@ -1391,8 +1398,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
           refused at its next root put or write with ``ThreadConflictError``, whichever
           checkpoint it read. On a thread `langgraph-checkpoint-postgres` created after
           ``setup()``, and this saver has neither written nor seeded, a run whose first put
-          comes just before the delete, or is under way, may not be refused, and can lose its
-          ``DeltaChannel`` values.
+          or write comes just before the delete, or is under way, may not be refused, nor one
+          that reads the thread then. Either can lose its ``DeltaChannel`` values.
         - A subgraph with a history of its own (``checkpointer=True``) that is going on from a
           deleted checkpoint is not refused, and can lose its ``DeltaChannel`` values.
 
