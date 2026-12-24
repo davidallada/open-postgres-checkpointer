@@ -708,6 +708,14 @@ query plans:
 - **Pending writes serialize on the event loop:** `aput_writes` serializes on the event loop and
   hops to the codec thread only to compress a large call's writes
   ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)).
+- **A history's small writes decompress on the event loop:** `aget_delta_channel_history`
+  decompresses up to 64 KiB of pending writes there, then hops once to deserialize them. zstd gives
+  the interpreter lock up at every value, and winning it back for tens of values of a few hundred
+  bytes cost the codec thread more than the decompression
+  ([ADR-0075](adr/0075-delta-history-client-cpu.md)).
+- **Statements are sent short:** psycopg remembers how it parsed a statement's placeholders only up
+  to 4,096 bytes. `_sql.shorten` drops comments and line breaks and shortens the placeholder names,
+  so every statement of a turn stays under that. Server logs and `pg_stat_activity` show this form.
 - **Fewer codec hops & zero wasted copies:**
   - `aput` splits inline vs. blob channels in a single pass without copying the entire
     `channel_values` dict or populating unchanged blob entries (**−48.6%** in Python overhead) and

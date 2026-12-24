@@ -106,7 +106,9 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
 4. On the base saver's paths, serializing, compressing, patching and decoding run on one thread per
    saver, never on the event loop. Bulk `ext/` reads decode on a worker thread instead
    (how-it-works §4.5). `aput_writes` serializes on the event loop and
-   compresses a small call's writes there too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)).
+   compresses a small call's writes there too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)),
+   and a `DeltaChannel` history decompresses its small writes there
+   ([ADR-0075](adr/0075-delta-history-client-cpu.md)).
 
 Seven rules close the main failure modes of patch storage:
 

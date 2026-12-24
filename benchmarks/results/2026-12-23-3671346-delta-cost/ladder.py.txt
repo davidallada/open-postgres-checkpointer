@@ -1,0 +1,45 @@
+"""What each switch of a ladder takes off the client CPU per turn (throwaway).
+
+python ladder.py FILE [--tree @DIR:]
+The arms are LADDER's, each compared with the one before it inside a repetition; ``--tree``
+is the prefix the saver's arms were run with. ``--arms`` prints the list for probe.py.
+"""
+
+import argparse
+import json
+import statistics as st
+from collections import defaultdict
+
+FENCE = "nofence_put+nofence_writes"
+LADDER = [
+    "ours",
+    "ours+inline_read",
+    "ours+inline_read+cacheparse",
+    f"ours+inline_read+cacheparse+{FENCE}",
+    f"core+inline_read+cacheparse+{FENCE}",
+    f"core+inline+cacheparse+{FENCE}",
+    f"core+inline+cacheparse+{FENCE}+up_hist",
+    f"core+cacheparse+{FENCE}+up_hist+up_get+up_put",
+    "core+cacheparse+up_hist+up_get+up_put+up_writes+noidx",
+    "upstream",
+]
+
+ap = argparse.ArgumentParser()
+ap.add_argument("file", nargs="?")
+ap.add_argument("--tree", default="")
+ap.add_argument("--arms", action="store_true")
+a = ap.parse_args()
+arms = [x if x == "upstream" else a.tree + x for x in LADDER]
+if a.arms:
+    print(",".join(arms))
+    raise SystemExit
+
+reps: dict = defaultdict(dict)
+for c in map(json.loads, open(a.file)):
+    reps[c["rep"]][c["arm"]] = c["cpu_ms"]
+reps = {r: v for r, v in reps.items() if all(x in v for x in arms)}
+print(f"client CPU ms per turn, {len(reps)} whole repetitions")
+print(f"  {arms[0]:<80} mean {st.mean(v[arms[0]] for v in reps.values()):.2f}")
+for x, y in zip(arms, arms[1:]):
+    d = [v[y] - v[x] for v in reps.values()]
+    print(f"  {y:<80} mean {st.mean(v[y] for v in reps.values()):.2f} change {st.mean(d):+.2f} [{min(d):+.2f}..{max(d):+.2f}]")

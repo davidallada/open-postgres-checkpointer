@@ -1,0 +1,754 @@
+Client-cost probe on the DeltaChannel chat graph (four_arm.py W-delta), saver at 3671346.
+@p1: is f4f21cd, @proto: 75b33c1, @p3: 511b2a2. Scripts beside this file; see docs/design/delta-concurrency-cost.md.
+
+== Tables: paired.py (ratios and differences inside a repetition; median [min..max]) ==
+
+-- Ladder, K=8: paired.py ladder8b.jsonl
+40 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  ours+inline_read                                                           n=4 turns/s 106.3 [105.3..106.4]   ratio 0.968 [0.943..0.997]   cpu  9.56 ratio 1.021 diff +0.20 [-0.06..+0.45]   sys 0.52 cores 1.02 server 5.87 ms 0.62 cores WAL 9.8 KB poolwait 15.8 in 6.8 out 45.5 KB
+  ours                                                                       n=4 turns/s 96.5 [93.1..99.7]      ratio 0.878 [0.862..0.908]   cpu 11.06 ratio 1.183 diff +1.69 [+1.42..+1.94]   sys 1.03 cores 1.07 server 5.75 ms 0.56 cores WAL 9.6 KB poolwait 4.0 in 6.8 out 45.5 KB
+  upstream                                                                   n=4 turns/s 109.3 [106.7..112.6]   ratio 1.000 [1.000..1.000]   cpu  9.40 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.90 cores 1.03 server 4.06 ms 0.44 cores WAL 8.8 KB poolwait 10.9 in 12.6 out 111.2 KB
+  core+inline_read+cacheparse+nofence_put+nofence_writes                     n=4 turns/s 128.1 [126.7..130.2]   ratio 1.177 [1.146..1.187]   cpu  7.89 ratio 0.835 diff -1.55 [-1.62..-1.27]   sys 0.45 cores 1.01 server 5.03 ms 0.64 cores WAL 9.3 KB poolwait 16.2 in 8.5 out 83.4 KB
+  core+cacheparse+up_hist+up_get+up_put+up_writes+noidx                      n=4 turns/s 107.4 [105.1..111.0]   ratio 0.980 [0.951..1.028]   cpu  9.53 ratio 1.020 diff +0.18 [-0.25..+0.41]   sys 0.93 cores 1.03 server 4.16 ms 0.44 cores WAL 8.8 KB poolwait 11.8 in 12.5 out 109.9 KB
+  core+inline+cacheparse+nofence_put+nofence_writes+up_hist                  n=4 turns/s 115.7 [113.3..118.9]   ratio 1.059 [1.049..1.068]   cpu  8.67 ratio 0.923 diff -0.72 [-0.78..-0.64]   sys 0.45 cores 1.00 server 4.33 ms 0.50 cores WAL 9.4 KB poolwait 12.1 in 12.1 out 111.8 KB
+  core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put           n=4 turns/s 113.0 [106.8..114.4]   ratio 1.012 [1.001..1.059]   cpu  8.94 ratio 0.971 diff -0.26 [-0.67..-0.21]   sys 0.66 cores 1.01 server 4.16 ms 0.47 cores WAL 9.4 KB poolwait 16.0 in 12.2 out 111.1 KB
+  ours+inline_read+cacheparse                                                n=4 turns/s 114.4 [110.2..116.3]   ratio 1.036 [1.011..1.077]   cpu  8.87 ratio 0.955 diff -0.42 [-0.77..-0.21]   sys 0.51 cores 1.02 server 6.05 ms 0.68 cores WAL 9.6 KB poolwait 14.6 in 6.8 out 45.5 KB
+  core+inline+cacheparse+nofence_put+nofence_writes                          n=4 turns/s 130.3 [126.3..132.0]   ratio 1.184 [1.173..1.199]   cpu  7.69 ratio 0.825 diff -1.65 [-1.76..-1.52]   sys 0.41 cores 1.00 server 5.17 ms 0.66 cores WAL 9.3 KB poolwait 25.1 in 8.5 out 83.4 KB
+  ours+inline_read+cacheparse+nofence_put+nofence_writes                     n=4 turns/s 115.2 [111.6..117.3]   ratio 1.047 [1.026..1.077]   cpu  8.81 ratio 0.943 diff -0.54 [-0.78..-0.32]   sys 0.50 cores 1.01 server 4.97 ms 0.57 cores WAL 8.8 KB poolwait 13.5 in 6.3 out 45.5 KB
+
+-- Fixes and the public option, K=8 and 32: paired.py alt8.jsonl alt32.jsonl
+42 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  ours                                                                       n=5 turns/s 94.6 [93.5..97.1]      ratio 0.874 [0.857..0.919]   cpu 11.21 ratio 1.185 diff +1.75 [+1.35..+1.98]   sys 1.05 cores 1.07 server 5.95 ms 0.57 cores WAL 9.7 KB poolwait 4.2 in 6.8 out 45.5 KB
+  upstream                                                                   n=5 turns/s 109.1 [102.8..110.5]   ratio 1.000 [1.000..1.000]   cpu  9.42 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.90 cores 1.03 server 4.16 ms 0.45 cores WAL 9.1 KB poolwait 11.6 in 12.6 out 111.2 KB
+  @p3:ours                                                                   n=5 turns/s 113.3 [112.8..115.6]   ratio 1.044 [1.023..1.102]   cpu  8.97 ratio 0.949 diff -0.48 [-0.97..-0.29]   sys 0.51 cores 1.02 server 5.75 ms 0.66 cores WAL 9.7 KB poolwait 14.7 in 6.7 out 45.5 KB
+  @p1:ours                                                                   n=5 turns/s 102.8 [102.1..105.0]   ratio 0.949 [0.936..0.994]   cpu 10.40 ratio 1.100 diff +0.95 [+0.56..+1.07]   sys 1.03 cores 1.07 server 5.77 ms 0.60 cores WAL 9.7 KB poolwait 3.6 in 6.7 out 45.5 KB
+  @p1:ours+mincomp                                                           n=5 turns/s 116.0 [113.5..117.1]   ratio 1.060 [1.052..1.104]   cpu  8.88 ratio 0.947 diff -0.49 [-0.93..-0.42]   sys 0.62 cores 1.03 server 5.83 ms 0.67 cores WAL 9.9 KB poolwait 3.5 in 7.3 out 55.0 KB
+  ours+mincomp                                                               n=5 turns/s 109.2 [102.1..110.4]   ratio 0.997 [0.989..1.019]   cpu  9.41 ratio 1.006 diff +0.05 [-0.13..+0.13]   sys 0.59 cores 1.03 server 5.73 ms 0.62 cores WAL 10.2 KB poolwait 4.0 in 7.3 out 55.0 KB
+
+K=32 client processes=1 DeltaChannel graph, against upstream
+  ours                                                                       n=3 turns/s 91.0 [88.1..91.3]      ratio 0.884 [0.879..0.918]   cpu 11.68 ratio 1.176 diff +1.75 [+1.35..+1.80]   sys 1.02 cores 1.06 server 5.48 ms 0.50 cores WAL 9.5 KB poolwait 430.3 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 100.3 [99.4..102.9]    ratio 1.000 [1.000..1.000]   cpu 10.21 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.91 cores 1.02 server 4.34 ms 0.44 cores WAL 8.9 KB poolwait 347.5 in 12.6 out 111.2 KB
+  @p3:ours                                                                   n=3 turns/s 104.6 [103.9..108.3]   ratio 1.036 [1.016..1.090]   cpu  9.71 ratio 0.958 diff -0.43 [-0.92..-0.23]   sys 0.50 cores 1.01 server 5.71 ms 0.59 cores WAL 9.6 KB poolwait 351.9 in 6.7 out 45.5 KB
+  @p1:ours+mincomp                                                           n=3 turns/s 107.6 [107.4..107.9]   ratio 1.071 [1.048..1.083]   cpu  9.53 ratio 0.937 diff -0.64 [-0.76..-0.41]   sys 0.57 cores 1.03 server 5.49 ms 0.59 cores WAL 9.9 KB poolwait 368.1 in 7.3 out 55.0 KB
+
+-- One switch at a time, K=32: paired.py abl32.jsonl
+24 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=32 client processes=1 DeltaChannel graph, against upstream
+  ours+nofence_put+nofence_writes                                            n=3 turns/s 96.3 [94.1..96.7]      ratio 0.952 [0.925..1.018]   cpu 11.07 ratio 1.098 diff +0.99 [+0.34..+1.27]   sys 1.03 cores 1.07 server 4.76 ms 0.46 cores WAL 8.8 KB poolwait 406.0 in 6.3 out 45.5 KB
+  @proto:ours                                                                n=3 turns/s 99.8 [98.5..99.9]      ratio 0.983 [0.968..1.054]   cpu 10.49 ratio 1.043 diff +0.43 [-0.24..+0.55]   sys 0.78 cores 1.05 server 5.56 ms 0.55 cores WAL 9.4 KB poolwait 401.7 in 6.7 out 45.5 KB
+  core                                                                       n=3 turns/s 101.0 [99.5..101.5]    ratio 0.998 [0.994..1.052]   cpu 10.07 ratio 0.996 diff -0.04 [-0.51..+0.03]   sys 0.57 cores 1.02 server 5.76 ms 0.58 cores WAL 10.2 KB poolwait 385.6 in 9.0 out 83.4 KB
+  ours                                                                       n=3 turns/s 88.8 [87.2..92.6]      ratio 0.911 [0.873..0.921]   cpu 11.98 ratio 1.143 diff +1.43 [+1.42..+1.93]   sys 1.04 cores 1.06 server 5.56 ms 0.49 cores WAL 9.4 KB poolwait 439.3 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 101.6 [94.6..101.8]    ratio 1.000 [1.000..1.000]   cpu 10.05 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.90 cores 1.02 server 4.38 ms 0.44 cores WAL 8.9 KB poolwait 344.1 in 12.6 out 111.2 KB
+  ours+cacheparse                                                            n=3 turns/s 96.5 [92.4..97.0]      ratio 0.953 [0.949..0.977]   cpu 11.07 ratio 1.094 diff +0.94 [+0.78..+1.02]   sys 1.02 cores 1.07 server 5.58 ms 0.53 cores WAL 9.5 KB poolwait 408.2 in 6.7 out 45.5 KB
+  ours+inline_read                                                           n=3 turns/s 100.1 [98.1..101.0]    ratio 0.992 [0.985..1.037]   cpu 10.14 ratio 0.999 diff -0.01 [-0.41..+0.10]   sys 0.50 cores 1.01 server 5.60 ms 0.56 cores WAL 9.5 KB poolwait 361.6 in 6.7 out 45.5 KB
+  ours+inline_read+cacheparse                                                n=3 turns/s 106.6 [106.1..108.3]   ratio 1.065 [1.047..1.122]   cpu  9.52 ratio 0.934 diff -0.67 [-1.16..-0.53]   sys 0.50 cores 1.02 server 5.67 ms 0.61 cores WAL 9.6 KB poolwait 344.0 in 6.7 out 45.5 KB
+
+-- Client processes (not filtered): paired.py procs.jsonl
+36 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  ours                                                                       n=3 turns/s 83.6 [83.1..91.3]      ratio 0.858 [0.857..0.878]   cpu 12.68 ratio 1.209 diff +2.03 [+2.02..+2.20]   sys 1.11 cores 1.06 server 6.65 ms 0.55 cores WAL 9.8 KB poolwait 4.3 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 97.0 [95.2..106.4]     ratio 1.000 [1.000..1.000]   cpu 10.51 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.03 cores 1.02 server 4.79 ms 0.46 cores WAL 9.1 KB poolwait 12.5 in 12.5 out 111.2 KB
+
+K=8 client processes=2 DeltaChannel graph, against upstream
+  ours                                                                       n=3 turns/s 155.5 [154.0..170.9]   ratio 0.872 [0.863..0.879]   cpu 13.08 ratio 1.185 diff +2.04 [+1.91..+2.08]   sys 1.18 cores 2.06 server 6.56 ms 1.01 cores WAL 9.4 KB poolwait 1.7 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 178.5 [178.3..194.3]   ratio 1.000 [1.000..1.000]   cpu 11.00 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.07 cores 1.98 server 4.52 ms 0.82 cores WAL 8.9 KB poolwait 8.2 in 12.4 out 111.2 KB
+
+K=8 client processes=4 DeltaChannel graph, against upstream
+  ours                                                                       n=3 turns/s 279.5 [253.4..286.7]   ratio 0.845 [0.819..0.911]   cpu 13.11 ratio 1.169 diff +1.89 [+1.18..+2.11]   sys 1.16 cores 3.68 server 6.26 ms 1.69 cores WAL 9.4 KB poolwait 1.0 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 314.7 [309.5..330.6]   ratio 1.000 [1.000..1.000]   cpu 11.51 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.14 cores 3.68 server 4.28 ms 1.35 cores WAL 8.7 KB poolwait 3.0 in 12.5 out 111.2 KB
+
+K=32 client processes=1 DeltaChannel graph, against upstream
+  ours                                                                       n=3 turns/s 84.4 [78.8..87.6]      ratio 0.909 [0.876..0.925]   cpu 12.53 ratio 1.137 diff +1.60 [+1.44..+1.89]   sys 1.07 cores 1.06 server 6.02 ms 0.51 cores WAL 9.5 KB poolwait 460.1 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 91.2 [86.6..100.0]     ratio 1.000 [1.000..1.000]   cpu 11.10 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.97 cores 1.01 server 4.97 ms 0.44 cores WAL 8.9 KB poolwait 389.9 in 12.5 out 111.2 KB
+
+K=32 client processes=2 DeltaChannel graph, against upstream
+  ours                                                                       n=3 turns/s 154.3 [151.3..167.7]   ratio 0.876 [0.852..0.905]   cpu 13.26 ratio 1.197 diff +2.18 [+1.78..+2.28]   sys 1.16 cores 2.08 server 6.21 ms 0.97 cores WAL 9.3 KB poolwait 232.8 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 181.1 [172.7..185.4]   ratio 1.000 [1.000..1.000]   cpu 11.08 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.03 cores 2.02 server 4.62 ms 0.83 cores WAL 8.7 KB poolwait 198.8 in 12.5 out 111.2 KB
+
+K=32 client processes=4 DeltaChannel graph, against upstream
+  ours                                                                       n=3 turns/s 246.2 [236.8..278.0]   ratio 0.870 [0.832..0.905]   cpu 14.61 ratio 1.189 diff +2.19 [+1.99..+2.54]   sys 1.34 cores 3.63 server 6.63 ms 1.62 cores WAL 9.4 KB poolwait 125.3 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 284.6 [271.9..319.5]   ratio 1.000 [1.000..1.000]   cpu 12.35 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.10 cores 3.55 server 4.86 ms 1.37 cores WAL 9.0 KB poolwait 129.3 in 12.4 out 111.1 KB
+
+-- Loop lag beside a 1 ms sleeper, K=8: paired.py lag8b.jsonl
+24 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  ours+cacheparse+plainwrites                                                n=4 turns/s 115.1 [114.5..119.3]   ratio 1.062 [1.051..1.147]   cpu  8.99 ratio 0.948 diff -0.49 [-1.12..-0.36]   sys 0.62 cores 1.03 server 5.81 ms 0.68 cores WAL 10.1 KB poolwait 3.4 in 7.2 out 55.0 KB lag p50/95/99 [2.615, 18.73, 28.415]
+  ours+cacheparse+slicehist                                                  n=4 turns/s 103.9 [100.0..107.8]   ratio 0.962 [0.913..1.037]   cpu 10.00 ratio 1.053 diff +0.50 [-0.15..+1.04]   sys 0.71 cores 1.04 server 5.72 ms 0.59 cores WAL 9.6 KB poolwait 2.1 in 6.7 out 45.5 KB lag p50/95/99 [3.115, 15.655000000000001, 22.145]
+  @p3:ours                                                                   n=4 turns/s 112.4 [110.3..115.1]   ratio 1.043 [1.021..1.087]   cpu  9.04 ratio 0.947 diff -0.51 [-0.81..-0.27]   sys 0.50 cores 1.02 server 5.84 ms 0.66 cores WAL 9.6 KB poolwait 14.7 in 6.7 out 45.5 KB lag p50/95/99 [2.485, 27.48, 49.305]
+  upstream                                                                   n=4 turns/s 108.0 [103.9..109.6]   ratio 1.000 [1.000..1.000]   cpu  9.50 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.93 cores 1.03 server 4.15 ms 0.44 cores WAL 9.0 KB poolwait 11.1 in 12.6 out 111.2 KB lag p50/95/99 [3.58, 19.98, 32.035000000000004]
+  ours+cacheparse                                                            n=4 turns/s 103.4 [102.8..104.5]   ratio 0.955 [0.952..0.995]   cpu 10.37 ratio 1.094 diff +0.89 [+0.59..+0.90]   sys 1.03 cores 1.07 server 5.86 ms 0.60 cores WAL 9.7 KB poolwait 3.4 in 6.8 out 45.5 KB lag p50/95/99 [2.705, 22.28, 35.075]
+  ours                                                                       n=4 turns/s 97.1 [94.4..100.1]     ratio 0.910 [0.879..0.922]   cpu 10.97 ratio 1.148 diff +1.44 [+1.19..+1.69]   sys 1.04 cores 1.07 server 5.90 ms 0.56 cores WAL 9.8 KB poolwait 4.2 in 6.8 out 45.5 KB lag p50/95/99 [3.2, 22.41, 33.769999999999996]
+
+-- Small ideas on top of both fixes, K=8: paired.py extra8.jsonl --ref ours+inline_read+cacheparse
+35 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 DeltaChannel graph, against ours+inline_read+cacheparse
+  ours                                                                       n=5 turns/s 92.8 [89.6..99.8]      ratio 0.807 [0.776..0.910]   cpu 11.50 ratio 1.304 diff +2.68 [+1.63..+3.12]   sys 1.06 cores 1.07 server 5.91 ms 0.56 cores WAL 9.8 KB poolwait 4.3 in 6.8 out 45.5 KB
+  ours+inline_read+cacheparse+leanput                                        n=5 turns/s 117.4 [106.9..118.6]   ratio 1.017 [0.938..1.081]   cpu  8.65 ratio 0.982 diff -0.16 [-0.53..+0.59]   sys 0.49 cores 1.01 server 5.62 ms 0.66 cores WAL 9.4 KB poolwait 14.7 in 6.6 out 45.5 KB
+  ours+inline_read+cacheparse+zreuse                                         n=5 turns/s 113.2 [109.6..115.7]   ratio 0.973 [0.950..1.051]   cpu  8.97 ratio 1.029 diff +0.25 [-0.30..+0.43]   sys 0.50 cores 1.02 server 6.01 ms 0.66 cores WAL 9.4 KB poolwait 14.4 in 6.8 out 45.5 KB
+  ours+inline_read+cacheparse                                                n=5 turns/s 115.1 [109.1..116.4]   ratio 1.000 [1.000..1.000]   cpu  8.82 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.50 cores 1.01 server 5.84 ms 0.67 cores WAL 9.7 KB poolwait 15.1 in 6.8 out 45.5 KB
+  ours+inline+cacheparse                                                     n=5 turns/s 116.4 [110.3..119.3]   ratio 1.010 [0.968..1.067]   cpu  8.57 ratio 0.979 diff -0.19 [-0.56..+0.16]   sys 0.41 cores 1.00 server 5.89 ms 0.68 cores WAL 9.3 KB poolwait 24.4 in 6.8 out 45.5 KB
+  ours+inline_hist+cacheparse                                                n=5 turns/s 109.5 [107.7..115.9]   ratio 0.962 [0.933..1.019]   cpu  9.31 ratio 1.046 diff +0.41 [+0.04..+0.63]   sys 0.58 cores 1.02 server 6.03 ms 0.66 cores WAL 9.8 KB poolwait 13.7 in 6.8 out 45.5 KB
+  upstream                                                                   n=5 turns/s 110.3 [106.2..113.3]   ratio 0.969 [0.932..1.011]   cpu  9.30 ratio 1.044 diff +0.38 [+0.17..+0.76]   sys 0.92 cores 1.03 server 4.01 ms 0.44 cores WAL 8.8 KB poolwait 10.6 in 12.6 out 111.2 KB
+
+-- K=1: paired.py k1.jsonl
+24 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=1 client processes=1 DeltaChannel graph, against upstream
+  core+up_hist                                                               n=3 turns/s 77.3 [73.4..77.4]      ratio 0.975 [0.944..1.001]   cpu  9.95 ratio 0.975 diff -0.25 [-0.32..+0.30]   sys 0.70 cores 0.75 server 4.75 ms 0.36 cores WAL 10.6 KB poolwait 0.0 in 12.5 out 111.8 KB
+  ours+inline_read                                                           n=3 turns/s 72.0 [69.1..72.6]      ratio 0.907 [0.886..0.942]   cpu  9.78 ratio 0.985 diff -0.15 [-0.30..+0.12]   sys 0.62 cores 0.71 server 5.68 ms 0.40 cores WAL 10.2 KB poolwait 0.0 in 6.8 out 45.5 KB
+  ours                                                                       n=3 turns/s 68.9 [63.8..69.4]      ratio 0.870 [0.841..0.874]   cpu 10.50 ratio 1.078 diff +0.75 [+0.58..+0.82]   sys 0.70 cores 0.73 server 5.75 ms 0.37 cores WAL 9.4 KB poolwait 0.0 in 6.8 out 45.5 KB
+  upstream                                                                   n=3 turns/s 79.4 [73.3..82.0]      ratio 1.000 [1.000..1.000]   cpu  9.93 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.13 cores 0.79 server 3.82 ms 0.30 cores WAL 8.8 KB poolwait 0.0 in 12.6 out 111.2 KB
+  ours+cacheparse                                                            n=3 turns/s 71.9 [71.8..75.1]      ratio 0.916 [0.905..0.980]   cpu  9.89 ratio 0.978 diff -0.21 [-0.54..-0.04]   sys 0.70 cores 0.71 server 5.41 ms 0.39 cores WAL 9.6 KB poolwait 0.0 in 6.8 out 45.5 KB
+  @p3:ours                                                                   n=3 turns/s 74.6 [69.1..75.4]      ratio 0.940 [0.920..0.942]   cpu  9.26 ratio 0.953 diff -0.49 [-0.66..-0.43]   sys 0.62 cores 0.69 server 5.76 ms 0.41 cores WAL 10.2 KB poolwait 0.0 in 6.8 out 45.5 KB
+  core                                                                       n=3 turns/s 70.3 [69.8..73.1]      ratio 0.892 [0.886..0.951]   cpu 10.02 ratio 0.995 diff -0.04 [-0.52..+0.10]   sys 0.67 cores 0.70 server 5.72 ms 0.41 cores WAL 10.1 KB poolwait 0.0 in 9.0 out 83.4 KB
+  ours+nofence_put+nofence_writes                                            n=3 turns/s 77.3 [67.7..77.8]      ratio 0.949 [0.923..0.974]   cpu  9.55 ratio 0.985 diff -0.15 [-0.38..+0.04]   sys 0.68 cores 0.74 server 4.35 ms 0.34 cores WAL 8.6 KB poolwait 0.0 in 6.3 out 45.5 KB
+
+-- Plain graph: paired.py plain.jsonl
+18 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 plain graph, against upstream
+  @p3:ours                                                                   n=3 turns/s 119.5 [116.8..120.3]   ratio 1.023 [1.001..1.031]   cpu  9.30 ratio 1.047 diff +0.42 [+0.35..+0.59]   sys 0.72 cores 1.11 server 3.65 ms 0.44 cores WAL 17.5 KB poolwait 0.2 in 11.3 out 5.9 KB
+  upstream                                                                   n=3 turns/s 116.7 [116.6..116.9]   ratio 1.000 [1.000..1.000]   cpu  8.89 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.04 cores 1.04 server 6.57 ms 0.76 cores WAL 60.6 KB poolwait 10.2 in 148.8 out 74.4 KB
+  ours                                                                       n=3 turns/s 110.0 [107.6..110.9]   ratio 0.943 [0.921..0.950]   cpu 10.04 ratio 1.127 diff +1.13 [+1.05..+1.35]   sys 0.70 cores 1.10 server 3.62 ms 0.39 cores WAL 17.4 KB poolwait 0.2 in 11.3 out 5.9 KB
+
+K=32 client processes=1 plain graph, against upstream
+  @p3:ours                                                                   n=3 turns/s 112.2 [110.9..112.2]   ratio 1.019 [1.007..1.045]   cpu  9.83 ratio 1.047 diff +0.44 [+0.20..+0.55]   sys 0.73 cores 1.10 server 3.50 ms 0.39 cores WAL 17.4 KB poolwait 306.4 in 11.3 out 5.9 KB
+  upstream                                                                   n=3 turns/s 110.1 [107.4..110.1]   ratio 1.000 [1.000..1.000]   cpu  9.40 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.06 cores 1.03 server 6.61 ms 0.72 cores WAL 60.2 KB poolwait 329.3 in 148.9 out 74.4 KB
+  ours                                                                       n=3 turns/s 103.2 [100.0..104.1]   ratio 0.937 [0.908..0.969]   cpu 10.59 ratio 1.128 diff +1.20 [+0.90..+1.56]   sys 0.74 cores 1.10 server 3.53 ms 0.35 cores WAL 17.3 KB poolwait 330.9 in 11.3 out 5.9 KB
+
+-- First ladder, K=8: host busy in repetitions 2 and 3, not quoted: paired.py ladder8.jsonl
+44 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  upstream                                                                   n=4 turns/s 99.4 [84.2..111.7]     ratio 1.000 [1.000..1.000]   cpu 10.28 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.96 cores 1.02 server 4.61 ms 0.45 cores WAL 9.1 KB poolwait 13.6
+  ours                                                                       n=4 turns/s 86.2 [82.4..95.1]      ratio 0.882 [0.828..0.979]   cpu 12.30 ratio 1.185 diff +1.83 [+1.03..+2.41]   sys 1.14 cores 1.06 server 6.62 ms 0.57 cores WAL 9.8 KB poolwait 4.3
+  ours+inline_read                                                           n=4 turns/s 100.5 [94.0..106.1]    ratio 0.980 [0.906..1.249]   cpu 10.08 ratio 1.013 diff +0.11 [-2.02..+0.80]   sys 0.55 cores 1.01 server 6.19 ms 0.62 cores WAL 9.8 KB poolwait 16.8
+  ours+inline_read+cacheparse                                                n=4 turns/s 110.6 [93.2..115.8]    ratio 1.023 [1.000..1.361]   cpu  9.18 ratio 0.967 diff -0.31 [-2.80..-0.15]   sys 0.52 cores 1.01 server 5.88 ms 0.65 cores WAL 9.4 KB poolwait 15.0
+  ours+inline_read+cacheparse+nofence_put+nofence_writes                     n=4 turns/s 109.9 [90.0..117.4]    ratio 1.031 [0.966..1.343]   cpu  9.23 ratio 0.959 diff -0.38 [-2.69..-0.03]   sys 0.54 cores 1.01 server 5.48 ms 0.58 cores WAL 8.8 KB poolwait 13.2
+  core+inline_read+cacheparse+nofence_put+nofence_writes                     n=4 turns/s 118.1 [112.8..129.2]   ratio 1.207 [1.068..1.415]   cpu  8.48 ratio 0.819 diff -1.84 [-3.24..-0.80]   sys 0.52 cores 1.00 server 5.60 ms 0.66 cores WAL 9.6 KB poolwait 17.4
+  core+inline+cacheparse+nofence_put+nofence_writes                          n=4 turns/s 121.7 [105.1..130.5]   ratio 1.225 [1.169..1.251]   cpu  8.22 ratio 0.800 diff -2.07 [-2.56..-1.52]   sys 0.43 cores 1.00 server 5.70 ms 0.67 cores WAL 9.6 KB poolwait 27.1
+  core+inline+cacheparse+nofence_put+nofence_writes+up_hist                  n=4 turns/s 109.7 [91.5..117.3]    ratio 1.070 [1.050..1.161]   cpu  9.15 ratio 0.922 diff -0.84 [-1.59..-0.63]   sys 0.53 cores 1.00 server 4.59 ms 0.50 cores WAL 9.5 KB poolwait 14.3
+  core+inline+cacheparse+nofence_put+nofence_writes+up_hist+up_get           n=4 turns/s 111.8 [103.7..118.9]   ratio 1.089 [1.050..1.339]   cpu  8.95 ratio 0.901 diff -1.00 [-2.82..-0.65]   sys 0.50 cores 1.00 server 4.62 ms 0.51 cores WAL 9.5 KB poolwait 13.6
+  core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put           n=4 turns/s 105.6 [97.1..114.7]    ratio 1.034 [1.005..1.247]   cpu  9.54 ratio 0.951 diff -0.49 [-2.09..-0.20]   sys 0.68 cores 1.01 server 4.49 ms 0.46 cores WAL 9.3 KB poolwait 17.6
+  core+cacheparse+up_hist+up_get+up_put+up_writes+noidx                      n=4 turns/s 99.3 [90.3..111.6]     ratio 1.017 [0.969..1.072]   cpu 10.30 ratio 0.987 diff -0.14 [-0.60..+0.30]   sys 0.97 cores 1.02 server 4.59 ms 0.44 cores WAL 8.9 KB poolwait 13.1
+
+-- Prototypes, K=8 and 32: host busy, steal rule applied, not quoted: paired.py proto.jsonl --max-steal 0.5 --max-io 2
+52 cells, 27 left out (steal > 0.5 cores or IO full > 2 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  @p3:ours                                                                   n=4 turns/s 102.7 [102.6..109.0]   ratio 1.010 [0.979..1.062]   cpu  9.87 ratio 0.981 diff -0.19 [-0.61..+0.11]   sys 0.53 cores 1.01 server 6.45 ms 0.67 cores WAL 9.6 KB poolwait 15.8 in 6.7 out 45.5 KB
+  @p1:ours                                                                   n=3 turns/s 93.0 [88.1..102.1]     ratio 0.917 [0.855..0.918]   cpu 11.46 ratio 1.136 diff +1.39 [+1.25..+2.16]   sys 1.13 cores 1.07 server 6.38 ms 0.60 cores WAL 9.7 KB poolwait 3.6 in 6.7 out 45.5 KB
+  upstream                                                                   n=6 turns/s 103.3 [96.8..111.3]    ratio 1.000 [1.000..1.000]   cpu  9.85 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.96 cores 1.02 server 4.42 ms 0.45 cores WAL 9.1 KB poolwait 13.3 in 12.6 out 111.2 KB
+  ours                                                                       n=3 turns/s 93.6 [86.2..98.6]      ratio 0.858 [0.836..0.887]   cpu 11.41 ratio 1.212 diff +2.06 [+1.60..+2.40]   sys 1.04 cores 1.07 server 6.08 ms 0.57 cores WAL 9.8 KB poolwait 4.0 in 6.8 out 45.5 KB
+
+K=32 client processes=1 DeltaChannel graph, against upstream
+  @p3:ours                                                                   n=2 turns/s 102.8 [99.0..106.5]    ratio 1.086 [1.074..1.098]   cpu  9.89 ratio 0.918 diff -0.89 [-0.98..-0.79]   sys 0.51 cores 1.01 server 5.96 ms 0.61 cores WAL 9.5 KB poolwait 358.2 in 6.7 out 45.5 KB
+  upstream                                                                   n=3 turns/s 99.2 [90.2..100.4]     ratio 1.000 [1.000..1.000]   cpu 10.31 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 0.87 cores 1.02 server 4.62 ms 0.45 cores WAL 8.9 KB poolwait 347.3 in 12.6 out 111.2 KB
+  ours                                                                       n=2 turns/s 86.8 [85.6..87.9]      ratio 0.918 [0.887..0.948]   cpu 12.25 ratio 1.138 diff +1.47 [+1.18..+1.77]   sys 1.05 cores 1.06 server 5.83 ms 0.51 cores WAL 9.5 KB poolwait 444.2 in 6.7 out 45.5 KB
+
+-- Loop lag, first run: host busy, not quoted: paired.py lag.jsonl
+15 cells, 0 left out (steal > 1e+09 cores or IO full > 1e+09 %)
+
+K=8 client processes=1 DeltaChannel graph, against upstream
+  @p3:ours                                                                   n=3 turns/s 92.9 [76.5..93.3]      ratio 0.963 [0.909..1.039]   cpu 10.73 ratio 1.014 diff +0.15 [-0.56..+0.68]   sys 0.63 cores 0.99 server 7.33 ms 0.65 cores WAL 9.8 KB poolwait 16.7 in 6.7 out 45.5 KB lag p50/95/99 [2.36, 26.21, 50.09]
+  ours                                                                       n=3 turns/s 81.5 [72.5..92.3]      ratio 0.907 [0.861..0.957]   cpu 12.92 ratio 1.160 diff +1.78 [+0.97..+2.43]   sys 1.17 cores 1.05 server 6.62 ms 0.54 cores WAL 9.8 KB poolwait 4.1 in 6.7 out 45.5 KB lag p50/95/99 [3.65, 22.57, 34.11]
+  upstream                                                                   n=3 turns/s 89.8 [84.1..96.5]      ratio 1.000 [1.000..1.000]   cpu 11.13 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.08 cores 1.00 server 4.81 ms 0.43 cores WAL 8.8 KB poolwait 14.3 in 12.5 out 111.2 KB lag p50/95/99 [3.81, 20.95, 39.56]
+
+K=32 client processes=1 DeltaChannel graph, against upstream
+  @p3:ours                                                                   n=2 turns/s 86.8 [85.1..88.5]      ratio 1.072 [0.947..1.197]   cpu 11.33 ratio 0.948 diff -0.71 [-1.69..+0.26]   sys 0.63 cores 0.98 server 7.18 ms 0.62 cores WAL 9.6 KB poolwait 434.6 in 6.7 out 45.5 KB lag p50/95/99 [2.5300000000000002, 27.185000000000002, 50.394999999999996]
+  ours                                                                       n=2 turns/s 74.5 [69.5..79.5]      ratio 0.914 [0.851..0.977]   cpu 14.00 ratio 1.167 diff +1.96 [+1.54..+2.37]   sys 1.21 cores 1.04 server 6.70 ms 0.50 cores WAL 9.6 KB poolwait 515.0 in 6.7 out 45.5 KB lag p50/95/99 [3.665, 32.92, 55.95]
+  upstream                                                                   n=2 turns/s 82.3 [71.1..93.4]      ratio 1.000 [1.000..1.000]   cpu 12.04 ratio 1.000 diff +0.00 [+0.00..+0.00]   sys 1.03 cores 0.98 server 5.22 ms 0.42 cores WAL 8.8 KB poolwait 437.1 in 12.4 out 111.2 KB lag p50/95/99 [3.45, 22.34, 40.05]
+
+-- Ladder, step by step: client CPU ms per turn, difference to the row above, four repetitions
+  ours                                                                             mean 11.06
+  ours+inline_read                                                                 mean 9.57 change -1.49 [-1.89..-1.14]
+  ours+inline_read+cacheparse                                                      mean 8.92 change -0.65 [-0.91..-0.33]
+  ours+inline_read+cacheparse+nofence_put+nofence_writes                           mean 8.83 change -0.09 [-0.13..-0.01]
+  core+inline_read+cacheparse+nofence_put+nofence_writes                           mean 7.88 change -0.95 [-1.15..-0.84]
+  core+inline+cacheparse+nofence_put+nofence_writes                                mean 7.73 change -0.15 [-0.25..-0.04]
+  core+inline+cacheparse+nofence_put+nofence_writes+up_hist                        mean 8.66 change +0.93 [+0.86..+1.12]
+  core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put                 mean 9.03 change +0.37 [-0.03..+0.58]
+  core+cacheparse+up_hist+up_get+up_put+up_writes+noidx                            mean 9.51 change +0.48 [-0.05..+0.92]
+  upstream                                                                         mean 9.38 change -0.13 [-0.41..+0.25]
+
+-- Statements per turn, pg_stat_statements, one repetition (arms with +ops also time each call)
+  K=1 upstream+ops: turns/s 83.5 checkouts 7.97 pool wait 0.0 ms; per turn: aget_tuple 1.00 calls 0.75 ms, aget_delta_channel_history 0.99 calls 4.44 ms, aput 3.00 calls 4.71 ms, aput_writes 2.00 calls 4.11 ms
+     0.65 calls plan 0.012 exec 0.516 ms rows   33.3 blocks   16 WAL     0 B  SELECT $9::text AS _kind, checkpoint_id, channel, type, blob,
+     0.99 calls plan 0.023 exec 0.470 ms rows  184.0 blocks  175 WAL     0 B  SELECT checkpoint_id, parent_checkpoint_id, checkpoint -> $9 ->> $1
+     1.01 calls plan 0.039 exec 0.151 ms rows    1.0 blocks   21 WAL   171 B  select thread_id, checkpoint, checkpoint_ns, checkpoint_id,
+     3.00 calls plan 0.008 exec 0.144 ms rows    3.0 blocks   23 WAL  2763 B  INSERT INTO checkpoint_writes (thread_id, checkpoint_ns,
+     3.00 calls plan 0.006 exec 0.140 ms rows    3.0 blocks   22 WAL  3680 B  INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id,
+     0.33 calls plan 0.004 exec 0.132 ms rows   24.7 blocks    4 WAL     0 B  SELECT $5::text AS _kind, checkpoint_id, channel, type, blob,
+     1.03 calls plan 0.009 exec 0.124 ms rows    1.0 blocks    9 WAL  1856 B  INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel,
+  K=1 ours+ops: turns/s 63.4 checkouts 7.00 pool wait 0.0 ms; per turn: aget_tuple 1.00 calls 2.12 ms, aget_delta_channel_history 0.99 calls 5.69 ms, aput_writes 2.00 calls 3.31 ms, aput 3.00 calls 6.03 ms
+     0.99 calls plan 0.288 exec 1.894 ms rows   58.0 blocks  558 WAL     0 B  WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id,
+     3.00 calls plan 0.084 exec 0.473 ms rows    1.0 blocks   62 WAL  6278 B  WITH refused AS ( SELECT $1 AND EXISTS (SELECT $17 FROM
+     2.00 calls plan 0.056 exec 0.404 ms rows    2.0 blocks   44 WAL  2559 B  -- checkpoint_writes WITH refused AS ( SELECT $1 AND EXISTS (SELECT
+     0.68 calls plan 0.487 exec 0.095 ms rows    0.7 blocks    8 WAL     0 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+     0.33 calls plan 0.236 exec 0.044 ms rows    0.3 blocks   15 WAL   177 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+  K=1 core+ops: turns/s 64.3 checkouts 6.99 pool wait 0.0 ms; per turn: aget_tuple 1.00 calls 1.46 ms, aget_delta_channel_history 0.99 calls 5.92 ms, aput_writes 2.00 calls 3.36 ms, aput 3.00 calls 6.19 ms
+     0.99 calls plan 0.680 exec 2.171 ms rows   58.0 blocks  643 WAL     0 B  WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id,
+     3.00 calls plan 0.084 exec 0.564 ms rows    1.0 blocks   62 WAL  6567 B  WITH refused AS ( SELECT $1 AND EXISTS (SELECT $17 FROM
+     2.00 calls plan 0.069 exec 0.418 ms rows    2.0 blocks   45 WAL  2894 B  -- checkpoint_writes WITH refused AS ( SELECT $1 AND EXISTS (SELECT
+     1.01 calls plan 0.264 exec 0.163 ms rows    1.0 blocks   28 WAL   169 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+  K=8 upstream+ops: turns/s 103.1 checkouts 7.97 pool wait 15.2 ms; per turn: aget_tuple 1.00 calls 3.74 ms, aget_delta_channel_history 0.99 calls 28.43 ms, aput 3.00 calls 31.13 ms, aput_writes 2.00 calls 34.08 ms
+     0.65 calls plan 0.021 exec 0.691 ms rows   33.3 blocks  123 WAL     0 B  SELECT $9::text AS _kind, checkpoint_id, channel, type, blob,
+     0.99 calls plan 0.002 exec 0.612 ms rows  184.0 blocks  220 WAL     0 B  SELECT checkpoint_id, parent_checkpoint_id, checkpoint -> $9 ->> $1
+     0.33 calls plan 0.061 exec 0.332 ms rows   24.7 blocks   78 WAL     0 B  SELECT $5::text AS _kind, checkpoint_id, channel, type, blob,
+     1.01 calls plan 0.012 exec 0.274 ms rows    1.0 blocks   60 WAL    21 B  select thread_id, checkpoint, checkpoint_ns, checkpoint_id,
+     3.00 calls plan 0.000 exec 0.160 ms rows    3.0 blocks   24 WAL  3774 B  INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id,
+     3.00 calls plan 0.000 exec 0.153 ms rows    3.0 blocks   24 WAL  2982 B  INSERT INTO checkpoint_writes (thread_id, checkpoint_ns,
+     1.03 calls plan 0.000 exec 0.131 ms rows    1.0 blocks    9 WAL  1917 B  INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel,
+  K=8 ours+ops: turns/s 95.1 checkouts 7.00 pool wait 4.4 ms; per turn: aget_tuple 1.00 calls 5.41 ms, aget_delta_channel_history 0.99 calls 34.92 ms, aput_writes 2.00 calls 20.58 ms, aput 3.00 calls 34.31 ms
+     0.99 calls plan 0.160 exec 2.387 ms rows   58.0 blocks  665 WAL     0 B  WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id,
+     3.00 calls plan 0.008 exec 0.485 ms rows    1.0 blocks   73 WAL  6382 B  WITH refused AS ( SELECT $1 AND EXISTS (SELECT $17 FROM
+     2.00 calls plan 0.006 exec 0.307 ms rows    2.0 blocks   46 WAL  2807 B  -- checkpoint_writes WITH refused AS ( SELECT $1 AND EXISTS (SELECT
+     0.68 calls plan 0.058 exec 0.098 ms rows    0.7 blocks   10 WAL     0 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+     0.33 calls plan 0.020 exec 0.048 ms rows    0.3 blocks    7 WAL    25 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+  K=8 core+ops: turns/s 111.6 checkouts 6.99 pool wait 5.1 ms; per turn: aget_tuple 1.00 calls 5.07 ms, aget_delta_channel_history 0.99 calls 27.85 ms, aput_writes 2.00 calls 19.83 ms, aput 3.00 calls 30.15 ms
+     0.99 calls plan 0.152 exec 2.511 ms rows   58.0 blocks  665 WAL     0 B  WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id,
+     3.00 calls plan 0.008 exec 0.489 ms rows    1.0 blocks   63 WAL  6692 B  WITH refused AS ( SELECT $1 AND EXISTS (SELECT $17 FROM
+     2.00 calls plan 0.006 exec 0.268 ms rows    2.0 blocks   39 WAL  3108 B  -- checkpoint_writes WITH refused AS ( SELECT $1 AND EXISTS (SELECT
+     1.01 calls plan 0.018 exec 0.150 ms rows    1.0 blocks   15 WAL    25 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+  K=32 upstream+ops: turns/s 101.8 checkouts 7.97 pool wait 353.4 ms; per turn: aget_tuple 1.00 calls 29.73 ms, aget_delta_channel_history 0.99 calls 107.66 ms, aput 3.00 calls 152.70 ms, aput_writes 2.00 calls 151.14 ms
+     0.99 calls plan 0.002 exec 1.008 ms rows  184.0 blocks  359 WAL     0 B  SELECT checkpoint_id, parent_checkpoint_id, checkpoint -> $9 ->> $1
+     0.65 calls plan 0.014 exec 0.736 ms rows   33.3 blocks  175 WAL     0 B  SELECT $9::text AS _kind, checkpoint_id, channel, type, blob,
+     0.33 calls plan 0.006 exec 0.380 ms rows   24.7 blocks   96 WAL     0 B  SELECT $5::text AS _kind, checkpoint_id, channel, type, blob,
+     1.01 calls plan 0.045 exec 0.196 ms rows    1.0 blocks   66 WAL     9 B  select thread_id, checkpoint, checkpoint_ns, checkpoint_id,
+     3.00 calls plan 0.000 exec 0.157 ms rows    3.0 blocks   25 WAL  3803 B  INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id,
+     3.00 calls plan 0.000 exec 0.153 ms rows    3.0 blocks   27 WAL  2934 B  INSERT INTO checkpoint_writes (thread_id, checkpoint_ns,
+     1.03 calls plan 0.000 exec 0.124 ms rows    1.0 blocks   10 WAL  1933 B  INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel,
+  K=32 ours+ops: turns/s 88.8 checkouts 7.00 pool wait 434.9 ms; per turn: aget_tuple 1.00 calls 24.98 ms, aget_delta_channel_history 0.99 calls 133.82 ms, aput_writes 2.00 calls 213.07 ms, aput 3.00 calls 188.94 ms
+     0.99 calls plan 0.084 exec 2.461 ms rows   58.0 blocks  707 WAL     0 B  WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id,
+     3.00 calls plan 0.002 exec 0.479 ms rows    1.0 blocks   64 WAL  6416 B  WITH refused AS ( SELECT $1 AND EXISTS (SELECT $17 FROM
+     2.00 calls plan 0.002 exec 0.273 ms rows    2.0 blocks   42 WAL  2826 B  -- checkpoint_writes WITH refused AS ( SELECT $1 AND EXISTS (SELECT
+     0.68 calls plan 0.015 exec 0.102 ms rows    0.7 blocks    9 WAL     1 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+     0.33 calls plan 0.005 exec 0.047 ms rows    0.3 blocks    5 WAL     9 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+  K=32 core+ops: turns/s 101.6 checkouts 6.99 pool wait 380.0 ms; per turn: aget_tuple 1.00 calls 29.72 ms, aget_delta_channel_history 0.99 calls 101.02 ms, aput_writes 2.00 calls 178.92 ms, aput 3.00 calls 170.94 ms
+     0.99 calls plan 0.003 exec 2.642 ms rows   58.0 blocks  707 WAL     0 B  WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id,
+     3.00 calls plan 0.002 exec 0.525 ms rows    1.0 blocks   68 WAL  6721 B  WITH refused AS ( SELECT $1 AND EXISTS (SELECT $17 FROM
+     2.00 calls plan 0.002 exec 0.276 ms rows    2.0 blocks   44 WAL  3156 B  -- checkpoint_writes WITH refused AS ( SELECT $1 AND EXISTS (SELECT
+     1.01 calls plan 0.004 exec 0.161 ms rows    1.0 blocks   13 WAL    11 B  WITH page AS MATERIALIZED ( SELECT thread_id, checkpoint_ns,
+
+-- Server waits (pg_stat_activity sampled, ms of active backends per turn) and client context switches per turn, one repetition
+  K=1 ours               voluntary switches 24 system CPU 0.69 ms; CPU 5.043, IO:WALSync 1.622, Lock:transactionid 0.084, IO:WALWrite 0.068, Timeout:VacuumDelay 0.053, Client:ClientRead 0.038
+  K=1 core               voluntary switches 22 system CPU 0.74 ms; CPU 5.027, IO:WALSync 1.764, Lock:transactionid 0.086, IO:WALWrite 0.076, Timeout:VacuumDelay 0.061, Client:ClientRead 0.041, IO:DataFileExtend 0.030
+  K=1 @p1:ours+mincomp   voluntary switches 22 system CPU 0.71 ms; CPU 5.059, IO:WALSync 1.611, Lock:transactionid 0.102, Timeout:VacuumDelay 0.069, IO:WALWrite 0.053, Client:ClientRead 0.043, IO:DataFileExtend 0.023
+  K=1 @p3:ours           voluntary switches 19 system CPU 0.63 ms; CPU 4.922, IO:WALSync 1.734, Lock:transactionid 0.107, IO:WALWrite 0.054, Client:ClientRead 0.038, IO:DataFileExtend 0.020, Lock:tuple 0.005
+  K=1 upstream           voluntary switches 39 system CPU 1.11 ms; CPU 3.253, IO:WALSync 1.715, LWLock:WALWrite 0.232, Timeout:VacuumDelay 0.055, IO:WALWrite 0.048, IO:DataFileExtend 0.030, Client:ClientRead 0.018
+  K=8 core               voluntary switches 17 system CPU 0.66 ms; CPU 5.349, IO:WALSync 1.733, LWLock:WALWrite 0.523, Lock:transactionid 0.089, IO:WALWrite 0.068, Client:ClientRead 0.055, IO:DataFileExtend 0.042
+  K=8 @p1:ours+mincomp   voluntary switches 18 system CPU 0.60 ms; CPU 4.832, IO:WALSync 1.495, LWLock:WALWrite 0.376, Timeout:VacuumDelay 0.074, IO:WALWrite 0.053, Client:ClientRead 0.048, IO:DataFileExtend 0.025
+  K=8 @p3:ours           voluntary switches 14 system CPU 0.49 ms; CPU 5.006, IO:WALSync 1.386, LWLock:WALWrite 0.619, Lock:transactionid 0.067, Timeout:VacuumDelay 0.064, IO:WALWrite 0.061, Client:ClientRead 0.038
+  K=8 upstream           voluntary switches 27 system CPU 0.95 ms; CPU 3.658, IO:WALSync 1.621, LWLock:WALWrite 0.595, Client:ClientRead 0.117, IO:WALWrite 0.069, Timeout:VacuumDelay 0.066, IO:DataFileExtend 0.028
+  K=8 ours               voluntary switches 77 system CPU 1.03 ms; CPU 4.959, IO:WALSync 1.626, LWLock:WALWrite 0.230, IO:WALWrite 0.064, Client:ClientRead 0.051, Timeout:VacuumDelay 0.046, Lock:transactionid 0.036
+  K=32 upstream           voluntary switches 23 system CPU 0.90 ms; CPU 3.382, IO:WALSync 1.525, LWLock:WALWrite 0.355, Client:ClientRead 0.092, IO:WALWrite 0.053, IO:DataFileExtend 0.019
+  K=32 @p1:ours+mincomp   voluntary switches 17 system CPU 0.61 ms; CPU 4.783, IO:WALSync 1.439, LWLock:WALWrite 0.494, Client:ClientRead 0.069, Timeout:VacuumDelay 0.065, IO:WALWrite 0.036, IO:DataFileExtend 0.015
+  K=32 core               voluntary switches 16 system CPU 0.58 ms; CPU 5.025, IO:WALSync 1.549, LWLock:WALWrite 0.489, Client:ClientRead 0.054, IO:WALWrite 0.050, IO:DataFileExtend 0.027, Lock:transactionid 0.010
+  K=32 ours               voluntary switches 76 system CPU 1.06 ms; CPU 5.467, IO:WALSync 1.474, LWLock:WALWrite 0.332, IO:WALWrite 0.054, Client:ClientRead 0.046, Timeout:VacuumDelay 0.042, IO:DataFileExtend 0.019
+  K=32 @p3:ours           voluntary switches 13 system CPU 0.52 ms; CPU 4.843, IO:WALSync 1.497, LWLock:WALWrite 0.552, IO:WALWrite 0.061, Client:ClientRead 0.059, Lock:transactionid 0.023, IO:DataFileExtend 0.019
+
+-- Disk after VACUUM, KB per 100-turn thread, median
+  alt8.jsonl ours                 total 711.5: checkpoints 379.0, checkpoint_writes 198.5, checkpoint_blobs 127.0, opc_blob_patch 1.5, opc_patching_off 0.5, opc_thread_head 4.0
+  alt8.jsonl upstream             total 732.5: checkpoints 341.0, checkpoint_blobs 159.5, checkpoint_writes 232.5
+  alt8.jsonl @p3:ours             total 712.5: checkpoints 378.0, checkpoint_writes 198.0, checkpoint_blobs 129.5, opc_blob_patch 1.5, opc_patching_off 0.5, opc_thread_head 4.0
+  alt8.jsonl @p1:ours             total 713.5: checkpoints 378.5, checkpoint_writes 198.5, checkpoint_blobs 129.5, opc_blob_patch 1.5, opc_patching_off 0.5, opc_thread_head 4.0
+  alt8.jsonl @p1:ours+mincomp     total 761.5: checkpoints 377.5, checkpoint_writes 232.5, checkpoint_blobs 144.5, opc_blob_patch 1.5, opc_patching_off 0.5, opc_thread_head 4.0
+  alt8.jsonl ours+mincomp         total 762.5: checkpoints 378.0, checkpoint_writes 232.0, checkpoint_blobs 146.0, opc_blob_patch 1.5, opc_patching_off 0.5, opc_thread_head 4.0
+  alt32.jsonl upstream             total 718.0: checkpoints 337.5, checkpoint_blobs 151.8, checkpoint_writes 229.0
+  alt32.jsonl @p3:ours             total 695.0: checkpoints 373.2, checkpoint_writes 194.2, checkpoint_blobs 123.0, opc_blob_patch 0.8, opc_patching_off 0.2, opc_thread_head 2.5
+  alt32.jsonl @p1:ours+mincomp     total 747.0: checkpoints 373.0, checkpoint_writes 229.0, checkpoint_blobs 142.2, opc_blob_patch 0.8, opc_patching_off 0.2, opc_thread_head 2.0
+  alt32.jsonl ours                 total 695.5: checkpoints 373.2, checkpoint_writes 194.2, checkpoint_blobs 124.0, opc_blob_patch 0.8, opc_patching_off 0.2, opc_thread_head 4.0
+
+-- Same query? same_sql.py: statement, bytes, parameters, query id
+  base                                             prototype
+  PUT_SQL                  6483 16  6636742530893612883   4030 16  6636742530893612883
+  INSERT_WRITES_SQL        3763 13  7774988309177371346   3158 13  7774988309177371346
+  UPSERT_WRITES_SQL        3837 13  1254585609894787433   3232 13  1254585609894787433
+  GET_LATEST_SQL           4627  2 -6796398529010451804   2698  2 -6796398529010451804
+  GET_BY_ID_SQL            4673  4  3504706001739175688   2744  4  3504706001739175688
+  GET_LATEST_SKIP_SQL      4965  4 -4145774888197015689   3012  4 -4145774888197015689
+  GET_BY_ID_SKIP_SQL       5011  6 -3118296578764401772   3058  6 -3118296578764401772
+  DELTA_HISTORY_BY_ID_SQL  4799  4  5400722511292333193   3148  4  5400722511292333193
+  DELTA_HISTORY_LATEST_SQL 4797  3  3624641205179279492   3146  3  3624641205179279492
+
+-- Stored values after 100 turns on 8 threads: channel, type, rows, smallest and largest bytes; then opc_blob_patch rows
+  checkpoint_blobs   messages          opc:zstd:msgpack   16  16436 31626
+  checkpoint_blobs   __start__         opc:zstd:msgpack  800    297   505
+  checkpoint_writes  branch:to:chatbot null              800      0     0
+  checkpoint_writes  messages          opc:zstd:msgpack 1600    290   506
+  opc_blob_patch                                           0
+
+== Every cell, by job ==
+
+-- 20-abl8
+python probe.py --arms upstream,ours,core,ours+plainwrites,ours+inline_read,ours+inline,ours+zreuse,ours+cacheparse,ours+nofence_put+nofence_writes,ours+noidx --ks 8 --reps 4 --waves 2 --out abl8.jsonl
+k=8 rep=0 upstream               t/s=  109.3 cpu=  9.39 main=  8.78 sys=0.94 cores=1.03 srv=  4.26 srvcores=0.46 wal=9.0KB poolwait=12.1 psi=0.00/9.89->0.00/10.14
+k=8 rep=0 ours                   t/s=   90.0 cpu= 11.84 main=  7.83 sys=1.09 cores=1.07 srv=  6.19 srvcores=0.56 wal=9.8KB poolwait=4.6 psi=0.00/10.05->0.00/10.32
+k=8 rep=0 core                   t/s=  101.0 cpu= 10.07 main=  7.31 sys=0.63 cores=1.02 srv=  6.57 srvcores=0.66 wal=10.4KB poolwait=6.3 psi=0.00/10.32->0.00/9.72
+k=8 rep=0 ours+plainwrites       t/s=   99.9 cpu= 10.32 main=  7.29 sys=0.64 cores=1.03 srv=  6.37 srvcores=0.63 wal=10.1KB poolwait=4.2 psi=0.00/9.82->0.00/11.01
+k=8 rep=0 ours+inline_read       t/s=  101.1 cpu= 10.04 main=  9.67 sys=0.54 cores=1.02 srv=  6.13 srvcores=0.62 wal=9.4KB poolwait=16.8 psi=0.00/11.49->0.00/11.04
+k=8 rep=0 ours+inline            t/s=  102.5 cpu=  9.79 main=  9.67 sys=0.43 cores=1.00 srv=  6.19 srvcores=0.63 wal=9.3KB poolwait=22.9 psi=0.00/11.04->0.00/10.80
+k=8 rep=0 ours+zreuse            t/s=   93.1 cpu= 11.47 main=  7.68 sys=1.07 cores=1.07 srv=  6.24 srvcores=0.58 wal=9.6KB poolwait=4.5 psi=0.00/10.49->0.00/10.12
+k=8 rep=0 ours+cacheparse        t/s=   96.9 cpu= 11.05 main=  7.28 sys=1.08 cores=1.07 srv=  6.20 srvcores=0.60 wal=9.8KB poolwait=3.5 psi=0.00/10.03->0.00/9.44
+k=8 rep=0 ours+nofence_put+nofence_writes t/s=   94.6 cpu= 11.31 main=  7.51 sys=1.11 cores=1.07 srv=  5.46 srvcores=0.51 wal=9.0KB poolwait=3.5 psi=0.00/12.28->0.00/10.98
+k=8 rep=0 ours+noidx             t/s=   89.0 cpu= 12.00 main=  7.95 sys=1.13 cores=1.07 srv=  6.21 srvcores=0.55 wal=9.3KB poolwait=3.5 psi=0.00/11.15->0.00/10.73
+k=8 rep=1 ours                   t/s=   86.1 cpu= 12.33 main=  8.16 sys=1.13 cores=1.06 srv=  6.68 srvcores=0.57 wal=9.8KB poolwait=4.3 psi=0.00/10.67->0.00/10.49
+k=8 rep=1 core                   t/s=  102.9 cpu=  9.89 main=  7.06 sys=0.63 cores=1.02 srv=  6.46 srvcores=0.66 wal=10.4KB poolwait=5.6 psi=0.00/10.37->0.00/10.87
+k=8 rep=1 ours+plainwrites       t/s=   97.9 cpu= 10.54 main=  7.49 sys=0.67 cores=1.03 srv=  6.41 srvcores=0.62 wal=10.1KB poolwait=3.9 psi=0.00/10.88->0.00/10.67
+k=8 rep=1 ours+inline_read       t/s=   97.9 cpu= 10.36 main=  9.97 sys=0.53 cores=1.01 srv=  6.23 srvcores=0.61 wal=9.3KB poolwait=15.4 psi=0.00/10.86->0.00/10.74
+k=8 rep=1 ours+inline            t/s=  102.5 cpu=  9.78 main=  9.66 sys=0.41 cores=1.00 srv=  6.27 srvcores=0.64 wal=9.3KB poolwait=26.1 psi=0.00/10.74->0.00/11.11
+k=8 rep=1 ours+zreuse            t/s=   91.0 cpu= 11.75 main=  7.80 sys=1.13 cores=1.07 srv=  6.32 srvcores=0.57 wal=9.6KB poolwait=4.4 psi=0.00/10.86->0.00/9.93
+k=8 rep=1 ours+cacheparse        t/s=  102.7 cpu= 10.43 main=  6.76 sys=1.02 cores=1.07 srv=  5.87 srvcores=0.60 wal=9.8KB poolwait=3.6 psi=0.00/9.93->0.00/8.90
+k=8 rep=1 ours+nofence_put+nofence_writes t/s=  105.1 cpu= 10.19 main=  6.57 sys=1.07 cores=1.07 srv=  4.98 srvcores=0.52 wal=9.1KB poolwait=3.5 psi=0.00/8.43->0.28/7.59
+k=8 rep=1 ours+noidx             t/s=  101.3 cpu= 10.56 main=  7.15 sys=0.98 cores=1.07 srv=  5.54 srvcores=0.56 wal=9.3KB poolwait=3.9 psi=0.18/7.30->0.10/6.72
+k=8 rep=1 upstream               t/s=  112.6 cpu=  9.11 main=  8.55 sys=0.85 cores=1.03 srv=  3.87 srvcores=0.43 wal=8.8KB poolwait=8.9 psi=0.06/6.42->0.02/5.75
+k=8 rep=2 core                   t/s=  114.3 cpu=  8.93 main=  6.55 sys=0.53 cores=1.02 srv=  5.84 srvcores=0.67 wal=10.0KB poolwait=5.2 psi=0.01/5.37->0.00/5.00
+k=8 rep=2 ours+plainwrites       t/s=  106.6 cpu=  9.69 main=  6.88 sys=0.62 cores=1.03 srv=  5.81 srvcores=0.62 wal=10.0KB poolwait=3.9 psi=0.00/5.08->0.00/4.64
+k=8 rep=2 ours+inline_read       t/s=  106.4 cpu=  9.54 main=  9.20 sys=0.47 cores=1.01 srv=  5.87 srvcores=0.62 wal=9.8KB poolwait=16.5 psi=0.00/4.64->0.55/4.52
+k=8 rep=2 ours+inline            t/s=  108.4 cpu=  9.26 main=  9.16 sys=0.42 cores=1.00 srv=  5.77 srvcores=0.62 wal=9.3KB poolwait=25.5 psi=0.30/4.32->0.11/4.12
+k=8 rep=2 ours+zreuse            t/s=   99.2 cpu= 10.77 main=  7.16 sys=1.03 cores=1.07 srv=  5.56 srvcores=0.55 wal=9.3KB poolwait=3.9 psi=0.07/4.11->0.01/4.10
+k=8 rep=2 ours+cacheparse        t/s=  104.7 cpu= 10.25 main=  6.56 sys=1.04 cores=1.07 srv=  5.48 srvcores=0.57 wal=9.4KB poolwait=3.6 psi=0.01/4.26->0.00/4.60
+k=8 rep=2 ours+nofence_put+nofence_writes t/s=  104.0 cpu= 10.30 main=  6.69 sys=1.06 cores=1.07 srv=  4.99 srvcores=0.52 wal=9.0KB poolwait=3.5 psi=0.00/4.72->0.12/8.06
+k=8 rep=2 ours+noidx             t/s=   98.3 cpu= 10.86 main=  7.27 sys=1.07 cores=1.07 srv=  5.75 srvcores=0.56 wal=9.3KB poolwait=4.3 psi=0.08/7.57->0.02/7.64
+k=8 rep=2 upstream               t/s=  109.2 cpu=  9.40 main=  8.80 sys=0.88 cores=1.03 srv=  4.21 srvcores=0.46 wal=9.1KB poolwait=12.0 psi=0.01/7.83->0.00/8.01
+k=8 rep=2 ours                   t/s=   90.0 cpu= 11.84 main=  7.96 sys=1.12 cores=1.07 srv=  6.23 srvcores=0.56 wal=9.3KB poolwait=4.1 psi=0.00/7.93->0.00/8.56
+k=8 rep=3 ours+plainwrites       t/s=  105.2 cpu=  9.82 main=  6.99 sys=0.64 cores=1.03 srv=  5.84 srvcores=0.61 wal=9.7KB poolwait=4.2 psi=0.00/8.35->1.28/8.15
+k=8 rep=3 ours+inline_read       t/s=  104.3 cpu=  9.73 main=  9.38 sys=0.57 cores=1.01 srv=  5.84 srvcores=0.61 wal=9.3KB poolwait=17.1 psi=1.03/8.15->0.31/10.46
+k=8 rep=3 ours+inline            t/s=  102.1 cpu=  9.78 main=  9.67 sys=0.43 cores=1.00 srv=  6.37 srvcores=0.65 wal=9.7KB poolwait=24.0 psi=0.20/11.22->0.06/11.47
+k=8 rep=3 ours+zreuse            t/s=   97.1 cpu= 11.00 main=  7.30 sys=1.04 cores=1.07 srv=  5.92 srvcores=0.57 wal=9.7KB poolwait=3.8 psi=0.04/12.31->0.00/12.45
+k=8 rep=3 ours+cacheparse        t/s=  107.0 cpu= 10.04 main=  6.47 sys=1.03 cores=1.07 srv=  5.80 srvcores=0.62 wal=9.8KB poolwait=3.6 psi=0.00/12.45->0.00/13.39
+k=8 rep=3 ours+nofence_put+nofence_writes t/s=   97.5 cpu= 10.97 main=  7.03 sys=1.07 cores=1.07 srv=  5.26 srvcores=0.51 wal=8.9KB poolwait=3.6 psi=0.00/13.44->0.14/14.42
+k=8 rep=3 ours+noidx             t/s=   93.6 cpu= 11.42 main=  7.58 sys=1.05 cores=1.07 srv=  5.84 srvcores=0.54 wal=8.9KB poolwait=3.7 psi=0.09/15.19->0.02/14.83
+k=8 rep=3 upstream               t/s=  102.6 cpu=  9.98 main=  9.33 sys=0.92 cores=1.02 srv=  4.27 srvcores=0.44 wal=8.7KB poolwait=11.1 psi=0.01/15.48->0.00/14.96
+k=8 rep=3 ours                   t/s=   92.2 cpu= 11.59 main=  7.67 sys=1.08 cores=1.07 srv=  6.19 srvcores=0.57 wal=9.6KB poolwait=4.3 psi=0.00/14.64->0.00/14.76
+k=8 rep=3 core                   t/s=  105.8 cpu=  9.62 main=  6.90 sys=0.62 cores=1.02 srv=  6.23 srvcores=0.66 wal=10.3KB poolwait=5.8 psi=0.00/14.76->0.00/15.55
+
+-- 30-ladder8
+cd <scripts>; F=nofence_put+nofence_writes
+python probe.py --arms upstream,ours,ours+inline_read,ours+inline_read+cacheparse,ours+inline_read+cacheparse+$F,core+inline_read+cacheparse+$F,core+inline+cacheparse+$F,core+inline+cacheparse+$F+up_hist,core+inline+cacheparse+$F+up_hist+up_get,core+cacheparse+$F+up_hist+up_get+up_put,core+cacheparse+up_hist+up_get+up_put+up_writes+noidx --ks 8 --reps 4 --waves 2 --out ladder8.jsonl
+k=8 rep=0 upstream                       t/s=  105.6 cpu=  9.71 main=  9.09 sys=0.91 cores=1.03 srv=  4.38 srvcores=0.46 wal=9.1KB poolwait=13.1 psi=0.00/15.43->0.00/14.57
+k=8 rep=0 ours                           t/s=   87.4 cpu= 12.12 main=  8.11 sys=1.15 cores=1.06 srv=  6.55 srvcores=0.57 wal=9.8KB poolwait=4.0 psi=0.00/14.45->0.00/15.82
+k=8 rep=0 ours+inline_read               t/s=   95.7 cpu= 10.51 main= 10.12 sys=0.57 cores=1.01 srv=  6.47 srvcores=0.62 wal=9.9KB poolwait=16.7 psi=0.00/15.35->0.09/15.43
+k=8 rep=0 ours+inline_read+cacheparse    t/s=  106.7 cpu=  9.51 main=  9.13 sys=0.53 cores=1.01 srv=  6.11 srvcores=0.65 wal=9.4KB poolwait=16.1 psi=0.05/15.88->0.01/15.52
+k=8 rep=0 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=  106.7 cpu=  9.48 main=  9.11 sys=0.54 cores=1.01 srv=  5.95 srvcores=0.63 wal=8.6KB poolwait=13.8 psi=0.01/15.52->0.00/15.35
+k=8 rep=0 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  112.8 cpu=  8.91 main=  8.63 sys=0.53 cores=1.01 srv=  5.81 srvcores=0.65 wal=9.6KB poolwait=17.5 psi=0.00/15.16->0.06/16.36
+k=8 rep=0 core+inline+cacheparse+nofence_put+nofence_writes t/s=  126.9 cpu=  7.88 main=  7.78 sys=0.43 cores=1.00 srv=  5.54 srvcores=0.70 wal=9.7KB poolwait=23.5 psi=0.04/16.33->0.01/15.50
+k=8 rep=0 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=  111.1 cpu=  9.04 main=  8.93 sys=0.53 cores=1.00 srv=  4.55 srvcores=0.50 wal=9.3KB poolwait=12.2 psi=0.00/14.58->0.00/14.08
+k=8 rep=0 core+inline+cacheparse+nofence_put+nofence_writes+up_hist+up_get t/s=  110.9 cpu=  9.06 main=  8.95 sys=0.49 cores=1.00 srv=  4.53 srvcores=0.50 wal=9.2KB poolwait=13.5 psi=0.00/14.08->0.00/12.34
+k=8 rep=0 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=  106.2 cpu=  9.51 main=  9.22 sys=0.68 cores=1.01 srv=  4.52 srvcores=0.48 wal=9.6KB poolwait=17.9 psi=0.00/12.34->0.00/10.85
+k=8 rep=0 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=  102.3 cpu= 10.01 main=  9.35 sys=0.97 cores=1.02 srv=  4.51 srvcores=0.46 wal=9.1KB poolwait=13.7 psi=0.00/10.86->0.00/10.26
+k=8 rep=1 ours                           t/s=   95.1 cpu= 11.23 main=  7.46 sys=1.09 cores=1.07 srv=  6.05 srvcores=0.57 wal=9.9KB poolwait=4.3 psi=0.00/9.91->0.00/9.49
+k=8 rep=1 ours+inline_read               t/s=  106.1 cpu=  9.56 main=  9.22 sys=0.54 cores=1.01 srv=  5.64 srvcores=0.60 wal=9.3KB poolwait=16.4 psi=0.00/9.49->0.00/10.19
+k=8 rep=1 ours+inline_read+cacheparse    t/s=  115.8 cpu=  8.77 main=  8.44 sys=0.47 cores=1.02 srv=  5.60 srvcores=0.65 wal=9.4KB poolwait=14.4 psi=0.00/9.62->0.00/9.35
+k=8 rep=1 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=  117.4 cpu=  8.65 main=  8.32 sys=0.54 cores=1.02 srv=  4.97 srvcores=0.58 wal=9.0KB poolwait=12.7 psi=0.00/9.35->0.00/8.22
+k=8 rep=1 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  129.2 cpu=  7.82 main=  7.58 sys=0.44 cores=1.01 srv=  5.24 srvcores=0.67 wal=9.7KB poolwait=15.8 psi=0.00/8.22->0.00/8.05
+k=8 rep=1 core+inline+cacheparse+nofence_put+nofence_writes t/s=  130.5 cpu=  7.67 main=  7.57 sys=0.39 cores=1.00 srv=  5.15 srvcores=0.67 wal=9.3KB poolwait=26.4 psi=0.00/7.48->0.00/7.35
+k=8 rep=1 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=  117.3 cpu=  8.56 main=  8.45 sys=0.47 cores=1.00 srv=  4.34 srvcores=0.51 wal=9.6KB poolwait=8.2 psi=0.00/7.01->0.57/6.32
+k=8 rep=1 core+inline+cacheparse+nofence_put+nofence_writes+up_hist+up_get t/s=  118.9 cpu=  8.44 main=  8.34 sys=0.50 cores=1.00 srv=  4.33 srvcores=0.51 wal=9.6KB poolwait=12.5 psi=0.38/6.21->0.14/6.26
+k=8 rep=1 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=  114.7 cpu=  8.81 main=  8.54 sys=0.65 cores=1.01 srv=  4.00 srvcores=0.46 wal=9.3KB poolwait=17.2 psi=0.09/6.26->0.02/6.86
+k=8 rep=1 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=  111.6 cpu=  9.18 main=  8.59 sys=0.88 cores=1.03 srv=  3.98 srvcores=0.44 wal=8.7KB poolwait=12.1 psi=0.01/6.86->0.00/6.16
+k=8 rep=1 upstream                       t/s=  111.7 cpu=  9.19 main=  8.61 sys=0.84 cores=1.03 srv=  4.10 srvcores=0.46 wal=9.1KB poolwait=12.6 psi=0.00/6.16->0.00/6.36
+k=8 rep=2 ours+inline_read               t/s=  105.2 cpu=  9.64 main=  9.29 sys=0.53 cores=1.01 srv=  5.91 srvcores=0.62 wal=9.8KB poolwait=16.9 psi=0.00/6.36->0.00/6.07
+k=8 rep=2 ours+inline_read+cacheparse    t/s=  114.6 cpu=  8.86 main=  8.52 sys=0.51 cores=1.02 srv=  5.65 srvcores=0.65 wal=9.4KB poolwait=13.8 psi=0.00/5.82->0.00/5.54
+k=8 rep=2 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=  113.1 cpu=  8.97 main=  8.62 sys=0.53 cores=1.01 srv=  5.01 srvcores=0.56 wal=8.6KB poolwait=12.5 psi=0.00/6.22->0.00/6.18
+k=8 rep=2 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  119.1 cpu=  8.42 main=  8.15 sys=0.52 cores=1.00 srv=  5.58 srvcores=0.66 wal=9.5KB poolwait=17.6 psi=0.00/6.16->0.06/6.67
+k=8 rep=2 core+inline+cacheparse+nofence_put+nofence_writes t/s=  105.1 cpu=  9.11 main=  8.98 sys=0.50 cores=0.96 srv=  6.34 srvcores=0.66 wal=9.6KB poolwait=32.0 psi=0.04/7.10->0.96/8.37
+k=8 rep=2 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=   91.5 cpu= 10.65 main= 10.51 sys=0.60 cores=0.97 srv=  5.62 srvcores=0.51 wal=9.6KB poolwait=16.4 psi=0.67/11.06->0.23/12.61
+k=8 rep=2 core+inline+cacheparse+nofence_put+nofence_writes+up_hist+up_get t/s=  112.8 cpu=  8.85 main=  8.74 sys=0.49 cores=1.00 srv=  4.72 srvcores=0.53 wal=9.7KB poolwait=14.4 psi=0.15/12.16->0.62/11.33
+k=8 rep=2 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=  105.0 cpu=  9.57 main=  9.27 sys=0.68 cores=1.01 srv=  4.46 srvcores=0.47 wal=9.2KB poolwait=19.1 psi=0.41/11.33->0.12/10.90
+k=8 rep=2 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=   90.3 cpu= 11.07 main= 10.35 sys=1.03 cores=1.00 srv=  4.81 srvcores=0.43 wal=8.7KB poolwait=14.4 psi=0.08/10.99->0.36/10.99
+k=8 rep=2 upstream                       t/s=   84.2 cpu= 11.66 main= 10.93 sys=1.15 cores=0.98 srv=  5.10 srvcores=0.43 wal=8.8KB poolwait=14.2 psi=0.24/10.59->0.11/12.17
+k=8 rep=2 ours                           t/s=   82.4 cpu= 12.69 main=  8.56 sys=1.13 cores=1.05 srv=  6.84 srvcores=0.56 wal=9.3KB poolwait=4.4 psi=0.25/12.96->4.97/12.75
+k=8 rep=3 ours+inline_read+cacheparse    t/s=   93.2 cpu= 10.70 main= 10.24 sys=0.62 cores=1.00 srv=  6.75 srvcores=0.63 wal=9.4KB poolwait=15.7 psi=4.80/12.93->2.33/14.27
+k=8 rep=3 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=   90.0 cpu= 10.83 main= 10.37 sys=0.64 cores=0.97 srv=  6.38 srvcores=0.57 wal=8.9KB poolwait=18.4 psi=1.56/14.17->0.98/14.90
+k=8 rep=3 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  117.2 cpu=  8.54 main=  8.27 sys=0.53 cores=1.00 srv=  5.62 srvcores=0.65 wal=9.4KB poolwait=17.2 psi=0.66/14.50->0.97/13.57
+k=8 rep=3 core+inline+cacheparse+nofence_put+nofence_writes t/s=  116.6 cpu=  8.55 main=  8.44 sys=0.43 cores=1.00 srv=  5.86 srvcores=0.68 wal=9.7KB poolwait=27.7 psi=0.80/13.85->0.29/12.80
+k=8 rep=3 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=  108.2 cpu=  9.27 main=  9.15 sys=0.53 cores=1.00 srv=  4.63 srvcores=0.50 wal=9.5KB poolwait=16.8 psi=0.19/12.49->0.05/11.64
+k=8 rep=3 core+inline+cacheparse+nofence_put+nofence_writes+up_hist+up_get t/s=  103.7 cpu=  9.60 main=  9.49 sys=0.52 cores=1.00 srv=  4.80 srvcores=0.50 wal=9.3KB poolwait=13.7 psi=0.03/11.83->0.22/11.41
+k=8 rep=3 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=   97.1 cpu= 10.26 main=  9.93 sys=0.68 cores=1.00 srv=  4.71 srvcores=0.45 wal=9.3KB poolwait=16.4 psi=0.15/11.06->0.03/10.26
+k=8 rep=3 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=   96.4 cpu= 10.58 main=  9.89 sys=0.97 cores=1.02 srv=  4.66 srvcores=0.45 wal=9.0KB poolwait=12.6 psi=0.02/10.00->0.00/9.98
+k=8 rep=3 upstream                       t/s=   93.2 cpu= 10.86 main= 10.15 sys=1.01 cores=1.01 srv=  4.84 srvcores=0.45 wal=9.0KB poolwait=15.5 psi=0.00/9.82->0.00/10.49
+k=8 rep=3 ours                           t/s=   85.0 cpu= 12.47 main=  8.22 sys=1.17 cores=1.06 srv=  6.70 srvcores=0.57 wal=9.8KB poolwait=4.4 psi=0.00/10.29->2.08/11.28
+k=8 rep=3 ours+inline_read               t/s=   94.0 cpu= 10.70 main= 10.30 sys=0.57 cores=1.01 srv=  6.73 srvcores=0.63 wal=9.8KB poolwait=17.5 psi=1.57/11.34->11.14/12.34
+
+-- 40-procs
+cd <scripts>
+for r in 1 2 3; do for p in 1 2 4; do python probe.py --arms upstream,ours --ks 32 --reps 1 --seed $r --procs $p --out procs.jsonl | grep rep= | sed "s/^/procs=$p /"; done; for p in 1 2 4; do python probe.py --arms upstream,ours --ks 8 --reps 1 --waves 2 --seed $r --procs $p --out procs.jsonl | grep rep= | sed "s/^/procs=$p /"; done; done
+procs=1 k=32 rep=0 ours                           t/s=   84.4 cpu= 12.53 main=  8.25 sys=1.07 cores=1.06 srv=  6.02 srvcores=0.51 wal=9.5KB poolwait=460.1 psi=5.23/11.61->0.39/13.06
+procs=1 k=32 rep=0 upstream                       t/s=   91.2 cpu= 11.10 main= 10.47 sys=0.97 cores=1.01 srv=  4.97 srvcores=0.45 wal=8.9KB poolwait=389.9 psi=0.21/12.33->0.01/11.44
+procs=2 k=32 rep=0 ours                           t/s=  154.3 cpu= 13.26 main=  8.90 sys=1.16 cores=2.06 srv=  6.21 srvcores=0.96 wal=9.4KB poolwait=244.2 steal=1.36 io=4.7% psi=0.51/11.80->3.47/12.41
+procs=2 k=32 rep=0 upstream                       t/s=  181.1 cpu= 11.08 main= 10.44 sys=1.03 cores=2.02 srv=  4.62 srvcores=0.83 wal=8.7KB poolwait=199.0 steal=0.35 io=1.1% psi=4.27/12.62->1.52/12.35
+procs=4 k=32 rep=0 ours                           t/s=  278.0 cpu= 13.77 main=  9.29 sys=1.28 cores=3.87 srv=  6.09 srvcores=1.68 wal=9.3KB poolwait=109.7 steal=0.53 io=1.2% psi=1.01/12.35->0.90/12.38
+procs=4 k=32 rep=0 upstream                       t/s=  319.5 cpu= 11.58 main= 10.94 sys=1.10 cores=3.73 srv=  4.61 srvcores=1.46 wal=9.0KB poolwait=119.9 steal=0.51 io=1.9% psi=0.79/12.27->1.20/11.75
+procs=1 k=8 rep=0 upstream                       t/s=  106.4 cpu=  9.65 main=  9.01 sys=0.94 cores=1.03 srv=  4.18 srvcores=0.44 wal=8.7KB poolwait=12.5 steal=0.15 io=0.5% psi=0.80/11.75->0.24/10.54
+procs=1 k=8 rep=0 ours                           t/s=   91.3 cpu= 11.68 main=  7.79 sys=1.11 cores=1.07 srv=  5.95 srvcores=0.54 wal=9.3KB poolwait=4.3 steal=0.24 io=0.7% psi=0.16/10.34->0.12/9.98
+procs=2 k=8 rep=0 upstream                       t/s=  194.3 cpu= 10.31 main=  9.64 sys=1.04 cores=2.02 srv=  4.27 srvcores=0.82 wal=8.9KB poolwait=7.4 steal=0.34 io=0.9% psi=0.08/9.90->0.16/10.31
+procs=2 k=8 rep=0 ours                           t/s=  170.9 cpu= 12.22 main=  8.11 sys=1.10 cores=2.11 srv=  5.94 srvcores=1.01 wal=9.4KB poolwait=1.4 steal=0.24 io=0.8% psi=0.11/10.04->0.06/10.03
+procs=4 k=8 rep=0 upstream                       t/s=  330.6 cpu= 11.22 main= 10.48 sys=1.14 cores=3.76 srv=  4.15 srvcores=1.35 wal=8.7KB poolwait=2.7 steal=0.44 io=1.2% psi=0.03/10.03->0.35/10.19
+procs=4 k=8 rep=0 ours                           t/s=  279.5 cpu= 13.11 main=  8.91 sys=1.16 cores=3.68 srv=  6.13 srvcores=1.69 wal=9.4KB poolwait=1.0 steal=0.43 io=1.2% psi=0.29/9.94->0.43/9.94
+procs=1 k=32 rep=0 upstream                       t/s=  100.0 cpu= 10.22 main=  9.65 sys=0.83 cores=1.02 srv=  4.43 srvcores=0.44 wal=8.9KB poolwait=343.7 steal=0.13 io=0.5% psi=0.23/9.48->0.10/9.55
+procs=1 k=32 rep=0 ours                           t/s=   87.6 cpu= 12.12 main=  7.98 sys=1.01 cores=1.06 srv=  5.78 srvcores=0.51 wal=9.5KB poolwait=440.5 steal=0.15 io=0.4% psi=0.04/9.75->0.00/8.86
+procs=2 k=32 rep=0 upstream                       t/s=  185.4 cpu= 10.82 main= 10.21 sys=0.99 cores=2.03 srv=  4.52 srvcores=0.83 wal=8.8KB poolwait=198.8 steal=0.36 io=0.7% psi=0.00/8.87->0.00/9.15
+procs=2 k=32 rep=0 ours                           t/s=  167.7 cpu= 12.60 main=  8.27 sys=1.14 cores=2.12 srv=  5.81 srvcores=0.97 wal=9.3KB poolwait=219.7 steal=0.28 io=0.8% psi=0.18/9.86->0.04/9.74
+procs=4 k=32 rep=0 upstream                       t/s=  271.9 cpu= 12.62 main= 11.94 sys=1.14 cores=3.46 srv=  4.86 srvcores=1.31 wal=8.8KB poolwait=135.9 steal=0.72 io=1.4% psi=0.02/9.74->0.64/10.53
+procs=4 k=32 rep=0 ours                           t/s=  246.2 cpu= 14.61 main=  9.82 sys=1.35 cores=3.63 srv=  6.65 srvcores=1.62 wal=9.6KB poolwait=125.3 steal=0.84 io=1.5% psi=0.94/10.89->0.97/13.22
+procs=1 k=8 rep=0 ours                           t/s=   83.6 cpu= 12.68 main=  8.50 sys=1.11 cores=1.06 srv=  6.65 srvcores=0.55 wal=9.8KB poolwait=4.6 steal=0.35 io=0.6% psi=0.53/13.04->0.18/14.20
+procs=1 k=8 rep=0 upstream                       t/s=   95.2 cpu= 10.65 main=  9.96 sys=1.03 cores=1.01 srv=  4.88 srvcores=0.46 wal=9.1KB poolwait=11.9 steal=0.41 io=0.6% psi=0.10/13.70->0.02/13.40
+procs=2 k=8 rep=0 ours                           t/s=  154.0 cpu= 13.08 main=  8.75 sys=1.22 cores=2.02 srv=  6.56 srvcores=1.00 wal=9.4KB poolwait=2.3 steal=1.02 io=0.9% psi=0.01/13.40->0.25/13.77
+procs=2 k=8 rep=0 upstream                       t/s=  178.5 cpu= 11.00 main= 10.28 sys=1.11 cores=1.98 srv=  4.62 srvcores=0.82 wal=9.0KB poolwait=8.2 steal=0.82 io=1.0% psi=0.17/14.27->0.22/14.00
+procs=4 k=8 rep=0 ours                           t/s=  253.4 cpu= 13.61 main=  9.37 sys=1.18 cores=3.48 srv=  6.42 srvcores=1.61 wal=9.3KB poolwait=1.7 steal=0.72 io=1.2% psi=0.18/14.41->0.55/14.61
+procs=4 k=8 rep=0 upstream                       t/s=  309.5 cpu= 11.51 main= 10.79 sys=1.15 cores=3.59 srv=  4.42 srvcores=1.35 wal=9.2KB poolwait=3.4 steal=0.45 io=1.6% psi=0.45/14.61->0.63/14.16
+procs=1 k=32 rep=0 ours                           t/s=   78.8 cpu= 13.30 main=  8.70 sys=1.14 cores=1.05 srv=  6.46 srvcores=0.51 wal=9.6KB poolwait=460.1 steal=0.35 io=0.5% psi=0.28/14.13->0.01/15.91
+procs=1 k=32 rep=0 upstream                       t/s=   86.6 cpu= 11.70 main= 11.04 sys=1.00 cores=1.01 srv=  5.14 srvcores=0.44 wal=8.9KB poolwait=399.2 steal=0.37 io=0.7% psi=0.00/14.92->0.03/14.82
+procs=2 k=32 rep=0 ours                           t/s=  151.3 cpu= 13.73 main=  8.91 sys=1.25 cores=2.08 srv=  6.48 srvcores=0.98 wal=9.3KB poolwait=232.8 steal=0.44 io=0.8% psi=0.19/15.80->0.22/15.60
+procs=2 k=32 rep=0 upstream                       t/s=  172.7 cpu= 11.45 main= 10.79 sys=1.04 cores=2.01 srv=  4.83 srvcores=0.83 wal=8.7KB poolwait=198.6 steal=0.43 io=0.8% psi=0.12/15.15->0.02/15.43
+procs=4 k=32 rep=0 ours                           t/s=  236.8 cpu= 14.90 main= 10.06 sys=1.34 cores=3.54 srv=  6.63 srvcores=1.56 wal=9.4KB poolwait=129.8 steal=0.80 io=1.2% psi=0.01/16.84->0.55/19.60
+procs=4 k=32 rep=0 upstream                       t/s=  284.6 cpu= 12.35 main= 11.69 sys=1.10 cores=3.55 srv=  4.87 srvcores=1.37 wal=9.0KB poolwait=129.3 steal=0.55 io=1.2% psi=0.37/19.95->0.77/19.87
+procs=1 k=8 rep=0 upstream                       t/s=   97.0 cpu= 10.51 main=  9.82 sys=1.03 cores=1.02 srv=  4.79 srvcores=0.46 wal=9.2KB poolwait=13.0 steal=0.32 io=0.5% psi=0.51/18.84->0.12/16.96
+procs=1 k=8 rep=0 ours                           t/s=   83.1 cpu= 12.71 main=  8.38 sys=1.22 cores=1.06 srv=  6.74 srvcores=0.56 wal=9.8KB poolwait=4.3 steal=0.44 io=0.5% psi=0.08/16.56->0.01/14.82
+procs=2 k=8 rep=0 upstream                       t/s=  178.3 cpu= 11.10 main= 10.38 sys=1.07 cores=1.98 srv=  4.52 srvcores=0.80 wal=8.8KB poolwait=8.9 steal=0.57 io=0.9% psi=0.01/15.71->0.10/15.17
+procs=2 k=8 rep=0 ours                           t/s=  155.5 cpu= 13.14 main=  8.76 sys=1.18 cores=2.06 srv=  6.72 srvcores=1.04 wal=9.8KB poolwait=1.7 steal=0.66 io=0.9% psi=0.06/15.00->0.17/14.07
+procs=4 k=8 rep=0 upstream                       t/s=  314.7 cpu= 11.65 main= 10.91 sys=1.10 cores=3.68 srv=  4.28 srvcores=1.33 wal=8.7KB poolwait=3.0 steal=0.68 io=1.4% psi=0.11/14.07->0.41/13.82
+procs=4 k=8 rep=0 ours                           t/s=  286.7 cpu= 12.82 main=  8.69 sys=1.13 cores=3.72 srv=  6.26 srvcores=1.77 wal=9.8KB poolwait=1.0 steal=0.53 io=1.6% psi=0.33/13.82->0.55/13.12
+
+-- 50-abl32
+cd <scripts>
+python probe.py --arms upstream,ours,core,ours+inline_read,ours+cacheparse,ours+inline_read+cacheparse,ours+nofence_put+nofence_writes,@proto:ours --ks 32 --reps 3 --out abl32.jsonl
+k=32 rep=0 ours+nofence_put+nofence_writes t/s=   94.1 cpu= 11.33 main=  7.22 sys=1.03 cores=1.07 srv=  4.89 srvcores=0.46 wal=8.8KB poolwait=409.4 steal=0.13 io=0.8% psi=0.34/11.80->0.45/9.30
+k=32 rep=0 @proto:ours                    t/s=   98.5 cpu= 10.61 main=  7.87 sys=0.80 cores=1.04 srv=  5.56 srvcores=0.55 wal=9.3KB poolwait=412.8 steal=0.16 io=0.5% psi=0.24/8.79->0.01/7.57
+k=32 rep=0 core                           t/s=  101.5 cpu= 10.01 main=  7.06 sys=0.56 cores=1.02 srv=  5.76 srvcores=0.58 wal=10.2KB poolwait=385.6 steal=0.13 io=0.5% psi=0.00/7.09->0.00/6.28
+k=32 rep=0 ours                           t/s=   88.8 cpu= 11.98 main=  7.99 sys=1.04 cores=1.06 srv=  5.56 srvcores=0.49 wal=9.4KB poolwait=439.3 steal=0.14 io=0.5% psi=0.00/6.01->0.00/5.62
+k=32 rep=0 upstream                       t/s=  101.8 cpu= 10.05 main=  9.50 sys=0.90 cores=1.02 srv=  4.31 srvcores=0.44 wal=8.9KB poolwait=333.9 steal=0.12 io=0.4% psi=0.00/6.13->0.00/5.47
+k=32 rep=0 ours+cacheparse                t/s=   97.0 cpu= 11.00 main=  6.95 sys=1.02 cores=1.07 srv=  5.58 srvcores=0.54 wal=9.6KB poolwait=406.2 steal=0.16 io=0.4% psi=0.00/5.59->0.00/5.32
+k=32 rep=0 ours+inline_read               t/s=  101.0 cpu= 10.04 main=  9.71 sys=0.50 cores=1.01 srv=  5.44 srvcores=0.55 wal=9.4KB poolwait=356.9 steal=0.10 io=0.5% psi=0.00/4.89->0.00/4.90
+k=32 rep=0 ours+inline_read+cacheparse    t/s=  106.6 cpu=  9.52 main=  9.19 sys=0.50 cores=1.02 srv=  5.85 srvcores=0.62 wal=9.6KB poolwait=344.0 steal=0.17 io=0.4% psi=0.00/4.90->0.00/5.47
+k=32 rep=1 ours                           t/s=   87.2 cpu= 12.14 main=  8.00 sys=1.04 cores=1.06 srv=  5.72 srvcores=0.50 wal=9.3KB poolwait=443.3 steal=0.43 io=0.5% psi=0.24/5.09->0.01/4.73
+k=32 rep=1 ours+cacheparse                t/s=   92.4 cpu= 11.51 main=  7.35 sys=1.02 cores=1.06 srv=  5.66 srvcores=0.52 wal=9.4KB poolwait=424.2 steal=0.35 io=0.6% psi=0.33/4.83->0.04/4.94
+k=32 rep=1 ours+inline_read+cacheparse    t/s=  106.1 cpu=  9.56 main=  9.23 sys=0.50 cores=1.01 srv=  5.67 srvcores=0.60 wal=9.6KB poolwait=345.6 steal=0.15 io=0.7% psi=0.02/4.95->0.14/4.67
+k=32 rep=1 @proto:ours                    t/s=   99.8 cpu= 10.49 main=  7.69 sys=0.78 cores=1.05 srv=  5.50 srvcores=0.55 wal=9.4KB poolwait=379.2 steal=0.12 io=0.5% psi=0.08/4.41->0.07/4.18
+k=32 rep=1 core                           t/s=   99.5 cpu= 10.22 main=  7.37 sys=0.61 cores=1.02 srv=  5.87 srvcores=0.58 wal=10.2KB poolwait=389.8 steal=0.23 io=0.7% psi=0.03/4.16->0.32/3.90
+k=32 rep=1 upstream                       t/s=   94.6 cpu= 10.73 main= 10.13 sys=0.90 cores=1.01 srv=  4.56 srvcores=0.43 wal=8.8KB poolwait=362.9 steal=0.46 io=0.6% psi=0.14/3.98->0.00/5.00
+k=32 rep=1 ours+inline_read               t/s=   98.1 cpu= 10.32 main=  9.98 sys=0.51 cores=1.01 srv=  6.42 srvcores=0.63 wal=9.5KB poolwait=383.1 steal=0.23 io=0.5% psi=0.00/5.00->0.00/5.00
+k=32 rep=1 ours+nofence_put+nofence_writes t/s=   96.3 cpu= 11.07 main=  7.03 sys=1.01 cores=1.07 srv=  4.76 srvcores=0.46 wal=8.8KB poolwait=406.0 steal=0.16 io=0.5% psi=0.00/4.92->0.01/4.90
+k=32 rep=2 core                           t/s=  101.0 cpu= 10.07 main=  7.07 sys=0.57 cores=1.02 srv=  5.70 srvcores=0.57 wal=10.0KB poolwait=384.3 steal=0.18 io=0.5% psi=0.00/5.57->0.00/6.26
+k=32 rep=2 ours+inline_read+cacheparse    t/s=  108.3 cpu=  9.38 main=  9.04 sys=0.49 cores=1.02 srv=  5.66 srvcores=0.61 wal=9.6KB poolwait=336.6 steal=0.17 io=0.4% psi=0.00/6.00->0.00/5.16
+k=32 rep=2 ours+nofence_put+nofence_writes t/s=   96.7 cpu= 11.03 main=  7.05 sys=1.04 cores=1.07 srv=  4.63 srvcores=0.45 wal=8.6KB poolwait=404.7 steal=0.12 io=0.4% psi=0.00/4.92->0.00/4.01
+k=32 rep=2 ours+cacheparse                t/s=   96.5 cpu= 11.07 main=  6.85 sys=1.02 cores=1.07 srv=  5.50 srvcores=0.53 wal=9.5KB poolwait=408.2 steal=0.13 io=0.4% psi=0.00/4.17->0.00/4.35
+k=32 rep=2 ours+inline_read               t/s=  100.1 cpu= 10.14 main=  9.81 sys=0.50 cores=1.01 srv=  5.60 srvcores=0.56 wal=9.6KB poolwait=361.6 steal=0.12 io=0.5% psi=0.00/4.31->0.00/3.66
+k=32 rep=2 @proto:ours                    t/s=   99.9 cpu= 10.48 main=  7.92 sys=0.76 cores=1.05 srv=  6.21 srvcores=0.62 wal=9.5KB poolwait=401.7 steal=0.17 io=0.6% psi=0.00/3.69->0.00/6.15
+k=32 rep=2 upstream                       t/s=  101.6 cpu= 10.04 main=  9.49 sys=0.86 cores=1.02 srv=  4.38 srvcores=0.44 wal=8.9KB poolwait=344.1 steal=0.24 io=0.5% psi=0.00/5.89->0.00/5.36
+k=32 rep=2 ours                           t/s=   92.6 cpu= 11.48 main=  7.64 sys=0.99 cores=1.06 srv=  5.26 srvcores=0.49 wal=9.4KB poolwait=417.6 steal=0.10 io=0.5% psi=0.00/5.06->0.00/4.35
+
+-- 55-extra8
+cd <scripts>; B=ours+inline_read+cacheparse
+python probe.py --arms upstream,ours,$B,ours+inline_hist+cacheparse,$B+leanput,$B+zreuse,ours+inline+cacheparse --ks 8 --reps 5 --waves 2 --out extra8.jsonl
+k=8 rep=0 ours                           t/s=   99.2 cpu= 10.77 main=  7.19 sys=1.00 cores=1.07 srv=  5.66 srvcores=0.56 wal=9.8KB poolwait=4.3 steal=0.14 io=0.5% psi=0.00/4.16->0.00/4.51
+k=8 rep=0 ours+inline_read+cacheparse+leanput t/s=  117.9 cpu=  8.61 main=  8.28 sys=0.49 cores=1.01 srv=  5.59 srvcores=0.66 wal=9.6KB poolwait=14.7 steal=0.11 io=0.6% psi=0.00/4.31->0.00/4.11
+k=8 rep=0 ours+inline_read+cacheparse+zreuse t/s=  114.7 cpu=  8.84 main=  8.50 sys=0.49 cores=1.01 srv=  5.76 srvcores=0.66 wal=9.4KB poolwait=14.4 steal=0.25 io=0.6% psi=0.00/3.86->0.00/3.96
+k=8 rep=0 ours+inline_read+cacheparse    t/s=  109.1 cpu=  9.13 main=  8.79 sys=0.52 cores=1.00 srv=  6.45 srvcores=0.70 wal=9.7KB poolwait=16.8 steal=0.77 io=0.8% psi=0.00/4.12->0.32/5.22
+k=8 rep=0 ours+inline+cacheparse         t/s=  116.4 cpu=  8.57 main=  8.47 sys=0.41 cores=1.00 srv=  6.04 srvcores=0.70 wal=9.7KB poolwait=23.3 steal=0.35 io=0.6% psi=0.22/5.20->0.06/5.46
+k=8 rep=0 ours+inline_hist+cacheparse    t/s=  111.2 cpu=  9.17 main=  8.68 sys=0.57 cores=1.02 srv=  6.03 srvcores=0.67 wal=9.9KB poolwait=14.2 steal=0.15 io=0.5% psi=0.04/5.75->0.01/6.19
+k=8 rep=0 upstream                       t/s=  110.3 cpu=  9.30 main=  8.71 sys=0.91 cores=1.03 srv=  3.96 srvcores=0.43 wal=8.8KB poolwait=10.6 steal=0.10 io=1.0% psi=0.00/6.18->0.51/6.22
+k=8 rep=1 ours+inline_read+cacheparse    t/s=  116.4 cpu=  8.73 main=  8.40 sys=0.49 cores=1.02 srv=  5.41 srvcores=0.63 wal=9.3KB poolwait=15.1 steal=0.09 io=0.5% psi=0.34/5.88->0.12/5.43
+k=8 rep=1 upstream                       t/s=  112.8 cpu=  9.11 main=  8.53 sys=0.92 cores=1.03 srv=  4.05 srvcores=0.46 wal=9.1KB poolwait=11.3 steal=0.10 io=0.5% psi=0.08/5.32->0.02/5.36
+k=8 rep=1 ours                           t/s=   99.8 cpu= 10.69 main=  7.11 sys=1.00 cores=1.07 srv=  5.71 srvcores=0.57 wal=9.9KB poolwait=3.9 steal=0.13 io=0.6% psi=0.01/6.22->0.00/5.45
+k=8 rep=1 ours+inline_read+cacheparse+zreuse t/s=  113.2 cpu=  8.97 main=  8.63 sys=0.50 cores=1.02 srv=  5.71 srvcores=0.64 wal=9.4KB poolwait=14.1 steal=0.15 io=0.6% psi=0.00/5.25->0.00/5.16
+k=8 rep=1 ours+inline+cacheparse         t/s=  117.5 cpu=  8.54 main=  8.44 sys=0.41 cores=1.00 srv=  5.70 srvcores=0.67 wal=9.3KB poolwait=19.6 steal=0.14 io=0.7% psi=0.00/5.31->0.08/4.88
+k=8 rep=1 ours+inline_read+cacheparse+leanput t/s=  118.6 cpu=  8.56 main=  8.23 sys=0.49 cores=1.01 srv=  5.62 srvcores=0.66 wal=9.7KB poolwait=15.9 steal=0.09 io=0.5% psi=0.05/4.88->0.01/4.16
+k=8 rep=1 ours+inline_hist+cacheparse    t/s=  115.9 cpu=  8.80 main=  8.34 sys=0.54 cores=1.02 srv=  5.68 srvcores=0.66 wal=9.9KB poolwait=13.4 steal=0.12 io=0.7% psi=0.01/4.16->0.10/4.06
+k=8 rep=2 upstream                       t/s=  113.3 cpu=  9.07 main=  8.50 sys=0.88 cores=1.03 srv=  3.86 srvcores=0.44 wal=8.8KB poolwait=10.3 steal=0.10 io=0.5% psi=0.06/4.06->0.02/3.84
+k=8 rep=2 ours+inline_read+cacheparse+leanput t/s=  114.3 cpu=  8.87 main=  8.52 sys=0.49 cores=1.01 srv=  5.91 srvcores=0.67 wal=9.4KB poolwait=14.3 steal=0.20 io=0.6% psi=0.01/3.84->0.00/4.77
+k=8 rep=2 ours                           t/s=   92.8 cpu= 11.50 main=  7.52 sys=1.08 cores=1.07 srv=  5.91 srvcores=0.55 wal=9.8KB poolwait=3.9 steal=0.34 io=0.6% psi=0.18/4.77->0.09/4.51
+k=8 rep=2 ours+inline_hist+cacheparse    t/s=  109.4 cpu=  9.33 main=  8.81 sys=0.58 cores=1.02 srv=  6.06 srvcores=0.66 wal=9.8KB poolwait=12.8 steal=0.24 io=0.5% psi=0.06/6.23->0.01/6.03
+k=8 rep=2 ours+inline_read+cacheparse+zreuse t/s=  115.7 cpu=  8.78 main=  8.45 sys=0.48 cores=1.02 srv=  6.01 srvcores=0.69 wal=9.8KB poolwait=13.7 steal=0.12 io=0.5% psi=0.01/5.87->0.00/5.91
+k=8 rep=2 ours+inline+cacheparse         t/s=  113.9 cpu=  8.79 main=  8.68 sys=0.41 cores=1.00 srv=  5.89 srvcores=0.67 wal=9.3KB poolwait=28.4 steal=0.26 io=0.6% psi=0.00/5.84->0.00/5.41
+k=8 rep=2 ours+inline_read+cacheparse    t/s=  115.1 cpu=  8.82 main=  8.49 sys=0.48 cores=1.01 srv=  5.59 srvcores=0.64 wal=9.4KB poolwait=15.6 steal=0.14 io=0.5% psi=0.00/5.46->0.00/5.01
+k=8 rep=3 ours+inline_read+cacheparse    t/s=  115.4 cpu=  8.81 main=  8.46 sys=0.51 cores=1.02 srv=  5.84 srvcores=0.67 wal=9.8KB poolwait=13.7 steal=0.11 io=0.5% psi=0.00/4.77->0.00/4.35
+k=8 rep=3 ours+inline_read+cacheparse+leanput t/s=  117.4 cpu=  8.65 main=  8.32 sys=0.49 cores=1.02 srv=  5.58 srvcores=0.65 wal=9.3KB poolwait=14.8 steal=0.10 io=0.4% psi=0.00/4.16->0.00/4.13
+k=8 rep=3 upstream                       t/s=  109.8 cpu=  9.36 main=  8.75 sys=0.92 cores=1.03 srv=  4.01 srvcores=0.44 wal=8.8KB poolwait=9.9 steal=0.12 io=0.4% psi=0.00/4.52->0.00/4.37
+k=8 rep=3 ours+inline+cacheparse         t/s=  119.3 cpu=  8.41 main=  8.31 sys=0.37 cores=1.00 srv=  5.72 srvcores=0.68 wal=9.4KB poolwait=24.4 steal=0.11 io=0.4% psi=0.00/4.18->0.00/3.84
+k=8 rep=3 ours+inline_read+cacheparse+zreuse t/s=  109.6 cpu=  9.23 main=  8.87 sys=0.56 cores=1.01 srv=  6.20 srvcores=0.68 wal=9.8KB poolwait=16.2 steal=0.37 io=0.6% psi=0.00/4.02->0.00/4.33
+k=8 rep=3 ours+inline_hist+cacheparse    t/s=  107.7 cpu=  9.44 main=  8.93 sys=0.58 cores=1.02 srv=  6.26 srvcores=0.67 wal=9.8KB poolwait=15.0 steal=0.29 io=0.9% psi=0.00/4.07->0.32/4.28
+k=8 rep=3 ours                           t/s=   89.6 cpu= 11.92 main=  8.00 sys=1.06 cores=1.07 srv=  6.02 srvcores=0.54 wal=9.4KB poolwait=4.3 steal=0.44 io=2.6% psi=2.09/4.26->1.30/4.75
+k=8 rep=4 ours+inline_read+cacheparse+leanput t/s=  106.9 cpu=  9.49 main=  9.09 sys=0.57 cores=1.01 srv=  6.23 srvcores=0.66 wal=9.4KB poolwait=13.9 steal=0.39 io=0.5% psi=0.87/5.65->0.26/6.89
+k=8 rep=4 ours+inline_read+cacheparse+zreuse t/s=  110.4 cpu=  9.19 main=  8.82 sys=0.52 cores=1.02 srv=  6.01 srvcores=0.66 wal=9.4KB poolwait=15.4 steal=0.32 io=0.5% psi=0.17/6.82->0.06/6.85
+k=8 rep=4 upstream                       t/s=  106.2 cpu=  9.66 main=  9.03 sys=0.92 cores=1.02 srv=  4.33 srvcores=0.46 wal=9.1KB poolwait=11.9 steal=0.19 io=0.4% psi=0.04/6.70->0.01/6.45
+k=8 rep=4 ours+inline_read+cacheparse    t/s=  113.9 cpu=  8.90 main=  8.54 sys=0.50 cores=1.01 srv=  6.09 srvcores=0.69 wal=9.8KB poolwait=13.9 steal=0.20 io=0.4% psi=0.00/6.45->0.00/7.47
+k=8 rep=4 ours+inline_hist+cacheparse    t/s=  109.5 cpu=  9.31 main=  8.79 sys=0.60 cores=1.02 srv=  5.97 srvcores=0.65 wal=9.3KB poolwait=13.7 steal=0.21 io=0.4% psi=0.00/7.47->0.00/6.85
+k=8 rep=4 ours+inline+cacheparse         t/s=  110.3 cpu=  9.05 main=  8.93 sys=0.41 cores=1.00 srv=  6.31 srvcores=0.69 wal=9.3KB poolwait=26.6 steal=0.36 io=0.5% psi=0.00/6.62->0.00/6.39
+k=8 rep=4 ours                           t/s=   89.6 cpu= 11.85 main=  7.96 sys=1.08 cores=1.06 srv=  6.35 srvcores=0.57 wal=9.7KB poolwait=4.6 steal=0.36 io=0.6% psi=0.00/6.52->0.32/6.61
+
+-- 60-proto8
+cd <scripts>
+python probe.py --arms upstream,ours,@p1:ours,@p3:ours --ks 8 --reps 5 --waves 2 --out proto.jsonl
+python probe.py --arms upstream,ours,@p3:ours --ks 32 --reps 4 --out proto.jsonl
+python probe.py --arms upstream,ours,@p3:ours --ks 8 --reps 3 --waves 2 --lag --out lag.jsonl
+python probe.py --arms upstream,ours,@p3:ours --ks 32 --reps 2 --lag --out lag.jsonl
+k=8 rep=0 @p3:ours                       t/s=  105.5 cpu=  9.62 main=  9.23 sys=0.52 cores=1.02 srv=  6.37 srvcores=0.67 wal=9.8KB poolwait=15.9 steal=0.37 io=3.1% psi=0.76/6.61->1.69/8.71
+k=8 rep=0 @p1:ours                       t/s=   93.5 cpu= 11.39 main=  7.33 sys=1.16 cores=1.06 srv=  6.41 srvcores=0.60 wal=9.8KB poolwait=3.9 steal=0.83 io=0.6% psi=1.13/8.65->0.37/8.33
+k=8 rep=0 upstream                       t/s=  105.3 cpu=  9.74 main=  9.10 sys=0.96 cores=1.03 srv=  4.48 srvcores=0.47 wal=9.1KB poolwait=13.6 steal=0.20 io=0.4% psi=0.25/8.14->0.07/7.88
+k=8 rep=0 ours                           t/s=   90.4 cpu= 11.80 main=  7.77 sys=1.07 cores=1.07 srv=  6.26 srvcores=0.56 wal=9.9KB poolwait=4.1 steal=0.22 io=0.5% psi=0.05/7.57->0.01/7.02
+k=8 rep=1 upstream                       t/s=  103.1 cpu=  9.92 main=  9.26 sys=0.99 cores=1.02 srv=  4.31 srvcores=0.44 wal=8.8KB poolwait=12.3 steal=0.26 io=0.5% psi=0.00/7.82->0.00/7.49
+k=8 rep=1 ours                           t/s=   86.2 cpu= 12.32 main=  8.23 sys=1.17 cores=1.06 srv=  6.95 srvcores=0.60 wal=9.3KB poolwait=4.2 steal=0.33 io=0.5% psi=0.00/7.13->0.00/7.50
+k=8 rep=1 @p3:ours                       t/s=  102.7 cpu=  9.88 main=  9.48 sys=0.53 cores=1.01 srv=  6.48 srvcores=0.66 wal=9.4KB poolwait=14.8 steal=0.31 io=0.7% psi=0.00/7.38->0.06/8.08
+k=8 rep=1 @p1:ours                       t/s=   88.1 cpu= 12.08 main=  7.73 sys=1.21 cores=1.06 srv=  6.78 srvcores=0.60 wal=9.8KB poolwait=3.6 steal=0.39 io=0.8% psi=0.04/8.16->0.19/9.01
+k=8 rep=2 ours                           t/s=   82.6 cpu= 12.75 main=  8.59 sys=1.16 cores=1.05 srv=  6.75 srvcores=0.56 wal=9.8KB poolwait=4.0 steal=0.55 io=0.9% psi=0.52/9.01->0.23/9.75
+k=8 rep=2 @p1:ours                       t/s=   90.5 cpu= 11.76 main=  7.53 sys=1.16 cores=1.07 srv=  6.51 srvcores=0.59 wal=9.7KB poolwait=3.7 steal=0.59 io=2.1% psi=0.27/9.75->1.11/10.23
+k=8 rep=2 @p3:ours                       t/s=  102.7 cpu=  9.87 main=  9.47 sys=0.56 cores=1.01 srv=  6.42 srvcores=0.66 wal=9.8KB poolwait=15.1 steal=0.34 io=0.7% psi=0.74/10.22->0.30/11.08
+k=8 rep=2 upstream                       t/s=   96.8 cpu= 10.47 main=  9.77 sys=0.99 cores=1.01 srv=  4.81 srvcores=0.46 wal=9.1KB poolwait=13.9 steal=0.36 io=0.5% psi=0.20/11.08->0.04/10.10
+k=8 rep=3 ours                           t/s=   77.7 cpu= 13.28 main=  8.81 sys=1.20 cores=1.03 srv=  7.21 srvcores=0.56 wal=9.8KB poolwait=3.9 steal=0.90 io=0.8% psi=0.21/10.89->0.04/13.62
+k=8 rep=3 upstream                       t/s=   89.0 cpu= 11.20 main= 10.45 sys=1.07 cores=1.00 srv=  5.10 srvcores=0.45 wal=9.2KB poolwait=13.1 steal=0.91 io=2.4% psi=0.32/13.09->1.90/13.95
+k=8 rep=3 @p1:ours                       t/s=   84.3 cpu= 12.47 main=  7.90 sys=1.22 cores=1.05 srv=  6.99 srvcores=0.59 wal=9.7KB poolwait=3.9 steal=1.89 io=5.4% psi=2.18/13.64->2.51/14.46
+k=8 rep=3 @p3:ours                       t/s=   94.8 cpu= 10.55 main= 10.12 sys=0.58 cores=1.00 srv=  6.94 srvcores=0.65 wal=9.8KB poolwait=16.6 steal=0.52 io=0.8% psi=2.34/14.18->0.67/13.17
+k=8 rep=4 ours                           t/s=   84.7 cpu= 12.55 main=  8.34 sys=1.14 cores=1.06 srv=  6.76 srvcores=0.57 wal=9.9KB poolwait=4.6 steal=0.54 io=1.0% psi=0.45/12.84->0.33/13.68
+k=8 rep=4 @p3:ours                       t/s=  102.6 cpu=  9.87 main=  9.46 sys=0.53 cores=1.01 srv=  6.54 srvcores=0.67 wal=9.8KB poolwait=16.4 steal=0.28 io=0.5% psi=0.22/13.95->0.06/13.72
+k=8 rep=4 upstream                       t/s=  100.3 cpu= 10.20 main=  9.55 sys=0.94 cores=1.02 srv=  4.59 srvcores=0.46 wal=9.2KB poolwait=13.0 steal=0.29 io=0.5% psi=0.04/13.26->0.01/12.44
+k=8 rep=4 @p1:ours                       t/s=   91.9 cpu= 11.59 main=  7.38 sys=1.13 cores=1.07 srv=  6.36 srvcores=0.58 wal=9.4KB poolwait=3.5 steal=0.41 io=0.6% psi=0.00/12.25->0.00/11.88
+k=32 rep=0 upstream                       t/s=   99.2 cpu= 10.31 main=  9.74 sys=0.87 cores=1.02 srv=  4.62 srvcores=0.46 wal=8.9KB poolwait=347.3 steal=0.19 io=0.5% psi=0.00/11.27->0.02/10.82
+k=32 rep=0 @p3:ours                       t/s=  106.5 cpu=  9.52 main=  9.18 sys=0.49 cores=1.01 srv=  5.89 srvcores=0.62 wal=9.6KB poolwait=345.4 steal=0.26 io=0.5% psi=0.19/10.28->0.02/8.18
+k=32 rep=0 ours                           t/s=   87.9 cpu= 12.08 main=  8.07 sys=1.02 cores=1.06 srv=  5.76 srvcores=0.51 wal=9.6KB poolwait=439.5 steal=0.22 io=0.5% psi=0.00/8.01->0.02/6.54
+k=32 rep=1 upstream                       t/s=  100.4 cpu= 10.18 main=  9.62 sys=0.86 cores=1.02 srv=  4.32 srvcores=0.43 wal=8.7KB poolwait=341.5 steal=0.16 io=0.4% psi=0.01/6.41->0.00/5.78
+k=32 rep=1 @p3:ours                       t/s=  101.5 cpu=  9.98 main=  9.61 sys=0.51 cores=1.01 srv=  6.03 srvcores=0.61 wal=9.6KB poolwait=365.5 steal=0.44 io=3.9% psi=0.00/5.71->4.91/6.78
+k=32 rep=1 ours                           t/s=   81.3 cpu= 12.87 main=  8.56 sys=1.08 cores=1.05 srv=  6.06 srvcores=0.49 wal=9.4KB poolwait=479.9 steal=0.91 io=0.7% psi=2.75/7.06->0.19/7.76
+k=32 rep=2 @p3:ours                       t/s=   99.0 cpu= 10.26 main=  9.87 sys=0.53 cores=1.02 srv=  6.03 srvcores=0.59 wal=9.4KB poolwait=371.1 steal=0.24 io=0.6% psi=0.08/7.78->0.06/10.19
+k=32 rep=2 ours                           t/s=   85.6 cpu= 12.41 main=  8.13 sys=1.08 cores=1.06 srv=  5.91 srvcores=0.50 wal=9.5KB poolwait=448.8 steal=0.21 io=0.4% psi=0.02/9.93->0.00/10.95
+k=32 rep=2 upstream                       t/s=   90.2 cpu= 11.23 main= 10.58 sys=0.96 cores=1.01 srv=  4.95 srvcores=0.45 wal=8.9KB poolwait=367.8 steal=0.45 io=0.8% psi=0.00/12.07->0.36/13.47
+k=32 rep=3 ours                           t/s=   80.6 cpu= 13.15 main=  8.63 sys=1.11 cores=1.06 srv=  6.26 srvcores=0.50 wal=9.6KB poolwait=480.3 steal=0.42 io=2.1% psi=1.75/13.23->1.77/13.90
+k=32 rep=3 @p3:ours                       t/s=   97.7 cpu= 10.38 main=  9.98 sys=0.52 cores=1.01 srv=  6.23 srvcores=0.61 wal=9.4KB poolwait=373.1 steal=0.46 io=2.5% psi=1.12/13.50->2.98/12.60
+k=32 rep=3 upstream                       t/s=   89.2 cpu= 11.36 main= 10.70 sys=0.98 cores=1.01 srv=  4.99 srvcores=0.44 wal=8.9KB poolwait=393.4 steal=0.91 io=7.6% psi=2.25/12.12->9.30/12.84
+k=8 rep=0 @p3:ours                       t/s=   92.9 cpu= 10.73 main= 10.31 sys=0.63 cores=1.00 srv=  7.33 srvcores=0.68 wal=9.8KB poolwait=14.3 steal=2.13 io=7.3% psi=6.41/13.58->7.02/14.39 lag p50/95/99=[3.13, 26.41, 50.09]
+k=8 rep=0 ours                           t/s=   92.3 cpu= 11.55 main=  7.75 sys=1.13 cores=1.07 srv=  6.17 srvcores=0.57 wal=9.9KB poolwait=4.0 steal=0.29 io=2.1% psi=7.73/13.80->2.83/12.78 lag p50/95/99=[3.47, 22.57, 33.17]
+k=8 rep=0 upstream                       t/s=   96.5 cpu= 10.58 main=  9.89 sys=1.01 cores=1.02 srv=  4.52 srvcores=0.43 wal=8.8KB poolwait=12.5 steal=0.58 io=0.9% psi=3.28/13.60->0.91/12.57 lag p50/95/99=[3.77, 21.65, 39.7]
+k=8 rep=1 upstream                       t/s=   89.8 cpu= 11.13 main= 10.38 sys=1.08 cores=1.00 srv=  4.81 srvcores=0.43 wal=8.7KB poolwait=16.4 steal=1.49 io=1.3% psi=0.79/11.80->0.49/13.06 lag p50/95/99=[3.81, 20.95, 39.56]
+k=8 rep=1 ours                           t/s=   81.5 cpu= 12.92 main=  8.70 sys=1.17 cores=1.05 srv=  6.62 srvcores=0.54 wal=9.4KB poolwait=4.1 steal=1.99 io=6.9% psi=6.52/13.45->5.29/13.43 lag p50/95/99=[3.65, 22.76, 38.23]
+k=8 rep=1 @p3:ours                       t/s=   93.3 cpu= 10.57 main= 10.13 sys=0.61 cores=0.99 srv=  6.85 srvcores=0.64 wal=9.8KB poolwait=16.7 steal=1.57 io=4.5% psi=7.32/13.43->3.80/13.17 lag p50/95/99=[2.26, 26.21, 49.66]
+k=8 rep=2 ours                           t/s=   72.5 cpu= 14.08 main=  9.21 sys=1.26 cores=1.02 srv=  7.49 srvcores=0.54 wal=9.8KB poolwait=5.7 steal=2.33 io=3.7% psi=3.08/14.31->2.71/18.81 lag p50/95/99=[3.96, 22.49, 34.11]
+k=8 rep=2 upstream                       t/s=   84.1 cpu= 11.65 main= 10.88 sys=1.12 cores=0.98 srv=  5.45 srvcores=0.46 wal=9.1KB poolwait=14.3 steal=1.68 io=4.4% psi=2.36/18.50->3.62/19.95 lag p50/95/99=[3.98, 20.59, 38.94]
+k=8 rep=2 @p3:ours                       t/s=   76.5 cpu= 12.33 main= 11.81 sys=0.72 cores=0.94 srv=  8.55 srvcores=0.65 wal=9.9KB poolwait=19.9 steal=2.74 io=2.3% psi=2.49/20.04->2.45/22.43 lag p50/95/99=[2.36, 26.14, 54.51]
+k=32 rep=0 ours                           t/s=   69.5 cpu= 14.75 main=  9.57 sys=1.25 cores=1.03 srv=  7.06 srvcores=0.49 wal=9.5KB poolwait=541.6 steal=1.67 io=3.9% psi=3.96/23.91->1.94/23.66 lag p50/95/99=[3.52, 33.64, 59.24]
+k=32 rep=0 upstream                       t/s=   71.1 cpu= 13.21 main= 12.41 sys=1.14 cores=0.94 srv=  5.77 srvcores=0.41 wal=8.8KB poolwait=497.7 steal=3.27 io=6.6% psi=2.65/24.64->4.92/24.86 lag p50/95/99=[3.12, 22.3, 41.2]
+k=32 rep=0 @p3:ours                       t/s=   85.1 cpu= 11.52 main= 11.05 sys=0.65 cores=0.98 srv=  7.26 srvcores=0.62 wal=9.6KB poolwait=438.9 steal=1.33 io=2.2% psi=7.14/23.99->2.00/24.80 lag p50/95/99=[2.43, 27.68, 49.9]
+k=32 rep=1 ours                           t/s=   79.5 cpu= 13.25 main=  8.72 sys=1.17 cores=1.05 srv=  6.33 srvcores=0.50 wal=9.6KB poolwait=488.4 steal=1.02 io=6.3% psi=3.22/22.14->1.81/18.26 lag p50/95/99=[3.81, 32.2, 52.66]
+k=32 rep=1 @p3:ours                       t/s=   88.5 cpu= 11.14 main= 10.69 sys=0.62 cores=0.99 srv=  7.10 srvcores=0.62 wal=9.6KB poolwait=430.4 steal=1.85 io=3.7% psi=1.41/17.75->3.02/19.52 lag p50/95/99=[2.63, 26.69, 50.89]
+k=32 rep=1 upstream                       t/s=   93.4 cpu= 10.88 main= 10.25 sys=0.92 cores=1.02 srv=  4.67 srvcores=0.43 wal=8.8KB poolwait=376.5 steal=0.48 io=2.2% psi=1.90/18.44->1.74/17.10 lag p50/95/99=[3.78, 22.38, 38.9]
+
+-- 61-proto8b
+cd <scripts>
+python probe.py --arms upstream,ours,@p1:ours,@p3:ours --ks 8 --reps 5 --seed b --waves 2 --out proto.jsonl
+k=8 rep=0 ours                           t/s=   96.9 cpu= 11.02 main=  7.28 sys=1.01 cores=1.07 srv=  5.90 srvcores=0.57 wal=9.7KB poolwait=3.9 steal=0.17 io=0.5% psi=1.17/16.37->0.35/16.05
+k=8 rep=0 @p3:ours                       t/s=  108.1 cpu=  9.30 main=  8.93 sys=0.56 cores=1.01 srv=  6.20 srvcores=0.67 wal=9.8KB poolwait=15.6 steal=0.57 io=0.6% psi=0.19/15.25->0.07/15.03
+k=8 rep=0 @p1:ours                       t/s=   94.1 cpu= 11.32 main=  7.32 sys=1.13 cores=1.07 srv=  6.41 srvcores=0.60 wal=9.8KB poolwait=3.6 steal=0.40 io=0.7% psi=0.03/15.03->0.01/13.46
+k=8 rep=0 upstream                       t/s=   96.4 cpu= 10.41 main=  9.72 sys=0.98 cores=1.00 srv=  4.52 srvcores=0.43 wal=9.1KB poolwait=13.9 steal=1.52 io=5.2% psi=0.18/13.02->4.19/12.49
+k=8 rep=1 @p3:ours                       t/s=  109.5 cpu=  9.25 main=  8.89 sys=0.49 cores=1.01 srv=  5.89 srvcores=0.64 wal=9.4KB poolwait=13.2 steal=0.24 io=3.0% psi=3.62/12.37->2.51/12.38
+k=8 rep=1 upstream                       t/s=  103.5 cpu=  9.77 main=  9.14 sys=0.97 cores=1.01 srv=  4.35 srvcores=0.45 wal=8.8KB poolwait=14.3 steal=0.39 io=1.2% psi=1.68/11.62->0.85/11.79
+k=8 rep=1 @p1:ours                       t/s=   91.7 cpu= 11.57 main=  7.44 sys=1.19 cores=1.06 srv=  6.38 srvcores=0.58 wal=9.4KB poolwait=3.6 steal=0.77 io=1.1% psi=0.46/11.17->0.37/10.50
+k=8 rep=1 ours                           t/s=   81.6 cpu= 12.82 main=  8.52 sys=1.20 cores=1.05 srv=  7.06 srvcores=0.57 wal=9.6KB poolwait=4.6 steal=0.96 io=0.8% psi=0.38/10.38->0.13/11.58
+k=8 rep=2 @p3:ours                       t/s=  103.2 cpu=  9.53 main=  9.15 sys=0.53 cores=0.98 srv=  6.44 srvcores=0.66 wal=9.7KB poolwait=17.8 steal=1.00 io=0.9% psi=0.26/13.30->0.57/12.43
+k=8 rep=2 upstream                       t/s=   94.7 cpu= 10.55 main=  9.88 sys=1.02 cores=1.00 srv=  4.75 srvcores=0.45 wal=9.0KB poolwait=13.4 steal=1.28 io=3.7% psi=0.53/12.43->1.40/11.35
+k=8 rep=2 @p1:ours                       t/s=   88.8 cpu= 11.82 main=  7.62 sys=1.18 cores=1.05 srv=  7.03 srvcores=0.62 wal=9.6KB poolwait=5.2 steal=1.63 io=7.3% psi=1.85/10.68->2.21/11.54
+k=8 rep=2 ours                           t/s=   89.0 cpu= 11.80 main=  7.81 sys=1.11 cores=1.05 srv=  6.37 srvcores=0.56 wal=9.4KB poolwait=4.9 steal=0.63 io=4.4% psi=1.63/11.74->2.70/10.56
+k=8 rep=3 @p1:ours                       t/s=   93.0 cpu= 11.46 main=  7.29 sys=1.24 cores=1.07 srv=  6.18 srvcores=0.57 wal=9.3KB poolwait=3.6 steal=0.55 io=0.7% psi=1.96/10.51->0.54/9.94
+k=8 rep=3 upstream                       t/s=   98.3 cpu= 10.22 main=  9.57 sys=0.97 cores=1.00 srv=  4.62 srvcores=0.45 wal=9.0KB poolwait=10.5 steal=1.27 io=9.7% psi=0.54/9.46->6.80/9.25
+k=8 rep=3 @p3:ours                       t/s=  103.5 cpu=  9.60 main=  9.21 sys=0.54 cores=0.99 srv=  6.60 srvcores=0.68 wal=9.7KB poolwait=16.8 steal=0.75 io=0.7% psi=6.48/10.03->1.95/9.71
+k=8 rep=3 ours                           t/s=   81.4 cpu= 12.87 main=  8.46 sys=1.21 cores=1.05 srv=  7.01 srvcores=0.57 wal=9.7KB poolwait=6.0 steal=1.77 io=5.1% psi=1.25/9.57->3.90/9.42
+k=8 rep=4 @p3:ours                       t/s=  109.0 cpu=  9.33 main=  8.94 sys=0.52 cores=1.02 srv=  6.30 srvcores=0.68 wal=9.3KB poolwait=16.4 steal=0.19 io=1.0% psi=3.83/11.23->1.61/10.57
+k=8 rep=4 @p1:ours                       t/s=  102.1 cpu= 10.47 main=  6.70 sys=1.01 cores=1.07 srv=  5.88 srvcores=0.60 wal=9.7KB poolwait=3.6 steal=0.24 io=0.8% psi=1.08/10.04->0.65/9.28
+k=8 rep=4 upstream                       t/s=  111.3 cpu=  9.22 main=  8.64 sys=0.85 cores=1.03 srv=  4.07 srvcores=0.45 wal=9.2KB poolwait=12.8 steal=0.11 io=0.5% psi=0.58/8.86->0.17/8.35
+k=8 rep=4 ours                           t/s=   98.6 cpu= 10.82 main=  7.21 sys=1.00 cores=1.07 srv=  5.70 srvcores=0.56 wal=9.9KB poolwait=3.8 steal=0.15 io=0.6% psi=0.11/8.08->0.03/7.16
+
+-- 62-lag8b
+cd <scripts>
+python probe.py --retries 3 --arms upstream,ours,ours+cacheparse,@p3:ours,ours+cacheparse+slicehist,ours+cacheparse+plainwrites --ks 8 --reps 4 --waves 2 --lag --out lag8b.jsonl
+k=8 rep=0 ours+cacheparse+plainwrites    t/s=  114.5 cpu=  9.02 main=  6.29 sys=0.63 cores=1.03 srv=  5.72 srvcores=0.65 wal=9.7KB poolwait=3.4 steal=0.15 io=1.2% psi=0.01/6.75->0.28/6.30 lag p50/95/99=[2.6, 18.62, 28.22]
+k=8 rep=0 ours+cacheparse+slicehist      t/s=  103.7 cpu= 10.02 main=  8.19 sys=0.68 cores=1.04 srv=  5.70 srvcores=0.59 wal=9.4KB poolwait=1.9 steal=0.16 io=1.0% psi=0.12/5.88->0.03/5.90 lag p50/95/99=[3.2, 15.09, 23.11]
+k=8 rep=0 @p3:ours                       t/s=  110.3 cpu=  9.16 main=  8.81 sys=0.52 cores=1.01 srv=  5.88 srvcores=0.65 wal=9.4KB poolwait=14.8 steal=0.39 io=0.6% psi=0.57/5.84->0.17/6.44 lag p50/95/99=[2.51, 27.14, 45.98]
+k=8 rep=0 upstream                       t/s=  107.4 cpu=  9.55 main=  8.95 sys=0.96 cores=1.03 srv=  4.11 srvcores=0.44 wal=8.8KB poolwait=10.4 steal=0.15 io=0.5% psi=0.09/5.76->0.02/5.26 lag p50/95/99=[3.67, 19.85, 29.81]
+k=8 rep=0 ours+cacheparse                t/s=  102.8 cpu= 10.43 main=  6.65 sys=1.03 cores=1.07 srv=  5.87 srvcores=0.60 wal=9.7KB poolwait=3.3 steal=0.13 io=0.5% psi=0.01/4.92->0.00/4.94 lag p50/95/99=[2.67, 21.99, 34.8]
+k=8 rep=0 ours                           t/s=   97.9 cpu= 10.90 main=  7.39 sys=1.02 cores=1.07 srv=  5.90 srvcores=0.58 wal=9.8KB poolwait=4.1 steal=0.15 io=0.5% psi=0.00/4.62->0.00/4.18 lag p50/95/99=[3.13, 22.48, 34.26]
+k=8 rep=1 ours+cacheparse+slicehist      t/s=  104.1 cpu=  9.99 main=  8.20 sys=0.74 cores=1.04 srv=  5.74 srvcores=0.59 wal=9.8KB poolwait=2.0 steal=0.11 io=0.6% psi=0.00/3.92->0.00/3.96 lag p50/95/99=[3.03, 15.81, 21.1]
+k=8 rep=1 @p3:ours                       t/s=  115.1 cpu=  8.83 main=  8.49 sys=0.49 cores=1.02 srv=  5.80 srvcores=0.66 wal=9.8KB poolwait=15.3 steal=0.11 io=0.5% psi=0.00/3.80->0.00/3.45 lag p50/95/99=[2.43, 27.82, 49.42]
+k=8 rep=1 ours+cacheparse+plainwrites    t/s=  115.0 cpu=  8.99 main=  6.27 sys=0.61 cores=1.03 srv=  5.96 srvcores=0.68 wal=10.1KB poolwait=3.3 steal=0.21 io=0.6% psi=0.00/3.39->0.00/3.48 lag p50/95/99=[2.63, 19.02, 28.69]
+k=8 rep=1 ours+cacheparse                t/s=  103.4 cpu= 10.35 main=  6.68 sys=1.03 cores=1.07 srv=  5.85 srvcores=0.60 wal=9.8KB poolwait=3.9 steal=0.12 io=0.5% psi=0.00/3.52->0.00/3.49 lag p50/95/99=[2.57, 23.89, 37.75]
+k=8 rep=1 upstream                       t/s=  108.6 cpu=  9.45 main=  8.85 sys=0.93 cores=1.03 srv=  4.15 srvcores=0.45 wal=9.1KB poolwait=11.8 steal=0.15 io=0.5% psi=0.00/3.45->0.00/3.54 lag p50/95/99=[3.49, 20.11, 32.77]
+k=8 rep=1 ours                           t/s=  100.1 cpu= 10.65 main=  7.13 sys=0.99 cores=1.07 srv=  5.51 srvcores=0.55 wal=9.5KB poolwait=4.0 steal=0.14 io=0.6% psi=0.18/3.54->0.12/3.39 lag p50/95/99=[3.08, 22.0, 31.25]
+k=8 rep=2 @p3:ours                       t/s=  113.0 cpu=  8.99 main=  8.65 sys=0.53 cores=1.02 srv=  5.64 srvcores=0.63 wal=9.4KB poolwait=12.5 steal=0.15 io=0.6% psi=0.06/3.03->0.01/3.02 lag p50/95/99=[2.86, 25.71, 49.19]
+k=8 rep=2 upstream                       t/s=  103.9 cpu=  9.80 main=  9.19 sys=0.93 cores=1.02 srv=  4.15 srvcores=0.43 wal=8.7KB poolwait=10.6 steal=0.56 io=1.0% psi=1.35/7.89->0.97/7.34 lag p50/95/99=[4.12, 17.81, 31.3]
+k=8 rep=2 ours+cacheparse                t/s=  103.4 cpu= 10.39 main=  6.64 sys=1.07 cores=1.07 srv=  5.70 srvcores=0.59 wal=9.3KB poolwait=3.4 steal=0.21 io=0.6% psi=1.23/10.50->0.37/8.75 lag p50/95/99=[2.74, 22.57, 35.35]
+k=8 rep=2 ours+cacheparse+slicehist      t/s=  107.8 cpu=  9.65 main=  7.89 sys=0.68 cores=1.04 srv=  5.35 srvcores=0.57 wal=9.4KB poolwait=2.3 steal=0.09 io=0.5% psi=0.16/8.21->0.04/6.90 lag p50/95/99=[2.95, 15.5, 21.18]
+k=8 rep=2 ours+cacheparse+plainwrites    t/s=  119.3 cpu=  8.68 main=  6.03 sys=0.59 cores=1.04 srv=  5.73 srvcores=0.68 wal=10.1KB poolwait=3.4 steal=0.11 io=0.6% psi=0.02/6.42->0.00/5.66 lag p50/95/99=[2.58, 17.67, 27.37]
+k=8 rep=2 ours                           t/s=   94.4 cpu= 11.32 main=  7.55 sys=1.09 cores=1.07 srv=  6.00 srvcores=0.56 wal=9.9KB poolwait=4.3 steal=0.25 io=0.5% psi=0.00/5.61->0.00/5.43 lag p50/95/99=[3.29, 23.18, 35.24]
+k=8 rep=3 ours+cacheparse                t/s=  104.5 cpu= 10.25 main=  6.67 sys=0.99 cores=1.07 srv=  5.86 srvcores=0.61 wal=9.7KB poolwait=3.3 steal=0.18 io=0.5% psi=0.00/4.98->0.00/5.39 lag p50/95/99=[2.74, 21.1, 32.19]
+k=8 rep=3 ours+cacheparse+plainwrites    t/s=  115.1 cpu=  8.99 main=  6.19 sys=0.63 cores=1.03 srv=  5.88 srvcores=0.67 wal=10.1KB poolwait=3.6 steal=0.14 io=0.6% psi=0.00/5.04->0.00/4.72 lag p50/95/99=[2.66, 18.84, 28.61]
+k=8 rep=3 upstream                       t/s=  109.6 cpu=  9.35 main=  8.76 sys=0.92 cores=1.02 srv=  4.16 srvcores=0.45 wal=9.1KB poolwait=11.6 steal=0.20 io=0.6% psi=0.00/4.22->0.00/4.10 lag p50/95/99=[3.39, 20.48, 38.7]
+k=8 rep=3 ours                           t/s=   96.3 cpu= 11.04 main=  7.43 sys=1.06 cores=1.06 srv=  5.89 srvcores=0.57 wal=9.8KB poolwait=4.4 steal=0.33 io=0.5% psi=0.00/4.10->0.00/4.06 lag p50/95/99=[3.27, 22.34, 33.28]
+k=8 rep=3 ours+cacheparse+slicehist      t/s=  100.0 cpu= 10.39 main=  8.31 sys=0.73 cores=1.04 srv=  6.08 srvcores=0.61 wal=9.8KB poolwait=2.2 steal=0.22 io=0.6% psi=0.00/3.81->0.00/4.01 lag p50/95/99=[3.23, 16.19, 23.96]
+k=8 rep=3 @p3:ours                       t/s=  111.9 cpu=  9.08 main=  8.72 sys=0.49 cores=1.02 srv=  6.02 srvcores=0.67 wal=9.8KB poolwait=14.5 steal=0.16 io=0.6% psi=0.00/3.93->0.00/3.86 lag p50/95/99=[2.46, 28.58, 51.33]
+
+-- 63-alt8
+cd <scripts>
+python probe.py --retries 3 --arms upstream,ours,@p1:ours,@p3:ours,ours+mincomp,@p1:ours+mincomp --ks 8 --reps 5 --waves 2 --out alt8.jsonl
+python probe.py --retries 3 --arms upstream,ours,@p3:ours,@p1:ours+mincomp --ks 32 --reps 3 --out alt32.jsonl
+k=8 rep=0 ours                           t/s=   93.5 cpu= 11.39 main=  7.58 sys=1.08 cores=1.06 srv=  6.14 srvcores=0.57 wal=9.8KB poolwait=4.2 steal=0.28 io=0.6% psi=0.00/3.79->0.06/4.26
+k=8 rep=0 upstream                       t/s=  109.1 cpu=  9.42 main=  8.82 sys=0.88 cores=1.03 srv=  4.16 srvcores=0.45 wal=9.1KB poolwait=11.9 steal=0.15 io=0.5% psi=0.03/4.24->0.07/4.34
+k=8 rep=0 @p3:ours                       t/s=  113.9 cpu=  8.93 main=  8.58 sys=0.51 cores=1.02 srv=  5.68 srvcores=0.64 wal=9.4KB poolwait=13.5 steal=0.12 io=0.7% psi=0.03/4.72->0.16/5.13
+k=8 rep=0 @p1:ours                       t/s=  102.1 cpu= 10.48 main=  6.71 sys=1.03 cores=1.07 srv=  5.69 srvcores=0.58 wal=9.3KB poolwait=3.6 steal=0.17 io=0.5% psi=0.07/5.50->0.02/7.57
+k=8 rep=0 @p1:ours+mincomp               t/s=  115.4 cpu=  8.93 main=  6.29 sys=0.62 cores=1.03 srv=  5.84 srvcores=0.67 wal=9.9KB poolwait=3.5 steal=0.20 io=0.6% psi=0.01/7.52->0.00/8.44
+k=8 rep=0 ours+mincomp                   t/s=  108.8 cpu=  9.47 main=  6.74 sys=0.59 cores=1.03 srv=  5.69 srvcores=0.62 wal=9.9KB poolwait=3.9 steal=0.13 io=0.6% psi=0.00/8.33->0.00/8.78
+k=8 rep=1 @p1:ours+mincomp               t/s=  116.0 cpu=  8.88 main=  6.18 sys=0.62 cores=1.03 srv=  5.74 srvcores=0.66 wal=9.9KB poolwait=3.7 steal=0.24 io=0.8% psi=0.00/9.54->0.08/9.77
+k=8 rep=1 ours                           t/s=   96.4 cpu= 11.07 main=  7.39 sys=1.03 cores=1.07 srv=  5.95 srvcores=0.57 wal=9.4KB poolwait=3.9 steal=0.13 io=0.5% psi=0.03/9.95->0.00/9.76
+k=8 rep=1 @p1:ours                       t/s=  105.0 cpu= 10.20 main=  6.57 sys=0.99 cores=1.07 srv=  5.55 srvcores=0.58 wal=9.3KB poolwait=3.7 steal=0.14 io=0.7% psi=0.00/9.70->0.06/8.35
+k=8 rep=1 upstream                       t/s=  110.3 cpu=  9.30 main=  8.70 sys=0.93 cores=1.03 srv=  4.04 srvcores=0.44 wal=9.0KB poolwait=11.3 steal=0.17 io=0.6% psi=0.03/7.84->0.01/10.20
+k=8 rep=1 @p3:ours                       t/s=  112.8 cpu=  8.97 main=  8.61 sys=0.53 cores=1.01 srv=  5.90 srvcores=0.66 wal=9.8KB poolwait=15.3 steal=0.40 io=0.5% psi=0.00/10.51->0.00/10.65
+k=8 rep=1 ours+mincomp                   t/s=  110.3 cpu=  9.32 main=  6.72 sys=0.59 cores=1.03 srv=  5.73 srvcores=0.63 wal=10.2KB poolwait=4.0 steal=0.09 io=0.5% psi=0.00/10.01->0.00/10.47
+k=8 rep=2 @p1:ours                       t/s=  104.8 cpu= 10.24 main=  6.59 sys=1.03 cores=1.07 srv=  5.77 srvcores=0.60 wal=9.7KB poolwait=3.5 steal=0.11 io=0.5% psi=0.00/10.44->0.00/12.52
+k=8 rep=2 ours+mincomp                   t/s=  109.2 cpu=  9.41 main=  6.76 sys=0.58 cores=1.03 srv=  5.82 srvcores=0.63 wal=10.2KB poolwait=4.3 steal=0.12 io=0.5% psi=0.00/12.88->0.00/13.96
+k=8 rep=2 upstream                       t/s=  110.5 cpu=  9.28 main=  8.69 sys=0.88 cores=1.03 srv=  4.25 srvcores=0.47 wal=9.2KB poolwait=11.6 steal=0.11 io=0.5% psi=0.00/15.06->0.00/14.41
+k=8 rep=2 ours                           t/s=   97.1 cpu= 11.00 main=  7.27 sys=1.03 cores=1.07 srv=  5.84 srvcores=0.56 wal=9.8KB poolwait=4.2 steal=0.09 io=0.5% psi=0.00/13.81->0.00/13.48
+k=8 rep=2 @p1:ours+mincomp               t/s=  117.1 cpu=  8.79 main=  6.10 sys=0.59 cores=1.03 srv=  5.83 srvcores=0.68 wal=10.3KB poolwait=3.4 steal=0.11 io=0.6% psi=0.00/13.08->0.00/12.67
+k=8 rep=2 @p3:ours                       t/s=  113.1 cpu=  8.99 main=  8.63 sys=0.47 cores=1.02 srv=  5.70 srvcores=0.64 wal=9.4KB poolwait=14.5 steal=0.16 io=0.6% psi=0.00/11.98->0.00/11.64
+k=8 rep=3 @p1:ours+mincomp               t/s=  116.6 cpu=  8.85 main=  6.44 sys=0.62 cores=1.03 srv=  5.57 srvcores=0.65 wal=9.9KB poolwait=3.5 steal=0.14 io=0.5% psi=0.00/10.87->0.00/10.67
+k=8 rep=3 ours+mincomp                   t/s=  110.4 cpu=  9.32 main=  6.75 sys=0.57 cores=1.03 srv=  5.52 srvcores=0.61 wal=9.9KB poolwait=4.0 steal=0.15 io=0.6% psi=0.00/10.86->0.00/9.68
+k=8 rep=3 ours                           t/s=   94.6 cpu= 11.21 main=  7.48 sys=1.05 cores=1.06 srv=  6.00 srvcores=0.57 wal=9.4KB poolwait=5.1 steal=0.34 io=0.6% psi=0.12/9.77->0.03/8.55
+k=8 rep=3 upstream                       t/s=  108.4 cpu=  9.46 main=  8.86 sys=0.90 cores=1.02 srv=  4.02 srvcores=0.43 wal=8.8KB poolwait=8.7 steal=0.18 io=0.8% psi=0.01/7.71->0.07/6.90
+k=8 rep=3 @p1:ours                       t/s=  102.8 cpu= 10.40 main=  6.62 sys=1.04 cores=1.07 srv=  6.20 srvcores=0.64 wal=9.7KB poolwait=3.6 steal=0.32 io=0.5% psi=0.03/6.51->0.00/7.39
+k=8 rep=3 @p3:ours                       t/s=  115.6 cpu=  8.78 main=  8.44 sys=0.49 cores=1.01 srv=  5.75 srvcores=0.66 wal=9.7KB poolwait=14.7 steal=0.19 io=0.6% psi=0.15/7.04->0.04/6.50
+k=8 rep=4 ours                           t/s=   94.5 cpu= 11.29 main=  7.70 sys=1.07 cores=1.07 srv=  5.93 srvcores=0.56 wal=9.7KB poolwait=4.2 steal=0.20 io=0.5% psi=0.02/5.89->0.00/5.60
+k=8 rep=4 @p1:ours+mincomp               t/s=  113.5 cpu=  9.01 main=  6.28 sys=0.57 cores=1.02 srv=  6.04 srvcores=0.68 wal=10.2KB poolwait=4.1 steal=0.31 io=0.5% psi=0.00/6.00->0.00/6.07
+k=8 rep=4 ours+mincomp                   t/s=  102.1 cpu= 10.05 main=  7.24 sys=0.64 cores=1.03 srv=  6.12 srvcores=0.62 wal=10.2KB poolwait=3.8 steal=0.41 io=0.6% psi=0.00/5.75->0.00/5.47
+k=8 rep=4 upstream                       t/s=  102.8 cpu=  9.94 main=  9.29 sys=1.03 cores=1.02 srv=  4.38 srvcores=0.45 wal=9.1KB poolwait=12.4 steal=0.43 io=0.6% psi=0.03/6.04->0.00/6.40
+k=8 rep=4 @p3:ours                       t/s=  113.3 cpu=  8.97 main=  8.62 sys=0.51 cores=1.02 srv=  5.82 srvcores=0.66 wal=9.7KB poolwait=15.2 steal=0.13 io=0.4% psi=0.00/6.12->0.00/6.03
+k=8 rep=4 @p1:ours                       t/s=  102.2 cpu= 10.50 main=  6.81 sys=1.07 cores=1.07 srv=  5.95 srvcores=0.61 wal=9.8KB poolwait=3.3 steal=0.14 io=0.5% psi=0.00/5.49->0.00/5.25
+k=32 rep=0 upstream                       t/s=  100.3 cpu= 10.21 main=  9.64 sys=0.91 cores=1.02 srv=  4.34 srvcores=0.43 wal=8.9KB poolwait=341.2 steal=0.17 io=0.5% psi=0.14/4.66->0.01/5.63
+k=32 rep=0 @p3:ours                       t/s=  103.9 cpu=  9.78 main=  9.44 sys=0.56 cores=1.02 srv=  5.71 srvcores=0.59 wal=9.6KB poolwait=352.4 steal=0.17 io=0.5% psi=0.00/6.13->0.00/6.48
+k=32 rep=0 @p1:ours+mincomp               t/s=  107.4 cpu=  9.57 main=  6.35 sys=0.58 cores=1.03 srv=  5.47 srvcores=0.59 wal=9.8KB poolwait=368.1 steal=0.16 io=0.5% psi=0.00/6.24->0.00/7.34
+k=32 rep=0 ours                           t/s=   88.1 cpu= 12.01 main=  7.77 sys=1.02 cores=1.06 srv=  6.42 srvcores=0.56 wal=9.4KB poolwait=439.4 steal=0.47 io=0.9% psi=0.00/8.42->0.75/11.78
+k=32 rep=1 @p1:ours+mincomp               t/s=  107.9 cpu=  9.53 main=  6.49 sys=0.57 cores=1.03 srv=  5.49 srvcores=0.59 wal=9.9KB poolwait=372.0 steal=0.14 io=0.5% psi=0.15/12.52->0.01/16.12
+k=32 rep=1 upstream                       t/s=  102.9 cpu=  9.93 main=  9.38 sys=0.85 cores=1.02 srv=  4.33 srvcores=0.44 wal=8.9KB poolwait=351.1 steal=0.12 io=0.4% psi=0.00/16.37->0.00/16.84
+k=32 rep=1 ours                           t/s=   91.0 cpu= 11.68 main=  7.71 sys=1.04 cores=1.06 srv=  5.48 srvcores=0.50 wal=9.5KB poolwait=430.3 steal=0.15 io=0.5% psi=0.00/15.47->0.00/13.37
+k=32 rep=1 @p3:ours                       t/s=  104.6 cpu=  9.71 main=  9.37 sys=0.50 cores=1.01 srv=  5.74 srvcores=0.60 wal=9.6KB poolwait=351.9 steal=0.13 io=0.6% psi=0.00/12.21->0.02/11.76
+k=32 rep=2 @p1:ours+mincomp               t/s=  107.6 cpu=  9.53 main=  6.51 sys=0.57 cores=1.03 srv=  6.20 srvcores=0.67 wal=10.0KB poolwait=367.1 steal=0.20 io=0.6% psi=0.01/10.70->0.00/10.22
+k=32 rep=2 ours                           t/s=   91.3 cpu= 11.64 main=  7.57 sys=0.97 cores=1.06 srv=  5.45 srvcores=0.50 wal=9.6KB poolwait=421.5 steal=0.13 io=0.4% psi=0.00/9.91->0.00/8.79
+k=32 rep=2 upstream                       t/s=   99.4 cpu= 10.29 main=  9.72 sys=0.93 cores=1.02 srv=  4.50 srvcores=0.44 wal=8.9KB poolwait=347.5 steal=0.20 io=0.5% psi=0.00/8.35->0.00/7.44
+k=32 rep=2 @p3:ours                       t/s=  108.3 cpu=  9.37 main=  9.04 sys=0.50 cores=1.01 srv=  5.48 srvcores=0.59 wal=9.4KB poolwait=341.0 steal=0.11 io=0.6% psi=0.00/7.38->0.00/6.81
+
+-- 65-ladder8b
+cd <scripts>; F=nofence_put+nofence_writes
+python probe.py --retries 3 --arms upstream,ours,ours+inline_read,ours+inline_read+cacheparse,ours+inline_read+cacheparse+$F,core+inline_read+cacheparse+$F,core+inline+cacheparse+$F,core+inline+cacheparse+$F+up_hist,core+cacheparse+$F+up_hist+up_get+up_put,core+cacheparse+up_hist+up_get+up_put+up_writes+noidx --ks 8 --reps 4 --waves 2 --out ladder8b.jsonl
+k=8 rep=0 ours+inline_read               t/s=  106.1 cpu=  9.56 main=  9.21 sys=0.53 cores=1.01 srv=  5.85 srvcores=0.62 wal=9.8KB poolwait=16.2 steal=0.13 io=0.5% psi=0.00/7.47->0.00/6.78
+k=8 rep=0 ours                           t/s=   99.7 cpu= 10.70 main=  7.25 sys=0.99 cores=1.07 srv=  5.64 srvcores=0.56 wal=9.8KB poolwait=4.0 steal=0.11 io=0.5% psi=0.00/6.56->0.05/6.49
+k=8 rep=0 upstream                       t/s=  112.6 cpu=  9.12 main=  8.54 sys=0.86 cores=1.03 srv=  4.09 srvcores=0.46 wal=9.2KB poolwait=11.3 steal=0.14 io=0.5% psi=0.02/6.45->0.00/6.45
+k=8 rep=0 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  129.0 cpu=  7.85 main=  7.60 sys=0.43 cores=1.01 srv=  5.01 srvcores=0.64 wal=9.2KB poolwait=15.7 steal=0.13 io=0.5% psi=0.00/6.15->0.00/5.91
+k=8 rep=0 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=  111.0 cpu=  9.24 main=  8.65 sys=0.89 cores=1.03 srv=  3.92 srvcores=0.43 wal=8.7KB poolwait=11.6 steal=0.12 io=0.5% psi=0.00/6.08->0.00/5.52
+k=8 rep=0 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=  118.9 cpu=  8.45 main=  8.35 sys=0.44 cores=1.01 srv=  4.13 srvcores=0.49 wal=9.3KB poolwait=12.1 steal=0.08 io=0.4% psi=0.00/4.99->0.00/4.45
+k=8 rep=0 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=  113.4 cpu=  8.91 main=  8.64 sys=0.65 cores=1.01 srv=  4.06 srvcores=0.46 wal=9.2KB poolwait=16.1 steal=0.13 io=0.5% psi=0.00/4.17->0.00/4.39
+k=8 rep=0 ours+inline_read+cacheparse    t/s=  113.8 cpu=  8.91 main=  8.57 sys=0.53 cores=1.01 srv=  6.30 srvcores=0.71 wal=9.3KB poolwait=15.2 steal=0.13 io=0.5% psi=0.00/4.27->0.00/4.53
+k=8 rep=0 core+inline+cacheparse+nofence_put+nofence_writes t/s=  132.0 cpu=  7.60 main=  7.50 sys=0.41 cores=1.00 srv=  5.24 srvcores=0.69 wal=9.5KB poolwait=29.1 steal=0.10 io=0.5% psi=0.00/4.32->0.00/4.73
+k=8 rep=0 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=  115.5 cpu=  8.80 main=  8.47 sys=0.49 cores=1.02 srv=  4.97 srvcores=0.57 wal=9.0KB poolwait=14.5 steal=0.14 io=0.6% psi=0.00/4.54->0.00/4.38
+k=8 rep=1 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=  113.3 cpu=  8.86 main=  8.76 sys=0.45 cores=1.00 srv=  4.50 srvcores=0.51 wal=9.7KB poolwait=12.9 steal=0.18 io=0.5% psi=0.00/4.27->0.00/4.37
+k=8 rep=1 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=  105.1 cpu=  9.75 main=  9.12 sys=0.97 cores=1.02 srv=  4.39 srvcores=0.46 wal=9.1KB poolwait=14.4 steal=0.27 io=0.5% psi=0.00/4.32->0.00/4.82
+k=8 rep=1 core+inline+cacheparse+nofence_put+nofence_writes t/s=  129.6 cpu=  7.74 main=  7.64 sys=0.40 cores=1.00 srv=  5.10 srvcores=0.66 wal=9.3KB poolwait=25.3 steal=0.14 io=0.6% psi=0.00/4.47->0.00/4.18
+k=8 rep=1 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=  114.4 cpu=  8.83 main=  8.57 sys=0.66 cores=1.01 srv=  4.05 srvcores=0.46 wal=9.3KB poolwait=15.9 steal=0.12 io=0.4% psi=0.00/4.08->0.00/3.91
+k=8 rep=1 ours                           t/s=   93.1 cpu= 11.44 main=  7.57 sys=1.06 cores=1.07 srv=  5.96 srvcores=0.55 wal=9.3KB poolwait=3.9 steal=0.20 io=0.5% psi=0.00/4.08->0.00/4.07
+k=8 rep=1 upstream                       t/s=  108.0 cpu=  9.50 main=  8.90 sys=0.93 cores=1.03 srv=  4.03 srvcores=0.43 wal=8.8KB poolwait=10.3 steal=0.14 io=0.5% psi=0.00/4.37->0.00/4.70
+k=8 rep=1 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=  111.6 cpu=  9.09 main=  8.72 sys=0.53 cores=1.01 srv=  5.14 srvcores=0.57 wal=8.6KB poolwait=14.8 steal=0.21 io=0.5% psi=0.00/4.64->0.00/4.84
+k=8 rep=1 ours+inline_read               t/s=  106.4 cpu=  9.55 main=  9.19 sys=0.51 cores=1.02 srv=  5.88 srvcores=0.62 wal=9.9KB poolwait=15.4 steal=0.12 io=0.5% psi=0.00/4.86->0.00/4.74
+k=8 rep=1 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  127.2 cpu=  7.94 main=  7.69 sys=0.45 cores=1.01 srv=  5.33 srvcores=0.67 wal=9.7KB poolwait=16.6 steal=0.14 io=0.5% psi=0.00/5.08->0.00/5.43
+k=8 rep=1 ours+inline_read+cacheparse    t/s=  110.2 cpu=  9.22 main=  8.85 sys=0.54 cores=1.02 srv=  6.19 srvcores=0.68 wal=9.8KB poolwait=15.7 steal=0.25 io=0.5% psi=0.53/5.22->0.15/5.12
+k=8 rep=2 ours                           t/s=   96.9 cpu= 11.03 main=  7.48 sys=1.05 cores=1.07 srv=  5.87 srvcores=0.57 wal=9.8KB poolwait=4.1 steal=0.15 io=0.4% psi=0.08/4.87->0.02/4.58
+k=8 rep=2 ours+inline_read+cacheparse    t/s=  115.0 cpu=  8.83 main=  8.49 sys=0.49 cores=1.02 srv=  5.91 srvcores=0.68 wal=9.8KB poolwait=14.1 steal=0.11 io=0.4% psi=0.01/4.49->0.00/4.34
+k=8 rep=2 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=  106.8 cpu=  9.40 main=  9.11 sys=0.68 cores=1.00 srv=  4.48 srvcores=0.48 wal=9.7KB poolwait=21.2 steal=0.46 io=0.7% psi=0.00/4.16->0.00/4.60
+k=8 rep=2 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=  113.4 cpu=  8.82 main=  8.71 sys=0.50 cores=1.00 srv=  4.39 srvcores=0.50 wal=9.3KB poolwait=11.2 steal=0.41 io=0.6% psi=0.00/4.71->0.00/4.60
+k=8 rep=2 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=  114.9 cpu=  8.82 main=  8.47 sys=0.52 cores=1.01 srv=  4.97 srvcores=0.57 wal=8.6KB poolwait=12.6 steal=0.12 io=0.4% psi=0.00/4.35->0.00/4.66
+k=8 rep=2 upstream                       t/s=  106.7 cpu=  9.60 main=  8.99 sys=0.93 cores=1.02 srv=  4.10 srvcores=0.44 wal=8.8KB poolwait=10.5 steal=0.19 io=0.4% psi=0.00/4.53->0.00/4.37
+k=8 rep=2 ours+inline_read               t/s=  106.4 cpu=  9.54 main=  9.20 sys=0.49 cores=1.02 srv=  5.69 srvcores=0.60 wal=9.4KB poolwait=15.3 steal=0.14 io=0.5% psi=0.00/4.46->0.00/4.40
+k=8 rep=2 core+inline+cacheparse+nofence_put+nofence_writes t/s=  126.3 cpu=  7.94 main=  7.84 sys=0.41 cores=1.00 srv=  5.27 srvcores=0.66 wal=9.3KB poolwait=24.9 steal=0.24 io=0.6% psi=0.00/4.29->0.00/5.64
+k=8 rep=2 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  126.7 cpu=  7.98 main=  7.74 sys=0.50 cores=1.01 srv=  5.05 srvcores=0.64 wal=9.2KB poolwait=16.8 steal=0.17 io=0.5% psi=0.00/5.08->0.00/4.93
+k=8 rep=2 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=  109.7 cpu=  9.35 main=  8.74 sys=0.90 cores=1.03 srv=  4.15 srvcores=0.45 wal=9.0KB poolwait=9.9 steal=0.14 io=0.5% psi=0.00/4.70->0.00/4.54
+k=8 rep=3 core+cacheparse+nofence_put+nofence_writes+up_hist+up_get+up_put t/s=  112.5 cpu=  8.98 main=  8.71 sys=0.66 cores=1.01 srv=  4.25 srvcores=0.48 wal=9.6KB poolwait=14.8 steal=0.14 io=0.5% psi=0.00/4.49->0.00/4.34
+k=8 rep=3 core+inline+cacheparse+nofence_put+nofence_writes+up_hist t/s=  118.1 cpu=  8.51 main=  8.41 sys=0.45 cores=1.00 srv=  4.28 srvcores=0.50 wal=9.6KB poolwait=12.0 steal=0.16 io=0.5% psi=0.00/4.06->0.00/3.89
+k=8 rep=3 ours+inline_read               t/s=  105.3 cpu=  9.64 main=  9.30 sys=0.56 cores=1.02 srv=  5.88 srvcores=0.62 wal=9.8KB poolwait=16.3 steal=0.15 io=0.6% psi=0.00/3.90->0.00/4.33
+k=8 rep=3 ours+inline_read+cacheparse+nofence_put+nofence_writes t/s=  117.3 cpu=  8.63 main=  8.30 sys=0.47 cores=1.01 srv=  4.96 srvcores=0.58 wal=9.0KB poolwait=12.6 steal=0.10 io=0.5% psi=0.00/4.06->0.00/4.11
+k=8 rep=3 core+inline+cacheparse+nofence_put+nofence_writes t/s=  131.1 cpu=  7.65 main=  7.55 sys=0.42 cores=1.00 srv=  4.99 srvcores=0.65 wal=9.2KB poolwait=24.5 steal=0.13 io=0.5% psi=0.00/4.27->0.00/3.84
+k=8 rep=3 core+cacheparse+up_hist+up_get+up_put+up_writes+noidx t/s=  105.1 cpu=  9.70 main=  9.06 sys=0.96 cores=1.02 srv=  4.16 srvcores=0.44 wal=8.7KB poolwait=12.1 steal=0.31 io=0.6% psi=0.00/3.57->0.00/3.70
+k=8 rep=3 core+inline_read+cacheparse+nofence_put+nofence_writes t/s=  130.2 cpu=  7.76 main=  7.53 sys=0.44 cores=1.01 srv=  4.94 srvcores=0.64 wal=9.3KB poolwait=15.6 steal=0.13 io=0.5% psi=0.00/3.36->0.00/3.16
+k=8 rep=3 ours                           t/s=   96.2 cpu= 11.09 main=  7.50 sys=1.02 cores=1.07 srv=  5.62 srvcores=0.54 wal=9.4KB poolwait=4.2 steal=0.11 io=0.4% psi=0.00/3.14->0.00/3.76
+k=8 rep=3 ours+inline_read+cacheparse    t/s=  116.3 cpu=  8.73 main=  8.39 sys=0.49 cores=1.02 srv=  5.67 srvcores=0.66 wal=9.3KB poolwait=13.3 steal=0.13 io=0.5% psi=0.00/3.62->0.00/3.60
+k=8 rep=3 upstream                       t/s=  110.6 cpu=  9.29 main=  8.69 sys=0.88 cores=1.03 srv=  4.00 srvcores=0.44 wal=8.8KB poolwait=11.4 steal=0.09 io=0.5% psi=0.00/3.35->0.00/3.38
+
+-- 70-k1
+cd <scripts>
+python probe.py --retries 3 --arms upstream,ours,core,ours+inline_read,ours+cacheparse,ours+nofence_put+nofence_writes,@p3:ours,core+up_hist --ks 1 --reps 3 --waves 8 --out k1.jsonl
+k=1 rep=0 core+up_hist                   t/s=   77.4 cpu=  9.67 main=  9.30 sys=0.70 cores=0.75 srv=  4.75 srvcores=0.37 wal=10.6KB poolwait=0.0 steal=0.10 io=0.4% psi=0.00/3.43->0.00/3.28
+k=1 rep=0 ours+inline_read               t/s=   72.0 cpu=  9.78 main=  9.44 sys=0.62 cores=0.70 srv=  5.70 srvcores=0.41 wal=10.3KB poolwait=0.0 steal=0.08 io=0.3% psi=0.00/3.18->0.00/3.15
+k=1 rep=0 ours                           t/s=   69.4 cpu= 10.50 main=  7.41 sys=0.70 cores=0.73 srv=  5.37 srvcores=0.37 wal=9.4KB poolwait=0.0 steal=0.10 io=0.4% psi=0.00/2.90->0.00/3.30
+k=1 rep=0 upstream                       t/s=   79.4 cpu=  9.93 main=  9.33 sys=1.15 cores=0.79 srv=  3.82 srvcores=0.30 wal=8.8KB poolwait=0.0 steal=0.13 io=0.5% psi=0.00/3.28->0.00/3.30
+k=1 rep=0 ours+cacheparse                t/s=   71.9 cpu=  9.89 main=  6.88 sys=0.70 cores=0.71 srv=  5.41 srvcores=0.39 wal=9.6KB poolwait=0.0 steal=0.14 io=0.5% psi=0.00/3.03->0.00/2.79
+k=1 rep=0 @p3:ours                       t/s=   74.6 cpu=  9.26 main=  8.91 sys=0.62 cores=0.69 srv=  5.76 srvcores=0.43 wal=10.3KB poolwait=0.0 steal=0.09 io=0.4% psi=0.00/3.21->0.00/3.52
+k=1 rep=0 core                           t/s=   70.3 cpu= 10.03 main=  7.66 sys=0.67 cores=0.71 srv=  5.72 srvcores=0.40 wal=10.1KB poolwait=0.0 steal=0.19 io=0.4% psi=0.00/3.30->0.00/3.43
+k=1 rep=0 ours+nofence_put+nofence_writes t/s=   77.3 cpu=  9.55 main=  6.65 sys=0.65 cores=0.74 srv=  4.28 srvcores=0.33 wal=8.6KB poolwait=0.0 steal=0.09 io=0.4% psi=0.00/3.70->0.00/3.80
+k=1 rep=1 core                           t/s=   73.1 cpu=  9.61 main=  7.34 sys=0.78 cores=0.70 srv=  5.64 srvcores=0.41 wal=10.0KB poolwait=0.0 steal=0.11 io=0.4% psi=0.00/3.60->0.00/3.63
+k=1 rep=1 ours+cacheparse                t/s=   75.1 cpu=  9.44 main=  6.58 sys=0.68 cores=0.71 srv=  5.40 srvcores=0.40 wal=10.2KB poolwait=0.0 steal=0.08 io=0.4% psi=0.00/3.70->0.00/3.48
+k=1 rep=1 @p3:ours                       t/s=   75.4 cpu=  9.22 main=  8.88 sys=0.62 cores=0.70 srv=  5.51 srvcores=0.41 wal=10.2KB poolwait=0.0 steal=0.16 io=0.4% psi=0.00/3.65->0.00/4.26
+k=1 rep=1 ours+nofence_put+nofence_writes t/s=   77.8 cpu=  9.50 main=  6.54 sys=0.68 cores=0.74 srv=  4.35 srvcores=0.34 wal=8.6KB poolwait=0.0 steal=0.09 io=0.4% psi=0.00/4.32->0.00/3.96
+k=1 rep=1 core+up_hist                   t/s=   77.3 cpu=  9.95 main=  9.58 sys=0.70 cores=0.77 srv=  4.55 srvcores=0.35 wal=10.0KB poolwait=0.0 steal=0.08 io=0.5% psi=0.00/3.96->0.00/3.81
+k=1 rep=1 ours+inline_read               t/s=   72.6 cpu=  9.77 main=  9.44 sys=0.55 cores=0.71 srv=  5.59 srvcores=0.40 wal=10.2KB poolwait=0.0 steal=0.11 io=0.4% psi=0.00/3.76->0.00/4.04
+k=1 rep=1 ours                           t/s=   68.9 cpu= 10.41 main=  7.41 sys=0.63 cores=0.72 srv=  5.75 srvcores=0.39 wal=10.2KB poolwait=0.0 steal=0.13 io=0.5% psi=0.00/3.80->0.00/3.53
+k=1 rep=1 upstream                       t/s=   82.0 cpu=  9.65 main=  9.07 sys=1.07 cores=0.79 srv=  3.75 srvcores=0.31 wal=8.8KB poolwait=0.0 steal=0.10 io=0.5% psi=0.00/3.56->0.00/3.85
+k=1 rep=2 upstream                       t/s=   73.3 cpu= 10.53 main=  9.90 sys=1.13 cores=0.77 srv=  4.12 srvcores=0.30 wal=8.8KB poolwait=0.0 steal=0.27 io=0.6% psi=0.00/3.62->0.00/3.99
+k=1 rep=2 ours+inline_read               t/s=   69.1 cpu= 10.23 main=  9.86 sys=0.65 cores=0.71 srv=  5.68 srvcores=0.39 wal=9.4KB poolwait=0.0 steal=0.14 io=0.4% psi=0.01/5.38->0.00/5.32
+k=1 rep=2 core+up_hist                   t/s=   73.4 cpu= 10.22 main=  9.82 sys=0.72 cores=0.75 srv=  4.92 srvcores=0.36 wal=10.6KB poolwait=0.0 steal=0.15 io=0.5% psi=0.00/5.14->0.00/4.95
+k=1 rep=2 core                           t/s=   69.8 cpu= 10.02 main=  7.68 sys=0.65 cores=0.70 srv=  6.04 srvcores=0.42 wal=10.7KB poolwait=0.0 steal=0.14 io=0.4% psi=0.00/4.79->0.00/4.52
+k=1 rep=2 ours                           t/s=   63.8 cpu= 11.36 main=  8.10 sys=0.77 cores=0.73 srv=  5.82 srvcores=0.37 wal=9.4KB poolwait=0.0 steal=0.18 io=0.4% psi=0.00/4.32->0.00/4.67
+k=1 rep=2 ours+cacheparse                t/s=   71.8 cpu=  9.99 main=  6.87 sys=0.70 cores=0.72 srv=  5.44 srvcores=0.39 wal=9.4KB poolwait=0.0 steal=0.09 io=0.4% psi=0.00/5.13->0.00/5.60
+k=1 rep=2 ours+nofence_put+nofence_writes t/s=   67.7 cpu= 10.58 main=  7.38 sys=0.73 cores=0.72 srv=  5.12 srvcores=0.34 wal=9.5KB poolwait=0.0 steal=0.33 io=0.5% psi=0.05/8.06->0.01/8.09
+k=1 rep=2 @p3:ours                       t/s=   69.1 cpu= 10.04 main=  9.67 sys=0.63 cores=0.69 srv=  5.92 srvcores=0.41 wal=9.5KB poolwait=0.0 steal=0.30 io=0.5% psi=0.47/7.75->0.21/7.62
+
+-- 75-plain
+cd <scripts>
+python probe.py --retries 3 --plain --arms upstream,ours,@p3:ours --ks 8 --reps 3 --waves 2 --out plain.jsonl
+python probe.py --retries 3 --plain --arms upstream,ours,@p3:ours --ks 32 --reps 3 --out plain.jsonl
+k=8 rep=0 @p3:ours                       t/s=  116.8 cpu=  9.50 main=  4.92 sys=0.72 cores=1.11 srv=  3.45 srvcores=0.40 wal=17.1KB poolwait=0.3 steal=0.20 io=0.6% psi=0.09/7.41->0.11/6.73
+k=8 rep=0 upstream                       t/s=  116.6 cpu=  8.91 main=  6.93 sys=1.04 cores=1.04 srv=  6.35 srvcores=0.74 wal=60.1KB poolwait=9.2 steal=0.21 io=0.6% psi=0.05/6.76->0.01/6.25
+k=8 rep=0 ours                           t/s=  110.0 cpu= 10.04 main=  5.69 sys=0.70 cores=1.10 srv=  3.42 srvcores=0.37 wal=17.0KB poolwait=0.2 steal=0.16 io=0.6% psi=0.00/6.66->0.00/6.17
+k=8 rep=1 ours                           t/s=  107.6 cpu= 10.23 main=  5.60 sys=0.72 cores=1.10 srv=  3.62 srvcores=0.39 wal=17.4KB poolwait=0.2 steal=0.16 io=0.5% psi=0.00/5.84->0.00/5.88
+k=8 rep=1 @p3:ours                       t/s=  119.5 cpu=  9.30 main=  4.87 sys=0.70 cores=1.11 srv=  3.69 srvcores=0.44 wal=17.5KB poolwait=0.2 steal=0.27 io=0.6% psi=0.00/5.65->0.00/5.93
+k=8 rep=1 upstream                       t/s=  116.9 cpu=  8.88 main=  6.88 sys=1.11 cores=1.04 srv=  6.67 srvcores=0.78 wal=60.8KB poolwait=10.2 steal=0.20 io=0.6% psi=0.00/6.38->0.00/6.56
+k=8 rep=2 @p3:ours                       t/s=  120.3 cpu=  9.24 main=  4.85 sys=0.72 cores=1.11 srv=  3.65 srvcores=0.44 wal=17.7KB poolwait=0.2 steal=0.16 io=0.7% psi=0.00/6.35->0.00/6.84
+k=8 rep=2 upstream                       t/s=  116.7 cpu=  8.89 main=  6.90 sys=0.99 cores=1.04 srv=  6.57 srvcores=0.76 wal=60.6KB poolwait=10.2 steal=0.20 io=0.5% psi=0.00/7.01->0.00/7.15
+k=8 rep=2 ours                           t/s=  110.9 cpu=  9.94 main=  5.55 sys=0.68 cores=1.10 srv=  3.67 srvcores=0.41 wal=17.7KB poolwait=0.3 steal=0.16 io=0.5% psi=0.00/6.66->0.00/5.76
+k=32 rep=0 upstream                       t/s=  110.1 cpu=  9.39 main=  7.48 sys=1.02 cores=1.03 srv=  6.69 srvcores=0.73 wal=60.4KB poolwait=329.3 steal=0.19 io=0.5% psi=0.00/6.51->0.00/6.49
+k=32 rep=0 ours                           t/s=  103.2 cpu= 10.59 main=  5.85 sys=0.70 cores=1.09 srv=  3.33 srvcores=0.34 wal=17.2KB poolwait=330.5 steal=0.16 io=0.5% psi=0.00/9.97->0.00/8.02
+k=32 rep=0 @p3:ours                       t/s=  112.2 cpu=  9.83 main=  5.19 sys=0.72 cores=1.10 srv=  3.50 srvcores=0.39 wal=17.4KB poolwait=296.5 steal=0.16 io=0.6% psi=0.00/7.42->0.00/6.97
+k=32 rep=1 @p3:ours                       t/s=  112.2 cpu=  9.82 main=  5.16 sys=0.73 cores=1.10 srv=  3.50 srvcores=0.39 wal=17.4KB poolwait=306.4 steal=0.16 io=0.6% psi=0.00/6.37->0.00/5.31
+k=32 rep=1 ours                           t/s=  104.1 cpu= 10.52 main=  5.68 sys=0.74 cores=1.10 srv=  3.53 srvcores=0.37 wal=17.4KB poolwait=330.9 steal=0.17 io=0.5% psi=0.04/5.85->0.00/6.26
+k=32 rep=1 upstream                       t/s=  107.4 cpu=  9.62 main=  7.61 sys=1.07 cores=1.03 srv=  6.53 srvcores=0.70 wal=60.0KB poolwait=336.4 steal=0.27 io=0.7% psi=0.00/5.99->0.00/6.03
+k=32 rep=2 ours                           t/s=  100.0 cpu= 10.96 main=  5.92 sys=0.75 cores=1.10 srv=  3.56 srvcores=0.35 wal=17.3KB poolwait=334.1 steal=0.21 io=0.5% psi=0.00/5.72->0.01/6.48
+k=32 rep=2 upstream                       t/s=  110.1 cpu=  9.40 main=  7.45 sys=1.06 cores=1.03 srv=  6.61 srvcores=0.72 wal=60.2KB poolwait=326.9 steal=0.22 io=0.6% psi=0.00/6.48->0.00/5.99
+k=32 rep=2 @p3:ours                       t/s=  110.9 cpu=  9.95 main=  5.32 sys=0.75 cores=1.10 srv=  3.64 srvcores=0.40 wal=17.4KB poolwait=311.0 steal=0.20 io=0.5% psi=0.00/5.93->0.00/5.36
+
+-- 80-waits
+cd <scripts>
+python probe.py --waits --arms upstream,ours,core,@p3:ours,@p1:ours+mincomp --ks 1,8,32 --reps 1 --out waits.jsonl
+k=1 rep=0 ours                           t/s=   65.1 cpu= 11.01 main=  7.79 sys=0.69 cores=0.72 srv=  6.62 srvcores=0.43 wal=9.6KB poolwait=0.0 steal=0.13 io=0.4% psi=0.00/5.09->0.00/5.40
+k=1 rep=0 core                           t/s=   69.4 cpu= 10.04 main=  7.68 sys=0.74 cores=0.70 srv=  6.67 srvcores=0.46 wal=10.2KB poolwait=0.0 steal=0.16 io=0.5% psi=0.00/5.29->0.00/5.21
+k=1 rep=0 @p1:ours+mincomp               t/s=   70.9 cpu=  9.76 main=  7.21 sys=0.71 cores=0.69 srv=  6.67 srvcores=0.47 wal=10.1KB poolwait=0.0 steal=0.12 io=0.4% psi=0.00/5.10->0.00/5.28
+k=1 rep=0 @p3:ours                       t/s=   69.6 cpu=  9.99 main=  9.62 sys=0.63 cores=0.70 srv=  6.52 srvcores=0.45 wal=9.3KB poolwait=0.0 steal=0.20 io=0.5% psi=0.00/5.37->0.00/5.75
+k=1 rep=0 upstream                       t/s=   72.9 cpu= 10.51 main=  9.88 sys=1.11 cores=0.77 srv=  4.93 srvcores=0.36 wal=8.9KB poolwait=0.0 steal=0.18 io=0.4% psi=0.00/5.45->0.00/5.07
+k=8 rep=0 core                           t/s=   98.8 cpu= 10.22 main=  7.31 sys=0.66 cores=1.01 srv=  7.00 srvcores=0.69 wal=10.0KB poolwait=6.3 steal=0.47 io=0.6% psi=0.18/5.30->0.02/6.95
+k=8 rep=0 @p1:ours+mincomp               t/s=  114.3 cpu=  9.00 main=  6.24 sys=0.60 cores=1.03 srv=  6.40 srvcores=0.73 wal=10.2KB poolwait=3.6 steal=0.17 io=0.6% psi=0.01/7.20->0.00/6.33
+k=8 rep=0 @p3:ours                       t/s=  110.2 cpu=  9.22 main=  8.85 sys=0.49 cores=1.02 srv=  6.52 srvcores=0.72 wal=9.7KB poolwait=15.4 steal=0.17 io=0.5% psi=0.00/6.14->0.00/6.25
+k=8 rep=0 upstream                       t/s=  100.9 cpu= 10.13 main=  9.48 sys=0.95 cores=1.02 srv=  5.06 srvcores=0.51 wal=9.0KB poolwait=13.4 steal=0.31 io=0.6% psi=0.00/6.39->0.00/6.25
+k=8 rep=0 ours                           t/s=   92.1 cpu= 11.57 main=  7.71 sys=1.03 cores=1.07 srv=  6.62 srvcores=0.61 wal=9.7KB poolwait=4.3 steal=0.21 io=0.5% psi=0.00/6.15->0.00/6.08
+k=32 rep=0 upstream                       t/s=   98.7 cpu= 10.36 main=  9.78 sys=0.90 cores=1.02 srv=  4.84 srvcores=0.48 wal=8.7KB poolwait=344.6 steal=0.19 io=0.5% psi=0.00/6.15->0.00/6.03
+k=32 rep=0 @p1:ours+mincomp               t/s=  105.7 cpu=  9.71 main=  6.60 sys=0.61 cores=1.03 srv=  6.25 srvcores=0.66 wal=10.0KB poolwait=373.5 steal=0.17 io=0.6% psi=0.00/5.71->0.00/5.10
+k=32 rep=0 core                           t/s=   96.4 cpu= 10.53 main=  7.35 sys=0.58 cores=1.02 srv=  6.61 srvcores=0.64 wal=11.9KB poolwait=405.1 steal=0.29 io=0.6% psi=0.00/4.78->0.00/5.03
+k=32 rep=0 ours                           t/s=   88.4 cpu= 12.03 main=  7.78 sys=1.06 cores=1.06 srv=  7.00 srvcores=0.62 wal=9.5KB poolwait=443.0 steal=0.20 io=0.6% psi=0.00/4.94->0.01/5.82
+k=32 rep=0 @p3:ours                       t/s=  101.7 cpu= 10.00 main=  9.63 sys=0.52 cores=1.02 srv=  6.40 srvcores=0.65 wal=9.4KB poolwait=364.0 steal=0.21 io=0.5% psi=0.00/5.83->0.00/5.92

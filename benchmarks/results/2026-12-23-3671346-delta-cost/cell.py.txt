@@ -1,0 +1,137 @@
+"""One cell: one saver variant, k threads, in its own process. Driven by probe.py.
+
+stdin/stdout protocol: prints READY after warm-up + ANALYZE, waits for GO, runs the timed
+turns, prints one JSON line. Reuses the repository's benchmark graph and conversation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import json
+import os
+import resource
+import sys
+import time
+from contextlib import AsyncExitStack
+
+sys.path.insert(0, os.environ["PROBE_REPO"] + "/benchmarks")
+
+import _greenfield as gf
+import variants
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+
+async def open_cell(cfg: dict, stack: AsyncExitStack):
+    pool = await stack.enter_async_context(
+        AsyncConnectionPool(
+            cfg["uri"],
+            min_size=cfg["pool"],
+            max_size=cfg["pool"],
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+            open=False,
+        )
+    )
+    await pool.wait()
+    saver = await variants.make(cfg["arm"], pool)
+    if cfg.get("instr"):
+        saver.instrument()
+    return pool, saver
+
+
+async def turns(cfg, graph, messages, first, last):
+    for w in range(cfg["waves"]):
+        await asyncio.gather(
+            *(
+                gf.drive_graph(graph, messages, last, f"p{cfg['proc']}w{w}t{t}", first=first)
+                for t in range(cfg["k"])
+            )
+        )
+
+
+async def with_lag(coro, out):
+    """The turns beside a 1 ms sleeper, as four_arm.py's lag run."""
+
+    async def sampler():
+        while True:
+            t = time.perf_counter()
+            await asyncio.sleep(0.001)
+            out.append((time.perf_counter() - t) * 1e3 - 1)
+
+    s = asyncio.create_task(sampler())
+    await coro
+    s.cancel()
+
+
+def timed_region(loop, coro):
+    """The frame a profile is filtered on."""
+    loop.run_until_complete(coro)
+
+
+def main(cfg: dict) -> None:
+    k, steps, waves, phase = cfg["k"], cfg["steps"], cfg["waves"], cfg.get("phase", "all")
+    warm = gf.warmup_turns(steps)
+    messages = gf.build_conversation(steps)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    stack = AsyncExitStack()
+    pool, saver = loop.run_until_complete(open_cell(cfg, stack))
+    graph = gf.build_graph(messages, delta=cfg["delta"]).compile(checkpointer=saver)
+    if phase != "timed":
+        loop.run_until_complete(turns(cfg, graph, messages, 0, warm))
+    if phase == "warm":
+        loop.run_until_complete(stack.aclose())
+        return
+    print("READY", flush=True)
+    sys.stdin.readline()
+    if cfg.get("instr"):
+        saver.instrument()
+    gc.collect()
+    variants.reset_ops()
+    pool.pop_stats()
+    u0 = os.times()
+    r0 = resource.getrusage(resource.RUSAGE_SELF)
+    c0, m0, t0 = time.process_time(), time.thread_time(), time.perf_counter()
+    lag: list[float] = []
+    work = turns(cfg, graph, messages, warm, steps)
+    timed_region(loop, with_lag(work, lag) if cfg.get("lag") else work)
+    wall = time.perf_counter() - t0
+    cpu, main_cpu = time.process_time() - c0, time.thread_time() - m0
+    u1 = os.times()
+    r1 = resource.getrusage(resource.RUSAGE_SELF)
+    stats = pool.get_stats()
+    out = {
+        "turns": k * waves * (steps - warm),
+        "wall": wall,
+        "cpu": cpu,
+        "main_cpu": main_cpu,
+        "sys": u1.system - u0.system,
+        "csw": [r1.ru_nvcsw - r0.ru_nvcsw, r1.ru_nivcsw - r0.ru_nivcsw],
+        "pool_wait_ms": stats.get("requests_wait_ms", 0),
+        "pool_requests": stats.get("requests_num", 0),
+        "pool_queued": stats.get("requests_queued", 0),
+        "ops": variants.ops_summary(),
+        "extra": variants.EXTRA,
+        "lag": [round(sorted(lag)[int(len(lag) * q)], 2) for q in (0.5, 0.95, 0.99)] if lag else None,
+    }
+
+    async def verify():
+        expected = gf.serialized(messages[: 2 * steps])
+        for w in range(waves):
+            for t in range(k):
+                snap = await graph.aget_state(
+                    {"configurable": {"thread_id": f"p{cfg['proc']}w{w}t{t}"}}
+                )
+                if gf.serialized(snap.values["messages"]) != expected:
+                    raise AssertionError(f"{cfg['arm']}: thread did not round-trip")
+
+    print("RESULT " + json.dumps(out), flush=True)
+    if phase == "all":
+        loop.run_until_complete(verify())
+        print("VERIFIED", flush=True)
+    loop.run_until_complete(stack.aclose())
+
+
+main(json.loads(sys.argv[1]))

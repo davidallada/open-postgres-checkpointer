@@ -1,0 +1,63 @@
+"""Arms compared inside each repetition (throwaway).
+
+python paired.py FILE REF [--k K] [--procs P] [--max-steal CORES] [--max-io PCT]
+A cell above a limit is left out; a repetition without its REF cell is left out whole.
+"""
+
+import argparse
+import json
+import statistics as st
+from collections import defaultdict
+
+ap = argparse.ArgumentParser()
+ap.add_argument("files", nargs="+")
+ap.add_argument("--ref", default="upstream")
+ap.add_argument("--k", type=int)
+ap.add_argument("--max-steal", type=float, default=1e9)
+ap.add_argument("--max-io", type=float, default=1e9)
+a = ap.parse_args()
+
+groups = defaultdict(lambda: defaultdict(dict))  # (k, procs, plain) -> rep id -> arm -> cell
+seen: dict = defaultdict(int)
+dropped = total = 0
+arms: list[str] = []
+for f in a.files:
+    for line in open(f):
+        c = json.loads(line)
+        if a.k and c["k"] != a.k:
+            continue
+        g = (c["k"], c["procs"], c["plain"])
+        n = seen[f, g, c["arm"]]  # the arm's n-th cell in this file is repetition n
+        seen[f, g, c["arm"]] += 1
+        total += 1
+        if c["arm"] not in arms:
+            arms.append(c["arm"])
+        if c.get("steal_cores", 0) > a.max_steal or c.get("io_full", 0) > a.max_io:
+            dropped += 1
+            continue
+        groups[g][f, n][c["arm"]] = c
+print(f"{total} cells, {dropped} left out (steal > {a.max_steal:g} cores or IO full > {a.max_io:g} %)")
+
+
+def rng(xs, spec):
+    return f"{st.median(xs):{spec}} [{min(xs):{spec}}..{max(xs):{spec}}]"
+
+
+for g, reps in sorted(groups.items()):
+    print(f"\nK={g[0]} client processes={g[1]} {'plain' if g[2] else 'DeltaChannel'} graph, against {a.ref}")
+    for arm in arms:
+        cs = [r[arm] for r in reps.values() if arm in r]
+        ps = [(r[arm], r[a.ref]) for r in reps.values() if arm in r and a.ref in r]
+        if not ps:
+            continue
+        med = lambda key: st.median(c[key] for c in cs)  # noqa: E731, B023
+        print(
+            f"  {arm:<74} n={len(ps)} turns/s {rng([c['turns_s'] for c in cs], '.1f'):<22}"
+            f" ratio {rng([c['turns_s'] / r['turns_s'] for c, r in ps], '.3f'):<22}"
+            f" cpu {med('cpu_ms'):5.2f} ratio {st.median(c['cpu_ms'] / r['cpu_ms'] for c, r in ps):.3f}"
+            f" diff {rng([c['cpu_ms'] - r['cpu_ms'] for c, r in ps], '+.2f'):<22}"
+            f" sys {med('sys_ms'):.2f} cores {med('cores'):.2f} server {med('srv_ms'):.2f} ms {med('srv_cores'):.2f} cores"
+            f" WAL {med('wal_kb'):.1f} KB poolwait {med('pool_wait_ms'):.1f}"
+            + (f" in {med('kb_in'):.1f} out {med('kb_out'):.1f} KB" if all("kb_in" in c for c in cs) else "")
+            + (f" lag p50/95/99 {[st.median(c['lag'][i] for c in cs) for i in range(3)]}" if cs[0].get("lag") else "")
+        )

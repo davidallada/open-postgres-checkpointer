@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The async saver uses less client CPU per turn, most of all on a `DeltaChannel` graph: a history
+  read decompresses its small pending writes on the event loop, and the statements of a turn are sent
+  short enough for psycopg to remember how it parsed them. Stored bytes do not change. Server logs and
+  `pg_stat_activity` show the statements without comments and line breaks
+  ([ADR-0075](docs/adr/0075-delta-history-client-cpu.md)).
+
 ## [1.5.1] - 2026-12-23
 
 ### Fixed
