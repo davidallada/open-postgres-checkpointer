@@ -356,6 +356,13 @@ deleted one is refused; see "A head row whose checkpoints were deleted under it"
 thread's statement fail with `ForeignKeyViolation`;
 the sweeper counts it and moves on.
 
+**Lock order.** Every statement that deletes a whole thread locks its rows in `checkpoints`, then
+`checkpoint_blobs`, then `checkpoint_writes`, as our prune, the archive and upstream's `delete_thread` do.
+Prunes and upstream do not wait for the head row, so with another order one of them and a sweep or a
+delete could each hold rows the other waits for
+(`test_whatever_deletes_a_threads_rows_locks_its_tables_in_one_order`). Upstream's
+`prune(strategy="keep_latest")` goes in another order and can still deadlock with them.
+
 **A delete racing a put or a write.** `DELETE_THREADS_SQL` waited on the head
 row a put (its head move) or a write (`FOR KEY SHARE`) held, then deleted that row, but deleted the
 other rows only as its snapshot, taken before the writer committed, saw them. The writer's

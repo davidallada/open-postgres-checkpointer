@@ -60,6 +60,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rehydrate` and `compact` no longer read a whole table again for each page of rows when the planner
   statistics say that few rows are left to rewrite, as on a large adopted database.
 - `compact` no longer raises a bare `psycopg.Rollback` when its connection dies as a batch rolls back.
+- `adelete_thread`, `aprune(strategy="delete")` and `asweep_expired` lock the tables in the order that a
+  prune and upstream's `delete_thread` use. In their old order, one of them and a prune or upstream delete
+  of the same thread could deadlock, and one of the two failed with `psycopg.errors.DeadlockDetected`.
 
 ## [1.5.2] - 2026-12-24
 

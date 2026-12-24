@@ -14,7 +14,7 @@ import random
 import sys
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, LiteralString, TypedDict
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -1479,6 +1479,68 @@ async def test_a_thread_whose_delete_deadlocks_is_counted_and_the_pass_goes_on(
     assert report.thread_ids == ("good",)
     assert await root_ids(db, "bad") == ["01"]
     assert await root_ids(db, "good") == []
+
+
+#: Each table of upstream's, in the order its `delete_thread` empties them.
+_LOCK_ORDER: list[LiteralString] = [
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+]
+
+
+def _lock_rows(table: LiteralString, how: LiteralString = "") -> LiteralString:
+    return f"SELECT FROM {table} WHERE thread_id = 't' FOR UPDATE {how}"
+
+
+async def _delete_without_a_head_row(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await execute(db, "DELETE FROM opc_thread_head")
+    await saver.adelete_thread("t")
+
+
+_THREAD_DELETES: dict[
+    str, Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]]
+] = {
+    "delete": _delete_ours,
+    "delete-without-a-head-row": _delete_without_a_head_row,
+    "sweep": lambda saver, _db: _sweep(saver),
+    "archive": lambda saver, _db: _archive(saver),
+    "prune": lambda saver, _db: saver.aprune(["t"]),
+    "upstream-delete": _delete_upstream,
+}
+
+
+@pytest.mark.parametrize("held", _LOCK_ORDER)
+@pytest.mark.parametrize("operation", _THREAD_DELETES)
+async def test_whatever_deletes_a_threads_rows_locks_its_tables_in_one_order(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    operation: str,
+    held: LiteralString,
+) -> None:
+    """A prune and upstream's delete do not wait for the head row, so with another order one
+    of them and a delete or a sweep of the same thread each hold rows the other waits for."""
+    await grow(ours, "t", 3)
+    for step in ("c01", "c02", "c03"):
+        await ours.aput_writes(config("t", step), [("m", step)], "task")
+
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_lock_rows(held))
+        running = asyncio.create_task(_THREAD_DELETES[operation](ours, db))
+        await wait_for_lock(db, marker="")  # Postgres shows a long statement cut short
+        async with await AsyncConnection.connect(db) as probe:
+            free = [
+                table
+                for table in _LOCK_ORDER
+                if (await probe.execute(_lock_rows(table, "SKIP LOCKED"))).rowcount
+                == (await counts(db, "t"))[table]
+            ]
+        await holder.rollback()
+        await running
+
+    assert free == _LOCK_ORDER[_LOCK_ORDER.index(held) + 1 :]
 
 
 _HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
