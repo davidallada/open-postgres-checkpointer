@@ -389,14 +389,40 @@ def _plain_blobs(
             yield ExportedBlob(ns, channel, version, typ, raw)
 
 
+#: What is wrong with a stored row, and why, for ``_refuse_row``.
+_NOT_FOUND: Final = (
+    "is not found by its key",
+    "it is lost, or an index of its table is damaged, which REINDEX repairs",
+)
+_SECOND_ROW: Final = (
+    "has the key of another row",
+    "the primary key is damaged. Delete one of them, then REINDEX the table",
+)
+
+
+def _refuse_row(
+    thread_id: str, columns: Sequence[str], row: DictRow, fault: tuple[str, str]
+) -> NoReturn:
+    what, cause = fault
+    where = ", ".join(f"{c}={row[c]!r}" for c in columns)
+    msg = f"a stored row of thread {thread_id!r} {what} ({where}): {cause}"
+    raise PatchError(msg)
+
+
 def _build_export(
     thread_id: str,
     cp_rows: Sequence[DictRow],
+    blob_keys: Sequence[DictRow],
     blob_rows: Sequence[DictRow],
     write_rows: Sequence[DictRow],
 ) -> ThreadExport:
     """Decode all `opc:*` blobs and writes into plain upstream bytes, off the event loop."""
     stored = {(r["checkpoint_ns"], r["channel"], r["version"]): r for r in blob_rows}
+    for key in blob_keys:
+        if (key["checkpoint_ns"], key["channel"], key["version"]) not in stored:
+            _refuse_row(
+                thread_id, ("checkpoint_ns", "channel", "version"), key, _NOT_FOUND
+            )
     return ThreadExport(
         format_version=EXPORT_FORMAT_VERSION,
         thread_id=thread_id,
@@ -418,6 +444,10 @@ async def aexport_thread(
     deserializing user Python objects, so no serde allowlist is required).
     Returns `None` when `thread_id` has no rows in `checkpoints`, `checkpoint_blobs`, or
     `checkpoint_writes`.
+
+    Raises:
+        PatchError: a value or pending write does not decode, or a patch's value is gone
+            that a checkpoint still names.
     """
     tid = str(thread_id)
     params = {"thread_id": tid}
@@ -431,6 +461,9 @@ async def aexport_thread(
         cp_rows = await cur.fetchall()
         await cur.execute(_ext_sql.EXPORT_BLOBS_SQL, params)
         blob_rows = await cur.fetchall()
+        # as the stream does: a patch row left without its value tells that one is lost
+        await cur.execute(_ext_sql.STREAM_BLOB_KEYS_SQL, params)
+        blob_keys = await cur.fetchall()
         await cur.execute(_ext_sql.EXPORT_WRITES_SQL, params)
         write_rows = await cur.fetchall()
     if not (cp_rows or blob_rows or write_rows):
@@ -438,7 +471,7 @@ async def aexport_thread(
     # Not the saver's single codec thread: a whole thread's decode would hold up every
     # concurrent put and read.
     return await asyncio.to_thread(
-        lambda: _build_export(tid, cp_rows, blob_rows, write_rows)
+        lambda: _build_export(tid, cp_rows, blob_keys, blob_rows, write_rows)
     )
 
 
@@ -940,17 +973,10 @@ async def _whole_batches(
             for row in batch:
                 key = _key(table, row)
                 if key not in rows:
-                    what = "is not found by its key"
-                    cause = "it is lost, or an index of its table is damaged, which REINDEX repairs"
-                elif key == last:
-                    what = "has the key of another row"
-                    cause = "the primary key is damaged. Delete one of them, then REINDEX the table"
-                else:
-                    last = key
-                    continue
-                where = ", ".join(f"{c}={row[c]!r}" for c in table.key)
-                msg = f"a stored row of thread {thread_id!r} {what} ({where}): {cause}"
-                raise PatchError(msg)
+                    _refuse_row(thread_id, table.key, row, _NOT_FOUND)
+                if key == last:
+                    _refuse_row(thread_id, table.key, row, _SECOND_ROW)
+                last = key
             yield batch, rows
 
 

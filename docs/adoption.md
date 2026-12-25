@@ -1124,17 +1124,24 @@ or pending write, and a kind:
 |---|---|
 | `damaged` | The stored bytes do not decode, or a patch does not fit its base's bytes |
 | `damaged-base` | A patch whose base does not decode |
-| `missing-base` | A patch whose base has no row |
+| `missing-base` | A patch whose base is not found: it has no row, or a damaged index hides it |
 | `base-is-patch` | A patch whose base is itself a patch |
 | `no-side-row` | A patch for which `opc_blob_patch` names no base |
 | `side-row-not-patch` | An `opc_blob_patch` row for a value that is not a patch |
 | `side-row-no-value` | An `opc_blob_patch` row for a value that has no row |
+| `not-found-by-key` | A row seen in its thread but not found by its key, so its bytes were not checked: an index of its table is damaged |
+| `duplicate-key` | Two or more rows have this key, and only one was checked: the primary key is damaged |
 
 - **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
   nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
   checkpoints that name a version with no stored value, so the two cannot be told apart. A clean report
   therefore does not prove that a restore brought every row back;
   [`opc digest`](#comparing-two-databases-opc-digest) can, if you ran it before.
+- **A damaged index can hide more than is reported.** An operating system upgrade, or a failover to a
+  host with another C library, can change how text sorts, which damages indexes on text.
+  `not-found-by-key` names the rows that `opc verify` saw and could not find again. Rows, and whole
+  threads, that the index hides from it altogether are not reported. After such a change, `REINDEX` the
+  checkpoint tables first, then run `opc verify`.
 - **Not checked:** upstream's plain rows, which carry no checksum, and the serializer's own type tag:
   nothing is deserialized, so a tag the serializer does not know passes here and fails the read.
 - **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
@@ -1143,7 +1150,10 @@ or pending write, and a kind:
   problems it had found.
 - **Exit code 1** also means that the check itself failed, for example to connect; then the reason is on
   stderr and no report is printed.
-- **Repair.** For `side-row-no-value`, see
+- **Repair.** For `not-found-by-key` or `missing-base`, first run `REINDEX TABLE` on the checkpoint
+  tables, then `opc verify` again: a damaged index loses no value, and what it caused is then gone from
+  the report. For `duplicate-key`, delete all but one of the rows first: `REINDEX` fails while there are
+  two. For `side-row-no-value`, see
   [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For the
   other kinds there is none: restore the thread from a backup or a bundle, or delete it. A delete
   removes a thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those
@@ -1293,8 +1303,8 @@ writes a patch and never changes a thread's fence, so savers can keep running wh
 `aprune(strategy="keep_latest")` or `adelete_for_runs` on a thread compaction is rewriting can fail with
 `SerializationFailure`; retrying it is safe. It
 locks each thread's `opc_thread_head` row with `FOR UPDATE SKIP LOCKED` (skipping threads another
-transaction holds, without waiting), refuses if `opc_patching_off` is set, leaves internal `__*`
-channels and already-compacted `opc:` rows untouched, and writes rows that
+transaction holds, without waiting), refuses if `opc_patching_off` is set (a dry run does not, so its
+savings cannot be had there), leaves internal `__*` channels and already-compacted `opc:` rows untouched, and writes rows that
 [`rehydrate`](rollback.md) turns back into upstream's format. In-place updates leave dead tuples;
 run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and `checkpoint_writes` afterwards to give the
 space back.

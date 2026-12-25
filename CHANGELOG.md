@@ -8,6 +8,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `ext.aexport_thread` raises the same `PatchError` for a lost value that a checkpoint still names. It
+  left the value out of the `ThreadExport` without an error.
+- `opc verify` and `ext.averify` report a row they see in a thread but do not find by its key as
+  `not-found-by-key`, which a damaged index causes, as after a change of the server's collation. They
+  counted such a pending write as checked and reported no problem, and ended in a `KeyError` for such a
+  value. Two rows with one key, which such an index can let in, are reported as `duplicate-key`; only one
+  of them had been checked.
 - Copying, forking or importing a thread works on a database whose `default_transaction_isolation` is
   `serializable` or `repeatable read`. It could raise `psycopg.errors.SerializationFailure` because
   other threads were being saved, and for the second of two copies to one new thread id, which now gets

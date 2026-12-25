@@ -653,6 +653,7 @@ async def compact(
             all candidate threads.
         dry_run: When ``True``, compute the exact encoding decisions and report expected
             savings inside ``SET TRANSACTION READ ONLY`` without locking or modifying rows.
+            It also reports them where ``opc_patching_off`` is set and a real run is refused.
         conn_kwargs: Extra keyword arguments passed to ``psycopg.AsyncConnection.connect``
             (for example ``{"prepare_threshold": None}`` behind an older PgBouncer).
             ``autocommit=False`` is refused with ``PoolConfigError``.
