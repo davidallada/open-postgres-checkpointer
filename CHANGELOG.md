@@ -16,9 +16,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0096](docs/adr/0096-a-long-text-is-a-value-of-its-own.md)):
   - SQL that reads such a text from `checkpoint -> 'channel_values'` no longer finds it there: use
     `ext.aget_channel_values`.
-  - A script that changes such a text should give the channel a new version, as for a list. Without one this
-    saver reads the change, but older versions of it, and `langgraph-checkpoint-postgres` after `rehydrate`,
-    read the text that was stored first.
+  - A script that changes such a text has to give the channel a new version, as for a list. Without one, older
+    versions of this saver, and `langgraph-checkpoint-postgres` after `rehydrate`, read the text that was stored
+    first. This version reads the change, unless the save named the old version as new.
+  - The text that was stored first stays in `checkpoint_blobs` when a script changes it. To be sure that a private
+    text is gone, delete the thread.
 - A run's first read no longer fetches a large value again that has not changed since the saver last
   read or wrote it, such as a list of documents or a long text kept in the state. With an unchanged one of
   5 MB, a turn of a short chat read 1.5 MB of stored values and now reads about 420 bytes: `get_tuple`

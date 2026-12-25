@@ -20,12 +20,14 @@ version, compressed, and as a patch where that is smaller. The checkpoint's JSON
 
 A save that does not change the text leaves it out only if this saver knows that this text is stored for that version,
 because it read or stored it: the base cache keeps the version and the text's `hash` with the full copy. Otherwise the
-text stays in the JSON, as before. So a thread that upstream or an older version of this saver wrote loses nothing, nor
-does a text that was changed and kept its version.
+text stays in the JSON, as before. So a thread that upstream or an older version of this saver wrote loses nothing. A
+text that was changed and kept its version stays there too, unless the save names that version as new and this saver
+did not read or store it last.
 
 A read takes the stored value of a version, as upstream's does, with one exception: where a checkpoint's JSON has a
-value beside a stored *text*, the JSON's value is the one that checkpoint was given. Upstream stores no text there, so
-its rows read as before.
+value beside a stored *text*, the JSON's value is the one that checkpoint was given. Upstream's rows read as before:
+it stores no text there. Older releases stored every value there (2.0.21 does). Their texts read as before too, unless
+a caller later saved another value under the same version: then that one is read, and by upstream the first.
 
 A saver that holds no full copies (`full_copies_only=True`, `base_cache_bytes=0`, or once `rehydrate` has turned
 patching off) stores text as before. So does any saver for a text larger than `base_cache_bytes`, and for LangGraph's
@@ -77,9 +79,10 @@ upstream reads.
 - A thread written before keeps an unchanged text in each new checkpoint until the text changes.
 - Upstream reads these rows after `rehydrate`. Before that it fails on a compressed text with an unknown type, as on
   any value of ours.
-- **A script that changes a long text in a stored checkpoint should give the channel a new version**, as for a list.
-  Without one this saver reads the change, but an older version of it, and upstream after `rehydrate`, read the text
-  that was stored first.
+- **A script that changes a long text in a stored checkpoint has to give the channel a new version**, as for a list.
+  Without one, an older version of this saver, and upstream after `rehydrate`, read the text that was stored first.
+- The text that was stored first stays in `checkpoint_blobs` when a script changes it, where a change in place removed
+  it before. Deleting the thread removes it.
 - As for a list, a version has one stored value. A save that names a version as new which has another one keeps the
   first, without an error. Only a changed text or number that follows a `get_tuple` of that version is kept, in the JSON.
   LangGraph gives every change a new version.

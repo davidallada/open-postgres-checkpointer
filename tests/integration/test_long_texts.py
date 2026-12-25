@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import pytest
 from langgraph.channels import LastValue
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from psycopg.errors import InvalidTextRepresentation
@@ -37,6 +38,8 @@ from open_postgres_checkpointer.rehydrate import rehydrate
 from ._lifecycle import META, config, execute, fetch, new_checkpoint
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import BaseCheckpointSaver, ChannelVersions
 
@@ -105,6 +108,10 @@ async def _read_everywhere(
             assert entry.value == expected[changed_at]
     latest = await aget_latest_tuples(saver, [thread])
     assert latest[thread].checkpoint["channel_values"] == {"x": expected[max(expected)]}
+
+
+def _joined(text: str | None, writes: Sequence[str]) -> str:
+    return "".join([text or "", *writes])
 
 
 class _State(TypedDict):
@@ -248,6 +255,16 @@ async def test_a_text_that_no_read_would_find_or_know_stays_in_the_checkpoint(
     assert await fetch(db, "SELECT channel FROM checkpoint_blobs") == []
 
 
+async def test_the_cache_bound_is_compared_with_the_texts_bytes(db: str) -> None:
+    text = "\N{LATIN SMALL LETTER E WITH ACUTE}" * 2_000  # 4,000 bytes
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, base_cache_bytes=3_000
+    ) as saver:
+        await _put(saver, "01", text, "1", new=True)
+
+    assert await _kept_in(db) == ["01"]
+
+
 async def test_a_lone_surrogate_still_fails_the_save(
     ours: AsyncOpenPostgresCheckpointer,
 ) -> None:
@@ -319,8 +336,20 @@ async def test_a_text_whose_base_left_the_cache_is_kept_in_the_checkpoint(
 # ── a text changed under its old version ──────────────────────────────────────
 
 
+class _Unhashable(str):
+    """A subclass that defines ``__eq__`` alone, so Python gives it no hash."""
+
+    __slots__ = ()
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return str.__eq__(self, other)
+
+
 @pytest.mark.parametrize(
-    "text", [_OTHER, "short", None, True], ids=["long", "short", "none", "true"]
+    "text",
+    [_OTHER, "short", None, True, _Unhashable(_OTHER)],
+    ids=["long", "short", "none", "true", "unhashable"],
 )
 @pytest.mark.parametrize("new", [False, True], ids=["unnamed", "named-as-new"])
 async def test_a_checkpoint_returns_the_text_a_caller_changed_in_it(
@@ -346,13 +375,20 @@ async def test_a_field_that_becomes_a_delta_channel_starts_from_the_changed_text
 ) -> None:
     await _put(ours, "01", _LONG, "1", new=True)
     await _put(ours, "02", _OTHER, "1", new=False, parent="01")
-    await _put(ours, "03", "", "2", new=True, parent="02")
+    # the field is a `DeltaChannel` now: its checkpoint has no value, the one before the write
+    await ours.aput_writes(config("t", "02"), [("x", " more")], "task")
+    counted: Any = {**META, "counters_since_delta_snapshot": {"x": [1, 1]}}
+    checkpoint = new_checkpoint("03", {}, {"x": "2"})
+    await ours.aput(config("t", "02"), checkpoint, counted, {"x": "2"})
 
     for target, text in (("02", _LONG), ("03", _OTHER)):
         history = await ours.aget_delta_channel_history(
             config=config("t", target), channels=["x"]
         )
         assert history["x"].get("seed") == text
+    spec = DeltaChannel(_joined, str)
+    entries = aget_channel_history(ours, config("t"), "x", channel_spec=spec)
+    assert [e.value async for e in entries] == [_OTHER + " more", _LONG]
 
 
 async def test_a_text_named_as_new_leaves_the_older_checkpoints_theirs(

@@ -990,7 +990,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 version = str(checkpoint["channel_versions"].get(k))
                 held = self._base_cache.text((thread_id, checkpoint_ns, k))
                 other_version = held is None or held[0] != version
-                same = not other_version and held == (version, hash(v))
+                # not a subclass of `str`: it may have no hash
+                same = (
+                    not other_version and type(v) is str and held == (version, hash(v))
+                )
                 if (
                     k in new_versions
                     and str(new_versions[k]) == version

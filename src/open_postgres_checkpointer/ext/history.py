@@ -207,11 +207,10 @@ def _decode_channel_history(
         if ver is None:
             return False, None
         found_blob, blob_val = _load_blob(ver)
-        if found_blob:
-            return True, blob_val
-        if row["has_inline"] and row["inline"] is not None:
+        # the same rule as in `_plain_entries`
+        if row["inline"] is not None and (not found_blob or type(blob_val) is str):
             return True, row["inline"]
-        return False, None
+        return found_blob, blob_val
 
     # Walk backwards from earliest_needed to find the nearest checkpoint holding a stored seed.
     start_idx = 0
