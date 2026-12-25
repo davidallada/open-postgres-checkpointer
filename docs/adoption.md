@@ -358,15 +358,18 @@ refuses calls in child processes with `CheckpointerError`.
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
 
-  Two first turns at once on a new thread are not caught: neither run has a checkpoint to read, so
-  both are stored and one of the two messages is missing from the thread afterwards, as with
-  upstream's saver ([ADR-0017](adr/0017-fence-scope.md)). If a double click or a
-  webhook retry can start a chat twice, serialize its first turn in your application.
+  A new thread's first turn is not fenced. It has no checkpoint to read, so its saves are admitted
+  until it ends. A second run that starts in that time can be stored too, without an error, and one
+  of the two messages is then missing from the thread, as with upstream's saver
+  ([ADR-0017](adr/0017-fence-scope.md)). If a double click, a webhook retry or a quick second
+  message can do that, let your application start no run on a new thread before the first has ended.
 - **A graph called on the same thread from inside a node.** When a node or a tool runs a second
   graph, or `update_state`, on the `thread_id` its own run is on, that is another writer to the
-  fence: the outer run's next save raises `ThreadConflictError`, on every turn but a new thread's
-  first. Upstream's saver stores both. Pass the inner graph the node's own `config`, which makes it
-  a subgraph, or give it a `thread_id` of its own.
+  fence. One of the two raises `ThreadConflictError`: the outer run at its next save, or the inner
+  one inside the node when a save of the outer run was still under way, as `durability="async"`
+  allows. Only on a new thread's first turn can both be stored, as upstream's saver does on every
+  turn. Pass the inner graph the node's own `config`, which makes it a subgraph, or give it a
+  `thread_id` of its own.
 - **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
   them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call

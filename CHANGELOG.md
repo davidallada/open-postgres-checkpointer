@@ -19,12 +19,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `serializable` or `repeatable read`. It could raise `psycopg.errors.SerializationFailure` because
   other threads were being saved, and for the second of two copies to one new thread id, which now gets
   the documented `ValueError`.
-- `ThreadConflictError` says so when the thread was deleted or swept, and how to go on: start with a
+- `ThreadConflictError` says that the thread may have been deleted or swept, and how to go on: with a
   config that holds only the `thread_id`. It said that another writer had moved the head, and to read
-  the thread again, which does not help. It also names a cause that is easy to miss: a graph that a node
-  calls on its own run's `thread_id`.
-- The README and the guide say that two *first* turns at once on a new thread are not caught, and that a
-  second graph called on the same `thread_id` from inside a node is refused.
+  the thread again, which does not help with a config kept from before a delete. It also names a cause
+  that is easy to miss: a graph that a node calls on its own run's `thread_id`.
+- The README and the guide say that a new thread's first turn is not fenced, so that a second run
+  started before it has ended can be stored beside it, and what happens to a second graph that a node
+  calls on the same `thread_id`.
 - `opc sweep` ends with exit code 1 when an operator cancels its statement with `pg_cancel_backend`, as
   the other commands do. Once it had deleted a thread of the batch, it went on with the next batch. On a
   server whose `lc_messages` is not English, a `statement_timeout` now ends it too, as only the message
