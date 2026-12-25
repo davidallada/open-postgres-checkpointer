@@ -1328,7 +1328,8 @@ FROM (
 # and the stored size of each patch and of its base. A frame's header records its decoded
 # size, which rehydrate budgets a batch by. In key order, so the patches that share a base
 # meet in one batch. A rewritten patch loses its side row, so a rerun starts over without
-# repeating work.
+# repeating work. A patch whose base row is gone comes with no `base_stored`. A full copy
+# with a side row is the next pass's, which rewrites it without a base and deletes that row.
 REHYDRATE_PATCHES_SQL: LiteralString = """
 SELECT p.thread_id, p.checkpoint_ns, p.channel, p.version, p.base_version,
        substring(b.blob FROM 1 FOR 18) AS head, octet_length(b.blob) AS stored,
@@ -1341,14 +1342,15 @@ CROSS JOIN LATERAL (
     SELECT blob FROM checkpoint_blobs
     WHERE thread_id = p.thread_id AND checkpoint_ns = p.checkpoint_ns
       AND channel = p.channel AND version = p.version
+      AND type NOT LIKE 'opc:zstd:%%'
     LIMIT 1
 ) b
-CROSS JOIN LATERAL (
+LEFT JOIN LATERAL (
     SELECT type, blob FROM checkpoint_blobs
     WHERE thread_id = p.thread_id AND checkpoint_ns = p.checkpoint_ns
       AND channel = p.channel AND version = p.base_version
     LIMIT 1
-) f
+) f ON true
 WHERE p.ctid >= %s::tid AND p.ctid < %s::tid
 ORDER BY p.thread_id, p.checkpoint_ns, p.channel, p.version
 """

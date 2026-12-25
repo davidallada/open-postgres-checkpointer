@@ -23,7 +23,9 @@ Two-way compatibility with upstream's `langgraph-checkpoint-postgres` saver is g
   `opc_patching_off` that tells any saver of ours still running to stop writing patches, so a stale
   saver cannot undo the rollback. It leaves the thread head rows, which upstream never reads
   ([ADR-0021](adr/0021-rehydrate-keeps-head-rows.md)). After it finishes, upstream's saver reads the
-  database again.
+  database again. A row that no longer decompresses, as after a disk fault, stays as it is: the command
+  rewrites every other row, then fails and names it
+  ([ADR-0093](adr/0093-rehydrate-goes-on-past-a-damaged-row.md)).
 
 Dropping our tables, and the listing index on `checkpoints` (`opc_checkpoints_root_latest`), is a
 separate manual step, once no saver of ours runs: a saver in full-copies-only mode still writes

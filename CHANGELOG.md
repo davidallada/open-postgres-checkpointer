@@ -17,6 +17,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `rehydrate` no longer stops at a value, patch or pending write that does not decompress. One such row
+  ended it and every rerun, and the threads after it stayed unreadable to
+  `langgraph-checkpoint-postgres`. It now rewrites every other row, leaves the damaged ones as they are,
+  then raises `PatchError` and names them. `--dry-run` reports its figures beside a damaged row and warns
+  about it ([ADR-0093](docs/adr/0093-rehydrate-goes-on-past-a-damaged-row.md)).
 - `ext.aexport_thread` raises the same `PatchError` for a lost value that a checkpoint still names. It
   left the value out of the `ThreadExport` without an error.
 - `opc verify` and `ext.averify` report a row they see in a thread but do not find by its key as
