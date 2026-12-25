@@ -58,20 +58,25 @@ copy and rewind.
 - A long walk costs the server less, also when its plan was cached before the tables were analysed.
   Measurements: [delta-history-turn-profile.md](../design/delta-history-turn-profile.md#a-stretch-at-a-time).
 - One such plan is still not the best. When a connection makes it while `checkpoint_writes` holds about
-  70 to 290 rows and was never analysed, it finds the writes through the `(thread_id)` index: the
+  60 to 290 rows and was never analysed, it finds the writes through the `(thread_id)` index: the
   planner expects one row either way, and the primary key's index is a level deeper. That reads all
   writes of the thread, once per stretch instead of once per hop, until the table is analysed.
 - A walk that switches between two branches at every checkpoint takes a page per checkpoint and is
   slower than before. LangGraph writes such a thread only when two forks of it grow in turns.
 - A parent newer than its child also starts a new page. A few of them do not show; a chain in which
   every other one is newer is several times slower than before.
-- A walk that ends at the first checkpoint reads up to 16 of them instead of one.
+- A walk that ends at the first checkpoint reads up to 16 of them instead of one. Later pages reach past
+  the end as well, which shows when the checkpoints themselves hold long texts: a walk of 50 steps went from
+  1.0 to 1.3 ms with 2 KB in each, and from 3.6 to 6.6 ms with 200 KB.
 - The chain and seed rules now exist twice, here and in `walk_sql`. A test compares this statement with
   a walk written by hand, over random threads with branches, loops and missing parents.
-- PostgreSQL's cost estimate grows with the pending writes of the thread. At 480,000 of them (12,000
-  checkpoints of 40 writes), analysed, it passes `jit_above_cost`: a read of 30 checkpoints then takes about
-  25 ms, and less than 1 ms with `jit = off`. At 240,000 it does not. Before, 12,000 checkpoints of a few writes each
+- PostgreSQL's cost estimate grows with the pending writes of the thread. At 1,920,000 of them (24,000
+  checkpoints of 80 writes), analysed, it passes `jit_above_cost`: a read of 30 checkpoints then takes about
+  25 ms instead of about 1 ms. At 960,000 it does not. Before, 12,000 checkpoints of a few writes each
   could be enough.
+- The estimate must also stay near the same when the tables get their first statistics. Postgres plans a
+  statement anew at each execution while the cached plan's estimate is above the average of those before, and
+  this one takes about 0.1 ms longer to plan than the walk. A test counts the plans.
 - No id may pass through a column of the recursion that began as a constant: PostgreSQL refuses that when
   the id columns have a collation of their own.
 - The statement is close to the 4,096 bytes that psycopg remembers the parse of
