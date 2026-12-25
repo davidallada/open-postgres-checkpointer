@@ -364,7 +364,7 @@ it does after `post_fork`. Use threads instead: `gunicorn -k gthread --threads 8
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
   `subgraph.invoke()`, and `asyncio.to_thread(graph.get_state, config)` works, as with
   `AsyncPostgresSaver`. On the event loop's own thread every synchronous method raises
-  `CheckpointerError` and names the method to await; upstream's `put` and `put_writes` hang there, and
+  `CheckpointerError` and names the async one to use; upstream's `put` and `put_writes` hang there, and
   its other methods raise `asyncio.InvalidStateError`
   ([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)).
   Never call `asyncio.run(subgraph.ainvoke())` in such a tool: the saver's pool belongs to the

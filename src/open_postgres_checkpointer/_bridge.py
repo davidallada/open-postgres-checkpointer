@@ -129,9 +129,14 @@ class SaverLoop:
             here = None
         # a loop that no longer runs gives way to this one at the next async call
         if here is not None and (loop is None or here is loop or not loop.is_running()):
+            instead = (
+                "loop over alist() with async for"
+                if name == "alist"
+                else f"await {name}()"
+            )
             msg = (
                 "a synchronous call to the async saver on its event loop's own thread would "
-                f"wait for itself forever: await {name}() there, or the graph's async "
+                f"wait for itself forever: {instead} there, or use the graph's async "
                 "methods, such as graph.ainvoke()"
             )
             raise CheckpointerError(msg)

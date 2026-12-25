@@ -48,6 +48,13 @@ _CALLS: dict[str, Callable[[AsyncOpenPostgresCheckpointer], object]] = {
 each_method = pytest.mark.parametrize("name", _CALLS)
 
 
+def _instead(name: str) -> str:
+    """What the error of a call on the loop's own thread says to write, as a pattern."""
+    if name == "alist":  # an async iterator, which cannot be awaited
+        return r"forever: loop over alist\(\) with async for there"
+    return rf"forever: await {name}\(\) there"
+
+
 def _saver() -> AsyncOpenPostgresCheckpointer:
     return AsyncOpenPostgresCheckpointer(cast("Any", OpenPool()))
 
@@ -95,7 +102,7 @@ async def test_a_call_on_the_loops_own_thread_names_the_method_to_await(
     name: str,
 ) -> None:
     async with _saver() as saver:
-        with pytest.raises(CheckpointerError, match=rf"await {name}\(\)"):
+        with pytest.raises(CheckpointerError, match=_instead(name)):
             _CALLS[name](saver)
 
 
@@ -532,7 +539,7 @@ def test_a_call_on_the_thread_of_a_newer_loop_names_the_method_to_await(
     saver = asyncio.run(build())
 
     async def call() -> None:
-        with pytest.raises(CheckpointerError, match=rf"await {name}\(\)"):
+        with pytest.raises(CheckpointerError, match=_instead(name)):
             _CALLS[name](saver)
         await saver.aclose()
 
