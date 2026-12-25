@@ -15,6 +15,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   later versions.
 - The sync saver works in an `atexit` hook, and in a thread that goes on after the main one. There
   `get_state`, `update_state` and `list` raised `RuntimeError: cannot schedule new futures after shutdown`.
+  A new connection to a host name still fails there: give the server's address too, as `hostaddr` in the
+  connection string ([ADR-0095](docs/adr/0095-codec-work-on-the-loop-at-exit.md)).
 - Leaving the block of `AsyncOpenPostgresCheckpointer` no longer hangs while calls of its synchronous
   methods hold every thread of asyncio's default executor.
 - `OpenPostgresCheckpointer` raises `CheckpointerError` where it hung without an error under gevent

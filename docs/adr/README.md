@@ -143,3 +143,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0087](0087-bulk-commands-go-on-past-a-thread.md) | Bulk commands go on past a thread they cannot finish | Proposed |
 | [0088](0088-status-checks-what-a-save-needs.md) | The database status checks the privileges a save needs | Accepted |
 | [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Proposed |
+| [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Proposed |

@@ -77,7 +77,7 @@ Rules a change must keep
    (``aexport_thread``, ``aget_latest_tuples``, ``aget_channel_history``) decode on
    ``asyncio.to_thread`` instead, so they do not hold up live puts and reads. After the main
    thread has ended there is no codec thread, and its work runs on the event loop
-   (``_refused_at_exit``).
+   (``_refused_at_exit``, ADR-0095). A new connection to a host name fails there.
 
 More: docs/architecture.md and docs/adr/.
 """
