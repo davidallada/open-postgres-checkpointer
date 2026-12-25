@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On a connection whose `client_encoding` is `SQL_ASCII`, `setup()` names the encoding and the
+  remedy (`client_encoding=utf8`). It failed with `function set_config(bytea, unknown, boolean) does
+  not exist`.
 - A connection string given in the wrong place (`opc <url> status`, or twice) is no longer printed
   with its password by the argument error. Every command leaves it out.
 - `opc rehydrate`, `opc compact` and `opc calibrate` take `--prepare-threshold`, as the other commands

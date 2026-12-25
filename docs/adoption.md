@@ -70,7 +70,9 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
    row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
    `UniqueViolation`; ours retries for up to 120 seconds, then raises `MigrationError`. Run
-   `setup()` again on whichever failed.
+   `setup()` again on whichever failed. On a `SQL_ASCII` database `setup()` refuses a connection
+   without `client_encoding=utf8`: add it to every connection string. Such a database takes only ASCII
+   text in the JSON columns (metadata, and strings and numbers stored inline), with upstream's saver too.
 2. **Deploy with `full_copies_only=True` everywhere.** In that mode every row the saver writes is
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
