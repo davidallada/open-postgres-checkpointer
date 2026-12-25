@@ -184,6 +184,10 @@ class SaverLoop:
             if not loop.is_closed():
                 future.cancel()
             raise
+        finally:
+            # An error's traceback holds this frame: with ``future``, which has the error, that
+            # is a cycle, and the call's whole state would stay in memory until gc runs.
+            del future
 
 
 async def _contained(call: Callable[[], Coroutine[Any, Any, _T]]) -> _T:

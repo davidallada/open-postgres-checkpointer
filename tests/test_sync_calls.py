@@ -312,6 +312,29 @@ def test_a_call_cancelled_on_the_loop_raises_an_error_langgraph_does_not_drop(
         saver.get_tuple(_CONFIG)
 
 
+@pytest.mark.usefixtures("no_collector")
+def test_a_failed_call_is_freed_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As in the sync saver, see ``tests/test_sync_hazards.py``."""
+
+    class State:
+        pass
+
+    states: list[weakref.ref[State]] = []
+
+    async def save() -> None:
+        state = State()
+        states.append(weakref.ref(state))
+        raise ValueError
+
+    _answers(monkeypatch, save)
+    with _saver_on_a_loop() as (saver, loop):
+        with pytest.raises(ValueError):  # noqa: PT011 -- the one raised above
+            saver.get_tuple(_CONFIG)
+        # after it, the loop is done with the call
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=10)
+        assert [state() for state in states] == [None]
+
+
 def test_an_exit_in_the_callers_code_reaches_the_caller_and_not_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

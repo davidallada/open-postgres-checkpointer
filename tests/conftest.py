@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 from typing import TYPE_CHECKING
@@ -12,7 +13,7 @@ from open_postgres_checkpointer._connection import new_event_loop
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Generator, Mapping
 
 if sys.platform == "win32":
 
@@ -30,6 +31,14 @@ def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
     throwaway repositories a test creates."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+@pytest.fixture
+def no_collector() -> Generator[None]:
+    """Keep the garbage collector from freeing what a reference cycle holds."""
+    gc.disable()
+    yield
+    gc.enable()
 
 
 class OpenPool:

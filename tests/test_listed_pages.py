@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -38,13 +37,6 @@ def _closing_executor() -> Generator[tuple[ThreadPoolExecutor, Callable[[], None
     with ThreadPoolExecutor(1) as executor:
         executor.submit(busy.wait, _TIMEOUT)
         yield executor, close
-
-
-@pytest.fixture
-def no_collector() -> Generator[None]:
-    gc.disable()
-    yield
-    gc.enable()
 
 
 def _page(values: str) -> Iterator[Any]:

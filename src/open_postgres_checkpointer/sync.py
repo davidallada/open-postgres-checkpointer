@@ -448,6 +448,10 @@ def _run_on(
         # an interrupted caller (Ctrl-C) must not leave its statement running to commit
         future.cancel()
         raise
+    finally:
+        # An error's traceback holds this frame: with ``future``, which has the error, that is
+        # a cycle, and the call's whole state would stay in memory until gc runs.
+        del future
 
 
 async def _tracked(coro: Coroutine[Any, Any, _T], calls: set[asyncio.Task[Any]]) -> _T:
@@ -460,6 +464,7 @@ async def _tracked(coro: Coroutine[Any, Any, _T], calls: set[asyncio.Task[Any]])
         raise _Exit(e) from None
     finally:
         calls.discard(task)
+        del task  # it has the error, see _run_on
 
 
 def _run_loop(

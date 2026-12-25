@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A failed call of the sync saver, or of the async saver's synchronous methods, no longer keeps its whole
+  state in memory until Python's garbage collector runs. 30 failed saves of a 20 MB state held 1.1 GB.
 - Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
   puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
   after each checkpoint that takes longer.
