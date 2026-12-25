@@ -6,6 +6,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A long chat takes less disk: with messages of 600 characters, all tables and indexes together take 23 %
+  less for 400 messages and 37 % less for 800. The patches between two full copies repeat each other, and
+  the saver now writes the next full copy once they have repeated as many bytes as it takes. It counts in
+  memory: a process that does not keep a thread's base between turns stores what it did before. A value of
+  which a part is taken out for some steps and put back can take more
+  ([ADR-0090](docs/adr/0090-a-new-base-once-its-patches-repeat-its-size.md)).
+
 ### Fixed
 
 - `rehydrate` no longer stops at a value, patch or pending write that does not decompress. One such row

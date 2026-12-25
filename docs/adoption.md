@@ -723,7 +723,8 @@ refuses calls in child processes with `CheckpointerError`.
   which writes plain upstream-readable rows). By default (`DEFAULT_PATCH_CONFIG`), values under 256
   bytes stay plain (`min_compress_bytes=256`), values under 1 KiB are compressed but never patched
   (`min_patch_bytes=1024`), and patches are kept when at most 25% of their base's stored size
-  (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
+  (`patch_fraction=0.25`) and until the saver has counted that those on one base repeat as many bytes as it takes
+  ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
   every reader decodes stored values from their type tags regardless of the writer's thresholds
   ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)). On a `DeltaChannel` graph with
   many threads on one saver, `min_compress_bytes=1024` gave 6 to 10 % more turns/s for about 5 % more disk
@@ -1255,6 +1256,9 @@ recommended configuration. The text output gives root and subgraph totals and th
 with the most stored bytes; `--json` and `CorpusStats.channel_bytes` list every channel. Both the
 projection and the recommended configuration use zstd level 3, whatever level your savers write
 with; keep another one with `dataclasses.replace(report.recommended_config, compression_level=N)`. The
+replay stores each thread as one process that keeps the thread's base in memory between turns. If yours do not
+(a new process for each turn, or turns spread over many), keep `patch_fraction` at its default when the report
+recommends a higher one ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)). The
 breakdown describes the sample: when `--max-bytes` cut a thread, it covers the shared early
 checkpoint prefix of each cut thread, not the whole database.
 
@@ -1453,8 +1457,10 @@ What the saver stores beside upstream's rows:
   start with `opc:`, and a custom serde's must not: the saver refuses such a value with
   `CheckpointerError` before writing anything. Values under 256 bytes, values zstd does not shrink, and every value written
   in full-copies mode keep the serde's own type and bytes, as upstream writes them. A value of
-  1 KiB and up is stored as a patch when the saver holds a base for it and the patch is at most a
-  quarter of the base's stored size. Pending writes are compressed by the same rule, never patched.
+  1 KiB and up is stored as a patch when the saver holds a base for it, the patch is at most a
+  quarter of the base's stored size, and what the saver has counted the patches on that base to repeat
+  ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)) is within that size.
+  Pending writes are compressed by the same rule, never patched.
 - **Tables.** `opc_blob_patch` names each patch's base, which is always a full copy, so a read
   applies at most one patch (index `opc_blob_patch_base`). `opc_patching_off` holds `rehydrate`'s
   switch. `opc_thread_head` and the sequence `opc_head_seq` hold each thread's head and

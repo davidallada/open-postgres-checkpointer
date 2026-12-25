@@ -153,7 +153,7 @@ checkpoint_blobs
   v1 (base)   ──► opc:zstd:msgpack         (compressed full copy + zstd checksum)
   v2 (patch)  ──► opc:zstd-patch:msgpack   (small delta against v1; 1 hop to decode)
   v3 (patch)  ──► opc:zstd-patch:msgpack   (small delta against v1; still 1 hop)
-  vN (new)    ──► opc:zstd:msgpack         (new base once patch > 25% of base size)
+  vN (new)    ──► opc:zstd:msgpack         (new base once patches repeat its size)
 ```
 
 - **Wire-skip warm reads:** An in-memory LRU `BaseCache` (64 MiB default) caches base bytes and `ZstdDict` prefixes so warm reads skip re-fetching the base blob over the wire.
