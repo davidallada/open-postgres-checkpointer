@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from langgraph.checkpoint.postgres.base import BasePostgresSaver
 from psycopg.errors import LockNotAvailable
@@ -57,6 +57,7 @@ async def test_migrate_logs_warning_when_retrying_on_table_lock(
 
     class _FakeConn:
         closed = False
+        info = MagicMock()
 
         def cursor(self, **_kwargs: Any) -> _FakeCursor:
             return _FakeCursor()

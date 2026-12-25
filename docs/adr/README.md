@@ -120,7 +120,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0062](0062-rewind-thread.md) | Rewind a thread in place by deleting what came after | Proposed |
 | [0063](0063-namespaces-and-branches.md) | Reads for a thread's namespaces and branches | Proposed (amended by [ADR-0069](0069-branch-configs-carry-the-token.md)) |
 | [0064](0064-checkpoint-at-a-time.md) | The checkpoint a thread had at a time is found by `ts`, not by id | Proposed |
-| [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Proposed |
+| [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Proposed (amended by [ADR-0092](0092-kept-threads-do-not-count.md)) |
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |
 | [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Proposed |
 | [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Proposed |
@@ -133,7 +133,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0076](0076-deleting-the-newest-run-moves-the-fence.md) | Deleting a thread's newest run moves the fence | Accepted |
 | [0077](0077-a-subgraphs-own-history-outlives-its-run.md) | A subgraph's own history outlives the run that stored it | Accepted |
 | [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |
-| [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed (extended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
+| [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed (extended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md), amended by [ADR-0092](0092-kept-threads-do-not-count.md)) |
 | [0080](0080-a-patch-names-the-row-it-was-made-against.md) | A patch is stored only on the row it was made against | Accepted |
 | [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Proposed |
 | [0083](0083-sync-calls-on-the-async-saver.md) | The async saver answers synchronous calls from other threads | Accepted |
@@ -142,4 +142,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0086](0086-values-jsonb-refuses-go-to-blobs.md) | Text with a NUL and floats that are not finite are stored as blobs | Proposed |
 | [0087](0087-bulk-commands-go-on-past-a-thread.md) | Bulk commands go on past a thread they cannot finish | Proposed (extended by [ADR-0093](0093-rehydrate-goes-on-past-a-damaged-row.md)) |
 | [0088](0088-status-checks-what-a-save-needs.md) | The database status checks the privileges a save needs | Accepted |
+| [0092](0092-kept-threads-do-not-count.md) | A thread the archive keeps does not count towards `max_threads` | Proposed |
 | [0093](0093-rehydrate-goes-on-past-a-damaged-row.md) | `rehydrate` goes on past a row that does not decode | Proposed |

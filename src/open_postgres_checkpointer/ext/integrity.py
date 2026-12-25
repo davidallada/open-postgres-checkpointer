@@ -39,6 +39,8 @@ ProblemKind = Literal[
     "no-side-row",
     "side-row-not-patch",
     "side-row-no-value",
+    "not-found-by-key",
+    "duplicate-key",
 ]
 
 
@@ -52,11 +54,16 @@ class VerifyProblem:
 
     - `damaged`: the stored bytes do not decode, or a patch does not fit its base's bytes.
     - `damaged-base`: a patch whose base does not decode.
-    - `missing-base`: a patch whose base has no row.
+    - `missing-base`: a patch whose base is not found: it has no row, or a damaged index
+      hides it.
     - `base-is-patch`: a patch whose base is itself a patch.
     - `no-side-row`: a patch for which `opc_blob_patch` names no base.
     - `side-row-not-patch`: an `opc_blob_patch` row for a value that is not a patch.
-    - `side-row-no-value`: an `opc_blob_patch` row for a value that has no row."""
+    - `side-row-no-value`: an `opc_blob_patch` row for a value that has no row.
+    - `not-found-by-key`: a row seen in its thread but not found by its key, so its bytes
+      were not checked: an index of its table is damaged, which `REINDEX` repairs.
+    - `duplicate-key`: two or more rows have this key, and only one was checked: the primary
+      key is damaged. Delete all but one, then `REINDEX` the table."""
     thread_id: str
     checkpoint_ns: str
     channel: str
@@ -99,8 +106,22 @@ class _Table(NamedTuple):
         [str, Sequence[DictRow], Mapping[tuple[Any, ...], DictRow]],
         list[VerifyProblem],
     ]
-    """A batch's problems, from the thread, the batch's key rows, and each fetched row by
-    key."""
+    """The problems of a batch's rows that were found: from the thread, their key rows, and
+    each fetched row by key."""
+
+
+def _problem(kind: ProblemKind, thread_id: str, row: DictRow) -> VerifyProblem:
+    """``kind`` at ``row``, a stored value's or a pending write's."""
+    return VerifyProblem(
+        kind,
+        thread_id,
+        row["checkpoint_ns"],
+        row["channel"],
+        version=row.get("version"),
+        checkpoint_id=row.get("checkpoint_id"),
+        task_id=row.get("task_id"),
+        idx=row.get("idx"),
+    )
 
 
 def _is_patch(typ: str | None) -> bool:
@@ -135,16 +156,13 @@ def _check_values(
     problems: list[VerifyProblem] = []
 
     def report(kind: ProblemKind, key: DictRow) -> None:
-        problems.append(
-            VerifyProblem(
-                kind, thread_id, key["checkpoint_ns"], key["channel"], key["version"]
-            )
-        )
+        problems.append(_problem(kind, thread_id, key))
 
     # values that follow each other on one base share its decoded bytes, one base at a time
     for (ns, channel, base_version), group in groupby(
         batch, key=lambda r: (r["checkpoint_ns"], r["channel"], r["base_version"])
     ):
+        base_row = rows.get((ns, channel, base_version))
         base: zstd.ZstdDict | None = None
         base_built = False
         for key in group:
@@ -158,14 +176,14 @@ def _check_values(
             elif base_version is None:
                 report("no-side-row", key)
                 continue
-            elif key["base_type"] is None:
+            elif base_row is None:
                 report("missing-base", key)
                 continue
-            elif _is_patch(key["base_type"]):
+            elif _is_patch(base_row["type"]):
                 report("base-is-patch", key)
                 continue
             elif not base_built:
-                base = _base_dict(rows[ns, channel, base_version])
+                base = _base_dict(base_row)
                 base_built = True
             if _is_patch(typ) and base is None:
                 report("damaged-base", key)
@@ -180,15 +198,7 @@ def _check_writes(
     rows: Mapping[tuple[Any, ...], DictRow],
 ) -> list[VerifyProblem]:
     return [
-        VerifyProblem(
-            "damaged",
-            thread_id,
-            row["checkpoint_ns"],
-            row["channel"],
-            checkpoint_id=row["checkpoint_id"],
-            task_id=row["task_id"],
-            idx=row["idx"],
-        )
+        _problem("damaged", thread_id, row)
         for row in rows.values()
         if not _decodes(row["type"], row["blob"], None)
     ]
@@ -225,8 +235,17 @@ async def _check_table(
     ):
         async for batch in batches:
             rows = await portability._fetch_batch(cur, table, thread_id, batch)  # pyright: ignore[reportPrivateUsage]
+            found: list[DictRow] = []
+            for key in batch:
+                if key["copies"] > 1:
+                    problems.append(_problem("duplicate-key", thread_id, key))
+                # a side row without its value has no row to find, and a kind of its own
+                if key["copies"] == 0 or portability._key(table, key) in rows:  # pyright: ignore[reportPrivateUsage]
+                    found.append(key)
+                else:
+                    problems.append(_problem("not-found-by-key", thread_id, key))
             # a worker thread, as in aexport_thread
-            problems += await asyncio.to_thread(table.check, thread_id, batch, rows)
+            problems += await asyncio.to_thread(table.check, thread_id, found, rows)
             # a side row alone, or a plain value's, is a problem but no value of ours
             checked += sum(
                 1
@@ -258,6 +277,10 @@ async def averify(
     - A value whose row is missing altogether. LangGraph itself writes checkpoints that
       name a version with no stored value, so this cannot be told from a lost row; a run
       then goes on silently with that channel missing.
+    - A row or a whole thread that a damaged index hides from the scan too, not only from
+      the read by key. An operating system upgrade, or a failover to a host with another C
+      library, can change how text sorts, which damages indexes on it: `REINDEX` the
+      tables first, then check.
 
     It only reads, so it also runs on a hot standby, and beside live savers: each thread is
     read in one `REPEATABLE READ, READ ONLY` snapshot of its own. It needs no `setup()` of

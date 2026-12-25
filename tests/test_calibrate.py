@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import json
 import random
+import sys
 from typing import Any
 
 import psycopg
@@ -937,6 +939,24 @@ def test_cli_uses_psycopg_event_loop_factory(monkeypatch: pytest.MonkeyPatch) ->
 
     calibrate_module.main(["dbname=x"])
     assert ran_on == made
+
+
+def test_a_report_the_console_cannot_encode_is_printed_with_escapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = dataclasses.replace(_dummy_report(), notes=("a \u2014 b",))
+
+    def calibrated(*_: object, **__: object) -> CalibrationReport:
+        return report
+
+    monkeypatch.setattr(calibrate_module, "calibrate_sync", calibrated)
+    out = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(out, encoding="latin-1"))
+
+    calibrate_module.main(["dbname=x"])
+
+    sys.stdout.flush()
+    assert b"a \\u2014 b" in out.getvalue()
 
 
 def test_calibrate_sync_forwards_its_arguments_and_returns_the_report(
