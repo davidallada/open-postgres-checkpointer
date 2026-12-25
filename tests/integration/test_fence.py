@@ -29,9 +29,11 @@ from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY, _mint_head_token
 
 from ._lifecycle import (
     META,
+    TABLES,
     barrier,
     config,
     continuing_config,
+    counts,
     execute,
     fetch,
     head_row,
@@ -126,6 +128,32 @@ async def test_e2_3_the_same_race_on_an_adopted_thread_with_no_head_row(
     assert (await head_row(db, "t") or (None,))[0] == "a1"
 
 
+async def test_two_resumes_writing_at_once_to_a_thread_with_no_head_row_admit_one(
+    racing: Racing, db: str
+) -> None:
+    """Both find no head row, so the second meets the row the first is still making and
+    must be judged against it."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
+    read_a = await read_config(racing, "t")
+    read_b = await read_config(racing, "t")
+
+    await install_barrier(db, "checkpoint_writes", "t")
+    async with barrier(db) as held:
+        first = asyncio.create_task(racing.aput_writes(read_a, [("m", "a")], "task"))
+        await held.reached()
+        second = asyncio.create_task(racing.aput_writes(read_b, [("m", "b")], "task"))
+        await held.reached(2)  # the second waits on the first's head row
+        await held.release()
+        await first
+        with pytest.raises(ThreadConflictError):
+            await second
+
+    got = await racing.aget_tuple(config("t"))
+    assert got is not None
+    assert got.pending_writes == [("task", "m", "a")]
+
+
 async def test_e2_4_a_run_resuming_from_a_checkpoint_upstream_wrote_after_our_head_is_admitted(
     racing: Racing, db: str
 ) -> None:
@@ -156,8 +184,9 @@ async def test_e2_5_a_run_that_read_before_delete_thread_is_refused_before_and_a
     assert await root_ids(db, "t") == ["10"]
 
 
+@pytest.mark.parametrize("copied", [False, True], ids=["no-copy", "copy-left"])
 async def test_a_run_that_read_an_adopted_thread_is_refused_after_delete_thread(
-    racing: Racing, db: str
+    racing: Racing, db: str, copied: bool
 ) -> None:
     """Generation 0 cannot tell a deleted thread from one only upstream wrote; the read
     checkpoint being gone can. A fenced write is refused immediately, and even if an
@@ -165,9 +194,12 @@ async def test_a_run_that_read_an_adopted_thread_is_refused_after_delete_thread(
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
     stale = await read_config(racing, "t")
+    if copied:  # the copy holds the checkpoint id the run read
+        await racing.acopy_thread("t", "backup")
     await racing.adelete_thread("t")
     with pytest.raises(ThreadConflictError):
         await racing.aput_writes(stale, [("m", "v")], "task-1")
+    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
     await racing.aput_writes(config("t", "01"), [("m", "v")], "task-1")
 
     with pytest.raises(ThreadConflictError):

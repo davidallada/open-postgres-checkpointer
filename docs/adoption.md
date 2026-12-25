@@ -371,8 +371,10 @@ such check, and hangs under gevent on those later releases. A few partial patche
   A new thread's first turn is not fenced. It has no checkpoint to read, so its saves are admitted
   until it ends. A second run that starts in that time can be stored too, without an error, and one
   of the two messages is then missing from the thread, as with upstream's saver
-  ([ADR-0017](adr/0017-fence-scope.md)). If a double click, a webhook retry or a quick second
-  message can do that, let your application start no run on a new thread before the first has ended.
+  ([ADR-0017](adr/0017-fence-scope.md)). A `DeltaChannel` can instead hold what both runs added, when
+  the second goes on from a checkpoint of the first with `durability="exit"`. If a double click, a
+  webhook retry or a quick second message can do that, let your application start no run on a new
+  thread before the first has ended.
 - **A graph called on the same thread from inside a node.** When a node or a tool runs a second
   graph, or `update_state`, on the `thread_id` its own run is on, that is another writer to the
   fence. One of the two raises `ThreadConflictError`: the outer run at its next save, or the inner

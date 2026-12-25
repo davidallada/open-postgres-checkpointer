@@ -18,6 +18,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 
+from ._lifecycle import put_values
 from .conftest import checkpoint_key, without_token
 
 if TYPE_CHECKING:
@@ -130,4 +131,28 @@ async def test_delta_history_of_every_delta_checkpoint_matches_upstreams(
         "seed-delta",
         "delta-01",
         "delta-02",
+    }
+
+
+async def test_ordinary_writes_a_task_sends_twice_keep_the_first_as_upstreams_do(
+    db: str,
+) -> None:
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours,
+        AsyncPostgresSaver.from_conn_string(db) as upstream,
+    ):
+        at = await put_values(upstream, "t", "01", {"m": [1]})
+        read = await ours.aget_tuple(at)
+        assert read is not None
+
+        for saver, task in ((upstream, "theirs"), (ours, "ours")):
+            await saver.aput_writes(read.config, [("log", "first")], task)
+            await saver.aput_writes(read.config, [("log", "second")], task)
+
+        after = await ours.aget_tuple(at)
+    assert after is not None
+    assert after.pending_writes is not None
+    assert {task: value for task, _, value in after.pending_writes} == {
+        "theirs": "first",
+        "ours": "first",
     }

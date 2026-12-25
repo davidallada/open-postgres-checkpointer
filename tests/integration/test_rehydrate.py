@@ -13,6 +13,7 @@ import logging
 import random
 import re
 import textwrap
+import threading
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import LockNotAvailable, SerializationFailure
@@ -510,6 +512,80 @@ async def test_rehydrate_does_not_wait_for_a_transaction_in_another_database(
         await elsewhere.execute("SELECT 1")  # left idle in a transaction
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
             await rehydrate(db)
+
+
+async def test_rehydrate_ends_though_the_database_is_never_without_a_transaction(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only transactions older than the switch can write a patch, so one that starts
+    later must not be waited for: a busy application always has one open."""
+    real = AsyncCursor.execute
+    async with (
+        await AsyncConnection.connect(db) as older,
+        await AsyncConnection.connect(db) as newer,
+    ):
+        await older.execute("SELECT 1")  # left idle in a transaction
+        handed_over = False
+
+        async def hand_over(cur: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal handed_over
+            result = await real(cur, query, *args, **kwargs)
+            if query is _sql.OLDER_TRANSACTIONS_SQL and not handed_over:
+                handed_over = True
+                # the next transaction starts before the one rehydrate saw ends
+                await newer.execute("SELECT 1")
+                await older.commit()
+            return result
+
+        monkeypatch.setattr(AsyncCursor, "execute", hand_over)
+        async with asyncio.timeout(30):  # a hang guard, not a latency claim
+            await rehydrate(db)
+
+        assert handed_over
+        assert newer.info.transaction_status is TransactionStatus.INTRANS
+
+
+class _Held(JsonPlusSerializer):
+    """Serializing a list that starts with "slow" waits until ``go`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reached, self.go = threading.Event(), threading.Event()
+
+    def dumps_typed(self, obj: Any) -> tuple[str, bytes]:
+        if isinstance(obj, list) and obj and obj[0] == "slow":
+            self.reached.set()
+            self.go.wait(30)  # a hang guard, not a latency claim
+        return super().dumps_typed(obj)
+
+
+async def test_a_put_that_is_serializing_when_another_chat_meets_the_switch_is_stored(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """The put meant to fetch its parent's base, and by the time its value is serialized
+    this process no longer patches."""
+    await put_values(ours, "a", "01", {"m": messages(20)})
+    b = await put_values(ours, "b", "01", {"m": messages(20)})
+    value = ["slow", *messages(21)]
+    serde = _Held()
+    # a saver that holds no base
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
+        await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+        slow = asyncio.create_task(
+            put_values(saver, "a", "02", {"m": value}, parent="01")
+        )
+        try:
+            assert await asyncio.to_thread(serde.reached.wait, 30)
+            # small enough to compress on the event loop, so it does not wait for `slow`
+            await saver.aput_writes(b, [("m", messages(10))], "task")
+            assert saver._codec_state.patching_off
+        finally:
+            serde.go.set()
+        await slow
+
+        read = await saver.aget_tuple(config("a"))
+    assert read is not None
+    assert read.checkpoint["channel_values"]["m"] == value
 
 
 async def test_the_command_line_runs_a_dry_run(
@@ -1010,12 +1086,21 @@ async def test_partitions_share_the_blocks_of_one_scan(fresh_db: str) -> None:
     assert blocks.step == rehydrate_module._SCAN_BLOCKS // parent_and_partitions
 
 
-@pytest.mark.parametrize("ours", ["patches", "patches, full copies and writes"])
+@pytest.mark.parametrize(
+    ("ours", "scan_blocks"),
+    [
+        ("patches", rehydrate_module._SCAN_BLOCKS),
+        ("patches, full copies and writes", rehydrate_module._SCAN_BLOCKS),
+        # fewer blocks in a scan than the parent and its four partitions
+        ("patches", 4),
+    ],
+)
 async def test_rehydrate_of_partitioned_tables_rewrites_each_row_of_ours_and_no_other(
-    fresh_db: str, ours: str
+    fresh_db: str, ours: str, scan_blocks: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An adopter's own partitions: each has a row at the ``ctid`` of the row a batch
     rewrites, and the parent that rehydrate names has no blocks."""
+    monkeypatch.setattr(rehydrate_module, "_SCAN_BLOCKS", scan_blocks)
     rng = random.Random(1)
 
     def body() -> bytes:

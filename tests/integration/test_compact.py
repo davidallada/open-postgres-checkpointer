@@ -407,6 +407,17 @@ async def _plain_blobs(db: str) -> list[tuple[Any, ...]]:
     )
 
 
+async def test_compact_goes_through_every_page_of_candidate_threads(
+    fresh_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(compact_module, "_THREAD_PAGE_SIZE", 2)
+    await _plain_threads(fresh_db, "a", "b", "c", "d", "e")
+
+    report = await compact(fresh_db)
+
+    assert (report.threads_compacted, report.has_more) == (5, False)
+
+
 #: The third of a thread's five values: with `batch_bytes=1` a batch is one value, so two
 #: are committed before the batch that waits for this row.
 _HOLD_BAD = """SELECT FROM checkpoint_blobs

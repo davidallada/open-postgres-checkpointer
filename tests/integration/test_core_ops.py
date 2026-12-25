@@ -604,6 +604,7 @@ async def test_a_pre_v4_checkpoint_reads_its_parents_pending_sends_like_upstream
     # by task path, which here is not the order of the task ids
     await ours_full.aput_writes(parent, [(TASKS, "send-b")], "ta", "~1")
     await ours_full.aput_writes(parent, [(TASKS, "send-a")], "tb", "~0")
+    await ours_full.aput_writes(parent, [("m", ["not a send"])], "tc")
     # `__pregel_tasks` gets the highest version, so two channels with different ones
     old = new_checkpoint("02", {}, {"m": "1", "n": "2"})
     old["v"] = 3

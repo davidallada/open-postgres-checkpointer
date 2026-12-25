@@ -808,6 +808,10 @@ async def paused_before(
     class Pausing(AsyncCursor[Any]):
         async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
             if is_statement(query, statement):
+                # in a pipeline the statements before it may still be on their way, and with
+                # them the locks a test counts on; SHOW, unlike SELECT, takes no snapshot
+                sent = await self.connection.execute("SHOW server_version")
+                await sent.fetchone()
                 arrived.set()
                 await go.wait()
             return await super().execute(query, *args, **kwargs)
