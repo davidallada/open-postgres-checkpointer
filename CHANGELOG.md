@@ -47,6 +47,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   key holds on Postgres 18, and list it in `failed`. `RestrictViolation` ended the call, and every run
   left another bundle of a thread that still existed
   ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `rehydrate` no longer stops at a value, patch or pending write that does not decompress. One such row
+  ended it and every rerun, and the threads after it stayed unreadable to
+  `langgraph-checkpoint-postgres`. It now rewrites every other row, leaves the damaged ones as they are,
+  then raises `PatchError` and names them. `--dry-run` reports its figures beside a damaged row and warns
+  about it ([ADR-0093](docs/adr/0093-rehydrate-goes-on-past-a-damaged-row.md)).
 - `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
   run had called the subgraph, its next call began from nothing, and one already going on from it could lose
   its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest

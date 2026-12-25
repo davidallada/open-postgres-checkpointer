@@ -218,8 +218,10 @@ patch's side row in the same statement ([compatibility.md](../compatibility.md))
    to `repeatable read` or `serializable`. Peak memory is 4× the batch, or 6× where the values
    compress poorly (measured with batches of 32 to 475 MiB), from the decoded values, psycopg's joined array parameter and libpq's send
    buffer. A row a put or delete changed since the scan is left for the next run. An interrupted run
-   leaves every value readable; a rerun continues.
-4. It checks that no side row and no tagged value or pending write is left. Our tables (`opc_*`),
+   leaves every value readable; a rerun continues. A row that does not decode stays as it is, and the
+   run goes on ([ADR-0093](../adr/0093-rehydrate-goes-on-past-a-damaged-row.md)).
+4. It checks that no side row and no tagged value or pending write is left, and raises if one is, naming
+   up to 20 of those that do not decode. Our tables (`opc_*`),
    sequence (`opc_head_seq`) and listing index (`opc_checkpoints_root_latest`) stay until dropped
    by hand ([Rolling back](../rollback.md#dropping-our-tables)). Nothing turns the switch off; a
    database rehydrated and then meant to store patches again needs that row deleted by hand.

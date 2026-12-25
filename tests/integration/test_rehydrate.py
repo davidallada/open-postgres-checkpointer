@@ -11,6 +11,7 @@ import ast
 import asyncio
 import logging
 import random
+import re
 import textwrap
 import uuid
 from dataclasses import replace
@@ -21,7 +22,7 @@ import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import SerializationFailure
+from psycopg.errors import LockNotAvailable, SerializationFailure
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
@@ -35,6 +36,7 @@ from open_postgres_checkpointer import rehydrate as rehydrate_module
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    PATCH_TYPE,
     all_read_back,
     config,
     execute,
@@ -47,6 +49,7 @@ from ._lifecycle import (
     put_values,
     rows_scanned,
     step_value,
+    stored_forms,
     wait_for_lock,
 )
 from .conftest import (
@@ -1147,3 +1150,390 @@ async def test_rehydrate_reads_the_patch_rows_once(db: str) -> None:
 
     assert report.patches == 4_800 + 19_800
     assert await rows_scanned(db, "opc_blob_patch") - before <= 1.5 * report.patches
+
+
+# ── rows that do not decode (ADR-0093) ──────────────────────────────────────
+
+_FLIP = "blob = set_byte(blob, length(blob) / 2, get_byte(blob, length(blob) / 2) # 1)"
+_NO_HEADER = "blob = overlay(blob PLACING '\\x0011'::bytea FROM 1)"
+
+
+def _hurt(version: LiteralString, change: LiteralString) -> LiteralString:
+    return f"UPDATE checkpoint_blobs SET {change} WHERE thread_id = 'bad' AND version = '{version}'"  # noqa: S608 -- fixed text
+
+
+# What is done to thread "bad", whose version 01 is a full copy and 02 to 04 patches on it,
+# and the versions that no longer decode.
+_DAMAGE: dict[str, tuple[LiteralString, list[str]]] = {
+    "a full copy": (_hurt("01", _FLIP), ["01", "02", "03", "04"]),
+    "a full copy's header": (_hurt("01", _NO_HEADER), ["01", "02", "03", "04"]),
+    "a patch": (_hurt("03", _FLIP), ["03"]),
+    "a patch's header": (_hurt("03", _NO_HEADER), ["03"]),
+    "a patch emptied": (_hurt("03", "blob = NULL"), ["03"]),
+    "a base now a short plain value": (
+        _hurt("01", "type = 'msgpack', blob = '\\x01'"),
+        ["02", "03", "04"],
+    ),
+    "a base now plain and empty": (
+        _hurt("01", "type = 'msgpack', blob = NULL"),
+        ["02", "03", "04"],
+    ),
+    "a base deleted": (
+        """SET session_replication_role = replica;  -- past the foreign key
+           DELETE FROM checkpoint_blobs WHERE thread_id = 'bad' AND version = '01'""",
+        ["02", "03", "04"],
+    ),
+    "a side row naming a patch as base": (
+        """UPDATE opc_blob_patch SET base_version = '02'
+           WHERE thread_id = 'bad' AND version = '03'""",
+        ["03"],
+    ),
+}
+
+
+async def _values_of_ours(uri: str) -> list[tuple[Any, ...]]:
+    """Every stored value still in our format, whole, with the base its side row names."""
+    return await fetch(
+        uri,
+        """SELECT thread_id, version, type, blob, p.base_version
+           FROM checkpoint_blobs LEFT JOIN opc_blob_patch p
+               USING (thread_id, checkpoint_ns, channel, version)
+           WHERE type LIKE 'opc:%' ORDER BY thread_id, version""",
+    )
+
+
+def _named(error: object) -> list[tuple[str, str]]:
+    """The thread and version of each stored value the message lists, a line for each."""
+    row = r"^  stored value \(thread_id='(\w+)', checkpoint_ns='', channel='m', version='(\w+)'\)"
+    return sorted(re.findall(row, str(error), re.MULTILINE))
+
+
+@pytest.mark.parametrize("batch_bytes", [rehydrate_module.DEFAULT_BATCH_BYTES, 1])
+@pytest.mark.parametrize("damage", _DAMAGE)
+async def test_a_row_that_does_not_decode_stays_and_every_other_one_is_rewritten(
+    db: str, ours: AsyncOpenPostgresCheckpointer, damage: str, batch_bytes: int
+) -> None:
+    for thread in ("a", "bad", "z"):
+        last = await grow(ours, thread, 4)
+        await ours.aput_writes(last, [("m", messages(9))], "task")
+    assert [t for _, t, _ in await stored_forms(db, "bad")][1:] == [PATCH_TYPE] * 3
+    statement, stay = _DAMAGE[damage]
+    await execute(db, statement)
+    left = [r for r in await _values_of_ours(db) if r[0] == "bad" and r[1] in stay]
+    assert len(left) == len(stay)
+
+    for _run in ("the first", "a rerun"):
+        with pytest.raises(PatchError) as raised:
+            await rehydrate(db, batch_bytes=batch_bytes)
+
+        assert _named(raised.value) == [("bad", version) for version in stay]
+        assert "still in this saver's format" not in str(raised.value)
+        assert await _values_of_ours(db) == left  # byte for byte
+        patches = sum(base is not None for *_, base in left)
+        assert await _ours_left(db) == (patches, len(left))  # so no pending write
+
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        for thread in ("a", "bad", "z"):
+            for step in (1, 2, 3, 4):
+                version = f"{step:02}"
+                read = upstream.aget_tuple(config(thread, f"c{version}"))
+                if thread == "bad" and version in stay:
+                    # loud, and only for the checkpoints that name the row
+                    with pytest.raises(NotImplementedError, match="opc:zstd"):
+                        await read
+                elif thread != "bad" or version != "01" or stay == ["03"]:
+                    tup = await read
+                    assert tup is not None
+                    assert tup.checkpoint["channel_values"]["m"] == step_value(step)
+                else:
+                    read.close()
+
+
+@pytest.mark.parametrize("change", [_FLIP, _NO_HEADER], ids=["bytes", "header"])
+async def test_a_pending_write_that_does_not_decode_stays_and_the_others_are_rewritten(
+    db: str, ours: AsyncOpenPostgresCheckpointer, change: LiteralString
+) -> None:
+    last = await grow(ours, "t", 2)
+    for task in ("a", "b", "c"):
+        await ours.aput_writes(last, [("m", messages(9)), ("n", messages(8))], task)
+    await execute(
+        db,
+        f"UPDATE checkpoint_writes SET {change} WHERE task_id = 'b' AND idx = 1",  # noqa: S608 -- fixed text
+    )
+    of_ours = (
+        "SELECT task_id, idx, type, blob FROM checkpoint_writes WHERE type LIKE 'opc:%'"
+    )
+    left = [r for r in await fetch(db, of_ours) if r[:2] == ("b", 1)]
+
+    for _run in ("the first", "a rerun"):
+        with pytest.raises(PatchError) as raised:
+            await rehydrate(db)
+
+        named = [line for line in str(raised.value).splitlines() if line[:2] == "  "]
+        assert len(named) == 1
+        assert named[0].startswith(
+            "  pending write (thread_id='t', checkpoint_ns='', checkpoint_id='c02', "
+            "task_id='b', idx=1): "
+        )
+        assert await fetch(db, of_ours) == left
+        assert await _ours_left(db) == (0, 1)
+
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        with pytest.raises(NotImplementedError, match="opc:zstd"):  # loud
+            await upstream.aget_tuple(last)
+        assert await upstream.aget_tuple(config("t", "c01")) is not None
+
+
+async def test_a_plain_value_under_a_side_row_is_named_and_not_touched(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """As a row restored from upstream's copy leaves it. docs/rollback.md: delete the side row."""
+    await grow(ours, "bad", 4)
+    await execute(db, _hurt("03", "type = 'msgpack', blob = '\\x01'"))
+
+    with pytest.raises(PatchError) as raised:
+        await rehydrate(db)
+
+    assert _named(raised.value) == [("bad", "03")]
+    assert [(v, t) for v, t, _ in await stored_forms(db, "bad")] == [
+        (f"{i:02}", "msgpack") for i in (1, 2, 3, 4)
+    ]
+    await execute(db, "DELETE FROM opc_blob_patch WHERE version = '03'")
+    await rehydrate(db)
+    assert await _ours_left(db) == (0, 0)
+
+
+async def test_each_row_beside_a_damaged_one_is_written_once(
+    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    last = await grow(ours, "bad", 4)
+    for task in ("a", "b", "c"):
+        await ours.aput_writes(last, [("m", messages(9))], task)
+    await execute(db, _hurt("03", _FLIP))
+    await execute(db, f"UPDATE checkpoint_writes SET {_FLIP} WHERE task_id = 'b'")  # noqa: S608 -- fixed text
+    statements = {
+        statement.format(locked=locked): key
+        for statement, key in (
+            (_sql.REHYDRATE_REWRITE_SQL, 3),  # its version
+            (_sql.REHYDRATE_REWRITE_WRITES_SQL, 3),  # its task
+        )
+        for locked in ("SKIP LOCKED", "")
+    }
+    written: list[str] = []
+    real = AsyncCursor.execute
+
+    async def record(cur: Any, query: Any, params: Any = None, **kw: Any) -> Any:
+        if query in statements:
+            written.extend(params[statements[query]])
+        return await real(cur, query, params, **kw)
+
+    monkeypatch.setattr(AsyncCursor, "execute", record)
+    with pytest.raises(PatchError):
+        await rehydrate(db)
+
+    assert sorted(written) == ["01", "02", "04", "a", "c"]
+
+
+async def test_damaged_rows_in_many_batches_and_scans_are_all_counted_and_some_named(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await execute(
+        db,
+        """INSERT INTO checkpoint_blobs
+           SELECT 'bad', '', 'm', lpad(i::text, 4, '0'), 'opc:zstd:bytes', %s
+           FROM generate_series(1, 1200) i""",
+        (_patch.compress(b"x" * 600),),
+    )
+    every_40th = "version::int % 40 = 0"
+    await execute(db, f"UPDATE checkpoint_blobs SET {_FLIP} WHERE {every_40th}")  # noqa: S608 -- fixed text
+    ((blocks,),) = await fetch(
+        db,
+        f"SELECT count(DISTINCT (ctid::text::point)[0]) FROM checkpoint_blobs WHERE NOT {every_40th}",  # noqa: S608 -- fixed text
+    )
+    assert blocks > 2
+    left = [r for r in await _values_of_ours(db) if int(r[1]) % 40 == 0]
+    assert len(left) == 30
+    monkeypatch.setattr(rehydrate_module, "_SCAN_BLOCKS", 1)
+
+    with pytest.raises(PatchError) as raised:
+        await rehydrate(db, batch_bytes=6_000)  # ten rows a batch
+
+    assert await _values_of_ours(db) == left
+    named = _named(raised.value)
+    assert len(named) == rehydrate_module._NAMED_ROWS == 20
+    assert set(named) <= {(r[0], r[1]) for r in left}
+    assert str(raised.value).startswith("30 row(s) ")
+    assert "\n  and 10 more\n" in str(raised.value)
+
+
+@pytest.mark.parametrize("version", ["03", "01"], ids=["a patch", "a base"])
+async def test_a_damaged_row_restored_after_the_run_reads_and_a_rerun_finishes(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    version: LiteralString,
+) -> None:
+    """The run rewrites a healthy base under the damaged patch it leaves: the patch must
+    apply to it as before."""
+    await grow(ours, "bad", 4)
+    await grow(ours, "z", 4)
+    ((backup,),) = await fetch(
+        db,
+        "SELECT blob FROM checkpoint_blobs WHERE thread_id = 'bad' AND version = %s",
+        (version,),
+    )
+    await execute(db, _hurt(version, _FLIP))
+    with pytest.raises(PatchError):
+        await rehydrate(db)
+    assert {r[0] for r in await _values_of_ours(db)} == {"bad"}
+    if version == "03":
+        assert await stored_forms(db, "bad") == [
+            ("01", "msgpack", None),
+            ("02", "msgpack", None),
+            ("03", PATCH_TYPE, "01"),
+            ("04", "msgpack", None),
+        ]
+
+    await execute(
+        db,
+        "UPDATE checkpoint_blobs SET blob = %s WHERE thread_id = 'bad' AND version = %s",
+        (backup, version),
+    )
+
+    assert await all_read_back(fresh_reader, "bad") == 4
+    await rehydrate(db)
+    assert await _ours_left(db) == (0, 0)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        values = [
+            t.checkpoint["channel_values"]["m"]
+            async for t in upstream.alist(config("bad"))
+        ]
+    assert values == [step_value(i) for i in (4, 3, 2, 1)]
+
+
+async def test_a_rerun_rewrites_what_is_new_and_names_the_same_rows(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    await grow(ours, "bad", 4)
+    await execute(db, _hurt("03", _FLIP))
+    with pytest.raises(PatchError) as first:
+        await rehydrate(db)
+    # as a row restored from a backup is
+    await execute(
+        db,
+        "INSERT INTO checkpoint_blobs VALUES ('new', '', 'm', '01', 'opc:zstd:bytes', %s)",
+        (_patch.compress(b"x" * 600),),
+    )
+
+    with pytest.raises(PatchError) as second:
+        await rehydrate(db)
+
+    assert str(second.value) == str(first.value)
+    assert [r[:2] for r in await _values_of_ours(db)] == [("bad", "03")]
+    assert await fetch(
+        db, "SELECT type, blob FROM checkpoint_blobs WHERE thread_id = 'new'"
+    ) == [("bytes", b"x" * 600)]
+
+
+async def test_rows_left_for_another_reason_are_counted_beside_the_damaged_ones(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    await grow(ours, "bad", 4)
+    await execute(db, _hurt("03", _FLIP))
+    # a patch with no side row, which no pass selects
+    await execute(
+        db,
+        "INSERT INTO checkpoint_blobs VALUES ('t', '', 'm', '01', %s, 'x')",
+        (PATCH_TYPE,),
+    )
+
+    with pytest.raises(PatchError) as raised:
+        await rehydrate(db)
+
+    assert _named(raised.value) == [("bad", "03")]
+    assert (
+        "\n0 patch side rows and 1 values or pending writes are still in this saver's"
+        in str(raised.value)
+    )
+
+
+async def test_a_damaged_thread_deleted_during_the_run_does_not_fail_it(
+    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await grow(ours, "bad", 4)
+    await execute(db, _hurt("03", _FLIP))
+    real = rehydrate_module._rewrite
+
+    async def then_delete(conn: Any, batch: Any) -> None:
+        await real(conn, batch)
+        await ours.adelete_thread("bad")
+
+    monkeypatch.setattr(rehydrate_module, "_rewrite", then_delete)
+    await rehydrate(db)
+
+    assert await _ours_left(db) == (0, 0)
+
+
+async def test_an_error_that_is_no_damage_still_ends_the_run(
+    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await grow(ours, "bad", 4)
+    await grow(ours, "z", 4)
+    await execute(db, _hurt("03", _FLIP))
+    real = rehydrate_module._rewrite
+
+    async with await AsyncConnection.connect(db) as other:
+
+        async def beside_a_lock(conn: Any, batch: Any) -> None:
+            if batch[0]["thread_id"] == "z":
+                await other.execute(
+                    "SELECT 1 FROM checkpoint_blobs WHERE thread_id = 'z' FOR UPDATE"
+                )
+            await real(conn, batch)
+
+        monkeypatch.setattr(rehydrate_module, "_rewrite", beside_a_lock)
+        with pytest.raises(LockNotAvailable):
+            await rehydrate(
+                db, batch_bytes=1, conn_kwargs={"options": "-c lock_timeout=100"}
+            )
+
+    assert ("z", "02") in [r[:2] for r in await _values_of_ours(db)]
+
+
+@pytest.mark.parametrize(
+    "damage", ["a full copy's header", "a patch's header", "a base deleted"]
+)
+async def test_a_dry_run_sizes_the_rows_a_run_rewrites_and_names_the_ones_it_cannot(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    capsys: pytest.CaptureFixture[str],
+    damage: str,
+) -> None:
+    for thread in ("a", "bad", "z"):
+        await grow(ours, thread, 4)
+    statement, stay = _DAMAGE[damage]
+    await execute(db, statement)
+    before = await _values_of_ours(db)
+    rewritable = [r for r in before if r[0] != "bad" or r[1] not in stay]
+
+    await asyncio.to_thread(rehydrate_module.main, [db, "--dry-run"])  # does not exit 1
+
+    out, err = capsys.readouterr()
+    assert _named(err) == [("bad", version) for version in stay]
+    assert await _values_of_ours(db) == before
+    assert await fetch(db, "SELECT count(*) FROM opc_patching_off") == [(0,)]
+    with pytest.raises(PatchError):
+        await rehydrate(db)
+    ((plain_bytes,),) = await fetch(
+        db,
+        """SELECT sum(octet_length(blob)) FROM checkpoint_blobs
+           WHERE (thread_id, version) IN (SELECT * FROM unnest(%s::text[], %s::text[]))""",
+        ([r[0] for r in rewritable], [r[1] for r in rewritable]),
+    )
+    sized = rehydrate_module.RehydrateReport(
+        patches=sum(r[4] is not None for r in rewritable),
+        full_copies=sum(r[4] is None for r in rewritable),
+        stored_bytes=sum(len(r[3]) for r in rewritable),
+        rewritten_bytes=plain_bytes,
+    )
+    assert out == f"{sized}\n"

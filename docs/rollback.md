@@ -17,7 +17,9 @@ as the row upstream's saver would have written, and deletes the side rows naming
    rewrite (`patches`, `full_copies`, `writes`), the bytes they take now (`stored_bytes`) and
    the bytes they take as upstream's rows (`rewritten_bytes`, the figure to check against free
    disk). Plain rows can need several times the disk: about 7× on the 400-step
-   benchmark thread ([ADR-0010](adr/0010-rollback-disk.md)).
+   benchmark thread ([ADR-0010](adr/0010-rollback-disk.md)). It also warns of rows it can tell are
+   [damaged](#rows-that-do-not-decode), but it reads only the header of each value: `opc verify` checks
+   them whole.
 
    ```bash
    # Authenticate via PG* environment variables or .pgpass (avoids credentials in process args)
@@ -42,7 +44,8 @@ as the row upstream's saver would have written, and deletes the side rows naming
    the tables during the run can cause that, as it moves rows: run it again. A locked row can also
    make the run raise, and a rerun finish: when the other transaction updated the row without
    changing its type, or deleted or replaced it on a database that defaults to `repeatable read` or
-   `serializable` (`psycopg.errors.SerializationFailure`).
+   `serializable` (`psycopg.errors.SerializationFailure`). For a row that no longer decompresses, see
+   [Rows that do not decode](#rows-that-do-not-decode).
 
    ```bash
    opc-rehydrate
@@ -69,6 +72,36 @@ as the row upstream's saver would have written, and deletes the side rows naming
    run `setup()` again, which turns it back on. A thread with a plain channel whose value is text with a
    NUL character, `NaN` or an infinity can be read but not continued: upstream's saver cannot store such
    a value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
+
+## Rows that do not decode
+
+After a disk fault or a bad restore, a compressed value, a patch, a patch's base or a pending write may no
+longer decompress. `rehydrate` leaves such a row exactly as it is, rewrites every other row in the same run,
+and then raises `PatchError`, so the command exits with 1. The message names up to 20 of these rows and
+counts the rest. A damaged base keeps every patch on it. Running it again rewrites what is new and names the
+same rows ([ADR-0093](adr/0093-rehydrate-goes-on-past-a-damaged-row.md)).
+
+Upstream's saver then reads every other thread. On a thread that keeps such a row, it raises
+`NotImplementedError: Unknown serialization type` for each checkpoint that needs the row and for a listing
+that reaches one. The thread can go on only if its latest checkpoint does not need the row. Upstream's
+prune of the thread can fail with `ForeignKeyViolation`; its delete works.
+
+1. **Find them.** `opc verify` lists every one with the [kind of damage](adoption.md#checking-stored-values-opc-verify).
+2. **Repair each** in one of these ways:
+    - Restore the row: set its `type` and `blob` to those in a backup. For `damaged-base` and `missing-base`
+      restore the base; the patches on it then decode again.
+    - If only older checkpoints need it, delete those. This keeps the thread's latest checkpoint and deletes
+      every other one that is more than a second old:
+      `opc prune --thread-id ID --older-than 1s`
+    - Delete the thread with `opc delete --thread-id ID --yes`. If you have a bundle of it, or a restored
+      backup to `opc export` one from, `opc import --input FILE` then brings it back.
+    - For `side-row-not-patch` the value itself may be fine: if it is upstream's plain row, delete only its
+      row in `opc_blob_patch`.
+3. **Run `opc-rehydrate` again** until it exits with 0. Do not drop our tables before that: a patch without
+   its `opc_blob_patch` row can never be read again.
+
+A row that Postgres itself cannot read, such as one with a TOAST chunk missing, still ends the run, with
+Postgres's error. Repair that row or delete its thread first.
 
 ## Dropping our tables
 
