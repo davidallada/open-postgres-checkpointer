@@ -16,7 +16,6 @@ opc-calibrate [--max-threads N] [--max-bytes N] [--active-threads N] [--json] [C
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import math
@@ -1621,7 +1620,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if sys.argv[0].endswith("calibrate.py")
         else None
     )
-    parser = argparse.ArgumentParser(
+    parser = _console.ArgumentParser(
         prog=prog,
         description=(
             "Analyze an existing Postgres LangGraph checkpoint corpus and recommend "

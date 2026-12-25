@@ -28,7 +28,6 @@ Also runnable via ``python -m open_postgres_checkpointer``.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import hashlib
 import json
@@ -55,6 +54,7 @@ from open_postgres_checkpointer.__version__ import __version__
 from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 
 if TYPE_CHECKING:
+    import argparse
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
@@ -1153,7 +1153,7 @@ def _add_common_args(parser: argparse.ArgumentParser, *, json_help: str) -> None
 def _build_parser() -> tuple[
     argparse.ArgumentParser, argparse.ArgumentParser, argparse.ArgumentParser
 ]:
-    parser = argparse.ArgumentParser(
+    parser = _console.ArgumentParser(
         prog=_prog_name(),
         description=(
             "Operational CLI for Open Postgres Checkpointer: schema setup, "
@@ -1167,7 +1167,11 @@ def _build_parser() -> tuple[
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True, title="commands")
+    # typed as argparse's own parser, which the ``_add_*_parser`` functions take
+    subparsers = cast(
+        "argparse._SubParsersAction[argparse.ArgumentParser]",  # pyright: ignore[reportPrivateUsage]
+        parser.add_subparsers(dest="command", required=True, title="commands"),
+    )
 
     setup_parser = subparsers.add_parser(
         "setup",
@@ -2141,7 +2145,9 @@ def _run_delete(args: argparse.Namespace) -> None:
 def _run_status(args: argparse.Namespace) -> None:
     status = _run_async(
         "status",
-        _status(args.conninfo, conn_kwargs=_console.conn_kwargs_from_args(args, args.parser)),
+        _status(
+            args.conninfo, conn_kwargs=_console.conn_kwargs_from_args(args, args.parser)
+        ),
     )
     text = (
         json.dumps(status.to_dict(), indent=2)

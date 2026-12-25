@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import errno
 import logging
 import os
@@ -10,14 +11,13 @@ import sys
 from contextlib import contextmanager, suppress
 from io import TextIOWrapper
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
 if TYPE_CHECKING:
-    from argparse import ArgumentParser, Namespace
-    from collections.abc import Generator
+    from collections.abc import Generator, Sequence
 
 #: Exit code of a command whose reader closed the pipe: the one a shell gives a command that
 #: SIGPIPE ended, as 130 is the one for Ctrl-C.
@@ -25,9 +25,42 @@ CLOSED_PIPE: Final = 141
 #: A URI's hosts, ports and database name. The user and password before them end at the first
 #: "@", unless a "/" comes first: then libpq reads none.
 _AFTER_PASSWORD: Final = re.compile(r"postgres(?:ql)?://(?:[^@/]*@)?([^?]*)")
+#: An argument that is a connection string: a URI, a SQLAlchemy one too, or one with a
+#: password keyword.
+_CONNINFO: Final = re.compile(
+    r"postgres(?:ql)?(?:\+\w+)?://|password\s*=", re.IGNORECASE
+)
 
 
-def add_prepare_threshold(parser: ArgumentParser) -> None:
+class ArgumentParser(argparse.ArgumentParser):
+    """The parser of every command, and so of its subparsers. argparse quotes a misplaced
+    argument in its errors, and a job's log keeps stderr: a connection string is left out."""
+
+    _given: Sequence[str] = ()
+
+    def parse_known_args(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self,
+        args: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> tuple[argparse.Namespace | None, list[str]]:
+        self._given = sys.argv[1:] if args is None else args
+        return super().parse_known_args(args, namespace)
+
+    def error(self, message: str) -> NoReturn:
+        for arg in self._given:
+            # of ``--option=value``, argparse can quote the value alone
+            value = arg.partition("=")[2] if arg.startswith("-") else ""
+            secret = value if _CONNINFO.search(value) else arg
+            if _CONNINFO.search(secret):
+                # as it is, and as ``%r`` writes it
+                for quoted in (secret, repr(secret)[1:-1]):
+                    message = message.replace(
+                        quoted, "<not shown: it can hold a password>"
+                    )
+        super().error(message)
+
+
+def add_prepare_threshold(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--prepare-threshold",
         default=None,
@@ -55,7 +88,7 @@ def _parse_prepare_threshold(raw: str) -> int | None:
 
 
 def conn_kwargs_from_args(
-    args: Namespace, parser: ArgumentParser
+    args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> dict[str, Any] | None:
     """The ``conn_kwargs`` that ``--prepare-threshold`` asks for, None without it."""
     if args.prepare_threshold is None:

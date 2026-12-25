@@ -28,7 +28,6 @@ opc compact [--dry-run] [--batch-bytes N] [--max-threads N] [--after-thread ID]
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import logging
@@ -795,7 +794,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if sys.argv[0].endswith("compact.py")
         else None
     )
-    parser = argparse.ArgumentParser(
+    parser = _console.ArgumentParser(
         prog=prog,
         description=(
             "Compress existing upstream checkpoint_blobs and checkpoint_writes "

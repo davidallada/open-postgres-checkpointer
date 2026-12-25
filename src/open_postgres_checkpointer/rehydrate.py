@@ -33,7 +33,6 @@ The switch stays on afterwards: patches cannot be turned back on for a rehydrate
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import logging
 import sys
@@ -450,7 +449,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if sys.argv[0].endswith("rehydrate.py")
         else None
     )
-    parser = argparse.ArgumentParser(
+    parser = _console.ArgumentParser(
         prog=prog,
         description=(
             "Rewrite every patch, compressed copy and compressed pending write as a row "
