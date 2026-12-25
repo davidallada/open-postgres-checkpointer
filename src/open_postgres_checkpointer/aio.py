@@ -75,7 +75,9 @@ Rules a change must keep
    history decompresses up to that many bytes of small writes there before the codec
    thread deserializes them (ADR-0075). The bulk ``ext/`` reads
    (``aexport_thread``, ``aget_latest_tuples``, ``aget_channel_history``) decode on
-   ``asyncio.to_thread`` instead, so they do not hold up live puts and reads.
+   ``asyncio.to_thread`` instead, so they do not hold up live puts and reads. After the main
+   thread has ended there is no codec thread, and its work runs on the event loop
+   (``_refused_at_exit``).
 
 More: docs/architecture.md and docs/adr/.
 """
@@ -322,6 +324,17 @@ class SaverStats:
     whose base was deleted or replaced (``ForeignKeyViolation``, ``NotNullViolation``)."""
 
 
+def _refused_at_exit(executor: ThreadPoolExecutor, error: RuntimeError) -> bool:
+    """Whether ``executor`` refused a job because Python has ended its threads, which it does as
+    soon as the main thread is done: before ``atexit`` hooks, and before threads that go on
+    longer. The caller then does the job itself. The codec thread has done its last one when
+    this returns, so still only one thread at a time touches what is the codec thread's."""
+    if "cannot schedule new futures" not in str(error):
+        return False  # no thread could be started: a later call may get one
+    executor.shutdown(wait=True)
+    return True
+
+
 class _ListedPage(NamedTuple):
     context: Context
     tuples: Iterator[CheckpointTuple]
@@ -348,7 +361,13 @@ class _ListedPages:
         A serializer sees the caller's context variables, such as a cipher its tenant's key.
         """
         done: Future[list[CheckpointTuple]] = Future()
-        self._executor.submit(self._add, [_ListedPage(copy_context(), page, done)])
+        new = [_ListedPage(copy_context(), page, done)]
+        try:
+            self._executor.submit(self._add, new)
+        except RuntimeError as e:
+            if not _refused_at_exit(self._executor, e):
+                raise
+            self._add(new)
         return done
 
     def _add(self, new: list[_ListedPage]) -> None:
@@ -792,11 +811,20 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # After from_conn_string exits, the pool and codec thread are shut down: raise
         # PoolClosed, as a database call would, before checking saver-closed.
         self._check_open(check_pool=True)
-        return await asyncio.get_running_loop().run_in_executor(
-            self._codec_state.executor,
-            copy_context().run,
-            partial(without_stop_iteration, fn),
-        )
+        return await self._codec_job(fn)
+
+    def _codec_job(self, fn: Callable[[], _T]) -> asyncio.Future[_T]:
+        loop, executor = asyncio.get_running_loop(), self._codec_state.executor
+        try:
+            return loop.run_in_executor(
+                executor, copy_context().run, partial(without_stop_iteration, fn)
+            )
+        except RuntimeError as e:
+            if not _refused_at_exit(executor, e):
+                raise
+        done: asyncio.Future[_T] = loop.create_future()
+        done.set_result(fn())
+        return done
 
     async def setup(self) -> None:
         """Run upstream's migrations, then ours, past their recorded heads.

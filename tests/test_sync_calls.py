@@ -425,6 +425,24 @@ async def test_the_callers_contextvars_reach_the_call(
     assert key.get() == "none"
 
 
+async def test_a_codec_thread_that_cannot_start_fails_only_that_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out of threads for a moment, unlike at exit, when Python takes no job again."""
+
+    def start(_self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    async with _saver() as saver:
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", start)
+            with pytest.raises(RuntimeError, match="can't start"):
+                await saver._on_codec_thread(lambda: 1)
+        assert (
+            await saver._on_codec_thread(threading.get_ident) != threading.get_ident()
+        )
+
+
 # ── list ────────────────────────────────────────────────────────────────────
 
 
