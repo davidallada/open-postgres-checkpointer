@@ -326,21 +326,13 @@ def _foreign_key_finding(
         if k["definition"].startswith(f"FOREIGN KEY ({columns}) ")
     )
     qualified = re.sub(r"(?<= REFERENCES )\w+", lambda m: existing.get(m[0], m[0]), key)
-    # Without the key, a delete of values left their side rows (only opc_blob_patch has
-    # keys), and Postgres refuses the key while one of those is there.
-    values = existing.get("checkpoint_blobs", "checkpoint_blobs")
-    leftovers = (
-        f"DELETE FROM {existing[table]} p WHERE NOT EXISTS (SELECT 1 FROM {values} b "  # noqa: S608 -- catalog names, quoted by format('%%I')
-        + "WHERE b.thread_id = p.thread_id AND b.checkpoint_ns = p.checkpoint_ns "
-        + "AND b.channel = p.channel AND b.version = p.version)"
-    )
     return StatusFinding(
         "foreign_key_missing",
         table,
         f"table {table} {'has another key than' if drops else 'lacks'} {key}, so deletes can "
-        + "fail or leave rows behind, and a patch can lose its base; restore "
-        + "missing rows of checkpoint_blobs first, as this deletes the side rows that have "
-        + f"no value: run {leftovers}; ALTER TABLE {existing[table]} {drops}ADD {qualified}",
+        + "fail or leave rows behind, and a patch can lose its base (if Postgres refuses the "
+        + "repair, see docs/adoption.md, 'Repairing after the foreign keys were lost'): run "
+        + f"ALTER TABLE {existing[table]} {drops}ADD {qualified}",
     )
 
 

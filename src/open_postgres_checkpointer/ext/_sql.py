@@ -767,9 +767,19 @@ ORDER BY checkpoint_ns, checkpoint_id
 # probed for: with no statistics the planner prices `opc_blob_patch_base` like the primary
 # key, and each probe then reads every patch of the channel. The base's size is a
 # primary-key probe, whatever the estimates.
-STREAM_BLOB_KEYS_SQL: LiteralString = """
-SELECT b.checkpoint_ns, b.channel, b.version, b.stored, b.base_version,
-       coalesce(octet_length(f.blob), 0) AS base_stored
+#
+# A patch row can outlive its value, as a restore without our foreign keys and a later prune
+# leave it. That is bookkeeping, and left out, unless a checkpoint still names the version:
+# then the value is lost, and its key has no row to fetch.
+STREAM_LOST_KEYS: LiteralString = """ OR (checkpoint_ns, channel, version) IN (
+        SELECT c.checkpoint_ns, v.key, v.value
+        FROM checkpoints c
+        CROSS JOIN LATERAL jsonb_each_text(c.checkpoint -> 'channel_versions') v
+        WHERE c.thread_id = %(thread_id)s
+    )"""
+STREAM_BLOB_KEYS_SQL: LiteralString = f"""
+SELECT b.checkpoint_ns, b.channel, b.version, coalesce(b.stored, 0) AS stored,
+       b.base_version, coalesce(octet_length(f.blob), 0) AS base_stored
 FROM (
     SELECT checkpoint_ns, channel, version, max(stored) AS stored,
            max(base_version) AS base_version
@@ -778,10 +788,11 @@ FROM (
                coalesce(octet_length(blob), 0) AS stored, NULL::text AS base_version
         FROM checkpoint_blobs WHERE thread_id = %(thread_id)s
         UNION ALL
-        SELECT checkpoint_ns, channel, version, 0, base_version
+        SELECT checkpoint_ns, channel, version, NULL, base_version
         FROM opc_blob_patch WHERE thread_id = %(thread_id)s
     ) r
     GROUP BY checkpoint_ns, channel, version
+    HAVING count(stored) > 0{STREAM_LOST_KEYS}
 ) b
 LEFT JOIN LATERAL (
     SELECT blob FROM checkpoint_blobs
@@ -790,7 +801,7 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) f ON TRUE
 ORDER BY b.checkpoint_ns, b.channel, b.version
-"""
+"""  # noqa: S608 -- interpolates only the fragment above
 
 STREAM_WRITE_KEYS_SQL: LiteralString = """
 SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored

@@ -779,8 +779,25 @@ not bring these keys back, so run `opc status` again after a restore.
 
 Without the keys, a prune or a delete removes values and leaves their `opc_blob_patch` rows. Postgres
 then refuses to add the key, `opc verify` reports `side-row-no-value`, `opc delete` does not remove
-the rows and `rehydrate` does not finish. Restore every missing row of `checkpoint_blobs` first: a
-patch restored after this delete cannot be read. Then delete the leftover rows, and run the
+the rows and `rehydrate` does not finish. The leftover rows have to go first. The delete below cannot
+be undone, and a patch without its row can never be read again, so stop the savers and check:
+
+1. **The two tables belong together.** If your path spans two schemas, name the schema in every
+   statement here, and see
+   [Repairing tables split over two schemas](#repairing-tables-split-over-two-schemas) first: beside
+   another `checkpoint_blobs`, every row looks like a leftover.
+2. **`checkpoint_blobs` is whole.** After a restore, bring back every missing row of it before you go on.
+3. **Your role sees every row.** Row level security that hides rows of `checkpoint_blobs` makes their
+   patches look like leftovers.
+
+```sql
+SELECT count(*) AS patches, count(*) FILTER (WHERE b.thread_id IS NULL) AS leftovers
+FROM opc_blob_patch p LEFT JOIN checkpoint_blobs b
+    USING (thread_id, checkpoint_ns, channel, version);
+```
+
+`leftovers` should be about what was pruned or deleted since the keys were lost. If it is all or nearly
+all of `patches`, stop: one of the three points does not hold. Otherwise delete them and run the
 `ALTER TABLE` statements of `opc status`:
 
 ```sql
@@ -789,10 +806,9 @@ DELETE FROM opc_blob_patch p WHERE NOT EXISTS (
     AND b.checkpoint_ns = p.checkpoint_ns AND b.channel = p.channel AND b.version = p.version);
 ```
 
-The message of `opc status` holds the same statement with your schema's name. It removes only rows
-whose own value is gone. **It does not repair a patch whose base is gone** (`missing-base` in
-`opc verify`): the value is still there and cannot be read, and Postgres goes on refusing the base's
-key. Restore the base, or the thread from a backup or a bundle, or delete the thread.
+**This does not repair a patch whose base is gone** (`missing-base` in `opc verify`): the value is still
+there and cannot be read, and Postgres goes on refusing the base's key. Restore the base. Or delete the
+thread, then its leftover rows as above, and only then import a backup or a bundle of it.
 
 `opc status` does not check that the role has the privileges the saver needs. The rest of the output is each table's
 estimated and dead rows, and the bytes in its rows, indexes and TOAST. A `?` is a number the server

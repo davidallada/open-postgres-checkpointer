@@ -147,7 +147,8 @@ async def athread_digest(
         thread_id: Thread ID to digest.
 
     Raises:
-        PatchError: a value or pending write does not decode; `averify` lists them all.
+        PatchError: a value or pending write does not decode; `averify` lists them all. Or a
+            damaged index misses a row.
         MigrationError: there are no checkpoint tables, or a newer version made them.
     """
     tid = str(thread_id)
@@ -166,14 +167,17 @@ async def athread_digest(
             await cur.execute(_ext_sql.VERIFY_SNAPSHOT_SQL)
             patches = await integrity._patches_source(conn)  # pyright: ignore[reportPrivateUsage]
             for stream in portability._STREAM_TABLES:  # pyright: ignore[reportPrivateUsage]
-                table = stream._replace(
-                    keys_sql=stream.keys_sql.replace("opc_blob_patch", f"{patches} s")
-                )
+                keys_sql = stream.keys_sql.replace("opc_blob_patch", f"{patches} s")
+                # a value lost with only its patch row left changes the digest, no more
+                keys_sql = keys_sql.replace(_ext_sql.STREAM_LOST_KEYS, "")
+                table = stream._replace(keys_sql=keys_sql)
                 async with aclosing(
                     portability._key_batches(conn, table, tid)  # pyright: ignore[reportPrivateUsage]
                 ) as batches:
                     async for batch in batches:
-                        rows = await portability._fetch_batch(cur, table, tid, batch)  # pyright: ignore[reportPrivateUsage]
+                        rows = await portability._fetch_whole_batch(  # pyright: ignore[reportPrivateUsage]
+                            cur, table, tid, batch
+                        )
                         # a worker thread, as in aexport_thread
                         hashes += await asyncio.to_thread(
                             _hash_batch, table, tid, batch, rows

@@ -619,6 +619,18 @@ async def test_a_thread_of_nothing_but_leftover_side_rows_streams_nothing(
     assert [c async for c in aexport_thread_stream(ours, "t")] == []
 
 
+async def test_a_lost_value_that_a_checkpoint_names_is_refused(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """As in the middle of a restore: only its patch row says that the value was there."""
+    await grow(ours, "t", 5)
+    await restore_blobs_table(db)
+    await execute(db, "DELETE FROM checkpoint_blobs WHERE version = '04'")
+
+    with pytest.raises(PatchError, match=r"channel='m', version='04'\): it is lost"):
+        await _collect(aexport_thread_stream(ours, "t"))
+
+
 async def test_a_patch_whose_base_is_gone_is_still_refused(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

@@ -21,6 +21,7 @@ from psycopg.errors import QueryCanceled
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     OpenPostgresCheckpointer,
+    PatchError,
 )
 from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.ext import (
@@ -906,6 +907,55 @@ async def test_a_thread_with_leftover_side_rows_is_archived(
     assert report == ArchiveReport(("t",), (), (), more=False)
     await aimport_thread_stream(ours, [store.bundles["t"]], target_thread_id="back")
     assert await athread_digest(ours, "back") == digest is not None
+
+
+@pytest.mark.parametrize("damaged", portability._STREAM_TABLES, ids=lambda t: t.key[-1])
+@pytest.mark.parametrize("by_key", [True, False], ids=["read-by-key", "scan"])
+async def test_a_thread_with_a_row_that_a_damaged_index_misses_is_kept(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    damaged: portability._StreamTable,
+    by_key: bool,
+) -> None:
+    """As a change of the server's collation leaves the primary keys. The export's scan of
+    the thread, or its read of a row the scan found, goes by such an index."""
+    last = await grow(ours, "t", 2)
+    await ours.aput_writes(last, [("m", "w")], "task")
+    before = await counts(db, "t")
+    await backdate(db, "t")
+    fetch_batch, key_batches = portability._fetch_batch, portability._key_batches
+
+    async def fetch_less(cur: Any, table: Any, thread: str, batch: Any) -> Any:
+        rows = await fetch_batch(cur, table, thread, batch)
+        if table.rows_sql == damaged.rows_sql:
+            del rows[tuple(batch[-1][c] for c in table.key)]
+        return rows
+
+    async def scan_less(conn: Any, table: Any, thread: str) -> Any:
+        async for batch in key_batches(conn, table, thread):
+            less = batch[:-1] if table.rows_sql == damaged.rows_sql else batch
+            if less:
+                yield less
+
+    if by_key:
+        monkeypatch.setattr(portability, "_fetch_batch", fetch_less)
+    else:
+        monkeypatch.setattr(portability, "_key_batches", scan_less)
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport((), (), ("t",), more=False)
+    assert await counts(db, "t") == before
+    if by_key:
+        assert "is not found by its key" in caplog.text
+        with pytest.raises(PatchError, match="is not found by its key"):
+            await athread_digest(ours, "t")
+    else:
+        assert "its bundle holds 4 of 5 stored rows" in caplog.text
+        assert store.discarded == ["t"]
 
 
 async def test_opc_archive_says_on_stderr_why_a_thread_was_not_archived(

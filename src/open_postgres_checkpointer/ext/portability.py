@@ -47,6 +47,7 @@ from psycopg.types.numeric import Int4
 
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._errors import PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -367,8 +368,7 @@ def _plain_blobs(
     for (ns, channel, base_version), group in groupby(
         batch, key=lambda r: (r["checkpoint_ns"], r["channel"], r["base_version"])
     ):
-        # a key without a row is a side row that outlived its value: bookkeeping, not content
-        versions = [r["version"] for r in group if (ns, channel, r["version"]) in rows]
+        versions = [r["version"] for r in group]
         encoded: dict[_patch.Key, _patch.Encoded] = {}
         if (base := rows.get((ns, channel, base_version))) is not None:
             encoded[thread_id, ns, channel, base_version] = _patch.Encoded(
@@ -769,11 +769,18 @@ class _StreamWriter:
         few stored bytes can decode to many, so the bytes that count are the decoded ones:
         they bound the output and how long one call runs."""
         out: list[bytes] = []
+        if not any(self._counts.values()):
+            out.append(
+                self._record(
+                    {
+                        "kind": "thread",
+                        "format_version": _STREAM_FORMAT_VERSION,
+                        "thread_id": self._thread_id,
+                    }
+                )
+            )
         stop = self._fed + _STREAM_BATCH_BYTES
         for row in rows:
-            if not any(self._counts.values()):  # none before a first row
-                header = {"kind": "thread", "format_version": _STREAM_FORMAT_VERSION}
-                out.append(self._record({**header, "thread_id": self._thread_id}))
             out.append(self._row(row))
             if self._fed >= stop:
                 return b"".join(out), True
@@ -908,6 +915,26 @@ async def _fetch_batch(
     return {key: found[key] for key in wanted if key in found}
 
 
+async def _fetch_whole_batch(
+    cur: AsyncCursor[DictRow],
+    table: _KeyedTable,
+    thread_id: str,
+    batch: Sequence[DictRow],
+) -> dict[tuple[Any, ...], DictRow]:
+    """``_fetch_batch``, refusing a batch that lacks a row. Both reads are of one snapshot, so
+    the thread is damaged: without the row, a bundle or a digest would pass for whole."""
+    rows = await _fetch_batch(cur, table, thread_id, batch)
+    for key in batch:
+        if tuple(key[c] for c in table.key) not in rows:
+            where = ", ".join(f"{c}={key[c]!r}" for c in table.key)
+            msg = (
+                f"a stored row of thread {thread_id!r} is not found by its key ({where}): it "
+                + "is lost, or an index of its table is damaged, which REINDEX repairs"
+            )
+            raise PatchError(msg)
+    return rows
+
+
 async def aexport_thread_stream(
     saver: AsyncOpenPostgresCheckpointer,
     thread_id: str,
@@ -936,6 +963,10 @@ async def aexport_thread_stream(
     Args:
         saver: Checkpointer whose database to export from.
         thread_id: Thread ID to export.
+
+    Raises:
+        PatchError: a value or pending write does not decode, or a row is lost: a patch's
+            value that a checkpoint still names, or any row its table's index misses.
     """
     tid = str(thread_id)
     writer = _StreamWriter(tid)
@@ -950,7 +981,7 @@ async def aexport_thread_stream(
             # the connection is back in the pool
             async with aclosing(_key_batches(conn, table, tid)) as batches:
                 async for batch in batches:
-                    fetched = await _fetch_batch(cur, table, tid, batch)
+                    fetched = await _fetch_whole_batch(cur, table, tid, batch)
                     rows = table.decode(tid, batch, fetched)
                     more = True
                     while more:

@@ -90,7 +90,8 @@ class ArchiveReport:
     (the thread was deleted, for example), or a root checkpoint is newer than the head
     (`langgraph-checkpoint-postgres` wrote it)."""
     failed: tuple[str, ...]
-    """Threads left whole because a stored value could not be read (`PatchError`), an import
+    """Threads left whole because a stored value could not be read or the bundle lacks a
+    stored row, as with a damaged index (`PatchError`), an import
     would refuse the bundle (a value of 1 GiB), the delete failed with
     `ForeignKeyViolation`, `RestrictViolation`, `SerializationFailure` or `DeadlockDetected`,
     or the export or the delete ran into the server's `statement_timeout` or
@@ -216,6 +217,7 @@ async def _archive_expired(
         # 1. The rows as they are before the export: its snapshot is later, so a row
         # written in between is in the bundle but not here, and the thread is kept.
         rows: str | None = ""  # no thread's: only refreshes the head row
+        exported = 0
         try:
             if not candidate["has_newer_root"]:
                 with _thread_timeouts():
@@ -223,8 +225,10 @@ async def _archive_expired(
                         _ext_sql.ARCHIVE_ROWS_SQL, {"thread_id": thread_id}
                     )
             # 2. The bundle.
-            if rows and not await _write_bundle(saver, thread_id, write):
-                rows = None  # deleted since: at most its head row is left
+            if rows:
+                exported = await _write_bundle(saver, thread_id, write)
+                if not exported:
+                    rows = None  # deleted since: at most its head row is left
         except (PatchError, _UnimportableError, _ThreadTimeoutError) as e:
             _log_failed(thread_id, e)
             failed.append(thread_id)
@@ -233,8 +237,10 @@ async def _archive_expired(
         # the bundle may be the last copy, so it stays.
         try:
             with _thread_timeouts():
-                deleted = await _delete_unchanged(saver, candidate, idle_for, rows)
-        except (*CONFLICTS, *REFERENCED, _ThreadTimeoutError) as e:
+                deleted = await _delete_unchanged(
+                    saver, candidate, idle_for, rows, exported
+                )
+        except (*CONFLICTS, *REFERENCED, _ThreadTimeoutError, PatchError) as e:
             deleted = False
             _log_failed(thread_id, e)
             failed.append(thread_id)
@@ -261,10 +267,10 @@ def _log_failed(thread_id: str, error: Exception) -> None:
 
 async def _write_bundle(
     saver: AsyncOpenPostgresCheckpointer, thread_id: str, write: _Write
-) -> bool:
-    """Pass the thread's bundle to ``write``; raise unless it read all of it. ``False``, and
-    no call to ``write``, when the thread has no rows."""
-    whole = False
+) -> int:
+    """Pass the thread's bundle to ``write``; raise unless it read all of it. Returns how many
+    rows the bundle holds: 0, and no call to ``write``, when the thread has none."""
+    exported = 0
     source = aexport_thread_stream(saver, thread_id)
 
     async def read() -> bytes | None:
@@ -272,7 +278,7 @@ async def _write_bundle(
             return await anext(source, None)
 
     async def bundle(first: bytes) -> AsyncGenerator[bytes]:
-        nonlocal whole
+        nonlocal exported
         reader = _StreamReader()
         async with aclosing(source):
             chunk: bytes | None = first
@@ -281,17 +287,17 @@ async def _write_bundle(
                 yield chunk
                 chunk = await read()
         await _read_back(reader, None)
-        whole = True
+        exported = sum(reader._counts.values())  # pyright: ignore[reportPrivateUsage]
 
     async with aclosing(source):
         first = await read()
         if first is None:
-            return False
+            return 0
         async with aclosing(bundle(first)) as chunks:
             await write(thread_id, chunks)
-    if not whole:
+    if not exported:
         raise _not_whole(thread_id)
-    return True
+    return exported
 
 
 async def _read_back(reader: _StreamReader, chunk: bytes | None) -> None:
@@ -321,8 +327,10 @@ async def _delete_unchanged(
     candidate: DictRow,
     idle_for: timedelta,
     rows: str | None,
+    exported: int,
 ) -> bool:
-    """Delete the thread if its rows are still ``rows``; whether it was deleted."""
+    """Delete the thread if its rows are still ``rows``; whether it was deleted. Raises
+    ``PatchError`` when these are not the ``exported`` rows its bundle holds."""
     params = {
         "thread_id": candidate["thread_id"],
         "seq": candidate["seq"],
@@ -345,6 +353,13 @@ async def _delete_unchanged(
             gone, deleted_rows = cast("tuple[bool, str | None]", await cur.fetchone())
             if gone and deleted_rows != rows:
                 raise psycopg.Rollback
+            stored = deleted_rows.count(",") + 1 if deleted_rows else 0
+            if gone and stored != exported:
+                msg = (
+                    f"its bundle holds {exported} of {stored} stored rows: an index of a "
+                    + "table is damaged, which REINDEX repairs"
+                )
+                raise PatchError(msg)
             deleted = gone
     if deleted:
         saver._base_cache.drop_threads({candidate["thread_id"]})  # pyright: ignore[reportPrivateUsage]

@@ -16,10 +16,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `durability="async"` they may have, and `langgraph` 1.3.3 stops the run soon after a save failed.
 - `ext.aexport_thread_stream`, `opc export` and `opc archive` leave out an `opc_blob_patch` row whose
   value is gone, as a restore without the foreign keys and a later prune leave it. The export raised
-  `KeyError`, and `opc archive` failed on that thread on every run. The export error for a pending
+  `KeyError`, and `opc archive` failed on that thread on every run. A value that a checkpoint still names
+  is refused with a `PatchError` instead: it is lost, not left over. The export error for a pending
   write that does not decompress now names the thread, checkpoint and task.
-- `opc status` gives a repair that works for a missing foreign key of `opc_blob_patch`: it first
-  deletes the side rows whose value is gone, which made Postgres refuse the key.
+- `opc archive` and `ext.aarchive_expired` keep a thread, in `failed`, when its bundle does not hold every
+  row they would delete. A damaged index, as after a change of the server's collation, could hide
+  checkpoints and pending writes from the export, and the thread was deleted all the same. An export and
+  `ext.athread_digest` raise `PatchError` for a row they find in the thread but not by its key.
+- The adoption guide says how to repair a missing foreign key of `opc_blob_patch` that Postgres refuses
+  to add because values are gone, and `opc status` points there.
 - `ext.aarchive_expired` logs why a thread failed, and `opc archive` prints it to stderr.
 - `ext.aarchive_expired` and `opc archive` go on past a thread that an application's `ON DELETE RESTRICT`
   key holds on Postgres 18, and list it in `failed`. `RestrictViolation` ended the call, and every run
