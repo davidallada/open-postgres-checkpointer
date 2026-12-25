@@ -10,7 +10,7 @@ import time
 from contextlib import asynccontextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING, Any, Final
 
-from psycopg import AsyncConnection, AsyncPipeline, IsolationLevel, capabilities
+from psycopg import AsyncConnection, AsyncPipeline, IsolationLevel, capabilities, pq
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import ProgrammingError
 from psycopg.pq import TransactionStatus
@@ -31,6 +31,10 @@ DEFAULT_KEEPALIVES: Final[dict[str, int]] = {
     "keepalives_interval": 10,
     "keepalives_count": 3,
 }
+#: Milliseconds sent data may stay unacknowledged before the connection is dropped. Linux
+#: sends no keepalive probe meanwhile, so the keepalives alone do not bound a host that
+#: vanishes just before a statement is sent. Applied and overridden as they are (ADR-0084).
+DEFAULT_TCP_USER_TIMEOUT: Final = 60_000
 DEFAULT_CONNECT_TIMEOUT: Final = 10
 DEFAULT_APPLICATION_NAME: Final = "open-postgres-checkpointer"
 #: How long leaving ``open_pool`` waits for its background sweep to stop (as long as
@@ -64,6 +68,12 @@ def merge_conn_kwargs(
         for key, value in DEFAULT_KEEPALIVES.items():
             if key not in uri_params and key not in extra_conn:
                 defaults[key] = value
+        if (
+            "tcp_user_timeout" not in uri_params
+            and "tcp_user_timeout" not in extra_conn
+            and pq.version() >= 120000  # an older libpq refuses the option
+        ):
+            defaults["tcp_user_timeout"] = DEFAULT_TCP_USER_TIMEOUT
     if (
         "connect_timeout" not in uri_params
         and "connect_timeout" not in extra_conn

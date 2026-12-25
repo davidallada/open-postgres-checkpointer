@@ -621,7 +621,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         every checkout. ``conn_kwargs`` are forwarded to each connection (and the
         startup probe), keeping ``prepare_threshold=0``, TCP keepalives
         (``keepalives=1``, ``keepalives_idle=30``, ``keepalives_interval=10``,
-        ``keepalives_count=3``), ``connect_timeout=10``, and
+        ``keepalives_count=3``), ``tcp_user_timeout=60000``, ``connect_timeout=10``, and
         ``application_name="open-postgres-checkpointer"`` by default (respecting values
         already set in ``conn_string``, ``conn_kwargs``, or ``PGCONNECT_TIMEOUT`` /
         ``PGAPPNAME``), and requiring ``autocommit=True``.
@@ -1135,9 +1135,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     f"this run read it; the put from {params['parent_checkpoint_id']!r} was "
                     f"refused and wrote nothing (the head is now "
                     f"{head[0]['head_id'] if head else None!r}). Under the default "
-                    'durability="async" the run\'s nodes have already run and their side '
-                    'effects are lost from the thread; durability="sync" stops a run at its '
-                    "refused put. Read the thread again to run on top of the winner."
+                    'durability="async" the run\'s nodes may already have run, and their '
+                    'side effects are lost from the thread; durability="sync" stops a run at '
+                    "its refused put. Read the thread again to run on top of the winner."
                 )
             self._codec_state.thread_conflicts += 1
             raise ThreadConflictError(msg)
