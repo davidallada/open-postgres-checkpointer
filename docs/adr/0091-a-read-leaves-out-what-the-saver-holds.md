@@ -37,7 +37,15 @@ before.
 
 ## Consequences
 
-- With the 5 MB document a turn now reads those 420 bytes only. @@BENCH@@
+- With the 5 MB document a turn now reads those 420 bytes only.
+- On an uncontended host (PostgreSQL 16), with the two versions and a copy of the old one in turns, 335 rounds: the p50
+  of `get_tuple` on a chat of 8 turns fell from 22.7 to 2.8 ms with an unchanged value of 5 MB, from 5.6 to 1.8 ms with
+  1 MB, from 2.2 to 1.6 ms with 100 KB and from 1.8 to 1.6 ms with 5 KB. The p95 fell from 40.6 to 7.1, 12.7 to 5.1,
+  6.1 to 4.7 and 5.5 to 5.0 ms. Chats without such a value differ from before by up to 4 % at p50, the copy by up to
+  3 % (`measured`).
+- The four-arm runs are in the ledger (`9699ea4-uv-r1`, `077f9a5-uv-r1`). The bytes stored agree to 0.1 % on every arm
+  and workload. Their times do not compare the two versions: upstream's own `put` took 1.1 to 3.6 times as long in the
+  first run as in the second.
 - What is stored does not change, nor does what a first read in a process, `list` or a delta history sends.
 - Only a value the cache holds is left out: `base_cache_bytes` bounds it, and `base_cache_bytes=0` or
   `full_copies_only=True` turns it off.
