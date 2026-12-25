@@ -134,8 +134,10 @@ Pending writes of `MIN_COMPRESS_BYTES` and up are compressed when that makes the
   client applies at most one patch per channel, whatever the history length.
 - `list`: page the checkpoint rows, collect the distinct `(channel, version)` pairs, fetch each
   once, resolve patches.
-- Delta history: one primary-key probe per hop along the real parent chain. Pending writes come
-  back in upstream 3.2.0's order (task path, task id, index).
+- Delta history: the real parent chain, read from the primary key a stretch of up to 256
+  checkpoints at a time, and the pending writes of each stretch as one key range
+  ([ADR-0089](adr/0089-delta-history-reads-stretches.md)). Pending writes come back in upstream
+  3.2.0's order (task path, task id, index).
 
 ## 6. Concurrency
 
