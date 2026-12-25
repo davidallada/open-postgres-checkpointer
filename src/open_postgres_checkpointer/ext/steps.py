@@ -11,6 +11,7 @@ from langgraph.checkpoint.base import writes_sort_key
 from langgraph.checkpoint.serde.types import ERROR, INTERRUPT, RESUME, TASKS
 
 from open_postgres_checkpointer import _patch, aio
+from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext.timeline import CheckpointInfo, alist_checkpoints
 
 if TYPE_CHECKING:
@@ -189,7 +190,7 @@ async def _with_tasks(
         ]
 
     # Not the codec thread, as in `aget_latest_tuples`.
-    return await asyncio.to_thread(decode)
+    return await asyncio.to_thread(without_stop_iteration, decode)
 
 
 async def alist_steps(

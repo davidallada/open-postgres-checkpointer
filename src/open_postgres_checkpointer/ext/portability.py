@@ -47,7 +47,7 @@ from psycopg.types.numeric import Int4
 
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
-from open_postgres_checkpointer._errors import PatchError
+from open_postgres_checkpointer._errors import PatchError, without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -1201,7 +1201,9 @@ async def _read_rows(
         plain = chunks
         context = copy_context()  # what the caller set, as asyncio.to_thread does
         try:
-            source = await run(own_thread, lambda: context.run(iter, plain))
+            source = await run(
+                own_thread, lambda: context.run(without_stop_iteration, iter, plain)
+            )
             while (
                 chunk := await run(own_thread, lambda: context.run(next, source, None))
             ) is not None:

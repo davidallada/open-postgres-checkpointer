@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from typing import TYPE_CHECKING, Any, LiteralString, TypeVar
 
 from langgraph.checkpoint.base import get_checkpoint_id
@@ -11,6 +12,7 @@ from langgraph.checkpoint.serde.types import (
 )
 
 from open_postgres_checkpointer import PatchError, _patch
+from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -127,7 +129,8 @@ async def aget_latest_tuples(
     # Not the saver's single codec thread: decoding many threads would hold up every
     # concurrent put and read; unprimed, _load_page touches no saver state.
     tuples, _ = await asyncio.to_thread(
-        lambda: saver._load_page(rows, mint_claim=True)  # pyright: ignore[reportPrivateUsage]
+        without_stop_iteration,
+        lambda: saver._load_page(rows, mint_claim=True),  # pyright: ignore[reportPrivateUsage]
     )
     by_thread = {t.config.get("configurable", {})["thread_id"]: t for t in tuples}
     return {tid: by_thread[tid] for tid in unique if tid in by_thread}
@@ -335,7 +338,7 @@ async def aget_latest_channel_values(
         checkpoint_ns,
         unique_channels,
         # Not the codec thread, as in `aget_latest_tuples`.
-        asyncio.to_thread,
+        partial(asyncio.to_thread, without_stop_iteration),
     )
     return {tid: by_thread[tid] for tid in unique_threads if tid in by_thread}
 

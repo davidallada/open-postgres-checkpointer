@@ -95,6 +95,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
 
@@ -132,6 +133,7 @@ from open_postgres_checkpointer._errors import (
     PatchError,
     ThreadConflictError,
     timed_out,
+    without_stop_iteration,
 )
 from open_postgres_checkpointer._migrations import check_head, migrate
 
@@ -791,7 +793,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # PoolClosed, as a database call would, before checking saver-closed.
         self._check_open(check_pool=True)
         return await asyncio.get_running_loop().run_in_executor(
-            self._codec_state.executor, copy_context().run, fn
+            self._codec_state.executor,
+            copy_context().run,
+            partial(without_stop_iteration, fn),
         )
 
     async def setup(self) -> None:

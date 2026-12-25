@@ -14,6 +14,7 @@ from langgraph.checkpoint.serde.types import (
 )
 
 from open_postgres_checkpointer import _patch
+from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.reads import read_with_held_bases, stored_values
 
@@ -358,6 +359,7 @@ async def aget_channel_history(
         # Not the saver's single codec thread: a long replay (and the caller's reducer)
         # would hold up every concurrent put and read on this saver.
         return await asyncio.to_thread(
+            without_stop_iteration,
             _decode_channel_history,
             saver,
             thread_id,

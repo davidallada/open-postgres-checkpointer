@@ -73,6 +73,20 @@ def test_system_exit_in_the_callers_iterator_reaches_the_caller() -> None:
             importing.result()
 
 
+def test_stop_iteration_from_the_callers_iterable_ends_the_call() -> None:
+    """On Python 3.11 no future carries it back from the thread that reads the iterable."""
+
+    class Chunks:
+        def __iter__(self) -> Iterator[bytes]:
+            return next(iter(()))
+
+    with _saver_on_a_loop() as saver:
+        importing = _in_thread(lambda: import_thread_stream(saver, Chunks()))
+        assert _ended(importing), "the call never returned"
+        with pytest.raises(RuntimeError, match="raised StopIteration"):
+            importing.result()
+
+
 class _State:
     """Stands for the state a save holds: a weak reference can watch it."""
 
