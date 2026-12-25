@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `opc status` and `ext.aget_status` fail with `privilege_missing` when the role may write some of the
+  tables but lacks a privilege that saving and loading need, and name the `GRANT`. They called the
+  database ready, and the first save then failed, for example without `USAGE` on `opc_head_seq`
+  ([ADR-0088](docs/adr/0088-status-checks-what-a-save-needs.md)).
+- `opc status` shows the rows and sizes of a partitioned table's partitions. It showed 0 bytes.
+- The guide says what `base_cache_bytes` does not count: about 1 KB for each value held.
 - A save no longer hangs for many minutes when the database host vanishes without closing the
   connection. Connections now default to `tcp_user_timeout=60000`, so it fails after about 60 s on
   Linux over TCP; set the parameter yourself to change it

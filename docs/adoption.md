@@ -115,8 +115,10 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE O
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO app;
 ```
 
-Without the grant on `opc_head_seq`, `setup()`, `opc status` and reads work, and the first save
-fails with `permission denied for sequence opc_head_seq`.
+Without the grant on `opc_head_seq`, `setup()` and reads work, and the first save fails with
+`permission denied for sequence opc_head_seq`. Run [`opc status`](#checking-a-database-opc-status) as
+the application's role: if the role may write some of the tables, it names each privilege that saving
+and loading need and the role lacks.
 
 ### Which schema `setup()` uses
 
@@ -687,7 +689,9 @@ refuses calls in child processes with `CheckpointerError`.
   does not count ([ADR-0060](adr/0060-interrupt-inbox.md)).
 - **Memory and thresholds.** Each saver keeps recent full copies to patch against, bounded by
   `base_cache_bytes` (64 MiB by default), which caps both cached bases and the largest base fetched
-  on a cache miss; setting `base_cache_bytes=0` disables both base caching and patching (writing
+  on a cache miss. It counts the values' own bytes, and each one held takes about 1 KB more: 64 MiB of
+  64 KiB values take 65 MiB, of 4 KiB values 79 MiB, and of 256-byte ones, the smallest it holds, up to
+  293 MiB (measured on Linux with Python 3.11 and 3.14). For very many small values, set it lower; setting `base_cache_bytes=0` disables both base caching and patching (writing
   zstd-compressed full copies while still reading existing patches, unlike `full_copies_only=True`,
   which writes plain upstream-readable rows). By default (`DEFAULT_PATCH_CONFIG`), values under 256
   bytes stay plain (`min_compress_bytes=256`), values under 1 KiB are compressed but never patched
@@ -778,7 +782,7 @@ threads, and exits with 1 when a check fails:
 
 | Reported as | What | Exit status |
 |---|---|---|
-| `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; a foreign key of `opc_blob_patch` gone or changed; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid | 1 |
+| `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; a foreign key of `opc_blob_patch` gone or changed; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid; a role that may write some of the tables and lacks a privilege that saving and loading need | 1 |
 | `note` | patching switched off by `rehydrate`; a table with rows and no planner statistics; one of upstream's `*_thread_id_idx` indexes missing or invalid, or another invalid index | 0 |
 
 Where a repair is SQL, the finding's message gives it. Adding a foreign key back blocks writes
@@ -820,8 +824,11 @@ DELETE FROM opc_blob_patch p WHERE NOT EXISTS (
 there and cannot be read, and Postgres goes on refusing the base's key. Restore the base. Or delete the
 thread, then its leftover rows as above, and only then import a backup or a bundle of it.
 
-`opc status` does not check that the role has the privileges the saver needs. The rest of the output is each table's
-estimated and dead rows, and the bytes in its rows, indexes and TOAST. A `?` is a number the server
+A role that may write none of the tables, such as one for monitoring, only reads, and lacks nothing.
+`DELETE` is not checked, since only deletes need it ([ADR-0088](adr/0088-status-checks-what-a-save-needs.md)).
+
+The rest of the output is each table's estimated and dead rows, and the bytes in its rows, indexes and
+TOAST; for a partitioned table, those of its partitions together. A `?` is a number the server
 does not have: an estimate before the first `ANALYZE`, or dead rows on a standby, which keeps its own
 counters.
 

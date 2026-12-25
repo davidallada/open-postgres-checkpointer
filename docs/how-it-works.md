@@ -654,7 +654,8 @@ Each saver maintains a byte-bounded LRU `BaseCache` (default **64 MiB**, configu
 `_by_scope[(thread_id, checkpoint_ns)]` for O(1) per-read lookup.
 
 - **Stores `ZstdDict`, not compressors:** Each entry holds a `Base(version, ZstdDict, raw_len, stored_len, xid)`
-  at ~1× raw size (never ready-built compressor contexts, which bloat RSS). Holding the `ZstdDict`
+  at ~1× raw size plus about 1 KB, which the bound does not count (never ready-built compressor
+  contexts, which bloat RSS). Holding the `ZstdDict`
   directly also avoids copying the base bytes into a new dictionary on every patched `aput`.
 - **Warm read `ZstdDict` reuse:** When `aget_tuple` reads a patched channel whose base version is
   already in `BaseCache`, `Stored.raw()` decodes the patch directly against the cached `ZstdDict`
