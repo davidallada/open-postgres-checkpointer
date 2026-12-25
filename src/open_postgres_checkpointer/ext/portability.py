@@ -47,6 +47,7 @@ from psycopg.types.numeric import Int4
 
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._errors import PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -333,12 +334,18 @@ def _checkpoint_row(row: DictRow) -> ExportedCheckpoint:
     )
 
 
-def _write_row(row: DictRow) -> ExportedWrite:
+def _write_row(thread_id: str, row: DictRow) -> ExportedWrite:
     """One pending write, decompressed when this saver stored it compressed."""
     typ: str | None = row["type"]
     blob: bytes = row["blob"]
     if typ is not None and typ.startswith(_patch.OUR_PREFIX):
-        typ, blob = _patch.decode(typ, blob, None, "pending write")
+        where = (
+            f"pending write (thread_id={thread_id!r}, "
+            + f"checkpoint_ns={row['checkpoint_ns']!r}, "
+            + f"checkpoint_id={row['checkpoint_id']!r}, "
+            + f"task_id={row['task_id']!r}, idx={row['idx']!r})"
+        )
+        typ, blob = _patch.decode(typ, blob, None, where)
     return ExportedWrite(
         checkpoint_ns=row["checkpoint_ns"],
         checkpoint_id=row["checkpoint_id"],
@@ -395,7 +402,7 @@ def _build_export(
         thread_id=thread_id,
         checkpoints=tuple(map(_checkpoint_row, cp_rows)),
         blobs=tuple(_plain_blobs(thread_id, blob_rows, stored)),
-        writes=tuple(map(_write_row, write_rows)),
+        writes=tuple(_write_row(thread_id, r) for r in write_rows),
     )
 
 
@@ -822,11 +829,11 @@ def _plain_checkpoints(
 
 
 def _plain_writes(
-    _thread_id: str,
+    thread_id: str,
     _batch: Sequence[DictRow],
     rows: Mapping[tuple[Any, ...], DictRow],
 ) -> Iterator[ExportedWrite]:
-    return map(_write_row, rows.values())
+    return (_write_row(thread_id, r) for r in rows.values())
 
 
 _STREAM_TABLES: Final = (
@@ -857,6 +864,10 @@ def _base_key(row: DictRow) -> tuple[str, str, str] | None:
     if base_version is None:
         return None
     return row["checkpoint_ns"], row["channel"], base_version
+
+
+def _key(table: _KeyedTable, row: DictRow) -> tuple[Any, ...]:
+    return tuple(row[c] for c in table.key)
 
 
 async def _key_batches(
@@ -894,7 +905,7 @@ async def _fetch_batch(
     batch: Sequence[DictRow],
 ) -> dict[tuple[Any, ...], DictRow]:
     """The batch's rows, and after them the bases its patches name, by key."""
-    wanted = dict.fromkeys(tuple(r[c] for c in table.key) for r in batch)
+    wanted = dict.fromkeys(_key(table, r) for r in batch)
     wanted |= dict.fromkeys(base for r in batch if (base := _base_key(r)) is not None)
     columns = zip(*wanted, strict=True)
     await cur.execute(
@@ -904,8 +915,40 @@ async def _fetch_batch(
             **{c: list(v) for c, v in zip(table.key, columns, strict=True)},
         },
     )
-    found = {tuple(r[c] for c in table.key): r for r in await cur.fetchall()}
+    found = {_key(table, r): r for r in await cur.fetchall()}
     return {key: found[key] for key in wanted if key in found}
+
+
+async def _whole_batches(
+    conn: AsyncConnection[Any],
+    cur: AsyncCursor[DictRow],
+    table: _KeyedTable,
+    thread_id: str,
+) -> AsyncGenerator[tuple[list[DictRow], dict[tuple[Any, ...], DictRow]]]:
+    """Each of ``_key_batches`` with its ``_fetch_batch``, refusing a key without a row and a
+    second row of one key. Both reads are of one snapshot, so such a thread is damaged, and
+    a bundle or a digest of what they found would pass for whole."""
+    last: tuple[Any, ...] | None = None
+    # closed here, not by the garbage collector: its cursor must be gone before the
+    # connection is back in the pool
+    async with aclosing(_key_batches(conn, table, thread_id)) as batches:
+        async for batch in batches:
+            rows = await _fetch_batch(cur, table, thread_id, batch)
+            for row in batch:
+                key = _key(table, row)
+                if key not in rows:
+                    what = "is not found by its key"
+                    cause = "it is lost, or an index of its table is damaged, which REINDEX repairs"
+                elif key == last:
+                    what = "has the key of another row"
+                    cause = "the primary key is damaged. Delete one of them, then REINDEX the table"
+                else:
+                    last = key
+                    continue
+                where = ", ".join(f"{c}={row[c]!r}" for c in table.key)
+                msg = f"a stored row of thread {thread_id!r} {what} ({where}): {cause}"
+                raise PatchError(msg)
+            yield batch, rows
 
 
 async def aexport_thread_stream(
@@ -936,6 +979,12 @@ async def aexport_thread_stream(
     Args:
         saver: Checkpointer whose database to export from.
         thread_id: Thread ID to export.
+
+    Raises:
+        PatchError: a value or pending write does not decode, a patch's value is gone that
+            a checkpoint still names, or a damaged index shows: a row found in the thread is
+            not found by its key, or two rows have one key. A row that a damaged index hides
+            from both reads is left out without an error.
     """
     tid = str(thread_id)
     writer = _StreamWriter(tid)
@@ -946,11 +995,8 @@ async def aexport_thread_stream(
     ):
         await cur.execute(_core_sql.SNAPSHOT_SQL)
         for table in _STREAM_TABLES:
-            # closed here, not by the garbage collector: its cursor must be gone before
-            # the connection is back in the pool
-            async with aclosing(_key_batches(conn, table, tid)) as batches:
-                async for batch in batches:
-                    fetched = await _fetch_batch(cur, table, tid, batch)
+            async with aclosing(_whole_batches(conn, cur, table, tid)) as batches:
+                async for batch, fetched in batches:
                     rows = table.decode(tid, batch, fetched)
                     more = True
                     while more:
@@ -998,6 +1044,10 @@ class _StreamReader:
         """The exported thread's ID, once the first batch of rows is out."""
         assert self._thread_id is not None  # noqa: S101 -- finish() refuses a stream without it
         return self._thread_id
+
+    @property
+    def row_count(self) -> int:
+        return sum(self._counts.values())
 
     def read(self, chunk: bytes) -> tuple[list[_ExportedRow], bool]:
         """Take ``chunk`` in; returns the rows read once they make a batch, else none, and

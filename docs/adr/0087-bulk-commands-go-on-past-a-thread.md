@@ -40,6 +40,8 @@ call is logged with its ID, and the call goes on. `pg_cancel_backend` still ends
 - `asweep_expired` treats a foreign key error as it treats a timeout: logged, and raised at the end of a
   call that deleted no thread. This saver's own runs do not cause that error there. A put needs the head
   row, which the sweep holds, so a new patch cannot refer to a value the sweep is deleting.
+- `aarchive_expired` logs why it left a thread, and lists one in `failed` that a key with
+  `ON DELETE RESTRICT` holds on Postgres 18. That error ended the call after the bundle was written.
 
 ## Alternatives considered
 

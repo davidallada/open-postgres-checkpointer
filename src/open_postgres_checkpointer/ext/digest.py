@@ -92,9 +92,7 @@ def _hash_batch(
     batch: Sequence[DictRow],
     rows: Mapping[tuple[Any, ...], DictRow],
 ) -> list[bytes]:
-    # a key without a row is a side row that outlived its value: bookkeeping, not content
-    stored = [key for key in batch if tuple(key[c] for c in table.key) in rows]
-    return [_row_hash(row) for row in table.decode(thread_id, stored, rows)]
+    return [_row_hash(row) for row in table.decode(thread_id, batch, rows)]
 
 
 def _digest(hashes: list[bytes]) -> str | None:
@@ -149,7 +147,10 @@ async def athread_digest(
         thread_id: Thread ID to digest.
 
     Raises:
-        PatchError: a value or pending write does not decode; `averify` lists them all.
+        PatchError: a value or pending write does not decode; `averify` lists them all. Or a
+            damaged index shows: a row found in the thread is not found by its key, or two
+            rows have one key. A row that such an index hides from both reads is not in the
+            digest, so it differs from one made when the index was whole.
         MigrationError: there are no checkpoint tables, or a newer version made them.
     """
     tid = str(thread_id)
@@ -168,14 +169,14 @@ async def athread_digest(
             await cur.execute(_ext_sql.VERIFY_SNAPSHOT_SQL)
             patches = await integrity._patches_source(conn)  # pyright: ignore[reportPrivateUsage]
             for stream in portability._STREAM_TABLES:  # pyright: ignore[reportPrivateUsage]
-                table = stream._replace(
-                    keys_sql=stream.keys_sql.replace("opc_blob_patch", f"{patches} s")
-                )
+                keys_sql = stream.keys_sql.replace("opc_blob_patch", f"{patches} s")
+                # a value lost with only its patch row left changes the digest, no more
+                keys_sql = keys_sql.replace(_ext_sql.STREAM_LOST_KEYS, "")
+                table = stream._replace(keys_sql=keys_sql)
                 async with aclosing(
-                    portability._key_batches(conn, table, tid)  # pyright: ignore[reportPrivateUsage]
+                    portability._whole_batches(conn, cur, table, tid)  # pyright: ignore[reportPrivateUsage]
                 ) as batches:
-                    async for batch in batches:
-                        rows = await portability._fetch_batch(cur, table, tid, batch)  # pyright: ignore[reportPrivateUsage]
+                    async for batch, rows in batches:
                         # a worker thread, as in aexport_thread
                         hashes += await asyncio.to_thread(
                             _hash_batch, table, tid, batch, rows
