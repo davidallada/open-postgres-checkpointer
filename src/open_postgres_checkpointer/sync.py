@@ -106,9 +106,18 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     def __init__(
         self,
         saver: AsyncOpenPostgresCheckpointer,
-        loop: asyncio.AbstractEventLoop,
-        gate: _LoopGate,
+        loop: asyncio.AbstractEventLoop | None = None,
+        gate: _LoopGate | None = None,
+        **_: object,
     ) -> None:
+        # upstream's form: a connection or a pool, and maybe serde=
+        if loop is None or gate is None:
+            msg = (
+                "build the sync saver with OpenPostgresCheckpointer.from_conn_string("
+                f"conn_string), not from {type(saver).__name__}: it opens its own pool, on "
+                "an event loop of its own"
+            )
+            raise TypeError(msg)
         super().__init__(serde=saver.serde)
         self._saver = saver
         self._loop = loop

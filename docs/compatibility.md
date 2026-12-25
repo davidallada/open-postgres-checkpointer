@@ -41,7 +41,7 @@ The promise covers the tables and `from_conn_string`, not upstream's constructor
 | `AsyncPostgresSaver(pool)` | `AsyncOpenPostgresCheckpointer(pool)`; the pool's connections must be in autocommit mode |
 | `AsyncPostgresSaver(conn)`, one `AsyncConnection` | `TypeError`. Use `from_conn_string(conn_string, max_size=1)` |
 | `pipe=` | Not accepted; a put is already one statement |
-| `PostgresSaver(conn)` or `PostgresSaver(pool)` | `OpenPostgresCheckpointer.from_conn_string(conn_string)` only; it opens its own pool |
+| `PostgresSaver(conn)` or `PostgresSaver(pool)` | `TypeError`. Use `OpenPostgresCheckpointer.from_conn_string(conn_string)`; it opens its own pool |
 
 ## Versions
 
