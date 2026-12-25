@@ -71,14 +71,20 @@ and nowhere else.
   We built the last three to find what the rule does worst, and there is no fixed bound. All of it concerns the parts of
   one channel: a document and notes in two channels are two values.
 - **The worst case is a section that is taken out and put back.** While it is out, the notes that pile up bring a new
-  full copy, which then lacks the section. Once it is back, every patch holds it again. The first of them already does, so
-  nothing counts as repeated. Through the saver, a document of 60,000 characters whose section of 4,500 was out for 12
-  steps took 319,501 bytes over the next 200 steps instead of 54,600; out for 6 to 11 steps it took the same bytes
+  full copy, which then lacks the section. Once it is back, every patch holds it again. The first of them already
+  does, so nothing counts as repeated. Through the saver, a document of 60,000 characters whose section of 4,500 was
+  out for 12 steps took 319,501 bytes over the next 200 steps instead of 54,600; out for 6 to 11 steps it took the same bytes
   as before (`measured`). It ends when the value grows, since that counts, or when a patch passes `patch_fraction`,
   which limits every patch as before.
-- @@DB@@
+- In PostgreSQL 16, one chat of 600 characters a message saved through the saver, before and after (`measured`): all
+  tables with their indexes, after `VACUUM`, take 672 and 647 kB for 100 messages, 2,966 and 2,294 kB for 400 (23 %
+  less), 8,643 and 5,464 kB for 800 (37 % less). A save writes 3.4 and 3.4, 7.0 and 5.3, 11.0 and 7.0 kB of WAL.
 - A read still applies at most one patch. The patch is smaller, and the base is nearer to the value's size.
-- More full copies are written: 42 instead of 25 in the chat of 800 messages. @@SPEED@@
+- More full copies are written: 42 instead of 25 in the chat of 800 messages. On an isolated host (PostgreSQL 16), with
+  the two versions and a copy of the old one in turns, 243 rounds: 60 saves on a chat that has 300 turns took 5.6 % less
+  time on average (the copy: +0.5 %) and 7.0 % less at p50. Their p95 was 3.9 % higher (the copy: +0.4 %), since 1 save
+  in 20 instead of 1 in 60 writes a full copy. Saves on a short chat, and reads, differ from before by no more than the
+  copy does, or by 1 % (`measured`). The four-arm runs are in the ledger (`6d3a999-nb-r1`, `143fd54-nb-r1`).
 - `opc-calibrate` counts the same way. `patch_fraction` now matters less: from 0.25 to 0.5 the estimates differ by
   up to 7 % for chats of 50 to 400 messages, before by up to 46 %. It replays each thread as one process that keeps the
   base would store it. For processes that do not, see the last consequence: a value above the default that it
