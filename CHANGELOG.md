@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-25
+
 ### Fixed
 
 - **Security:** `OpenPostgresCheckpointer` uses a serializer assigned after it is opened
