@@ -8,13 +8,15 @@ import re
 import subprocess
 import sys
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from langgraph.checkpoint.serde.types import ERROR
 from psycopg import AsyncConnection, sql
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import ForeignKeyViolation
+from psycopg.errors import ForeignKeyViolation, InsufficientPrivilege
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -30,6 +32,7 @@ from open_postgres_checkpointer.ext import (
     averify,
     get_status,
 )
+from open_postgres_checkpointer.ext.status import _NEEDED_PRIVILEGES
 
 from ._lifecycle import (
     LEFTOVER_SIDE_ROWS,
@@ -37,12 +40,13 @@ from ._lifecycle import (
     execute,
     fetch,
     grow,
+    partition,
     restore_blobs_table,
 )
 from .test_setup import _migrate_to
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import AsyncGenerator, Iterable
     from typing import LiteralString
 
     from open_postgres_checkpointer.ext import StatusFinding
@@ -495,27 +499,31 @@ async def test_tables_are_found_through_the_search_path(db: str) -> None:
     assert not (await _status(db)).ok
 
 
+@asynccontextmanager
+async def _role(db: str, *grants: LiteralString) -> AsyncGenerator[tuple[str, str]]:
+    """A role that holds only ``grants``: its name, and ``db``'s conninfo as that role."""
+    name = f"role_{uuid.uuid4().hex[:12]}"
+    role = sql.Identifier(name)
+    await execute(db, sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(role))
+    try:
+        for grant in (
+            "SELECT ON checkpoint_migrations, opc_migrations, opc_patching_off",
+            *grants,
+        ):
+            await execute(db, sql.SQL("GRANT {} TO {}").format(sql.SQL(grant), role))
+        yield name, make_conninfo(db, user=name, password="pw")
+    finally:
+        await execute(db, sql.SQL("DROP OWNED BY {}").format(role))
+        await execute(db, sql.SQL("DROP ROLE {}").format(role))
+
+
 async def test_a_role_that_may_not_see_statistics(db: str) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await grow(saver, "t", 3)
-    role = sql.Identifier(f"monitor_{uuid.uuid4().hex[:12]}")
-    async with await AsyncConnection.connect(db, autocommit=True) as owner:
-        await owner.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(role))
-        try:
-            await owner.execute(
-                sql.SQL(
-                    "GRANT SELECT ON checkpoint_migrations, opc_migrations, "
-                    + "opc_patching_off, checkpoints TO {}"
-                ).format(role)
-            )
-            await owner.execute("ALTER TABLE checkpoints ENABLE ROW LEVEL SECURITY")
-            await owner.execute("ANALYZE")
-            status = await _status(
-                make_conninfo(db, user=role.as_string(None).strip('"'), password="pw")
-            )
-        finally:
-            await owner.execute(sql.SQL("DROP OWNED BY {}").format(role))
-            await owner.execute(sql.SQL("DROP ROLE {}").format(role))
+    async with _role(db, "SELECT ON checkpoints") as (_, uri):
+        await execute(db, "ALTER TABLE checkpoints ENABLE ROW LEVEL SECURITY")
+        await execute(db, "ANALYZE")
+        status = await _status(uri)
     assert status.failures == status.notes == ()
     tables = {t.name: t for t in status.tables}
     assert set(tables) == _ALL_TABLES
@@ -523,6 +531,75 @@ async def test_a_role_that_may_not_see_statistics(db: str) -> None:
     assert tables["checkpoint_blobs"].has_statistics is None  # no SELECT
     assert tables["opc_migrations"].has_statistics is True
     assert tables["checkpoint_blobs"].table_bytes > 0
+
+
+_SAVER_GRANTS: tuple[LiteralString, ...] = (
+    "SELECT, INSERT, UPDATE ON checkpoints, checkpoint_writes, opc_thread_head",
+    "SELECT, INSERT ON checkpoint_blobs, opc_blob_patch",
+    "USAGE ON SEQUENCE opc_head_seq",
+)
+
+
+async def _save_and_load(uri: str, thread: str) -> None:
+    """Every statement of a run: patched puts, both kinds of pending write, both reads."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        last = await grow(saver, thread, 3)
+        await saver.aput_writes(last, [("m", "a write")], "task")
+        await saver.aput_writes(last, [(ERROR, "an error")], "task")
+        assert saver.stats().patch_writes > 0
+        assert await all_read_back(saver, thread) == 3
+
+
+async def test_a_role_with_just_what_saving_and_loading_need_is_ready(db: str) -> None:
+    async with _role(db, *_SAVER_GRANTS) as (_, uri):
+        await _save_and_load(uri, "t")
+        assert (await _status(uri)).failures == ()
+
+
+@pytest.mark.parametrize(
+    ("name", "privilege"),
+    [(n, p) for n, ps in _NEEDED_PRIVILEGES.items() for p in ps],
+)
+async def test_a_role_that_cannot_save_is_a_failure_whose_statement_repairs_it(
+    db: str, name: str, privilege: LiteralString
+) -> None:
+    kind = sql.SQL("SEQUENCE" if privilege == "USAGE" else "TABLE")
+    async with _role(db, *_SAVER_GRANTS) as (role, uri):
+        await execute(
+            db,
+            sql.SQL("REVOKE {} ON {} {} FROM {}").format(
+                sql.SQL(privilege), kind, sql.Identifier(name), sql.Identifier(role)
+            ),
+        )
+        with pytest.raises(InsufficientPrivilege):
+            await _save_and_load(uri, "t")
+
+        (finding,) = (await _status(uri)).failures
+        assert (finding.code, finding.name) == ("privilege_missing", name)
+        await execute(db, finding.message.rpartition("run ")[2])  # pyright: ignore[reportArgumentType]
+
+        assert (await _status(uri)).failures == ()
+        await _save_and_load(uri, "t2")
+
+
+async def test_a_partitioned_tables_rows_and_sizes_are_its_partitions(db: str) -> None:
+    await partition(db, "checkpoints")
+    await partition(db, "checkpoint_writes")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 5)
+    await execute(db, "ANALYZE")
+
+    tables = {t.name: t for t in (await _status(db)).tables}
+
+    split = tables["checkpoints"]
+    assert split.estimated_rows == 5
+    assert split.table_bytes > 0
+    assert await fetch(
+        db,
+        """SELECT sum(pg_total_relation_size(relid))::bigint
+           FROM pg_partition_tree('checkpoints')""",
+    ) == [(split.table_bytes + split.index_bytes + split.toast_bytes,)]
+    assert tables["checkpoint_writes"].estimated_rows == 0
 
 
 async def test_a_dict_row_pool_and_one_without_autocommit(db: str) -> None:
