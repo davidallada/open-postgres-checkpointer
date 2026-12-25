@@ -908,9 +908,9 @@ def delta_history_sql(target: LiteralString) -> LiteralString:
       for each of them, the place in ``ids`` of its seed, or null; ``remaining``: those still
       with none;
     - ``jumps``: how often the walk went on to a checkpoint that is not older, as a lagging
-      clock or a reused id leaves them; ``mark``: the checkpoint of the 1st, then 2nd, 4th,
-      8th... jump, and the start before. A loop has a jump, so the walk comes back to a mark
-      in the end (Brent's algorithm), and stops there.
+      clock or a reused id leaves them; ``mark``: the checkpoint of the 1st, then the 2nd,
+      4th, 8th... jump. A loop has a jump, so the walk comes back to a mark in the end
+      (Brent's algorithm), and stops there.
 
     The first row is the start itself, which is never checked and whose writes do not count.
     ``again`` is the first hop to a checkpoint seen before: the writes from there on only
@@ -923,7 +923,7 @@ def delta_history_sql(target: LiteralString) -> LiteralString:
 WITH RECURSIVE walk(target, start, ids, next_id, active, seeds, remaining, size, jumps, mark)
 AS (
     SELECT checkpoint_id, -1, ARRAY[checkpoint_id], parent_checkpoint_id,
-           '{{}}'::text[], '{{}}'::int[], %(channels)s::text[], 16, 0, checkpoint_id
+           '{{}}'::text[], '{{}}'::int[], %(channels)s::text[], 16, 0, parent_checkpoint_id
     FROM (SELECT * FROM checkpoints WHERE {key}{target}) t
   UNION ALL
     SELECT w.target, w.start + cardinality(w.ids), r.ids, r.next_id, w.remaining, r.seeds,
@@ -944,7 +944,10 @@ AS (
                 FROM (
                     SELECT checkpoint_id AS id, parent_checkpoint_id AS parent,
                            checkpoint -> 'channel_versions' AS versions,
-                           checkpoint -> 'channel_values' AS vals
+                           -- the channels with an inline value, not the values: a page of
+                           -- those can be many megabytes
+                           ARRAY(SELECT ch FROM unnest(w.remaining) ch
+                                 WHERE checkpoint -> 'channel_values' -> ch <> 'null') AS inline
                     -- the constant LIMIT is for the planner, which cannot see `size` and
                     -- would expect a tenth of the thread
                     FROM (SELECT * FROM checkpoints WHERE {key} AND checkpoint_id <= w.next_id
@@ -960,7 +963,7 @@ AS (
                -- with its OFFSET 0: with an inline value, or as the first of a version that
                -- is stored. So a version is looked up once, not at each checkpoint of it
                ARRAY(SELECT least(
-                   (SELECT min(n) FROM page WHERE linked AND vals -> ch <> 'null'),
+                   (SELECT min(n) FROM page WHERE linked AND ch = ANY (inline)),
                    (SELECT n
                     FROM (SELECT versions ->> ch AS version, min(n) AS n
                           FROM page WHERE linked GROUP BY 1 ORDER BY 2) v
@@ -975,7 +978,7 @@ AS (
       -- upstream's walk pages downwards from the target, so it never reaches a newer
       -- ancestor (an overwritten checkpoint can name one as its parent). Back at the target,
       -- the rest would only repeat
-      AND w.next_id < w.target AND w.next_id <> w.mark
+      AND w.next_id < w.target AND (w.jumps = 0 OR w.next_id <> w.mark)
 ), again AS (
     SELECT min(depth) AS depth
     FROM (SELECT start + n AS depth, row_number() OVER (PARTITION BY id ORDER BY start) AS visit

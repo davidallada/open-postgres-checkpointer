@@ -36,7 +36,7 @@ import pytest
 from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
 from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, sql
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
@@ -307,26 +307,62 @@ async def test_history_reaches_a_seed_hundreds_of_checkpoints_back(
         assert history == {"log": {"writes": [], "seed": "seed"}}, prune
 
 
+@pytest.mark.parametrize(
+    "columns",
+    [
+        ["checkpoint_id"],
+        ["parent_checkpoint_id"],
+        ["checkpoint_id", "parent_checkpoint_id"],
+    ],
+    ids="+".join,
+)
 async def test_history_reads_id_columns_with_a_collation_of_their_own(
-    ours: AsyncOpenPostgresCheckpointer, db: str
+    ours: AsyncOpenPostgresCheckpointer, db: str, columns: list[str]
 ) -> None:
     """Postgres refuses a recursive statement whose columns change their collation from one
-    step to the next, so the walk may keep no id in a column that began as a constant."""
+    step to the next, so each column of the walk that holds an id must begin as one."""
     await _chain(ours, "t", 30, {"messages": 0})
     before = await ours.aget_delta_channel_history(
         config=config("t"), channels=["messages"]
     )
-    await execute(
-        db,
-        """ALTER TABLE checkpoints ALTER checkpoint_id TYPE text COLLATE "C",
-                                   ALTER parent_checkpoint_id TYPE text COLLATE "C\"""",
-    )
+    for column in columns:
+        await execute(
+            db,
+            sql.SQL('ALTER TABLE checkpoints ALTER {} TYPE text COLLATE "C"').format(
+                sql.Identifier(column)
+            ),
+        )
 
     after = await ours.aget_delta_channel_history(
         config=config("t"), channels=["messages"]
     )
 
     assert len(after["messages"]["writes"]) == 29
+    assert after == before
+
+
+async def test_history_passes_over_an_older_checkpoint_that_is_no_ancestor(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A page holds it too. This one has the id that a missing parent could be mistaken for,
+    and no JSON object to read a value from."""
+    await _chain(ours, "t", 5, {"messages": 0})
+    before = await ours.aget_delta_channel_history(
+        config=config("t"), channels=["messages"]
+    )
+    await execute(
+        db,
+        """INSERT INTO checkpoints (thread_id, checkpoint_id, checkpoint)
+           VALUES ('t', '', '[]');
+           INSERT INTO checkpoint_writes (thread_id, checkpoint_id, task_id, idx, channel, blob)
+           VALUES ('t', '', 'task', 0, 'messages', '')""",
+    )
+
+    after = await ours.aget_delta_channel_history(
+        config=config("t"), channels=["messages"]
+    )
+
+    assert len(after["messages"]["writes"]) == 4
     assert after == before
 
 

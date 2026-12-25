@@ -9,6 +9,7 @@ with patches on.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import operator
 from collections import Counter
 from datetime import timedelta
@@ -477,16 +478,27 @@ async def test_delta_history_reads_each_checkpoint_of_a_loop_once(
     assert history == {"a": {"writes": [("t1", "a", 1)]}}
 
 
-async def test_a_loop_back_to_the_start_finds_no_value_there(
-    ours_full: AsyncOpenPostgresCheckpointer,
+@pytest.mark.parametrize(
+    "way",
+    [
+        pytest.param(["3", "1", "2", "3"], id="back to the start"),
+        # not even back to the first checkpoint that was newer than its child, 2
+        pytest.param(["5", "1", "2", "3", "4", "3"], id="between later checkpoints"),
+        pytest.param(["5", "1", "3", "2", "4", "1"], id="with two newer parents"),
+    ],
+)
+async def test_a_loop_of_parents_ends_and_finds_no_value_at_the_start(
+    ours_full: AsyncOpenPostgresCheckpointer, way: list[str]
 ) -> None:
-    # c3 -> c1 -> c2 -> c3: the walk goes on to a newer checkpoint, c2, before it comes back
-    await _put(ours_full, config("t", "02"), "01", {}, {"a": "1"})
-    await _put(ours_full, config("t", "03"), "02", {}, {"a": "2"})
-    c3 = await _put(ours_full, config("t", "01"), "03", {"a": 5}, {"a": "3"})
+    start = way[0]
+    for child, parent in dict(itertools.pairwise(way)).items():
+        values = {"a": 5} if child == start else {}
+        await _put(ours_full, config("t", parent), child, values, {"a": child})
 
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
-        history = await ours_full.aget_delta_channel_history(config=c3, channels=["a"])
+        history = await ours_full.aget_delta_channel_history(
+            config=config("t", start), channels=["a"]
+        )
 
     # a history is what came before the start
     assert history == {"a": {"writes": []}}

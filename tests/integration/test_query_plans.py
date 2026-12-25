@@ -1444,3 +1444,29 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
     writes = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
     assert writes == pytest.approx((target - 1) * _WRITES, rel=0.02)
     assert rows_read(plan, "checkpoint_blobs") == 0
+
+
+async def test_a_delta_history_keeps_no_inline_value_while_it_walks(db: str) -> None:
+    """A ``str`` channel is stored in its checkpoint. A page of 256 checkpoints with a long
+    one is larger than ``work_mem``, so holding it would write temporary files."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _threads_with_writes(conn, 256, 0)
+        await conn.execute(
+            """UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{channel_values}',
+                   jsonb_build_object('doc', repeat(checkpoint_id, 10000)))"""
+        )
+        cur = await conn.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _sql.DELTA_HISTORY_BY_ID_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "checkpoint_id": "000256",
+                "channels": ["m"],
+            },
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    plan = row[0][0]["Plan"]
+
+    assert plan["Actual Rows"] == 255 * (_WRITES - 1)
+    assert plan["Temp Written Blocks"] == 0
