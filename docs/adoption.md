@@ -367,6 +367,10 @@ it does after `post_fork`. Use threads instead: `gunicorn -k gthread --threads 8
   `CheckpointerError` and names the method to await; upstream's `put` and `put_writes` hang there, and
   its other methods raise `asyncio.InvalidStateError`
   ([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)).
+  Never call `asyncio.run(subgraph.ainvoke())` in such a tool: the saver's pool belongs to the
+  application's event loop, and calls from a second loop can stall for good and take the application's
+  own calls with them. Call `subgraph.invoke()` there, or make the tool `async def` and await
+  `subgraph.ainvoke()`.
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
   `sweep_expired` on the sync saver) on a schedule: it deletes whole threads that no root put or
   fenced root write of ours touched for `idle_for`, on the database's clock. Make `idle_for` longer
