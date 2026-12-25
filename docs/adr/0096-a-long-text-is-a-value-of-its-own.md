@@ -63,16 +63,20 @@ upstream reads.
   | 4,096 | 0.37 | 0.48 | 0.59 | 0.40 |
   | 16,384 | 0.17 | 0.36 | 0.55 | 0.18 |
 
-- Time at p50, before and after, on an idle Coder machine: 175 rounds that ran both versions and a second copy of
+- Time at p50, before and after, on an idle Coder machine: 197 rounds that ran both versions and a second copy of
   the first in turns, 8 turns of chat beside the text (`measured`). The two copies of the first differ by at most 2 %.
 
   | | 2,000 characters | 50,000 | 1,000,000 | 5,000,000 |
   |---|---|---|---|---|
-  | `put`, text unchanged | 3.81 → 3.70 ms | 5.73 → 3.76 ms | 39.97 → 3.87 ms | |
-  | `put`, new text each time | 3.86 → 3.94 ms | 5.75 → 5.00 ms | | |
-  | `get_tuple` | 1.79 → 1.71 ms | 2.20 → 1.75 ms | | 44.56 → 4.21 ms |
+  | `put`, text unchanged | 3.54 → 3.36 ms | 5.29 → 3.34 ms | 38.13 → 3.44 ms | |
+  | `put`, new text each time | 3.57 → 3.58 ms | 5.29 → 4.56 ms | | |
+  | `get_tuple` | 1.58 → 1.56 ms | 1.95 → 1.58 ms | | 39.67 → 3.92 ms |
 
-  A chat without a long text: `put` 3.81 → 3.70 ms, `get_tuple` 1.60 → 1.60 ms, no difference beyond the noise.
+  A chat without a long text is not slower. Over 12 fresh starts of two processes of each version, `get_tuple` took
+  2.7 % less time at p50 (standard error 0.9) and `put` 1.8 % less (1.1). In a single start, two processes of the
+  same version differed by up to 23 %.
+- The four-arm runs are in the ledger (`e8b270f-lt-r3`, `6fabac1-lt-r3`). None of their workloads has a long text, and
+  the bytes stored agree to 0.1 % on every arm and workload.
 - **SQL that reads a long text from `checkpoint -> 'channel_values'` no longer finds it there.**
   `aget_channel_values` returns it.
 - With an encrypting serializer a long text is now encrypted. In the JSON it is plain, as with upstream.

@@ -207,7 +207,7 @@ def _decode_channel_history(
         if ver is None:
             return False, None
         found_blob, blob_val = _load_blob(ver)
-        # the same rule as in `_plain_entries`
+        # the rule of `_plain_entries`, but a null is no seed
         if row["inline"] is not None and (not found_blob or type(blob_val) is str):
             return True, row["inline"]
         return found_blob, blob_val
