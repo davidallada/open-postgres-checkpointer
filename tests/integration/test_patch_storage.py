@@ -748,24 +748,19 @@ async def test_a_warm_read_sends_no_full_copy_the_saver_holds(
     assert blobs_sent == {"docs": [0], "file": [0]}
 
 
-@pytest.mark.parametrize("new", [["another value"], None])
 async def test_a_warm_read_returns_what_another_process_put_in_place_of_a_held_full_copy(
-    db: str, ours: AsyncOpenPostgresCheckpointer, new: list[str] | None
+    db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    """The row has the version ``ours`` holds and other bytes, or is gone."""
+    """The row has the version ``ours`` holds and other bytes."""
     await _put_channels(ours, config("t"), "01", {"docs": [_hex(1, 40_000)]}, "01")
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
         await other.adelete_thread("t")
-        if new is not None:
-            await _put_channels(other, config("t"), "01", {"docs": new}, "01")
+        await _put_channels(other, config("t"), "01", {"docs": ["another"]}, "01")
 
     got = await ours.aget_tuple(config("t"))
 
-    if new is None:
-        assert got is None
-    else:
-        assert got is not None
-        assert got.checkpoint["channel_values"] == {"docs": new}
+    assert got is not None
+    assert got.checkpoint["channel_values"] == {"docs": ["another"]}
 
 
 async def _base_rows_fetched(

@@ -12,8 +12,9 @@ starts with `get_tuple`, which names the copies it holds, and Postgres sends a p
 bytes when it is one of them. A value that is itself a full copy came with its bytes, held or not.
 
 So a large value that never changes, such as a document kept in the state, was read from disk, sent and
-decompressed at the start of every run. With a document of 5 MB each turn read 1,486,160 bytes of stored
-values, of which 420 were new (`measured`, Postgres 16, a chat of 20 turns, 600 characters a reply).
+decompressed at the start of every run. With a document of 5 MB a turn read 1,486,160 bytes of stored values
+on average, of which 420 were not the document (`measured`, Postgres 16, 20 turns of a chat with replies of
+600 characters).
 
 The bytes were sent because only a patch could show that a held copy is out of date, by its checksum.
 [ADR-0080](0080-a-patch-names-the-row-it-was-made-against.md) has since given each held copy the `xmin` of its row, which
@@ -36,12 +37,12 @@ before.
 
 ## Consequences
 
-- With the 5 MB document each turn now reads 420 bytes of stored values. @@BENCH@@
+- With the 5 MB document a turn now reads those 420 bytes only. @@BENCH@@
 - What is stored does not change, nor does what a first read in a process, `list` or a delta history sends.
 - Only a value the cache holds is left out: `base_cache_bytes` bounds it, and `base_cache_bytes=0` or
   `full_copies_only=True` turns it off.
-- After `compact` or `rehydrate` rewrote a held value, the next read of the thread takes one more round trip.
-  Before, only one with a patch on the rewritten row did.
+- After `compact` or `rehydrate` rewrote a held value, the next read of the thread takes one more round trip, as
+  before.
 - `SaverStats.wire_skip_hits` counts these values too.
 - A value now rests on its row's version and `xmin` alone, where a patch also has a checksum. Two different
   values can share both only if the database went back to an earlier state under a running saver, as after a

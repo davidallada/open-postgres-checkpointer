@@ -666,9 +666,10 @@ Each saver maintains a byte-bounded LRU `BaseCache` (default **64 MiB**, configu
   `(channel, version)` pairs to Postgres. For any **full copy** matching the cache, a patch's base or
   a value that has not changed ([ADR-0091](adr/0091-a-read-leaves-out-what-the-saver-holds.md)),
   Postgres returns `NULL::bytea` instead of `bl.blob` — skipping both Postgres TOAST detoasting and
-  sending megabytes over the network, while still confirming the row exists and has the right type. A cached base that is not the stored row any more (its `xmin` differs) raises
-  an internal `StaleCachedBaseError`, drops the stale cache entries, and transparently re-fetches
-  the full blobs from Postgres. Measured on Postgres 16 (485 KiB compressed / 1.1 MiB raw base):
+  sending megabytes over the network, while still confirming the row exists and has the right type.
+  A cached base that is not the stored row any more (its `xmin` differs) raises an internal
+  `StaleCachedBaseError`, drops the stale cache entries, and transparently re-fetches the full blobs
+  from Postgres. Measured on Postgres 16 (485 KiB compressed / 1.1 MiB raw base):
   `2.784 ms` → **`0.916 ms` (−67.1%, 3.04× faster)**, with zero overhead on cold reads (which stay
   on plain `GET_LATEST_SQL`).
 - **`ext/` reads use held bases, never fill the cache:** `aget_channel_values`,
