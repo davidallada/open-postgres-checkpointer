@@ -35,6 +35,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `KeyError`, and `opc archive` failed on that thread on every run. A value that a checkpoint still names
   is refused with a `PatchError` instead: it is lost, not left over. The export error for a pending
   write that does not decompress now names the thread, checkpoint and task.
+- `ext.aexport_thread` raises the same `PatchError` for a lost value that a checkpoint still names. It
+  left the value out of the `ThreadExport` without an error.
 - `opc archive` and `ext.aarchive_expired` keep a thread, in `failed`, when its bundle does not hold every
   row they would delete. A damaged index, as after a change of the server's collation, could hide
   checkpoints and pending writes from the export, and the thread was deleted all the same. `opc export`,
