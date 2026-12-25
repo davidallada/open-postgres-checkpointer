@@ -24,11 +24,11 @@ the two forms of the line; `patch_all()` was also run on both sides of 3.13.12 a
 | gevent patched | before the saver was opened | after |
 |---|---|---|
 | `patch_all()` | old: works; new: hangs | hangs |
-| `patch_all(thread=False)` | hangs | hangs; the saver's own methods work |
+| `patch_all(thread=False)` | hangs | the saver works; LangGraph's own executor can hang, with any saver |
 | `patch_thread()` | hangs | hangs |
 | `patch_thread(threading=False)` | works | works |
 | `patch_select()` | works; on 3.13 and later it hangs or fails if asyncio was imported after the patch | works |
-| `patch_queue()` | hangs | hangs; the saver's own methods work |
+| `patch_queue()` | hangs | the saver works; LangGraph's own executor can hang, with any saver |
 
 ## Decision
 
@@ -58,8 +58,8 @@ application that works.
 - One lookup in `sys.modules` for each call. gevent is not a dependency, and the tests use a stand-in.
 - The two releases are written down in `sync.py`. A test compares them with what asyncio does in the Python
   that runs it, so a later change of asyncio fails that test.
-- **Still a hang:** `patch_queue()` or `patch_all(thread=False)` after opening, under a graph;
-  `patch_select()` before asyncio is imported, on 3.13 and later; `patch_all(select=False)`.
+- **Still a hang:** `patch_select()` before asyncio is imported, on 3.13 and later;
+  `patch_all(select=False)`; the async saver under gevent on a Python with the new line.
 - Two sync savers open at once under gevent fail with `RuntimeError: Event loop is closed`, as before:
   asyncio runs one loop per thread.
 

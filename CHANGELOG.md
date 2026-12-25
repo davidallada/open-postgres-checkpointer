@@ -33,9 +33,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   connection string ([ADR-0095](docs/adr/0095-codec-work-on-the-loop-at-exit.md)).
 - Leaving the block of `AsyncOpenPostgresCheckpointer` no longer hangs while calls of its synchronous
   methods hold every thread of asyncio's default executor.
-- `OpenPostgresCheckpointer` raises `CheckpointerError` where it hung without an error under gevent
-  (`gunicorn -k gevent`), and names what to use instead, `gthread` workers: when it is opened on Python
-  3.13.12, 3.14.3 or later, or after gevent patched only threads or only the queue module, and at a call
+- `OpenPostgresCheckpointer` raises `CheckpointerError` where it hung under gevent (`gunicorn -k gevent`),
+  mostly without an error, and names what to use instead, `gthread` workers: when it is opened on Python
+  3.13.12, 3.14.3 or later, or after gevent patched only one of threads and the queue module, and at a call
   if gevent patched threads after it was opened. Where it works under gevent, nothing changes
   ([ADR-0094](docs/adr/0094-refuse-the-sync-saver-where-gevent-hangs-it.md)).
 - The error for `list()` of `AsyncOpenPostgresCheckpointer` on its event loop's own thread says to use

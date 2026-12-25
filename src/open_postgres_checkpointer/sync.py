@@ -219,9 +219,10 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             gate.greenlets and _JOBS_DO_NOT_WAKE_THE_LOOP
         ):
             msg = (
-                "this saver would never answer under gevent here: asyncio does not wake its "
-                "event loop there from Python 3.13.12 and 3.14.3 on, and on no version if "
-                f"gevent patched only threads or only the queue module. Use {_USE_THREADS}"
+                "this saver would never answer under gevent here. asyncio does not wake its "
+                "event loop there from Python 3.13.12 and 3.14.3 on, and on every version it "
+                "hangs if gevent patched only one of threads and the queue module. Use "
+                f"{_USE_THREADS}"
             )
             raise CheckpointerError(msg)
         loop = new_event_loop()
