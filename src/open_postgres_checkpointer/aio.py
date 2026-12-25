@@ -341,11 +341,11 @@ class _ListedPages:
         A serializer sees the caller's context variables, such as a cipher its tenant's key.
         """
         done: Future[list[CheckpointTuple]] = Future()
-        self._executor.submit(self._add, _ListedPage(copy_context(), page, done))
+        self._executor.submit(self._add, [_ListedPage(copy_context(), page, done)])
         return done
 
-    def _add(self, page: _ListedPage) -> None:
-        self._pages.append(page)
+    def _add(self, new: list[_ListedPage]) -> None:
+        self._pages.append(new.pop())  # out of the call's arguments too, see `_step`
         if len(self._pages) == 1:
             self._submit()
 
@@ -373,8 +373,8 @@ class _ListedPages:
         else:
             if done.set_running_or_notify_cancel():
                 done.set_result(self._decoded)
-        # The exception refers to this frame, and on Python 3.12 to all that called it. One that
-        # refers to `done` would keep the page and the saver until the garbage collector runs.
+        # The exception's traceback leads to this frame and its callers. If one still had `done`,
+        # that cycle would keep the page and the saver until the garbage collector runs.
         del done
         self._pages.popleft()
         self._decoded = []

@@ -3,9 +3,10 @@ type: gotcha
 title: Future exception pins a page on Python 3.12 until gc
 description: An exception stored in a Future in _ListedPages keeps the page alive on Python 3.12 until gc runs; drop the caller's reference to the Future, since editing the traceback does not free it.
 tags: [concurrency, testing]
-generated: {by: okf-wiki/unknown, at: 2026-12-25T07:39:49Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T07:53:40Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-25T07:39:49Z, commit: b5ea9ce99778}
+  - {by: okf-wiki/unknown, at: 2026-12-25T07:53:40Z, commit: 8a6c2ef1f4f9}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/aio.py, title: _ListedPages runs each page step and stores its exception in a Future}
   - {id: s2, resource: tests/test_listed_pages.py, title: test_a_page_that_fails_to_decode_is_freed_at_once fails only on the 3.12 CI leg}
@@ -33,6 +34,11 @@ that still refers to the Future keeps the cycle alive until gc runs.
 The frame that sets the exception deletes its own reference to the Future, as `concurrent.futures`
 does, and no function above it holds the Future in an argument, a local or a closure. The test then
 passes on 3.11, 3.12, 3.13 and 3.14. In every caller, drop the reference with `del done`.
+
+The arguments of a call queued on an executor count too, on every version: `concurrent.futures`
+keeps them until the call returns. `_ListedPages.decode` hands its page over in a list, and `_add`
+empties that list. Observed: with the page as the argument, one that failed while the saver closed
+stayed in memory on 3.11, 3.12, 3.13 and 3.14[^s1].
 
 ## Why
 
