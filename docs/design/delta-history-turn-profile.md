@@ -370,4 +370,3 @@ cached a plan that finds pending writes through the `(thread_id)` index, before 
 `EXPLAIN` of a generic plan at 91 table sizes, up to 1,440 checkpoints, shows when that happens: while
 `checkpoint_writes` holds about 60 to 290 rows. It was the same on PG 15, 16 and 18. At no size
 were `checkpoints` or `checkpoint_blobs` read through their `(thread_id)` indexes.
-
