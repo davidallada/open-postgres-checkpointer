@@ -1277,8 +1277,8 @@ writes a patch and never changes a thread's fence, so savers can keep running wh
 `aprune(strategy="keep_latest")` or `adelete_for_runs` on a thread compaction is rewriting can fail with
 `SerializationFailure`; retrying it is safe. It
 locks each thread's `opc_thread_head` row with `FOR UPDATE SKIP LOCKED` (skipping threads another
-transaction holds, without waiting), refuses if `opc_patching_off` is set, leaves internal `__*`
-channels and already-compacted `opc:` rows untouched, and writes rows that
+transaction holds, without waiting), refuses if `opc_patching_off` is set (a dry run does not, so its
+savings cannot be had there), leaves internal `__*` channels and already-compacted `opc:` rows untouched, and writes rows that
 [`rehydrate`](rollback.md) turns back into upstream's format. In-place updates leave dead tuples;
 run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and `checkpoint_writes` afterwards to give the
 space back.
