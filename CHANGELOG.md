@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A save no longer hangs for many minutes when the database host vanishes without closing the
+  connection. Connections now default to `tcp_user_timeout=60000`, so it fails after about 60 s on
+  Linux over TCP; set the parameter yourself to change it
+  ([ADR-0084](docs/adr/0084-tcp-user-timeout-default.md)).
+- The `ThreadConflictError` message no longer says the refused run's nodes have all run: under
+  `durability="async"` they may have, and `langgraph` 1.3.3 stops the run soon after a save failed.
 - `ext.aexport_thread_stream`, `opc export` and `opc archive` leave out an `opc_blob_patch` row whose
   value is gone, as a restore without the foreign keys and a later prune leave it. The export raised
   `KeyError`, and `opc archive` failed on that thread on every run. The export error for a pending
@@ -17,7 +23,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ext.aarchive_expired` logs why a thread failed, and `opc archive` prints it to stderr.
 - `ext.aarchive_expired` and `opc archive` go on past a thread that an application's `ON DELETE RESTRICT`
   key holds on Postgres 18, and list it in `failed`. `RestrictViolation` ended the call, and every run
-  left another bundle of a thread that still existed.
+  left another bundle of a thread that still existed
+  ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
 - `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
   run had called the subgraph, its next call began from nothing, and one already going on from it could lose
   its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest
@@ -70,6 +77,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rehydrate` and `compact` no longer read a whole table again for each page of rows when the planner
   statistics say that few rows are left to rewrite, as on a large adopted database.
 - `compact` no longer raises a bare `psycopg.Rollback` when its connection dies as a batch rolls back.
+- `ext.adelete_threads_matching` and `opc delete --filter` go on past a thread whose delete runs into the
+  server's `statement_timeout` or `lock_timeout`, list it in `failed` and say why. The error ended the call
+  with no thread named, and every later call ended there too
+  ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `compact` and `opc compact` go on past a thread that runs into such a timeout or deadlocks. They count it
+  in the new `threads_failed` and name it in the log or on stderr. `opc compact` then exits with 0, as
+  `opc sweep` does; it used to end at that thread with exit code 1
+  ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `asweep_expired` logs a thread that a foreign key of the application's own table refers to, and a call that
+  deleted none because of such threads raises the error. The documented loop on `more` never ended when
+  they were the longest idle ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `opc thin`, `opc prune` and `opc delete --filter` name a thread on stderr that a foreign key of the
+  application's own table refers to, with the constraint, and `ext.asweep_thin`, `ext.asweep_older_than`
+  and `ext.adelete_threads_matching` log it. They only counted it, or on Postgres 18 ended there if the key
+  has `ON DELETE RESTRICT` ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `adelete_thread`, `aprune(strategy="delete")` and `asweep_expired` lock the tables in the order that a
+  prune and upstream's `delete_thread` use. In their old order, one of them and a prune or upstream delete
+  of the same thread could deadlock, and one of the two failed with `psycopg.errors.DeadlockDetected`.
+  Upstream's `prune(strategy="keep_latest")` goes in another order: where it still runs on such a thread,
+  it and a delete can now deadlock more often, and one of the two gets that error.
 
 ## [1.5.2] - 2026-12-24
 

@@ -10,18 +10,14 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
-from psycopg.errors import (
-    DeadlockDetected,
-    ForeignKeyViolation,
-    RestrictViolation,
-    SerializationFailure,
-)
 from psycopg.rows import DictRow, tuple_row
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import (
+    CONFLICTS,
+    REFERENCED,
     CheckpointerError,
     PatchError,
     timed_out,
@@ -238,13 +234,7 @@ async def _archive_expired(
         try:
             with _thread_timeouts():
                 deleted = await _delete_unchanged(saver, candidate, idle_for, rows)
-        except (
-            ForeignKeyViolation,
-            RestrictViolation,  # ON DELETE RESTRICT on Postgres 18
-            SerializationFailure,
-            DeadlockDetected,
-            _ThreadTimeoutError,
-        ) as e:
+        except (*CONFLICTS, *REFERENCED, _ThreadTimeoutError) as e:
             deleted = False
             _log_failed(thread_id, e)
             failed.append(thread_id)

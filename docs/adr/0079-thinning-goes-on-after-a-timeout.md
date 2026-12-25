@@ -1,6 +1,7 @@
 # ADR-0079 — Thinning, archiving and expiry go on after a thread times out
 
-- **Status:** Proposed
+- **Status:** Proposed (extended to the other bulk commands by
+  [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md))
 - **Date:** 2026-12-24
 - **Supersedes:** _none_ (amends one point of [ADR-0070](0070-sweep-by-age.md): `asweep_thin` still ends on
   a timeout)

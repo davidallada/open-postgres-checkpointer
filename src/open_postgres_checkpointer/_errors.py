@@ -1,11 +1,18 @@
 """Errors this package raises on purpose, so a caller can tell them from a database failure,
-and which of those failures was a timeout."""
+and which of those failures a command over many threads goes on after."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from psycopg.errors import LockNotAvailable, QueryCanceled
+from psycopg.errors import (
+    DeadlockDetected,
+    ForeignKeyViolation,
+    LockNotAvailable,
+    QueryCanceled,
+    RestrictViolation,
+    SerializationFailure,
+)
 
 if TYPE_CHECKING:
     from psycopg import Error
@@ -62,11 +69,20 @@ class ThreadConflictError(CheckpointerError):
     that does not continue from the thread's current head (two runs racing on one thread, or
     a run continuing after the thread was deleted or expired). The saver does not retry it:
     the same put is refused again. Under
-    LangGraph's default ``durability="async"`` the run's nodes have already run when this
-    surfaces, so their side effects happened and are lost from the thread;
-    ``durability="sync"`` stops the run at the refused put. The application decides
-    whether to read the thread again and re-run on top of the winner.
+    LangGraph's default ``durability="async"`` the run's nodes may already have run when
+    this surfaces (since ``langgraph`` 1.3.3 the run stops soon after a save failed), and
+    their side effects are lost from the thread; ``durability="sync"`` stops the run at the
+    refused put. The application decides whether to read the thread again and re-run on top
+    of the winner.
     """
+
+
+#: Another transaction got in the way: the same statement can pass when sent again.
+CONFLICTS = (SerializationFailure, DeadlockDetected)
+
+#: A foreign key refers to the row. Postgres 18 has an error of its own for a key with
+#: ``ON DELETE RESTRICT``.
+REFERENCED = (ForeignKeyViolation, RestrictViolation)
 
 
 def timed_out(e: Error) -> bool:

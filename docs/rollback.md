@@ -65,7 +65,8 @@ as the row upstream's saver would have written, and deletes the side rows naming
    ```
 
 3. **Deploy upstream's saver.** It reads every thread again. The switch stays set, so patching
-   cannot be turned back on for this database.
+   cannot be turned back on for this database, unless you [drop our tables](#dropping-our-tables) and
+   run `setup()` again, which turns it back on.
 
 ## Dropping our tables
 

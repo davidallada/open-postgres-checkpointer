@@ -14,7 +14,7 @@ import random
 import sys
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, LiteralString, TypedDict
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -23,6 +23,7 @@ from langgraph.graph import START, StateGraph
 from psycopg import (
     AsyncConnection,
     AsyncCursor,
+    IntegrityError,
     IsolationLevel,
     OperationalError,
     sql,
@@ -1481,6 +1482,68 @@ async def test_a_thread_whose_delete_deadlocks_is_counted_and_the_pass_goes_on(
     assert await root_ids(db, "good") == []
 
 
+#: Each table of upstream's, in the order its `delete_thread` empties them.
+_LOCK_ORDER: list[LiteralString] = [
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+]
+
+
+def _lock_rows(table: LiteralString, how: LiteralString = "") -> LiteralString:
+    return f"SELECT FROM {table} WHERE thread_id = 't' FOR UPDATE {how}"
+
+
+async def _delete_without_a_head_row(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await execute(db, "DELETE FROM opc_thread_head")
+    await saver.adelete_thread("t")
+
+
+_THREAD_DELETES: dict[
+    str, Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]]
+] = {
+    "delete": _delete_ours,
+    "delete-without-a-head-row": _delete_without_a_head_row,
+    "sweep": lambda saver, _db: _sweep(saver),
+    "archive": lambda saver, _db: _archive(saver),
+    "prune": lambda saver, _db: saver.aprune(["t"]),
+    "upstream-delete": _delete_upstream,
+}
+
+
+@pytest.mark.parametrize("held", _LOCK_ORDER)
+@pytest.mark.parametrize("operation", _THREAD_DELETES)
+async def test_whatever_deletes_a_threads_rows_locks_its_tables_in_one_order(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    operation: str,
+    held: LiteralString,
+) -> None:
+    """A prune and upstream's delete do not wait for the head row, so with another order one
+    of them and a delete or a sweep of the same thread each hold rows the other waits for."""
+    await grow(ours, "t", 3)
+    for step in ("c01", "c02", "c03"):
+        await ours.aput_writes(config("t", step), [("m", step)], "task")
+
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_lock_rows(held))
+        running = asyncio.create_task(_THREAD_DELETES[operation](ours, db))
+        await wait_for_lock(db, marker="")  # Postgres shows a long statement cut short
+        async with await AsyncConnection.connect(db) as probe:
+            free = [
+                table
+                for table in _LOCK_ORDER
+                if (await probe.execute(_lock_rows(table, "SKIP LOCKED"))).rowcount
+                == (await counts(db, "t"))[table]
+            ]
+        await holder.rollback()
+        await running
+
+    assert free == _LOCK_ORDER[_LOCK_ORDER.index(held) + 1 :]
+
+
 _HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
 
 
@@ -1564,6 +1627,42 @@ async def test_a_sweep_that_only_times_out_tries_every_thread_then_raises_the_fi
     assert "'bad2'" in second.getMessage()
     assert isinstance(first.args, tuple)
     assert first.args[1] is caught.value
+
+
+@pytest.mark.parametrize("on_delete", ["NO ACTION", "RESTRICT"])
+async def test_threads_a_table_of_the_application_refers_to_are_named_and_end_the_loop(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    on_delete: LiteralString,
+) -> None:
+    """No sweep can delete them, and they stay the longest idle: the loop callers write,
+    `while ....more: pass`, picked them forever. Postgres 18 has an error of its own for
+    ``RESTRICT``."""
+    for thread in ("bad", "bad2", "c"):
+        await put_checkpoint(ours, config(thread), "01")
+    await execute(
+        db,
+        f"""CREATE TABLE app (t text, ns text, id text, FOREIGN KEY (t, ns, id)
+                              REFERENCES checkpoints ON DELETE {on_delete})""",
+    )
+    await execute(db, "INSERT INTO app VALUES ('bad', '', '01'), ('bad2', '', '01')")
+
+    async def loop() -> None:
+        while (await ours.asweep_expired(timedelta(0), max_threads=2)).more:
+            pass
+
+    with pytest.raises(IntegrityError, match='on table "app"') as caught:
+        await asyncio.wait_for(loop(), 15)  # a hang guard, not a latency claim
+
+    first, second = [r for r in caplog.records if r.name == aio.__name__]
+    assert "'bad'" in first.getMessage()
+    assert "'bad2'" in second.getMessage()
+    assert isinstance(first.args, tuple)
+    assert first.args[1] is caught.value
+    report = await ours.asweep_expired(timedelta(0), max_threads=3)
+    assert report == SweepReport(swept=1, skipped=0, failed=2, more=False)
+    assert report.thread_ids == ("c",)
 
 
 async def test_passes_that_share_what_they_left_alone_go_on_past_a_timeout(

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import operator
 import random
 import uuid
@@ -35,6 +36,7 @@ from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
+    import pytest
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import (
         BaseCheckpointSaver,
@@ -455,6 +457,18 @@ async def fail_checkpoint_deletes(uri: str, thread: str, sqlstate: str) -> None:
                WHEN (OLD.thread_id = {}) EXECUTE FUNCTION test_fail({})"""
         ).format(sql.Literal(thread), sql.Literal(sqlstate)),
     )
+
+
+def assert_named(caplog: pytest.LogCaptureFixture, thread: str, sqlstate: str) -> None:
+    """After :func:`fail_checkpoint_deletes`: a foreign key's error (class 23) can fail on
+    every pass, so the log names ``thread`` and why; a conflict that passes logs nothing."""
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    if sqlstate.startswith("23"):
+        (line,) = said
+        assert repr(thread) in line
+        assert "injected" in line
+    else:
+        assert said == []
 
 
 async def fetch(
