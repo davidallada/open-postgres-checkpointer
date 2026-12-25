@@ -12,6 +12,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   value is many checkpoints back, as for the files of a Deep Agent, and a new database no longer reads
   every pending write of the thread at each step until its tables are analysed. What is read back and what
   is stored do not change ([ADR-0089](docs/adr/0089-delta-history-reads-stretches.md)).
+- A run's first read no longer fetches a large value again that has not changed since the saver last
+  read or wrote it, such as a list of documents kept in the state. With an unchanged one of 5 MB, a turn of
+  a short chat read 1.5 MB of stored values and now reads about 420 bytes: `get_tuple` takes 2.8 ms instead of
+  22.7 ms at p50. It holds for values the base cache holds (`base_cache_bytes`), and
+  `SaverStats.wire_skip_hits` counts them too. A plain string is not such a value: it is stored in every
+  checkpoint and still read each time
+  ([ADR-0091](docs/adr/0091-a-read-leaves-out-what-the-saver-holds.md)).
 - A long chat takes less disk: with messages of 600 characters, all tables and indexes together take 23 %
   less for 400 messages and 37 % less for 800. The patches between two full copies repeat each other, and
   the saver now writes the next full copy once they have repeated as many bytes as it takes. It counts in

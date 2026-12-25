@@ -1359,6 +1359,10 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
 - On a `DeltaChannel` graph, where upstream's `put` is already cheap, ours pays about 1–1.5 ms
   more per `put` on a new connection, planning its larger statement; on a pool that stays open it
   is 0.72–1.16× upstream's. Keep the saver's pool open across runs, not one per request.
+- **Keep a long text in a list or a dict.** A state field that is a plain `str` is stored whole in every
+  checkpoint, as with upstream's saver: a text of 5 MB took 160 MB after 11 turns. As `[text]` or
+  `{"text": text}` it is a value of its own, stored once while it does not change, and took 5 MB
+  ([ADR-0091](adr/0091-a-read-leaves-out-what-the-saver-holds.md)).
 - At 8 concurrent threads on one saver, the plain graph's `put` p50 is 3.6–5.2× its
   single-thread p50, below upstream 3.2.0's at the same concurrency. The time is spent
   waiting for the event loop of the process running the graphs, not in the saver

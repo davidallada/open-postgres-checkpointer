@@ -129,7 +129,8 @@ Pending writes of `MIN_COMPRESS_BYTES` and up are compressed when that makes the
 
 ## 5. Read path
 
-- `get_tuple`: one statement returning each channel's stored bytes and, for a patch, its base. The
+- `get_tuple`: one statement returning each channel's stored bytes and, for a patch, its base, without
+  the bytes of a full copy the saver holds ([ADR-0091](adr/0091-a-read-leaves-out-what-the-saver-holds.md)). The
   client applies at most one patch per channel, whatever the history length.
 - `list`: page the checkpoint rows, collect the distinct `(channel, version)` pairs, fetch each
   once, resolve patches.
