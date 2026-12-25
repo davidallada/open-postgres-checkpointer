@@ -401,6 +401,35 @@ async def execute(
         await conn.execute(query, params)
 
 
+async def restore_blobs_table(uri: str) -> None:
+    """``checkpoint_blobs`` dropped with ``CASCADE`` and restored from a copy, as
+    docs/adoption.md warns about: our foreign keys do not come back."""
+    for statement in (
+        "CREATE TABLE backup (LIKE checkpoint_blobs INCLUDING ALL)",
+        "INSERT INTO backup SELECT * FROM checkpoint_blobs",
+        "DROP TABLE checkpoint_blobs CASCADE",
+        "ALTER TABLE backup RENAME TO checkpoint_blobs",
+        "ALTER INDEX backup_thread_id_idx RENAME TO checkpoint_blobs_thread_id_idx",
+        "ANALYZE",
+    ):
+        await execute(uri, statement)
+
+
+async def duplicate_a_row(uri: str, table: LiteralString) -> None:
+    """A second row with the key of one of ``table``'s, as a damaged unique index lets in."""
+    unique = f"""UPDATE pg_index SET indisunique = %s
+                 WHERE indexrelid = '{table}_pkey'::regclass"""  # noqa: S608
+    await execute(uri, unique, (False,))
+    await execute(uri, f"INSERT INTO {table} SELECT * FROM {table} LIMIT 1")  # noqa: S608
+    await execute(uri, unique, (True,))
+
+
+#: Side rows of ``opc_blob_patch`` whose value row is gone.
+LEFTOVER_SIDE_ROWS = """SELECT count(*) FROM opc_blob_patch
+    WHERE (thread_id, checkpoint_ns, channel, version) NOT IN
+          (SELECT thread_id, checkpoint_ns, channel, version FROM checkpoint_blobs)"""
+
+
 async def set_default_isolation(uri: str, level: str) -> None:
     """Sessions opened on the database from now on default to isolation level ``level``."""
     await execute(

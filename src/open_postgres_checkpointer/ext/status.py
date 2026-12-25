@@ -330,8 +330,9 @@ def _foreign_key_finding(
         "foreign_key_missing",
         table,
         f"table {table} {'has another key than' if drops else 'lacks'} {key}, so deletes can "
-        + "fail or leave rows behind, and a patch can lose its base: run ALTER TABLE "
-        + f"{existing[table]} {drops}ADD {qualified}",
+        + "fail or leave rows behind, and a patch can lose its base (if Postgres refuses the "
+        + "repair, see docs/adoption.md, 'Repairing after the foreign keys were lost'): run "
+        + f"ALTER TABLE {existing[table]} {drops}ADD {qualified}",
     )
 
 

@@ -767,10 +767,15 @@ ORDER BY checkpoint_ns, checkpoint_id
 # probed for: with no statistics the planner prices `opc_blob_patch_base` like the primary
 # key, and each probe then reads every patch of the channel. The base's size is a
 # primary-key probe, whatever the estimates.
-STREAM_BLOB_KEYS_SQL: LiteralString = """
-SELECT b.checkpoint_ns, b.channel, b.version, b.stored, b.base_version,
-       coalesce(octet_length(f.blob), 0) AS base_stored
-FROM (
+#
+# A patch row can outlive its value, as a restore without our foreign keys and a later prune
+# leave it. That is bookkeeping, and left out, unless a checkpoint still names the version:
+# then the value is lost, and its key has no row to fetch. The checkpoints are read for
+# that only when there is such a patch row, and joined as a set: with an `IN` the planner,
+# which expects 100 channels in each checkpoint, compares each patch row with all of them.
+STREAM_LOST_KEYS: LiteralString = " OR k.version IS NOT NULL"
+STREAM_BLOB_KEYS_SQL: LiteralString = f"""
+WITH r AS (
     SELECT checkpoint_ns, channel, version, max(stored) AS stored,
            max(base_version) AS base_version
     FROM (
@@ -778,19 +783,30 @@ FROM (
                coalesce(octet_length(blob), 0) AS stored, NULL::text AS base_version
         FROM checkpoint_blobs WHERE thread_id = %(thread_id)s
         UNION ALL
-        SELECT checkpoint_ns, channel, version, 0, base_version
+        SELECT checkpoint_ns, channel, version, NULL, base_version
         FROM opc_blob_patch WHERE thread_id = %(thread_id)s
-    ) r
+    ) u
     GROUP BY checkpoint_ns, channel, version
-) b
+)
+SELECT r.checkpoint_ns, r.channel, r.version, coalesce(r.stored, 0) AS stored,
+       r.base_version, coalesce(octet_length(f.blob), 0) AS base_stored
+FROM r
 LEFT JOIN LATERAL (
     SELECT blob FROM checkpoint_blobs
-    WHERE thread_id = %(thread_id)s AND checkpoint_ns = b.checkpoint_ns
-      AND channel = b.channel AND version = b.base_version
+    WHERE thread_id = %(thread_id)s AND checkpoint_ns = r.checkpoint_ns
+      AND channel = r.channel AND version = r.base_version
     LIMIT 1
 ) f ON TRUE
-ORDER BY b.checkpoint_ns, b.channel, b.version
-"""
+LEFT JOIN (
+    SELECT DISTINCT c.checkpoint_ns, v.key AS channel, v.value AS version
+    FROM checkpoints c
+    CROSS JOIN LATERAL jsonb_each_text(c.checkpoint -> 'channel_versions') v
+    WHERE c.thread_id = %(thread_id)s AND EXISTS (SELECT FROM r WHERE stored IS NULL)
+) k ON k.checkpoint_ns = r.checkpoint_ns AND k.channel = r.channel
+   AND k.version = r.version
+WHERE r.stored IS NOT NULL{STREAM_LOST_KEYS}
+ORDER BY r.checkpoint_ns, r.channel, r.version
+"""  # noqa: S608 -- interpolates only the fragment above
 
 STREAM_WRITE_KEYS_SQL: LiteralString = """
 SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored
