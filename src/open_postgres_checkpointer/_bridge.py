@@ -65,6 +65,14 @@ async def next_page(
     """Pull up to ``size`` items from ``agen`` in one hop to the event loop without
     prefetching past ``size``: the items, whether ``agen`` has ended, and the error that
     ended it, which the caller gets after the items read before it."""
+    # `drain` asks no more after the end, so something else closed a finished generator:
+    # asyncio.run() does when its main coroutine returns. It would look like the end.
+    if getattr(agen, "ag_frame", True) is None:
+        msg = (
+            "this listing was cut short: its event loop closed it, as asyncio.run() does when "
+            "it ends, and there may be more items than it returned"
+        )
+        raise CheckpointerError(msg)
     page: list[_T] = []
     for _ in range(size):
         try:
@@ -119,7 +127,8 @@ class SaverLoop:
             here = asyncio.get_running_loop()
         except RuntimeError:
             here = None
-        if here is not None and (loop is None or here is loop):
+        # a loop that no longer runs gives way to this one at the next async call
+        if here is not None and (loop is None or here is loop or not loop.is_running()):
             msg = (
                 "a synchronous call to the async saver on its event loop's own thread would "
                 f"wait for itself forever: await {name}() there, or the graph's async "
@@ -139,8 +148,8 @@ class SaverLoop:
             msg = (
                 "a synchronous call to the async saver runs on the event loop of its async "
                 "calls, and that loop is closed, not running, or in the process this one was "
-                "forked from. Code without an event loop uses "
-                "OpenPostgresCheckpointer.from_conn_string()"
+                "forked from: await setup() on the loop that runs now. Code without an event "
+                "loop uses OpenPostgresCheckpointer.from_conn_string()"
             )
             raise CheckpointerError(msg)
         work = _contained(call)

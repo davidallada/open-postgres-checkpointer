@@ -45,7 +45,8 @@ The promise covers the tables and `from_conn_string`, not upstream's constructor
 
 ## Synchronous calls
 
-Both savers have every synchronous method of `BaseCheckpointSaver`. On `AsyncOpenPostgresCheckpointer`
+Both savers have every synchronous method of `BaseCheckpointSaver` but `get_transcript`, whose
+`TranscriptChannel` is not supported. On `AsyncOpenPostgresCheckpointer`
 they work from any thread but the event loop's, as on `AsyncPostgresSaver`, and raise
 `CheckpointerError` where they cannot work, not `asyncio.InvalidStateError`
 ([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)). `setup()` is a coroutine there, as upstream's is.

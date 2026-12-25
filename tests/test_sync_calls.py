@@ -440,6 +440,39 @@ def test_a_list_reads_a_page_at_a_time_and_is_closed_when_the_caller_stops(
         assert made == [0, 1]
 
 
+def test_a_list_that_its_loop_closed_does_not_end_as_if_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``asyncio.run()`` closes every async generator once its main coroutine returned, and
+    then waits for the worker threads, which can be between two pages of a listing."""
+    _listing(monkeypatch, page=2)
+    with _saver_on_a_loop() as (saver, loop):
+        items = saver.list(_CONFIG)
+        assert [cast("object", next(items)), next(items)] == [0, 1]
+        asyncio.run_coroutine_threadsafe(loop.shutdown_asyncgens(), loop).result(10)
+        with pytest.raises(CheckpointerError, match="cut short"):
+            next(items)
+
+
+@each_method
+def test_a_call_on_the_thread_of_a_newer_loop_names_the_method_to_await(
+    name: str,
+) -> None:
+    """The saver knows only its first loop, which has ended."""
+
+    async def build() -> AsyncOpenPostgresCheckpointer:
+        return _saver()
+
+    saver = asyncio.run(build())
+
+    async def call() -> None:
+        with pytest.raises(CheckpointerError, match=rf"await {name}\(\)"):
+            _CALLS[name](saver)
+        await saver.aclose()
+
+    asyncio.run(call())
+
+
 async def test_a_list_collected_on_the_loops_thread_is_closed_without_waiting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

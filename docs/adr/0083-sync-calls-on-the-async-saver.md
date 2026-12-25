@@ -19,8 +19,9 @@ loop (`langgraph/checkpoint/postgres/aio.py` in `langgraph-checkpoint-postgres` 
 
 ## Decision
 
-Every synchronous method of `BaseCheckpointSaver` on the async saver runs its async twin on the event loop
-of the saver's async calls, and the calling thread waits (`_bridge.py`).
+Every synchronous method of `BaseCheckpointSaver` on the async saver, but `get_transcript`, runs its async
+twin on the event loop of the saver's async calls, and the calling thread waits (`_bridge.py`).
+`TranscriptChannel`, which `get_transcript` serves, is not supported.
 
 - **Never on the loop's own thread.** Each method checks and raises `CheckpointerError`, naming the method
   to await; `list` does so when its first item is asked for. Upstream checks in all but `put` and
@@ -30,7 +31,8 @@ of the saver's async calls, and the calling thread waits (`_bridge.py`).
 - **No loop, no wait.** A call raises `CheckpointerError` when the loop is unknown, closed or not running, or
   belongs to the process this one was forked from. A waiting thread checks once a second that the loop still runs.
 - **A call cancelled on the loop raises `CheckpointerError`.** LangGraph ignores the bare `CancelledError` of
-  a checkpoint it stores in the background, so the run would end as if it had been stored.
+  a checkpoint it stores in the background, so the run would end as if it had been stored. A listing that the
+  loop closes between two pages, as `asyncio.run()` does when it ends, raises too: it would look complete.
 
 ## Alternatives considered
 
@@ -56,7 +58,9 @@ of the saver's async calls, and the calling thread waits (`_bridge.py`).
   application has to [close the stream in a worker thread](../adoption.md#close-a-sync-stream-you-stop-reading).
 - Threads that wait here occupy asyncio's default executor, which also resolves host names. If they fill it
   while the pool has no open connection left, the pool cannot connect and the calls fail with `PoolTimeout`.
-  Upstream on a pool does the same.
+  Upstream on a pool does the same. With a libpq older than 17, psycopg also cancels a statement from that
+  executor. If waiting calls fill it when `asyncio.run()` ends, no thread is left to cancel them, and the
+  process does not exit.
 
 ## References
 
