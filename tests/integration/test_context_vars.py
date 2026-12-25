@@ -176,3 +176,23 @@ async def test_a_channel_read_uses_the_callers_key(db: str) -> None:
         )
 
     assert values == {"items": _RESUMED["items"]}
+
+
+async def test_two_tenants_histories_listed_at_once_are_each_read_with_their_own_key(
+    db: str,
+) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=_SERDE) as ours:
+        app = _app(ours)
+        tenants = ("acme", "globex")
+        for tenant in tenants:
+            await _run(app, app, tenant)
+
+        async def newest(tenant: str) -> dict[str, Any]:
+            states = [s async for s in app.aget_state_history(config(tenant))]
+            return states[0].values
+
+        listed = await asyncio.gather(
+            *(_as_tenant(t, lambda t=t: newest(t)) for t in tenants)
+        )
+
+    assert listed == [_RESUMED, _RESUMED]

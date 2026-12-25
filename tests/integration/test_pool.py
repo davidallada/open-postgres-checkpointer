@@ -781,7 +781,7 @@ async def test_hot_write_statements_prepare_once_per_connection(db: str) -> None
             prepared = [str(r[0]) for r in await cur.fetchall()]
 
     put_stmts = [s for s in prepared if "INSERT INTO checkpoints" in s]
-    bases_stmts = [s for s in prepared if "octet_length(blob) <= w.max_len" in s]
+    bases_stmts = [s for s in prepared if "<= w.max_len" in s]
     writes_stmts = [s for s in prepared if "INSERT INTO checkpoint_writes" in s]
     assert len(put_stmts) == 1, f"PUT_SQL split into {len(put_stmts)} prepared plans"
     assert len(bases_stmts) == 1, f"BASES_SQL split into {len(bases_stmts)} plans"

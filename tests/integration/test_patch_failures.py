@@ -10,17 +10,19 @@ Values are message lists that grow by one message per checkpoint, as in
 from __future__ import annotations
 
 import asyncio
+import itertools
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any, Literal, LiteralString, TypedDict
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, sql
 from psycopg.errors import ForeignKeyViolation
 
 from open_postgres_checkpointer import (
@@ -29,7 +31,12 @@ from open_postgres_checkpointer import (
     PatchError,
     _sql,
 )
-from open_postgres_checkpointer.ext import aget_channel_history, aget_channel_values
+from open_postgres_checkpointer.ext import (
+    aexport_thread,
+    aget_channel_history,
+    aget_channel_values,
+    aimport_thread,
+)
 
 from ._lifecycle import (
     FULL_TYPE,
@@ -37,13 +44,16 @@ from ._lifecycle import (
     PATCH_TYPE,
     all_read_back,
     config,
+    execute,
     fetch,
     grow,
+    messages,
     put_step,
     run_value,
     step_value,
     stored_forms,
     versioned_checkpoint,
+    wait_for_lock,
 )
 
 if TYPE_CHECKING:
@@ -136,6 +146,17 @@ async def _put_coinciding(
     )
 
 
+async def _patched_on(db: str, thread: str) -> dict[str, str]:
+    """The base version of each patch in ``thread``, by the patch's version."""
+    return dict(
+        await fetch(
+            db,
+            "SELECT version, base_version FROM opc_blob_patch WHERE thread_id = %s",
+            (thread,),
+        )
+    )
+
+
 async def test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinciding_versions(
     db: str,
     ours: AsyncOpenPostgresCheckpointer,
@@ -143,8 +164,8 @@ async def test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinc
 ) -> None:
     """Deleting a thread forgets its cached bases. Another saver recreates the thread with
     the same version strings, so a base kept from before the delete would carry the
-    version of the new full copy but the deleted content: the next patch would be made
-    against the wrong bytes and the database could not tell."""
+    version of the new full copy but the deleted content: the database would refuse the next
+    patch, and the value would be stored whole."""
     await grow(ours, "t", 5)
     await ours.adelete_thread("t")
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
@@ -159,6 +180,230 @@ async def test_a_warm_saver_reads_back_a_deleted_and_recreated_thread_with_coinc
         ("01", FULL_TYPE, None),
         *[(f"{i:02}", PATCH_TYPE, "01") for i in range(2, 6)],
     ]
+
+
+@pytest.mark.parametrize("ns", ["", "sub"])
+async def test_a_warm_saver_goes_on_with_a_thread_another_process_recreated(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    ns: str,
+) -> None:
+    """Another process deletes and recreates the thread, so nothing drops the base ``ours``
+    holds: version 01's deleted bytes. The run's opening read is sent version 01's new bytes,
+    so the next put must not patch against the old ones."""
+    conf = config("t", checkpoint_ns=ns)
+    await _put_coinciding(ours, conf, 1, "")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        await other.adelete_thread("t")
+        await _put_coinciding(other, conf, 1, "x")
+
+    read = await ours.aget_tuple(conf)
+    assert read is not None
+    await _put_coinciding(ours, read.config, 2, "x")
+
+    assert await all_read_back(fresh_reader, "t", ns) == 2
+    # the read had the new base in hand, so the put was not refused
+    assert ours.stats().fk_retries == 0
+    assert await _patched_on(db, "t") == {"02": "01"}
+
+
+@pytest.mark.parametrize("ns", ["", "sub"])
+async def test_a_put_on_a_thread_recreated_since_the_last_read_is_no_patch_on_the_old_base(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    ns: str,
+) -> None:
+    """As above without the read, so only the put can find out. The fence admits it: it
+    carries no token, or is a subgraph's."""
+    conf = config("t", checkpoint_ns=ns)
+    await _put_coinciding(ours, conf, 1, "")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        await other.adelete_thread("t")
+        last = await _put_coinciding(other, conf, 1, "x")
+
+    last = await _put_coinciding(ours, last, 2, "x")
+    await _put_coinciding(ours, last, 3, "x")
+
+    assert await all_read_back(fresh_reader, "t", ns) == 3
+    assert ours.stats().fk_retries == 1
+    assert await _patched_on(db, "t") == {"03": "02"}
+
+
+@pytest.mark.parametrize("ns", ["", "sub"])
+async def test_a_held_full_copy_another_process_replaced_with_a_patch_is_no_base(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    ns: str,
+) -> None:
+    """An imported thread holds only full copies; a copied one keeps its source's patches.
+    Another process replaces the import with a copy of the same source between a read and a
+    put the fence does not cover. The version and the value ``ours`` holds are still right,
+    but the stored row is now a patch, and a patch on a patch cannot be read."""
+    last = config("source", checkpoint_ns=ns)
+    for step in range(1, 6):
+        last = await put_step(ours, last, step, step_value(step))
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        bundle = await aexport_thread(other, "source")
+        assert bundle is not None
+        await aimport_thread(other, bundle, target_thread_id="t")
+        # holds version 05, a full copy
+        assert await ours.aget_tuple(config("t", checkpoint_ns=ns)) is not None
+        await other.adelete_thread("t")
+        await other.acopy_thread("source", "t")  # version 05 is a patch on 01
+
+    await put_step(ours, config("t", "c05", checkpoint_ns=ns), 6, step_value(6))
+
+    assert await all_read_back(fresh_reader, "t", ns) == 6
+    assert "06" not in await _patched_on(db, "t")
+
+
+@pytest.mark.parametrize("ns", ["", "sub"])
+async def test_a_put_that_waited_for_its_threads_replacement_does_not_trust_its_snapshot(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    ns: str,
+) -> None:
+    """The put starts while one transaction deletes the thread and stores another in its
+    place, and waits for the head row. Its snapshot still shows the base it holds, so the
+    row it looks up there is the right one; the stored one no longer is."""
+    conf = config("t", checkpoint_ns=ns)
+    last = await _put_coinciding(ours, conf, 1, "")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        await _put_coinciding(other, config("new", checkpoint_ns=ns), 1, "x")
+
+    async with (
+        await AsyncConnection.connect(db, autocommit=True) as conn,
+        conn.transaction(),
+    ):
+        for table in ("opc_thread_head", "checkpoints", "checkpoint_blobs"):
+            await conn.execute(
+                sql.SQL("DELETE FROM {} WHERE thread_id = 't'").format(
+                    sql.Identifier(table)
+                )
+            )
+            await conn.execute(
+                sql.SQL("UPDATE {} SET thread_id = 't' WHERE thread_id = 'new'").format(
+                    sql.Identifier(table)
+                )
+            )
+        put = asyncio.create_task(_put_coinciding(ours, last, 2, "x"))
+        await wait_for_lock(db, marker="opc_patching_off")
+    await put
+
+    assert await all_read_back(fresh_reader, "t", ns) == 2
+    assert await _patched_on(db, "t") == {}
+
+
+async def test_a_base_replaced_again_while_its_put_is_sent_again_gets_a_full_copy(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The base's row was replaced by one with the same value, so the refused put sends the
+    same patch again. By then the row has been replaced once more."""
+    replace = "UPDATE checkpoint_blobs SET blob = blob WHERE thread_id = 't'"
+    last = await put_step(ours, config("t"), 1, step_value(1))
+    await execute(db, replace)
+    fetch_rows = ours._fetch
+
+    async def then_replaced(query: LiteralString, params: Any) -> Any:
+        rows = await fetch_rows(query, params)
+        if query == _sql.HELD_BASES_SQL:
+            await execute(db, replace)
+        return rows
+
+    monkeypatch.setattr(ours, "_fetch", then_replaced)
+    last = await put_step(ours, last, 2, step_value(2))
+    await put_step(ours, last, 3, step_value(3))
+
+    assert await all_read_back(fresh_reader, "t") == 3
+    assert await _patched_on(db, "t") == {"03": "02"}  # 02 is stored whole
+
+
+async def _thread_to_copy(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread: str,
+    content: str,
+    values: dict[str, Any],
+) -> None:
+    """Three checkpoints in the root and in ``sub``, at versions ``01`` to ``03`` in every
+    such thread. Records the value of each checkpoint id in ``values``."""
+    for ns in ("", "sub"):
+        last = config(thread, checkpoint_ns=ns)
+        for step in range(1, 4):
+            checkpoint_id, version = f"c{thread}{ns}{step:02}", f"{step:02}"
+            values[checkpoint_id] = run_value(content, step)[::-1]
+            last = await saver.aput(
+                last,
+                versioned_checkpoint(checkpoint_id, values[checkpoint_id], version),
+                META,
+                {"m": version},
+            )
+
+
+async def test_a_warm_writer_racing_deletes_and_copies_leaves_every_value_readable(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """``ours`` reads and puts on a thread while another saver deletes it and puts a copy of
+    another thread in its place, again and again. The copies hold the same versions, as the
+    same values stored whole (``full``) or as patches (``patched``), or as other values."""
+    rng = random.Random(0)
+    values: dict[str, Any] = {}
+    names = itertools.count()
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as other,
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, full_copies_only=True
+        ) as plain,
+    ):
+        await _thread_to_copy(other, "patched", "x", values)
+        await _thread_to_copy(plain, "full", "x", values)
+        await _thread_to_copy(other, "different", "y", values)
+
+        async def replace_it() -> None:
+            for _ in range(rng.randint(1, 3)):
+                await asyncio.sleep(rng.random() * 0.01)
+                await other.adelete_thread("t")
+                with suppress(ValueError):  # a put to the thread came first
+                    await other.acopy_thread(
+                        rng.choice(["patched", "full", "different"]), "t"
+                    )
+
+        async def write() -> None:
+            conf = config("t", checkpoint_ns=rng.choice(["", "sub"]))
+            value: Any = []
+            for _ in range(rng.randint(2, 5)):
+                if not value or rng.random() < 0.4:
+                    read = await ours.aget_tuple(conf)
+                    if read is None:
+                        continue
+                    value = read.checkpoint["channel_values"]["m"]
+                await asyncio.sleep(rng.random() * 0.005)
+                value = [*value, *messages(1)]
+                n = f"w{next(names):05}"  # its own version, above every copied one
+                values[n] = value
+                # no token, so the fence lets it in whatever happened to the thread
+                await ours.aput(conf, versioned_checkpoint(n, value, n), META, {"m": n})
+
+        for _ in range(40):
+            await asyncio.gather(replace_it(), write())
+            for ns in ("", "sub"):
+                conf = config("t", checkpoint_ns=ns)
+                async for t in fresh_reader.alist(conf):
+                    checkpoint_id = t.config.get("configurable", {})["checkpoint_id"]
+                    assert t.checkpoint["channel_values"]["m"] == values[checkpoint_id]
+
+    stats = ours.stats()
+    # puts did meet replaced bases, and most of them still patched
+    assert stats.fk_retries > 0
+    assert stats.patch_writes > stats.full_copy_writes
 
 
 async def test_an_ext_read_that_meets_a_stale_base_forgets_it(

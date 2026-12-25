@@ -19,6 +19,7 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.types import TASKS
 from psycopg import AsyncConnection, sql
+from psycopg.conninfo import make_conninfo
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _sql
 from open_postgres_checkpointer.aio import _LIST_PAGE_SIZE
@@ -680,6 +681,60 @@ async def test_reads_find_a_patch_row_by_its_key_on_never_analysed_tables(
     assert after_list - after_get <= page
 
 
+@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+async def test_a_put_finds_its_patchs_base_by_key_on_never_analysed_tables(
+    db: str, mode: str
+) -> None:
+    """A put checks that the row its patch was made against is still stored (ADR-0080). It
+    reads that row alone, however many versions of the channel there are."""
+    uri = make_conninfo(db, options=f"-c plan_cache_mode={mode}")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri, max_size=1) as saver:
+
+        async def blob_rows_read() -> tuple[int, int]:
+            async with saver.pool.connection() as conn:
+                await conn.execute("SELECT pg_stat_force_next_flush()")
+                cur = await conn.execute(
+                    """
+                    SELECT t.seq_tup_read::int, sum(i.idx_tup_read)::int
+                    FROM pg_stat_user_tables t JOIN pg_stat_user_indexes i USING (relid)
+                    WHERE t.relname = 'checkpoint_blobs' GROUP BY 1
+                    """
+                )
+                row: Any = await cur.fetchone()
+            return row
+
+        async def put(last: Any, step: int) -> Any:
+            cp = empty_checkpoint()
+            cp["id"] = f"{step:04d}"
+            cp["channel_values"] = {"m": [*items, *(f"new-{j}" for j in range(step))]}
+            cp["channel_versions"] = {"m": f"{step:04d}"}
+            return await saver.aput(last, cp, {}, {"m": f"{step:04d}"})
+
+        async with saver.pool.connection() as conn:
+            await _never_analyse(conn)
+        items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(400)]
+        last: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        for step in range(1, 9):  # the plan is cached while the table is small
+            last = await put(last, step)
+        async with saver.pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO checkpoint_blobs
+                SELECT 't', '', 'm', 'x' || i, 'msgpack', '\\x00'
+                FROM generate_series(1, 4000) i
+                """
+            )
+        seq, by_index = await blob_rows_read()
+        await put(last, 9)
+        seq_after, by_index_after = await blob_rows_read()
+        patches = saver.stats().patch_writes
+
+    assert patches == 8  # all but the first
+    assert seq_after == seq
+    # the base, for this check and for the foreign key's, and the new row for its own key's
+    assert by_index_after - by_index <= 4
+
+
 async def _patched_and_plain_channels(conn: AsyncConnection[Any], steps: int) -> None:
     """Thread ``t``: ``steps`` checkpoints, each with its own version of two channels. ``m``
     holds patches against its first value. ``a`` holds only full copies, so none has a patch
@@ -1099,7 +1154,9 @@ async def test_stale_base_recovery_on_a_thread_deleted_meanwhile_returns_none(
         assert cached is not None
         saver._base_cache.put(
             ("t", "", "m"),
-            _patch.Base.from_raw("01", b"wrong-base-bytes-" * 400, cached.stored_len),
+            _patch.Base.from_raw(
+                "01", b"wrong-base-bytes-" * 400, cached.stored_len, cached.xid
+            ),
         )
 
         async def delete_elsewhere() -> None:
@@ -1158,6 +1215,51 @@ async def test_latest_read_keeps_a_generic_plan(
 
     assert set(sent) == {statement}
     assert plans == [(reads - 5, 5)]
+
+
+@pytest.mark.parametrize("analysed", [False, True])
+@pytest.mark.parametrize("channels", [1, 4])
+@pytest.mark.parametrize("patched", [False, True])
+async def test_a_put_keeps_a_generic_plan(
+    db: str, patched: bool, channels: int, analysed: bool
+) -> None:
+    """As above, for a put. Its plan looks up the base of each patch it has, and a generic
+    plan cannot see how many there are (ADR-0080)."""
+    puts = 12
+    items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(100 if patched else 1)]
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, max_size=1) as saver:
+        async with saver.pool.connection() as conn:
+            await _never_analyse(conn)
+            await conn.execute(
+                """
+                INSERT INTO checkpoint_blobs
+                SELECT 'other', '', 'm', i::text, 'msgpack', '\\x00'
+                FROM generate_series(1, 20000) i
+                """
+            )
+            if analysed:
+                await conn.execute("ANALYZE")
+        last: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        for step in range(1, puts + 1):
+            versions: Any = {f"m{c}": f"{step:04d}" for c in range(channels)}
+            cp = empty_checkpoint()
+            cp["id"] = f"{step:04d}"
+            cp["channel_values"] = {c: [*items, f"appended-{step}"] for c in versions}
+            cp["channel_versions"] = versions
+            last = await saver.aput(last, cp, {}, versions)
+        async with saver.pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT generic_plans, custom_plans FROM pg_prepared_statements
+                WHERE statement LIKE '%%INSERT INTO opc_blob_patch%%'
+                  AND statement NOT LIKE '%%pg_prepared_statements%%'
+                """
+            )
+            plans = await cur.fetchall()
+        patches = saver.stats().patch_writes
+
+    assert patches == ((puts - 1) * channels if patched else 0)
+    assert plans == [(puts - 5, 5)]
 
 
 #: Idle threads, and the root checkpoints of each.

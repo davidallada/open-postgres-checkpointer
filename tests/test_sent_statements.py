@@ -46,12 +46,14 @@ def test_psycopg_parses_a_statement_of_a_turn_only_once(name: str) -> None:
 def test_shorten_changes_only_comments_whitespace_and_placeholder_names() -> None:
     statement = """/* kept */
         SELECT '--  kept
-        ' || %(thread_id)s,  -- the caller's thread
-               %(blobs)b, 'it''s  kept', x LIKE 'a%%' AND y = %(thread_id)s
-    """
+        ' || %(thread_id)s,  -- the caller's thread, (not ours)
+               %(blobs)b, 'it''s,  kept', x LIKE 'a%%' AND y = %(thread_id)s
+          -- a comment, (alone)
+          AND ( z  IN ( 1 ) )  -- the last, unfinished
+    """.rstrip()
 
     assert _sql.shorten(statement, {"thread_id": "t", "blobs": [], "unused": 1}) == (
-        "/* kept */ SELECT '--  kept\n        ' || %(0)s, %(1)b, 'it''s  kept',"
-        " x LIKE 'a%%' AND y = %(0)s",
+        "/* kept */ SELECT '--  kept\n        ' || %(0)s,%(1)b,'it''s,  kept',"
+        "x LIKE 'a%%' AND y = %(0)s AND(z IN(1))",
         {"0": "t", "1": []},
     )

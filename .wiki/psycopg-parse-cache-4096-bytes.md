@@ -3,17 +3,19 @@ type: gotcha
 title: psycopg re-parses long statements at every execute
 description: psycopg execute re-parses SQL over 4,096 bytes or 50 params on every call; send long statements through _sql.shorten, which shortens them under the cache limit.
 tags: [psycopg, sql]
-generated: {by: okf-wiki/unknown, at: 2026-12-23T23:51:06Z}
+generated: {by: okf-wiki/opus, at: 2026-12-24T20:22:44Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-23T23:51:06Z, commit: ba61f92ca660}
   - {by: okf-wiki/unknown, at: 2026-12-24T00:13:24Z, commit: c831982846f9}
   - {by: okf-wiki/unknown, at: 2026-12-24T00:23:54Z, commit: 7e81e2f5b9b1}
+  - {by: okf-wiki/opus, at: 2026-12-24T20:22:44Z, commit: 43fb0504a48e}
 sources:
   - {id: s1, resource: psycopg/_queries.py in psycopg 3.3.9, title: MAX_CACHED_STATEMENT_LENGTH and MAX_CACHED_STATEMENT_PARAMS; convert() uses the uncached path above either}
   - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: shorten drops comments and line breaks and shortens placeholder names}
   - {id: s3, resource: docs/design/delta-concurrency-cost.md, title: "Parse-cache section: PUT_SQL size at 1.5.1, the six-name margin, and the /* */ comment that must stay"}
   - {id: s4, resource: tests/test_sent_statements.py, title: fails when a statement of a turn is over the limit}
   - {id: s5, resource: tests/integration/_lifecycle.py, title: is_statement compares a cursor's query text with the shortened form}
+  - {id: s6, resource: docs/adr/0080-a-patch-names-the-row-it-was-made-against.md, title: the sizes after the put began to look up its base's row}
 ---
 
 # psycopg re-parses long statements at every execute
@@ -32,9 +34,9 @@ turn over the limit makes `tests/test_sent_statements.py` fail[^s4].
 
 ## What works
 
-Send the statement through `_sql.shorten`, which drops comments and line breaks and shortens
-placeholder names[^s2]. Shortened, `PUT_SQL` is 3,943 bytes, 153 under the
-limit. `shorten` drops `--` comments, so a comment that must reach
+Send the statement through `_sql.shorten`, which drops comments, line breaks and the blanks around
+commas and parentheses, and shortens placeholder names[^s2]. The longest statement of a turn is
+`GENERATION_0_PUT_SQL`, 4,036 bytes shortened, 60 under the limit; `PUT_SQL` is 3,898[^s6]. `shorten` drops `--` comments, so a comment that must reach
 the server is written `/* */`; the `/* checkpoint_writes */` marker is one[^s3].
 
 Tests that compare a cursor's query text with an `_sql` constant must go through `is_statement`,

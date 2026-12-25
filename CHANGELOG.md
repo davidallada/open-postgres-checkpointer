@@ -15,6 +15,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
+  puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
+  after each checkpoint that takes longer.
 - `opc status` and `ext.aget_status` fail with `privilege_missing` when the role may write some of the
   tables but lacks a privilege that saving and loading need, and name the `GRANT`. They called the
   database ready, and the first save then failed, for example without `USAGE` on `opc_head_seq`
@@ -103,6 +106,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rehydrate` and `compact` no longer read a whole table again for each page of rows when the planner
   statistics say that few rows are left to rewrite, as on a large adopted database.
 - `compact` no longer raises a bare `psycopg.Rollback` when its connection dies as a batch rolls back.
+- A saver no longer stores a value nobody can read when another process deleted its thread and created or
+  copied it again. If the channel versions coincided, the saver patched the next value against the value it
+  still held. The save succeeded, and later reads of the thread raised `PatchError`. This took a subgraph, a
+  save without the fence token, or a run that had read the new thread
+  ([ADR-0080](docs/adr/0080-a-patch-names-the-row-it-was-made-against.md)).
 - A serializer sees the caller's context variables also for stored values, as with
   `langgraph-checkpoint-postgres`. The saver called it on a thread without them. So a cipher that takes
   the tenant's key from a `ContextVar` encrypted values with the variable's default and pending writes
