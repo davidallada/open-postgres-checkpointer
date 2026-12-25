@@ -96,6 +96,31 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rehydrate` and `compact` no longer read a whole table again for each page of rows when the planner
   statistics say that few rows are left to rewrite, as on a large adopted database.
 - `compact` no longer raises a bare `psycopg.Rollback` when its connection dies as a batch rolls back.
+- A serializer sees the caller's context variables also for stored values, as with
+  `langgraph-checkpoint-postgres`. The saver called it on a thread without them. So a cipher that takes
+  the tenant's key from a `ContextVar` encrypted values with the variable's default and pending writes
+  with the tenant's key, and a run could not resume from an interrupt or go on from a thread
+  `langgraph-checkpoint-postgres` wrote. **If your cipher reads such a variable and the variable has a
+  default:** values stored by earlier releases are encrypted with that default, and are now read with the
+  caller's key. Before you upgrade, let the cipher's `decrypt` try the default key when the caller's does
+  not fit: by the cipher name it is given, if that names the key, or when the authentication of an
+  authenticated cipher such as AES-GCM fails. Keep it until those threads are deleted. Then replace all
+  processes at once, not one by one: an earlier release decrypts values with the default key only, so it
+  cannot read a thread this one has written, also after you go back to it and with `full_copies_only=True`.
+  Only a `decrypt` that finds the key by the cipher name alone works on both. A cipher whose key is fixed
+  when it is created is not affected.
+- Graphs run on a database or role whose `default_transaction_isolation` is `repeatable read` or
+  `serializable`. A run's own saves met at the same row, and about half of the runs failed with
+  `psycopg.errors.SerializationFailure`. The statement that lost is now sent once more, at
+  `read committed` ([ADR-0085](docs/adr/0085-resend-once-at-read-committed.md)).
+- On such a database `ext.arewind_thread` no longer leaves a subgraph's checkpoint behind that was being
+  saved when the rewind began.
+- A plain channel can hold text with a NUL character, `NaN` or an infinity. The save failed with
+  `psycopg.errors.UntranslatableCharacter` or `InvalidTextRepresentation`, and so did every resume. A
+  thread stuck on such a value goes on at its next resume. `langgraph-checkpoint-postgres` reads such a
+  value where it reads this saver's others (`full_copies_only=True`, or after `rehydrate`), but still cannot
+  save one itself
+  ([ADR-0086](docs/adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 - `ext.adelete_threads_matching` and `opc delete --filter` go on past a thread whose delete runs into the
   server's `statement_timeout` or `lock_timeout`, list it in `failed` and say why. The error ended the call
   with no thread named, and every later call ended there too

@@ -88,8 +88,10 @@ import warnings
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
 
 from langgraph.checkpoint.base import (
@@ -108,6 +110,7 @@ from langgraph.checkpoint.serde.types import (
 from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
     ForeignKeyViolation,
+    SerializationFailure,
     UniqueViolation,
 )
 from psycopg.rows import dict_row, tuple_row
@@ -149,7 +152,7 @@ if TYPE_CHECKING:
         PendingWrite,
     )
     from langgraph.checkpoint.serde.base import SerializerProtocol
-    from psycopg.rows import DictRow
+    from psycopg.rows import AsyncRowFactory, DictRow
 
 # What a `TranscriptChannel` puts in a checkpoint. Looked up by name: langgraph-checkpoint
 # has them from 4.4.0 on, and this package also runs on 4.3.
@@ -327,6 +330,15 @@ class _CodecState:
     fk_retries: int = 0
 
 
+def _fits_jsonb(value: str | float) -> bool:
+    """Whether ``value`` stays in the checkpoint's jsonb, which takes no NUL character and no
+    NaN or infinity (ADR-0086). It takes no lone surrogate either, but the serializer would
+    store that as ``?``, so such a save fails as it does upstream."""
+    if isinstance(value, str):
+        return "\0" not in value
+    return not isinstance(value, float) or isfinite(value)
+
+
 def _is_cacheable_channel(channel: str) -> bool:
     """Whether a channel's full copy should be cached as a patch base.
 
@@ -433,8 +445,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
     come from one allocator arena instead of one per worker thread. Pending writes
     serialize on the event loop, and a call's small writes compress there
     too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)). The checkpoint's
-    inline JSON (primitive channel values of any size stay there) and its metadata are
-    encoded and decoded by psycopg on the event loop, as upstream's are. glibc may still keep freed buffers
+    inline JSON (primitive channel values of any size stay there, if JSON can hold them)
+    and its metadata are encoded and decoded by psycopg on the event loop, as upstream's
+    are. glibc may still keep freed buffers
     in the process; an operator who needs the resident size close to the cache bound can
     set `MALLOC_MMAP_THRESHOLD_=131072` in the environment (the saver never changes
     allocator settings itself).
@@ -685,12 +698,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         return typ, bytes(raw)  # no copy when it is `bytes` already
 
     async def _on_codec_thread(self, fn: Callable[[], _T]) -> _T:
-        """Run ``fn`` on the saver's codec thread and return its result."""
+        """Run ``fn`` on the saver's codec thread, with the caller's context variables, and
+        return its result. A serializer may read them: a cipher its tenant's key, say."""
         # After from_conn_string exits, the pool and codec thread are shut down: raise
         # PoolClosed, as a database call would, before checking saver-closed.
         self._check_open(check_pool=True)
         return await asyncio.get_running_loop().run_in_executor(
-            self._codec_state.executor, fn
+            self._codec_state.executor, copy_context().run, fn
         )
 
     async def setup(self) -> None:
@@ -734,23 +748,40 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self, query: LiteralString, params: Mapping[str, Any]
     ) -> list[DictRow]:
         """Run one statement; every row as a dict, bytea as raw bytes."""
-        async with (
-            self._connection() as conn,
-            conn.cursor(binary=True, row_factory=dict_row) as cur,
-        ):
-            await cur.execute(*_sql.shorten(query, params))
-            return await cur.fetchall()
+        return await self._run_statement(query, params, dict_row)
 
     async def _fetch_tuples(
         self, query: LiteralString, params: Mapping[str, Any]
     ) -> list[tuple[Any, ...]]:
         """Run one statement; every row as a positional tuple, bytea as raw bytes."""
-        async with (
-            self._connection() as conn,
-            conn.cursor(binary=True, row_factory=tuple_row) as cur,
-        ):
-            await cur.execute(*_sql.shorten(query, params))
-            return await cur.fetchall()
+        return await self._run_statement(query, params, tuple_row)
+
+    async def _run_statement(
+        self,
+        query: LiteralString,
+        params: Mapping[str, Any],
+        row_factory: AsyncRowFactory[_Row],
+    ) -> list[_Row]:
+        """Run one statement in a transaction of its own.
+
+        Where a database or role defaults to ``repeatable read`` or ``serializable``, a
+        statement that meets a row changed since its snapshot fails, and wrote nothing: a
+        run's own parallel writes share the thread's head row. It is sent once more, at READ
+        COMMITTED, where it waits for the row and checks it again (ADR-0085).
+        """
+        statement = _sql.shorten(query, params)
+
+        async def send(conn: AsyncConnection[Any]) -> list[_Row]:
+            async with conn.cursor(binary=True, row_factory=row_factory) as cur:
+                await cur.execute(*statement)
+                return await cur.fetchall()
+
+        try:
+            async with self._connection() as conn:
+                return await send(conn)
+        except SerializationFailure:
+            async with self._connection() as conn, _connection.read_committed(conn):
+                return await send(conn)
 
     # ── writes ──────────────────────────────────────────────────────────────
 
@@ -793,7 +824,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
         # 1. Split the values. As upstream: primitives stay inline in the checkpoint
         # row, everything else goes to checkpoint_blobs, and a _DeltaSnapshot leaves a
-        # `true` marker inline. Copies, so the caller's checkpoint is never changed.
+        # `true` marker inline. Unlike upstream, a primitive that jsonb cannot hold is
+        # stored as a blob too. Copies, so the caller's checkpoint is never changed.
         inline_values: dict[str, Any] = {}
         blob_values: dict[str, Any] = {}
         for k, v in checkpoint["channel_values"].items():
@@ -801,7 +833,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 inline_values[k] = True
                 if k in new_versions:
                     blob_values[k] = v
-            elif v is None or isinstance(v, (str, int, float, bool)):
+            elif v is None or (
+                isinstance(v, (str, int, float, bool)) and _fits_jsonb(v)
+            ):
                 inline_values[k] = v
             elif isinstance(v, _TRANSCRIPT_TYPES):
                 # It carries only the entries this checkpoint adds, so stored as a value
