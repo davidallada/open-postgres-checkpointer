@@ -384,6 +384,10 @@ refuses calls in child processes with `CheckpointerError`.
       pass
   ```
 
+  A thread that another transaction holds is skipped and takes a place in `max_threads`, so with that many
+  of them in front this loop picks the same ones again, without a pause, until they are free; `opc sweep`
+  does not, and a larger `max_threads` gets past them.
+
   Or run it from a scheduled job with `opc sweep --older-than 30d` (see
   [Command-line operations](#command-line-operations)).
 
