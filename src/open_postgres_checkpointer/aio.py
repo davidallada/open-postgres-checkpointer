@@ -107,9 +107,7 @@ from langgraph.checkpoint.serde.types import (
 )
 from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
-    DeadlockDetected,
     ForeignKeyViolation,
-    SerializationFailure,
     UniqueViolation,
 )
 from psycopg.rows import dict_row, tuple_row
@@ -119,6 +117,8 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
 
 from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import (
+    CONFLICTS,
+    REFERENCED,
     CheckpointerError,
     PatchError,
     ThreadConflictError,
@@ -257,11 +257,11 @@ class SweepReport:
     """Candidates left alone: a put held the head row, or the thread was written,
     deleted or re-created since it was picked, or upstream wrote a newer checkpoint."""
     failed: int
-    """Candidates whose delete failed with ``ForeignKeyViolation`` (a patching writer
-    committed against a value it deleted), ``SerializationFailure`` or
-    ``DeadlockDetected`` (a prune of the same thread), or ran into the server's
-    ``statement_timeout`` or ``lock_timeout``, which is also logged; the next call tries
-    them again."""
+    """Candidates whose delete failed; the next call tries them again. Either another
+    transaction got in the way (``SerializationFailure`` or ``DeadlockDetected``: a prune of
+    the same thread), or the delete can fail on every call, and the thread is also logged: a
+    foreign key of another table refers to it, or the delete ran into the server's
+    ``statement_timeout`` or ``lock_timeout``."""
     more: bool
     """Whether more idle threads were found than the call's ``max_threads``, or an error
     ended the call after it had deleted some."""
@@ -1677,9 +1677,10 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         report with `more` true and logs the error, as no other call can name the threads that
         are gone; an error that lasts is raised by the next call. When a connection is lost
         while a delete commits, that thread may be gone and not named. A thread whose delete
-        runs into the server's `statement_timeout` or `lock_timeout` does not end the call: it
-        is counted in `failed` and logged, and the call goes on. If it then deleted none, it
-        raises the first timeout at its end, since the next call can pick the same threads.
+        runs into the server's `statement_timeout` or `lock_timeout`, or that a foreign key of
+        a table of your own refers to, does not end the call: it is counted in `failed` and
+        logged, and the call goes on. If it then deleted none, it raises the first of these
+        errors at its end, since the next call can pick the same threads.
 
         Cancelling a call leaves every thread swept or untouched. A thread swept under a
         running run is gone; that run's next put raises
@@ -1719,9 +1720,9 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         The threads this pass skips or fails to delete are added to ``left_alone``, so a
         caller that passes the same set to its next pass tries each thread once; a dry run
         adds every thread it reports. With None the next pass can pick them again, so one that
-        timed out and deleted none raises.
+        deleted none raises the first error it logged.
         """
-        raise_timeout = left_alone is None
+        raise_first = left_alone is None
         if left_alone is None:
             left_alone = set()
         # 1. Pick the idle threads, oldest first. One extra tells whether more wait.
@@ -1751,7 +1752,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         # one: a sweep must not make a live put or read queue behind its other threads.
         skipped = failed = 0
         swept: list[str] = []
-        first_timeout: Error | None = None
+        first_error: Error | None = None
         remaining = deque(candidates)
         try:
             while remaining:
@@ -1764,20 +1765,18 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                             deleted = await self._sweep_thread(
                                 conn, candidate, idle_for
                             )
-                        except (
-                            ForeignKeyViolation,
-                            SerializationFailure,
-                            DeadlockDetected,
-                        ):
+                        except CONFLICTS:
                             failed += 1
                             left_alone.add(candidate["thread_id"])
                         except Error as e:
-                            if not timed_out(e):
+                            # By a table of the application's, not by a new patch: a put
+                            # needs the head row, which the sweep holds.
+                            if not (isinstance(e, REFERENCED) or timed_out(e)):
                                 raise
-                            first_timeout = first_timeout or e
+                            first_error = first_error or e
                             failed += 1
                             left_alone.add(candidate["thread_id"])
-                            _log.warning(  # it can time out on every sweep
+                            _log.warning(  # it can fail on every sweep
                                 "thread %r was not swept: %s", candidate["thread_id"], e
                             )
                         else:
@@ -1801,8 +1800,8 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 exc_info=True,
             )
             more = True
-        if raise_timeout and first_timeout is not None and not swept:
-            raise first_timeout
+        if raise_first and first_error is not None and not swept:
+            raise first_error
         # 3. Drop the swept threads' cached bases, in one scan of the cache. A base of
         # a swept thread held meanwhile is safe, as aput retries a patch whose base is
         # gone.

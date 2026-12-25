@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import random
+import subprocess
 import sys
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncClientCursor, AsyncConnection, OperationalError, sql
+from psycopg.conninfo import make_conninfo
+from psycopg.errors import QueryCanceled
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -36,6 +41,7 @@ from ._lifecycle import (
     rows_read,
     rows_scanned,
     step_value,
+    wait_for_lock,
 )
 from .conftest import (
     _Chat,
@@ -379,6 +385,124 @@ async def test_compact_skips_locked_thread_and_compacts_others(fresh_db: str) ->
     assert report2.threads_scanned == 1
     assert report2.threads_compacted == 1
     assert report2.threads_skipped_locked == 0
+
+
+async def _plain_threads(db: str, *threads: str) -> dict[tuple[str, str, str], Any]:
+    """Each thread as upstream's saver wrote it, five values long; returns what it read."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await upstream.setup()
+        for thread in threads:
+            await _seed_upstream_steps(upstream, thread, 5)
+        read = {checkpoint_key(t): t async for t in upstream.alist(None)}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours:
+        await ours.setup()
+    return read
+
+
+async def _plain_blobs(db: str) -> list[tuple[Any, ...]]:
+    return await fetch(
+        db,
+        """SELECT thread_id, version FROM checkpoint_blobs
+           WHERE type NOT LIKE 'opc:%' ORDER BY 1, 2""",
+    )
+
+
+#: The third of a thread's five values: with `batch_bytes=1` a batch is one value, so two
+#: are committed before the batch that waits for this row.
+_HOLD_BAD = """SELECT FROM checkpoint_blobs
+               WHERE thread_id = 'bad' AND version = '03' FOR UPDATE"""
+
+
+@pytest.mark.parametrize("error", ["statement_timeout", "lock_timeout", "deadlock"])
+async def test_compact_goes_on_past_a_thread_it_cannot_finish(
+    fresh_db: str, caplog: pytest.LogCaptureFixture, error: str
+) -> None:
+    """A run goes in ``thread_id`` order, so one that ended here would never reach the
+    threads after it. What it had rewritten of the thread reads back, and a rerun ends it."""
+    read = await _plain_threads(fresh_db, "a", "bad", "c")
+    # as in test_sweep.py: the compaction checks for a deadlock once the other side has
+    # joined it, and the other side never checks
+    setting = "deadlock_timeout=5s" if error == "deadlock" else f"{error}=1s"
+    uri = make_conninfo(fresh_db, options=f"-c {setting}")
+    async with await AsyncConnection.connect(fresh_db) as holder:
+        await holder.execute("SET deadlock_timeout = '10min'")
+        await holder.execute(_HOLD_BAD)
+        running = asyncio.create_task(compact(uri, batch_bytes=1))
+        if error == "deadlock":
+            await wait_for_lock(fresh_db, marker="checkpoint_blobs")
+            await holder.execute(
+                "SELECT FROM opc_thread_head WHERE thread_id = 'bad' FOR UPDATE"
+            )
+            await holder.rollback()
+        report = await running
+
+    assert (report.threads_scanned, report.threads_failed) == (3, 1)
+    assert (report.threads_compacted, report.threads_skipped_locked) == (3, 0)
+    assert report.last_thread_id == "c"
+    (record,) = [r for r in caplog.records if r.name == compact_module.__name__]
+    assert "'bad'" in record.getMessage()
+    assert await _plain_blobs(fresh_db) == [("bad", v) for v in ("03", "04", "05")]
+
+    async def assert_unchanged() -> None:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
+            assert {
+                checkpoint_key(t): without_token(t) async for t in ours.alist(None)
+            } == read
+
+    await assert_unchanged()
+    rest = await compact(fresh_db)
+    assert (rest.threads_compacted, rest.threads_failed) == (1, 0)
+    assert await _plain_blobs(fresh_db) == []
+    await assert_unchanged()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("open_postgres_checkpointer", "compact"),
+        ("open_postgres_checkpointer.compact",),
+    ],
+    ids=["opc", "opc-compact"],
+)
+async def test_opc_compact_names_a_thread_that_times_out(
+    fresh_db: str, command: tuple[str, ...]
+) -> None:
+    """As the sweeps do: on stderr, and the exit code stays 0."""
+    await _plain_threads(fresh_db, "a", "bad", "c")
+    uri = make_conninfo(fresh_db, options="-c lock_timeout=1s")
+    async with await AsyncConnection.connect(fresh_db) as holder:
+        await holder.execute(_HOLD_BAD)
+        proc = subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
+            [sys.executable, "-m", *command, uri, "--json"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    assert proc.stderr.startswith("compact: thread 'bad' was not fully compacted: ")
+    report = json.loads(proc.stdout)
+    assert (proc.returncode, report["threads_failed"]) == (0, 1)
+    assert {thread for thread, _ in await _plain_blobs(fresh_db)} == {"bad"}
+
+
+async def test_a_compaction_that_is_cancelled_on_the_server_ends(fresh_db: str) -> None:
+    """``pg_cancel_backend`` has the SQLSTATE of a statement timeout."""
+    await _plain_threads(fresh_db, "a", "bad", "c")
+    async with await AsyncConnection.connect(fresh_db) as holder:
+        await holder.execute(_HOLD_BAD)
+        running = asyncio.create_task(compact(fresh_db))
+        await wait_for_lock(fresh_db, marker="checkpoint_blobs")
+        cancelled = await fetch(
+            fresh_db,
+            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+        )
+        assert cancelled == [(True,)]
+        with pytest.raises(QueryCanceled, match="user request"):
+            await running
+
+    assert {thread for thread, _ in await _plain_blobs(fresh_db)} == {"bad", "c"}
 
 
 async def test_compact_max_threads_and_small_batch_bytes_resume_until_done(

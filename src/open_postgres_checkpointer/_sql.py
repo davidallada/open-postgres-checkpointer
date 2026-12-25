@@ -973,11 +973,17 @@ ORDER BY thread_id FOR UPDATE
 # arriving later finds the row gone: a fenced put is refused, and a write or a tokenless
 # put creates a new row, which expires. The head row goes too, so a run still holding a
 # token is refused at its next put.
+#
+# It locks checkpoints, then stored values, then pending writes, as our prune, the archive and
+# upstream's delete_thread do. A prune and upstream's delete do not wait for the head row, so in
+# another order one of them and this can each hold rows the other waits for. Postgres runs the
+# main query first, then the CTEs nothing reads, the last one first. Its documentation promises
+# no order: test_sweep.py checks it (`..._locks_its_tables_in_one_order`).
 DELETE_THREADS_SQL: LiteralString = """
-WITH c AS (DELETE FROM checkpoints WHERE thread_id = ANY (%(thread_ids)s)),
+WITH w AS (DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)),
      b AS (DELETE FROM checkpoint_blobs WHERE thread_id = ANY (%(thread_ids)s)),
      h AS (DELETE FROM opc_thread_head WHERE thread_id = ANY (%(thread_ids)s))
-DELETE FROM checkpoint_writes WHERE thread_id = ANY (%(thread_ids)s)
+DELETE FROM checkpoints WHERE thread_id = ANY (%(thread_ids)s)
 """
 
 # ── asweep_expired ──────────────────────────────────────────────────────────────────────
@@ -1085,14 +1091,15 @@ gone AS (
     WHERE h.thread_id = c.thread_id AND c.newer_root IS NULL
     RETURNING h.thread_id
 ),
-del_checkpoints AS (
-    DELETE FROM checkpoints WHERE thread_id IN (SELECT thread_id FROM gone)
+-- the last one runs first: DELETE_THREADS_SQL's lock order
+del_writes AS (
+    DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM gone)
 ),
 del_blobs AS (
     DELETE FROM checkpoint_blobs WHERE thread_id IN (SELECT thread_id FROM gone)
 ),
-del_writes AS (
-    DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM gone)
+del_checkpoints AS (
+    DELETE FROM checkpoints WHERE thread_id IN (SELECT thread_id FROM gone)
 )
 SELECT EXISTS (SELECT 1 FROM gone) AS swept
 """

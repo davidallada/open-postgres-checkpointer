@@ -38,11 +38,11 @@ class AgeSweepReport:
     """Checkpoints deleted from them."""
     failed: int
     """Threads left as they were: a writer changed the thread or a delete of it ran meanwhile
-    (see `aprune_older_than`), the prune ran into the server's `statement_timeout` or
-    `lock_timeout`, or a checkpoint's `ts` is not a time Postgres can read. The last three are
-    also logged as a warning, since they can fail on every pass. The next pass tries them all
-    again. A prune cancelled on the server (`pg_cancel_backend`) is not counted: it ends the
-    pass."""
+    (see `aprune_older_than`), a foreign key of a table of your own refers to a checkpoint the
+    prune deletes, the prune ran into the server's `statement_timeout` or `lock_timeout`, or a
+    checkpoint's `ts` is not a time Postgres can read. The last four are also logged as a
+    warning, since they can fail on every pass. The next pass tries them all again. A prune
+    cancelled on the server (`pg_cancel_backend`) is not counted: it ends the pass."""
     more: bool
     """Whether more threads were found than the call's `max_threads`."""
     last_thread_id: str | None
