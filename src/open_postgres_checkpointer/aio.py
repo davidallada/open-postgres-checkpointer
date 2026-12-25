@@ -66,7 +66,8 @@ Rules a change must keep
 4. No lock in the saver: LangGraph sends one run's puts in order, and two runs on one thread
    meet the fence inside the database.
 5. Serializing, compressing, patching and decoding run on the saver's one codec thread
-   (``_on_codec_thread``), never on the event loop. Two exceptions:
+   (``_on_codec_thread``, and ``_ListedPages`` for ``alist``), never on the event loop. Two
+   exceptions:
    ``aput_writes`` serializes on the event loop and compresses there
    too when its writes total at most ``_INLINE_WRITES_BYTES`` (ADR-0049), and a delta
    history decompresses up to that many bytes of small writes there before the codec
@@ -366,6 +367,9 @@ class _ListedPages:
                 if time.perf_counter() >= end:
                     return False
         except BaseException as exc:  # the listing raises it
+            # Take this frame, which refers to `done`, out of the traceback: a cycle would keep
+            # the page and the saver in memory until the garbage collector runs.
+            exc.__traceback__ = exc.__traceback__ and exc.__traceback__.tb_next
             if done.set_running_or_notify_cancel():
                 done.set_exception(exc)
         else:
