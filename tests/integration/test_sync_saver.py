@@ -782,27 +782,40 @@ def _waits_on_a_future(thread_id: int) -> bool:
 def test_an_interrupted_call_cancels_its_work_on_the_loop(
     sync_saver: OpenPostgresCheckpointer,
 ) -> None:
+    interrupted = threading.Event()
     cancelled = threading.Event()
     main = threading.main_thread().ident or 0
+
+    def interrupt_once(*_: object) -> None:
+        if not interrupted.is_set():
+            interrupted.set()
+            raise KeyboardInterrupt
 
     async def blocked() -> None:
         # Stands in for a statement in flight when the caller's thread is interrupted.
         # SIGINT is sent once that thread waits on the call's result, so the interrupt
-        # lands in the wait that must cancel the work, not before the future exists.
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            while not _waits_on_a_future(main):
-                await asyncio.sleep(0.01)
-        signal.pthread_kill(main, signal.SIGINT)
+        # lands in the wait that must cancel the work, not before the future exists. And it
+        # is sent until it is noticed: Python does not see a signal that comes in the moment
+        # before the thread blocks until the wait is over.
         try:
+            async with asyncio.timeout(30):  # a hang guard, not a latency claim
+                while not _waits_on_a_future(main):
+                    await asyncio.sleep(0.01)
+                while not interrupted.is_set():
+                    signal.pthread_kill(main, signal.SIGINT)
+                    await asyncio.sleep(0.01)
             await asyncio.sleep(60)
         except asyncio.CancelledError:
             cancelled.set()
             raise
 
-    with pytest.raises(KeyboardInterrupt):
-        sync_saver._run(blocked())
-
-    assert cancelled.wait(timeout=10)
+    previous = signal.signal(signal.SIGINT, interrupt_once)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            sync_saver._run(blocked())
+        assert cancelled.wait(timeout=10)
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
