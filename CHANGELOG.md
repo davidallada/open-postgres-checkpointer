@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Security:** `OpenPostgresCheckpointer` uses a serializer assigned after it is opened
+  (`saver.serde = EncryptedSerializer(...)`), as `PostgresSaver` does. It ignored one without an error, so
+  values and pending writes were stored unencrypted, and a strict msgpack serializer did not block a
+  type. One passed to `from_conn_string(serde=...)` was used, and `AsyncOpenPostgresCheckpointer` was not
+  affected. Rows already stored stay as they are: with an `EncryptedSerializer` their `type` has no `+`.
 - Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
   puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
   after each checkpoint that takes longer.
