@@ -1768,7 +1768,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             try:
                 # tuple rows whatever the pool's row factory (upstream's pools use dict_row)
                 async with (
-                    conn.transaction(),
+                    _connection.read_committed(conn),
                     conn.cursor(row_factory=tuple_row) as cur,
                 ):
                     async with _connection.one_round_trip(conn):

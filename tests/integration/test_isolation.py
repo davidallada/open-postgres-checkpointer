@@ -25,7 +25,9 @@ from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     OpenPostgresCheckpointer,
     ThreadConflictError,
+    _sql,
 )
+from open_postgres_checkpointer.ext import aexport_thread, aimport_thread
 
 from ._lifecycle import (
     all_read_back,
@@ -45,7 +47,7 @@ from ._lifecycle import (
 from .conftest import saver_with_cursor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
 pytestmark = pytest.mark.integration
 
@@ -358,3 +360,49 @@ async def test_a_sync_graph_runs_to_its_end_and_keeps_every_write(
         states = [app.get_state(config(str(t))) for t in range(_THREADS)]
 
     assert [len(s.values["log"]) for s in states] == [_LINES] * _THREADS
+
+
+# ── copies and imports ────────────────────────────────────────────────────────
+
+
+_WAITING = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+
+
+async def _copied(saver: AsyncOpenPostgresCheckpointer, source: str) -> None:
+    await saver.acopy_thread(source, "t")
+
+
+async def _imported(saver: AsyncOpenPostgresCheckpointer, source: str) -> None:
+    bundle = await aexport_thread(saver, source)
+    assert bundle is not None
+    await aimport_thread(saver, bundle, target_thread_id="t")
+
+
+@_OTHER_LEVELS
+@pytest.mark.parametrize("bring", [_copied, _imported])
+async def test_the_second_of_two_threads_brought_to_one_id_gets_the_documented_error(
+    db: str,
+    level: str,
+    bring: Callable[[AsyncOpenPostgresCheckpointer, str], Awaitable[None]],
+) -> None:
+    """It waits for the first. At these levels it kept the snapshot it had before that, and
+    failed to serialize; so did a copy of an idle thread while others were saved."""
+    await set_default_isolation(db, level)
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver,
+        await AsyncConnection.connect(db, autocommit=True) as conn,
+    ):
+        # other checkpoint ids: the primary key does not refuse the second thread
+        for source, step in (("a", 1), ("b", 2)):
+            await put_step(saver, config(source), step, step_value(step))
+        async with conn.transaction():
+            await conn.execute(_sql.COPY_LOCK_SQL, {"target": "t"})
+            both = asyncio.gather(
+                bring(saver, "a"), bring(saver, "b"), return_exceptions=True
+            )
+            async with asyncio.timeout(30):  # a hang guard
+                while await fetch(db, _WAITING) != [(2,)]:
+                    await asyncio.sleep(0.02)
+        done = await both
+
+    assert {type(e) for e in done} == {type(None), ValueError}
