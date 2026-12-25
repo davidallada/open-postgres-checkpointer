@@ -6,7 +6,8 @@ import asyncio
 import subprocess
 import sys
 import threading
-from concurrent.futures import Future, wait
+import weakref
+from concurrent.futures import CancelledError, Future, wait
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -70,6 +71,46 @@ def test_system_exit_in_the_callers_iterator_reaches_the_caller() -> None:
         assert _ended(importing), "the call never returned"
         with pytest.raises(SystemExit):
             importing.result()
+
+
+def test_stop_iteration_from_the_callers_iterable_ends_the_call() -> None:
+    """On Python 3.11 no future carries it back from the thread that reads the iterable."""
+
+    class Chunks:
+        def __iter__(self) -> Iterator[bytes]:
+            return next(iter(()))
+
+    with _saver_on_a_loop() as saver:
+        importing = _in_thread(lambda: import_thread_stream(saver, Chunks()))
+        assert _ended(importing), "the call never returned"
+        with pytest.raises(RuntimeError, match="raised StopIteration"):
+            importing.result()
+
+
+class _State:
+    """Stands for the state a save holds: a weak reference can watch it."""
+
+
+@pytest.mark.usefixtures("no_collector")
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_failed_call_is_freed_at_once(*, cancelled: bool) -> None:
+    """In a cycle, the state of every failed save would add up until the garbage collector
+    runs, which few allocations of many bytes do not bring about."""
+    states: list[weakref.ref[_State]] = []
+
+    async def save() -> None:
+        state = _State()
+        states.append(weakref.ref(state))
+        if cancelled:
+            cast("asyncio.Task[None]", asyncio.current_task()).cancel()
+            await asyncio.sleep(60)
+        raise ValueError
+
+    with _saver_on_a_loop() as saver:
+        with pytest.raises((ValueError, CancelledError)):
+            saver._run(save())
+        saver._run(asyncio.sleep(0))  # after it, the loop is done with the call
+        assert [state() for state in states] == [None]
 
 
 #: One thread hands a task to an executor, as LangGraph does for each node, and a garbage

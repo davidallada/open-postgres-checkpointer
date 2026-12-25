@@ -21,6 +21,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A failed call of the sync saver, or of the async saver's synchronous methods, no longer keeps its whole
+  state in memory until Python's garbage collector runs. 30 failed saves of a 20 MB state held 1.1 GB.
+- A serializer or cipher that raises `StopIteration`, such as a key lookup with `next()` that finds
+  none, no longer makes the call hang for good on Python 3.11. The call raises `RuntimeError`, as on
+  later versions.
+- The sync saver works in an `atexit` hook, and in a thread that goes on after the main one. There
+  `get_state`, `update_state` and `list` raised `RuntimeError: cannot schedule new futures after shutdown`.
+  A new connection to a host name still fails there: give the server's address too, as `hostaddr` in the
+  connection string ([ADR-0095](docs/adr/0095-codec-work-on-the-loop-at-exit.md)).
+- Leaving the block of `AsyncOpenPostgresCheckpointer` no longer hangs while calls of its synchronous
+  methods hold every thread of asyncio's default executor.
+- `OpenPostgresCheckpointer` raises `CheckpointerError` where it hung under gevent (`gunicorn -k gevent`),
+  mostly without an error, and names what to use instead, `gthread` workers: when it is opened on Python
+  3.13.12, 3.14.3 or later, or after gevent patched only one of threads and the queue module, and at a call
+  if gevent patched threads after it was opened. Where it works under gevent, nothing changes
+  ([ADR-0094](docs/adr/0094-refuse-the-sync-saver-where-gevent-hangs-it.md)).
+- The error for `list()` of `AsyncOpenPostgresCheckpointer` on its event loop's own thread says to use
+  `async for` with `alist()`. It said to await it, which cannot work.
 - `rehydrate` no longer stops at a value, patch or pending write that does not decompress. One such row
   ended it and every rerun, and the threads after it stayed unreadable to
   `langgraph-checkpoint-postgres`. It now rewrites every other row, leaves the damaged ones as they are,

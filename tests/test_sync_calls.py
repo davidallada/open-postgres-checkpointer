@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
@@ -45,6 +46,13 @@ _CALLS: dict[str, Callable[[AsyncOpenPostgresCheckpointer], object]] = {
     ),
 }
 each_method = pytest.mark.parametrize("name", _CALLS)
+
+
+def _instead(name: str) -> str:
+    """What the error of a call on the loop's own thread says to write, as a pattern."""
+    if name == "alist":  # an async iterator, which cannot be awaited
+        return r"forever: loop over alist\(\) with async for there"
+    return rf"forever: await {name}\(\) there"
 
 
 def _saver() -> AsyncOpenPostgresCheckpointer:
@@ -94,7 +102,7 @@ async def test_a_call_on_the_loops_own_thread_names_the_method_to_await(
     name: str,
 ) -> None:
     async with _saver() as saver:
-        with pytest.raises(CheckpointerError, match=rf"await {name}\(\)"):
+        with pytest.raises(CheckpointerError, match=_instead(name)):
             _CALLS[name](saver)
 
 
@@ -312,6 +320,29 @@ def test_a_call_cancelled_on_the_loop_raises_an_error_langgraph_does_not_drop(
         saver.get_tuple(_CONFIG)
 
 
+@pytest.mark.usefixtures("no_collector")
+def test_a_failed_call_is_freed_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As in the sync saver, see ``tests/test_sync_hazards.py``."""
+
+    class State:
+        pass
+
+    states: list[weakref.ref[State]] = []
+
+    async def save() -> None:
+        state = State()
+        states.append(weakref.ref(state))
+        raise ValueError
+
+    _answers(monkeypatch, save)
+    with _saver_on_a_loop() as (saver, loop):
+        with pytest.raises(ValueError):  # noqa: PT011 -- the one raised above
+            saver.get_tuple(_CONFIG)
+        # after it, the loop is done with the call
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=10)
+        assert [state() for state in states] == [None]
+
+
 def test_an_exit_in_the_callers_code_reaches_the_caller_and_not_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -375,6 +406,30 @@ def test_ctrl_c_in_the_waiting_thread_cancels_the_call(
         assert cancelled.wait(timeout=10)
 
 
+async def test_closing_does_not_wait_for_a_thread_that_a_call_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker threads of the application can hold all of asyncio's own, waiting for calls
+    that only end once the block has been left."""
+    started, over = asyncio.Event(), asyncio.Event()
+
+    async def blocked() -> None:
+        started.set()
+        await over.wait()
+
+    _answers(monkeypatch, blocked)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+    saver = _saver()
+    call = asyncio.create_task(asyncio.to_thread(saver.get_tuple, _CONFIG))
+    try:
+        async with asyncio.timeout(10):  # a hang guard, not a latency claim
+            await started.wait()
+            await saver.aclose()
+    finally:
+        over.set()
+        await call
+
+
 async def test_the_callers_contextvars_reach_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -400,6 +455,24 @@ async def test_the_callers_contextvars_reach_the_call(
         )
     assert seen == [("a", "a"), ("b", "b"), ("c", "c")]
     assert key.get() == "none"
+
+
+async def test_a_codec_thread_that_cannot_start_fails_only_that_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Out of threads for a moment, unlike at exit, when Python takes no job again."""
+
+    def start(_self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    async with _saver() as saver:
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", start)
+            with pytest.raises(RuntimeError, match="can't start"):
+                await saver._on_codec_thread(lambda: 1)
+        assert (
+            await saver._on_codec_thread(threading.get_ident) != threading.get_ident()
+        )
 
 
 # ── list ────────────────────────────────────────────────────────────────────
@@ -466,7 +539,7 @@ def test_a_call_on_the_thread_of_a_newer_loop_names_the_method_to_await(
     saver = asyncio.run(build())
 
     async def call() -> None:
-        with pytest.raises(CheckpointerError, match=rf"await {name}\(\)"):
+        with pytest.raises(CheckpointerError, match=_instead(name)):
             _CALLS[name](saver)
         await saver.aclose()
 

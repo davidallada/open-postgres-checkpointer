@@ -102,6 +102,55 @@ assert saver.get_tuple({"configurable": {"thread_id": "t"}}) is None
     assert (child.returncode, child.stderr) == (0, "")
 
 
+_USE_AFTER_THE_MAIN_THREAD = """
+import atexit, os, sys, threading
+from langgraph.graph import START, StateGraph
+from open_postgres_checkpointer import CheckpointerError, OpenPostgresCheckpointer
+
+block = OpenPostgresCheckpointer.from_conn_string(os.environ["OPC_TEST_URI"])
+saver = block.__enter__()
+graph = StateGraph(dict)
+graph.add_node("n", lambda state: {"items": ["n"]})
+graph.add_edge(START, "n")
+app = graph.compile(checkpointer=saver)
+config = {"configurable": {"thread_id": "t"}}
+app.invoke({"items": ["in"]}, config)
+
+def work():
+    app.update_state(config, {"items": ["late"]})
+    print(app.get_state(config).values, len(list(app.get_state_history(config))), flush=True)
+    block.__exit__(None, None, None)
+    try:
+        saver.get_tuple(config)
+    except CheckpointerError as e:
+        print(e, flush=True)
+
+if sys.argv[1] == "atexit":
+    atexit.register(work)
+else:
+    main = threading.main_thread()
+    threading.Thread(target=lambda: (main.join(), work())).start()
+"""
+
+
+@pytest.mark.parametrize("where", ["atexit", "thread"])
+def test_the_saver_works_after_the_main_thread_has_ended(db: str, where: str) -> None:
+    """Python has ended the codec thread by then, before ``atexit`` hooks run."""
+    child = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, "-c", _USE_AFTER_THE_MAIN_THREAD, where],
+        env={**os.environ, "OPC_TEST_URI": db},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert child.stdout.splitlines() == [
+        "{'items': ['late']} 4",
+        "this OpenPostgresCheckpointer is closed: use it inside its from_conn_string block",
+    ], child.stderr
+    assert child.returncode == 0
+
+
 #: An application object in a reference cycle that never left its block. The collector finds
 #: it while the saver's loop runs Python code, here on purpose, with another thread still in
 #: a call and an iterator half read. In a process of its own: a collection that never ends
