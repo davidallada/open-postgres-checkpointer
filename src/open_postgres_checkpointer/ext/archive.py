@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import aclosing, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -46,6 +47,9 @@ if TYPE_CHECKING:
 
     class _Discard(Protocol):
         async def __call__(self, thread_id: str, /) -> None: ...
+
+
+_log = logging.getLogger(__name__)
 
 
 class _UnimportableError(CheckpointerError):
@@ -219,7 +223,8 @@ async def _archive_expired(
             # 2. The bundle.
             if rows and not await _write_bundle(saver, thread_id, write):
                 rows = None  # deleted since: at most its head row is left
-        except (PatchError, _UnimportableError, _ThreadTimeoutError):
+        except (PatchError, _UnimportableError, _ThreadTimeoutError) as e:
+            _log_failed(thread_id, e)
             failed.append(thread_id)
             continue
         # 3. The delete. Only these errors say it surely did not commit; after any other
@@ -232,8 +237,9 @@ async def _archive_expired(
             SerializationFailure,
             DeadlockDetected,
             _ThreadTimeoutError,
-        ):
+        ) as e:
             deleted = False
+            _log_failed(thread_id, e)
             failed.append(thread_id)
         else:
             if not deleted:
@@ -249,6 +255,11 @@ async def _archive_expired(
         failed=tuple(failed),
         more=len(candidates) > max_threads,
     )
+
+
+def _log_failed(thread_id: str, error: Exception) -> None:
+    # it can fail on every call, and the report names only the thread
+    _log.warning("thread %r was not archived: %s", thread_id, error)
 
 
 async def _write_bundle(

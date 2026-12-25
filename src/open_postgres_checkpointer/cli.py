@@ -2048,6 +2048,8 @@ def _run_digest(args: argparse.Namespace) -> None:
 
 
 def _run_archive(args: argparse.Namespace) -> None:
+    from open_postgres_checkpointer.ext import archive
+
     parser: argparse.ArgumentParser = args.parser
     try:
         older_than = parse_duration(args.older_than)
@@ -2055,17 +2057,17 @@ def _run_archive(args: argparse.Namespace) -> None:
         parser.error(str(e))
     if args.max_threads is not None and args.max_threads < 1:
         parser.error("--max-threads must be at least 1")
-    summary = _run_async(
-        "archive",
-        _archive(
-            args.conninfo,
-            older_than=older_than,
-            output_dir=args.output_dir,
-            metadata_filter=_filter_from_args(args, parser),
-            max_threads=args.max_threads,
-            conn_kwargs=_conn_kwargs_from_args(args, parser),
-        ),
+    coro = _archive(
+        args.conninfo,
+        older_than=older_than,
+        output_dir=args.output_dir,
+        metadata_filter=_filter_from_args(args, parser),
+        max_threads=args.max_threads,
+        conn_kwargs=_conn_kwargs_from_args(args, parser),
     )
+    # names why a thread failed, which it can do on every run
+    with _warnings_on_stderr("archive", archive.__name__):
+        summary = _run_async("archive", coro)
     if args.as_json:
         text = json.dumps(summary, indent=2)
     else:

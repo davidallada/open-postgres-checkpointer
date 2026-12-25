@@ -883,3 +883,35 @@ async def test_a_thread_with_leftover_side_rows_is_archived(
     assert report == ArchiveReport(("t",), (), (), more=False)
     await aimport_thread_stream(ours, [store.bundles["t"]], target_thread_id="back")
     assert await athread_digest(ours, "back") == digest is not None
+
+
+async def test_opc_archive_says_on_stderr_why_a_thread_was_not_archived(
+    ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
+) -> None:
+    for thread in ("damaged", "locked"):
+        await grow(ours, thread, 2)
+        await backdate(db, thread)
+    await execute(
+        db,
+        "UPDATE checkpoint_blobs SET type = 'opc:zstd:x', blob = 'x' WHERE thread_id = 'damaged'",
+    )
+    await fail_checkpoint_deletes(db, "locked", "40P01")
+
+    result = await asyncio.to_thread(
+        _opc,
+        "archive",
+        db,
+        "--older-than",
+        "1h",
+        "--output-dir",
+        str(tmp_path),
+        "--json",
+    )
+
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert set(summary) == {"archived", "kept", "failed", "more", "batches"}
+    assert sorted(summary["failed"]) == ["damaged", "locked"]
+    assert "opc archive: thread 'damaged' was not archived: " in result.stderr
+    assert "opc archive: thread 'locked' was not archived: injected" in result.stderr
+    assert "Traceback" not in result.stderr

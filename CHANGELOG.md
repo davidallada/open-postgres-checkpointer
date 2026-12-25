@@ -14,6 +14,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   write that does not decompress now names the thread, checkpoint and task.
 - `opc status` gives a repair that works for a missing foreign key of `opc_blob_patch`: it first
   deletes the side rows whose value is gone, which made Postgres refuse the key.
+- `ext.aarchive_expired` logs why a thread failed, and `opc archive` prints it to stderr.
 - `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
   run had called the subgraph, its next call began from nothing, and one already going on from it could lose
   its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest
