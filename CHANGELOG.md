@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-25
+
 ### Changed
 
 - A state field that is a plain text of 1,024 characters or more is stored once, and as a patch when it grows,
