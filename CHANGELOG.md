@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A save no longer hangs for many minutes when the database host vanishes without closing the
+  connection. Connections now default to `tcp_user_timeout=60000`, so it fails after about 60 s on
+  Linux over TCP; set the parameter yourself to change it
+  ([ADR-0084](docs/adr/0084-tcp-user-timeout-default.md)).
+- The `ThreadConflictError` message no longer says the refused run's nodes have all run: under
+  `durability="async"` they may have, and `langgraph` 1.3.3 stops the run soon after a save failed.
 - A plain `def` node or tool of an async graph can call `subgraph.invoke()`, and
   `asyncio.to_thread(graph.get_state, config)` works, on `AsyncOpenPostgresCheckpointer` as on
   `AsyncPostgresSaver`. Its synchronous methods raised a `NotImplementedError` without a message. They

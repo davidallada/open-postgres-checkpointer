@@ -44,6 +44,11 @@ async def afork_thread(
     parent is not copied has no parent, as after
     [`aprune`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aprune].
 
+    A fork at a checkpoint whose interrupt was already answered copies the old answer, so
+    ``Command(resume=...)`` on the fork returns that one. To be asked again, call
+    ``await graph.ainvoke(None, config)`` first, with the fork's ``thread_id`` and the
+    ``checkpoint_id`` in ``config``.
+
     Args:
         saver: Checkpointer whose database to fork within.
         source_thread_id: Existing thread ID to branch from.

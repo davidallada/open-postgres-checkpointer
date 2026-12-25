@@ -96,7 +96,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0038](0038-deferred-serde-compression-async-commit.md) | Deferred: compression as a serde wrapper, `synchronous_commit = off` | Accepted |
 | [0039](0039-out-of-scope.md) | Out of scope: element decomposition, projection, run leases, relay, blob cache | Accepted |
 | [0040](0040-listing-index-tie-breaker.md) | Include `thread_id` in the listing index | Accepted |
-| [0041](0041-default-pool-connection-check.md) | Default zero-RTT pool checkout check in `from_conn_string` | Accepted |
+| [0041](0041-default-pool-connection-check.md) | Default zero-RTT pool checkout check in `from_conn_string` | Accepted (amended by [ADR-0084](0084-tcp-user-timeout-default.md)) |
 | [0042](0042-pool-only-constructors.md) | The savers take a pool, not a connection, a pipeline or a sync pool | Accepted |
 | [0043](0043-migration-lock-timeout.md) | Migration statements wait one second for a table lock, then retry | Accepted |
 | [0044](0044-ext-module.md) | Opt-in `ext` submodule for extended operations | Accepted |
@@ -136,3 +136,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed |
 | [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Proposed |
 | [0083](0083-sync-calls-on-the-async-saver.md) | The async saver answers synchronous calls from other threads | Accepted |
+| [0084](0084-tcp-user-timeout-default.md) | `tcp_user_timeout` bounds a host that vanishes before a statement is sent | Accepted |

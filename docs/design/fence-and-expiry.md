@@ -37,7 +37,7 @@ the spike's commit (`measured` below means "by that run"; the appendix is the re
 | U2 | `update_state(as_node="__copy__")` puts against `saved.parent_config`, so a fork from the head's parent carries whatever the read put in `parent_config`. | E1: the `fork` put carries the `/parent` probe; `pregel/main.py:2375-2378` |
 | U3 | Each Pregel path's first put: a new invoke writes `input` from the head it read; a resume writes `loop` from the head it read (no `input` put); `update_state` writes `update`; time travel writes `fork` from the old checkpoint; `durability="exit"` writes one `loop` put whose parent is the checkpoint read (or none on a new thread). Every later put of the run has the run's own previous put as parent. | E1 |
 | U4 | A subgraph writes its own namespace (`node:<task id>`, new per parent checkpoint); its first put has no parent and no token. Parallel subgraph tasks write separate namespaces concurrently. | E1; plan's wiki concept *scope-by-thread-and-namespace* |
-| U5 | When a put raises: under `durability="async"` (the default) and `"exit"` every node of the run has already run when the error surfaces; under `"sync"` no node runs after the refused put. A node `RetryPolicy` never retries a saver error; the error leaves `ainvoke`. | E3 (`measured`) |
+| U5 | When a put raises: under `durability="async"` (the default) and `"exit"` every node of the run may already have run when the error surfaces (all of them did when measured; since `langgraph` 1.3.3 an `"async"` run stops soon after a save failed); under `"sync"` no node runs after the refused put. A node `RetryPolicy` never retries a saver error; the error leaves `ainvoke`. | E3 (`measured`) |
 | U6 | `aput_writes` can commit before the `aput` of its own checkpoint. | [write-ordering.md](write-ordering.md) column 6 (`measured`) |
 | U7 | Upstream's conformance suite puts many unparented checkpoints, with sources `input`, `loop` and `update`, into one thread, and never passes a token. | `langgraph/checkpoint/conformance/spec/test_list.py:31,283`, `test_utils.py:55-106` |
 | U8 | "Latest" is the highest `checkpoint_id` in a namespace under the column's collation (`en_US.utf8` in the test container); checkpoint ids are client-side uuid6, and `copy_thread` keeps them. | Upstream's `ORDER BY checkpoint_id DESC`; `aio.py` `acopy_thread`; E2.9 |
@@ -216,7 +216,7 @@ put's parent and the current head (and from a fenced root `aput_writes`, with th
 write's checkpoint and the current head; [ADR-0047](../adr/0047-fence-aput-writes.md)). Nothing of the put is written. The saver does not retry it (a
 retry with the same config is refused again), and it is not a subclass of anything a retry loop
 catches. Its message says what U5 measured: under the default `durability="async"` the run's nodes
-have already run, so their side effects (tool calls, model spend) happened and are lost from the
+may already have run, and their side effects (tool calls, model spend) are lost from the
 thread. An application that needs the loser to stop before its side effects uses
 `durability="sync"`. The application decides whether to re-read and run again; for a racing chat
 turn that means re-submitting the message on top of the winner's turn.
