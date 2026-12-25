@@ -120,18 +120,30 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 "an event loop of its own"
             )
             raise TypeError(msg)
-        super().__init__(serde=saver.serde)
         self._saver = saver
+        super().__init__(serde=saver.serde)
         self._loop = loop
         self._gate = gate
         self._pid = os.getpid()
+
+    # a property, so that one assigned later reaches the calls too
+    @property
+    def serde(self) -> SerializerProtocol:
+        """The serializer of the async saver, on which every call runs."""
+        return self._saver.serde
+
+    @serde.setter
+    def serde(  # pyright: ignore[reportIncompatibleVariableOverride]
+        self, serde: SerializerProtocol
+    ) -> None:
+        self._saver.serde = serde
 
     def with_allowlist(
         self, extra_allowlist: Collection[tuple[str, ...]]
     ) -> BaseCheckpointSaver[str]:
         """[`AsyncOpenPostgresCheckpointer.with_allowlist`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.with_allowlist]."""
-        # The base class's clone sets only this wrapper's serde, which no call reads:
-        # every call runs on the async saver, so clone the async saver instead.
+        # The base class's clone would share the async saver, whose serde every call uses,
+        # so clone the async saver instead.
         async_clone = self._saver.with_allowlist(extra_allowlist)
         if async_clone is self._saver:
             return self

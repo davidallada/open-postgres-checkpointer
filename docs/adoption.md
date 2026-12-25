@@ -1465,7 +1465,9 @@ raises `MigrationError`. Whenever replicas that cannot read our rows are still r
 with `full_copies_only=True` first. In that mode every row it writes is upstream's, which every
 version reads; drop the flag once no such replica is left. That does not help an encrypting serializer
 whose key comes from a `ContextVar`: releases up to 1.5.2 read stored values with the variable's default
-key only, so replace those replicas all at once (see the changelog).
+key only, so replace those replicas all at once (see the changelog). Nor can a release up to 1.5.2
+go on with a thread that holds text with a NUL character, `NaN` or an infinity: it reads the thread, and
+its next save fails without storing anything ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 
 ## Advisory locks
 
