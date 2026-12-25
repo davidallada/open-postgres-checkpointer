@@ -38,6 +38,9 @@ MIN_COMPRESS_BYTES: Final = 256
 #: Below this a value is never patched: its side row and index cost more than the patch
 #: saves.
 MIN_PATCH_BYTES: Final = 1024
+#: A text of at least this many characters is stored as a value of its own; a shorter one
+#: stays in the checkpoint, where it costs less than a row of its own (ADR-0096).
+MIN_TEXT_CHARS: Final = 1024
 #: Bounds a patch two ways. A patch is kept only when it is at most this fraction of its
 #: base's stored size. A base may be at most 1 / this (4 times) the value's size
 #: (:func:`max_base_len`), since every read of the value decodes the whole base.
@@ -513,6 +516,10 @@ class Repeats(NamedTuple):
 
 _NO_REPEATS: Final = Repeats()
 
+#: A text stored as a value of its own: its version and its `hash`, which tells it from one
+#: a caller changed without giving it a new version.
+TextId = tuple[str, int]
+
 
 @dataclass(frozen=True, slots=True)
 class Base:
@@ -534,6 +541,9 @@ class Base:
     row is stored, and the database accepts no patch on such a base (ADR-0080)."""
     repeats: Repeats = _NO_REPEATS
     """Of the patches this saver has stored on it since it holds the base."""
+    text: TextId | None = None
+    """The channel's latest text the saver knows to be stored as a value of its own, this
+    copy or a patch on it (ADR-0096)."""
 
     @classmethod
     def from_raw(
@@ -587,6 +597,11 @@ class BaseCache:
             self._bases.move_to_end(key)
         return base
 
+    def text(self, key: ChannelKey) -> TextId | None:
+        """The text known to be stored for ``key``, if any."""
+        base = self._bases.get(key)
+        return None if base is None else base.text
+
     def scope_bases(self, thread_id: str, checkpoint_ns: str) -> dict[str, Base]:
         """Snapshot of cached ``{channel: Base}`` for ``(thread_id, checkpoint_ns)``."""
         scoped = self._by_scope.get((thread_id, checkpoint_ns))
@@ -607,12 +622,28 @@ class BaseCache:
             self.held -= old.raw_len
             self.evictions += 1
 
-    def count_patch(self, key: ChannelKey, version: str, patch_len: int) -> None:
-        """Count a stored patch on the base held for ``key``, if that is ``version``."""
+    def count_patch(
+        self,
+        key: ChannelKey,
+        version: str,
+        patch_len: int,
+        text: TextId | None = None,
+    ) -> None:
+        """Count a stored patch on the base held for ``key``, if that is ``version``.
+        ``text`` is the value it stores, if a text."""
         base = self._bases.get(key)
         if base is not None and base.version == version:
-            base = replace(base, repeats=base.repeats.plus(patch_len))
-            self._bases[key] = self._by_scope[key[0], key[1]][key[2]] = base
+            repeats = base.repeats.plus(patch_len)
+            self._hold(key, replace(base, repeats=repeats, text=text))
+
+    def note_text(self, key: ChannelKey, version: str, text: TextId | None) -> None:
+        """Note the text stored on the base held for ``key``, if that is ``version``."""
+        base = self._bases.get(key)
+        if base is not None and base.version == version:
+            self._hold(key, replace(base, text=text))
+
+    def _hold(self, key: ChannelKey, base: Base) -> None:
+        self._bases[key] = self._by_scope[key[0], key[1]][key[2]] = base
 
     def drop(self, key: ChannelKey) -> None:
         """Forget the base held for ``key``, if any."""

@@ -166,10 +166,12 @@ def _decode_channel_history(
                     raise ValueError(needs_spec)
                 is_delta_channel = True
                 return
-            if found_blob or row["has_inline"]:
+            # as in core's `_load_tuple`, a `true` can stand for a stored value
+            inline = row["has_inline"] and (not found_blob or row["inline"] is not True)
+            if found_blob or inline:
                 made += 1
                 yield _make_entry(
-                    thread_id, checkpoint_ns, row, val if found_blob else row["inline"]
+                    thread_id, checkpoint_ns, row, row["inline"] if inline else val
                 )
 
     if not is_delta_channel:
