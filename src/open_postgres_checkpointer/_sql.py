@@ -776,24 +776,15 @@ LIMIT %(limit)s
 """  # noqa: S608 -- interpolates only fixed predicates
 
 
-def walk_sql(
-    anchor: LiteralString,
-    *,
-    stop: LiteralString = "",
-) -> LiteralString:
+def walk_sql(anchor: LiteralString, *, stop: LiteralString = "") -> LiteralString:
     """The ``walk`` CTE: from each ``anchor`` row up its real parent chain, until every
     channel it looks for is seeded. One primary-key probe per hop.
 
     ``anchor`` yields one row per starting checkpoint of ``%(thread_id)s``, with the
     ``walk`` columns: ``checkpoint_ns``; ``depth`` 0; ``checkpoint_id``;
-    ``parent_checkpoint_id``; ``active`` ``'{}'``; ``remaining``, the channels to look
-    for; and ``target``, the start's ``checkpoint_id``.
-
-    Each hop to a parent carries two channel lists:
-
-    - ``remaining``: the channels still with no seed, after this checkpoint;
-    - ``active``: the channels whose writes at this checkpoint count, which is the child's
-      ``remaining``. The start's is empty, so its own writes do not count.
+    ``parent_checkpoint_id``; ``remaining``, the channels to look for; and ``target``, the
+    start's ``checkpoint_id``. After a hop to a parent, ``remaining`` holds the channels
+    still with no seed.
 
     A channel is seeded at the first ancestor holding a value for it (the start itself is
     never checked), by upstream 3.2.0's rule
@@ -807,8 +798,7 @@ def walk_sql(
     larger: the count is only taken once a walk passes 256 hops, so a normal walk never
     scans the thread's checkpoints. A chain that does not loop visits each checkpoint at
     most once, so it never passes the count. From its
-    first repeated checkpoint, a looping walk's rows only repeat earlier ones, so a reader
-    keeps each checkpoint's first row.
+    first repeated checkpoint, a looping walk's rows only repeat earlier checkpoints.
 
     Lifecycle (``RETAIN_CHAINS_SQL``) keeps every checkpoint it visits, and adds ``stop``, a
     further condition on the row ``w`` a hop starts from. Delta history walks the same chain by
@@ -825,13 +815,12 @@ def walk_sql(
                 OFFSET 0)
         OR coalesce(c.checkpoint -> 'channel_values' -> ch, 'null') <> 'null')"""
     return f"""
-WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id, parent_checkpoint_id, active,
-                    remaining, target) AS (
+WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id, parent_checkpoint_id, remaining,
+                    target) AS (
     {anchor}
   UNION ALL
     SELECT w.checkpoint_ns, w.depth + 1, c.checkpoint_id, c.parent_checkpoint_id,
-           w.remaining, ARRAY(SELECT ch FROM unnest(w.remaining) ch WHERE NOT {seeded}),
-           w.target
+           ARRAY(SELECT ch FROM unnest(w.remaining) ch WHERE NOT {seeded}), w.target
     FROM walk w
     -- a primary-key probe per hop: a generic plan that guesses a thread at a few rows
     -- otherwise materializes the whole thread once and join-filters it at every hop
@@ -892,16 +881,12 @@ def delta_history_sql(target: LiteralString) -> LiteralString:
     - ``active``: the channels with no seed before it, whose writes in it count; ``seeds``:
       for each of them, the place in ``ids`` of its seed, or null; ``remaining``: those still
       with none;
-    - ``jumps``: the newer checkpoints that the walk went on to so far. Only reused checkpoint
-      ids make one. Every loop has one, so the walk stops at a checkpoint it has jumped to
-      before. No count of the thread's checkpoints is needed, whose estimated cost alone made
-      Postgres compile (JIT) this statement on a long thread.
+    - ``jumps``: the newer checkpoints that the walk went on to, which only reused ids make.
+      Every loop has one, so the walk stops at one it has jumped to before.
 
     The first row is the start itself, which is never checked and whose writes do not count.
     """
-    key: LiteralString = (
-        "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
-    )
+    key = _LATEST
     return f"""
 WITH RECURSIVE walk(target, start, ids, next_id, active, seeds, remaining, size, jumps) AS (
     SELECT t.checkpoint_id, -1, ARRAY[t.checkpoint_id], t.parent_checkpoint_id,
@@ -920,37 +905,41 @@ WITH RECURSIVE walk(target, start, ids, next_id, active, seeds, remaining, size,
                       AS linked
             FROM (
                 SELECT row_number() OVER newest AS n, checkpoint_id AS id,
-                       parent_checkpoint_id AS parent, versions, vals,
+                       parent_checkpoint_id AS parent,
                        coalesce(lag(parent_checkpoint_id, 1, w.next_id) OVER newest, '')
-                       AS child_parent
+                       AS child_parent, channel_versions AS versions, channel_values AS vals
                 FROM (
-                    SELECT checkpoint_id, parent_checkpoint_id,
-                           checkpoint -> 'channel_versions' AS versions,
-                           checkpoint -> 'channel_values' AS vals
                     -- the constant LIMIT is for the planner, which cannot see `size` and
                     -- would expect a tenth of the thread
-                    FROM (SELECT * FROM checkpoints WHERE {key} AND checkpoint_id <= w.next_id
-                          ORDER BY checkpoint_id DESC LIMIT 256) c
-                    LIMIT w.size
+                    SELECT * FROM (
+                        SELECT * FROM checkpoints WHERE {key} AND checkpoint_id <= w.next_id
+                        ORDER BY checkpoint_id DESC LIMIT 256
+                    ) c LIMIT w.size
                 ) p
+                -- decompresses a large checkpoint once; each `->` would do it again
+                CROSS JOIN LATERAL jsonb_to_record(checkpoint)
+                    j(channel_versions jsonb, channel_values jsonb)
                 WINDOW newest AS (ORDER BY checkpoint_id DESC)
             ) q
         )
-        SELECT ARRAY(SELECT id FROM page WHERE linked ORDER BY n) AS ids,
-               (SELECT parent FROM page WHERE linked ORDER BY n DESC LIMIT 1) AS next_id,
-               -- per channel, the nearest checkpoint that `walk_sql`'s rule calls seeded. A
-               -- version is looked up once, not at each checkpoint that has it. OFFSET 0
-               -- keeps that a key probe
-               ARRAY(SELECT (
-                   SELECT min(least(inline, CASE WHEN EXISTS (
-                       SELECT 1 FROM checkpoint_blobs WHERE {key} AND channel = ch
-                         AND version = v.version AND type <> 'empty' OFFSET 0) THEN n END))
-                   FROM (SELECT versions ->> ch AS version, min(n) AS n,
-                                min(n) FILTER (WHERE vals -> ch <> 'null') AS inline
-                         FROM page WHERE linked GROUP BY 1) v
-                   )::int FROM unnest(w.remaining) WITH ORDINALITY c(ch, i) ORDER BY i) AS seeds
+        SELECT array_agg(id ORDER BY n) AS ids,
+               (array_agg(parent ORDER BY n DESC))[1] AS next_id,
+               -- per channel, the nearest checkpoint that seeds it, by `walk_sql`'s rule and
+               -- with its OFFSET 0: with an inline value, or as the first of a version that
+               -- is stored. So a version is looked up once, not at each checkpoint of it
+               ARRAY(SELECT least(
+                   (SELECT min(n) FROM page WHERE linked AND vals -> ch <> 'null'),
+                   (SELECT n
+                    FROM (SELECT versions ->> ch AS version, min(n) AS n
+                          FROM page WHERE linked GROUP BY 1 ORDER BY 2) v
+                    WHERE EXISTS (
+                        SELECT 1 FROM checkpoint_blobs WHERE {key} AND channel = ch
+                          AND version = v.version AND type <> 'empty' OFFSET 0)
+                    LIMIT 1)
+               )::int FROM unnest(w.remaining) WITH ORDINALITY c(ch, i) ORDER BY i) AS seeds
+        FROM page WHERE linked
     ) r
-    WHERE w.remaining <> '{{}}' AND r.ids <> '{{}}'
+    WHERE w.remaining <> '{{}}' AND r.ids IS NOT NULL
       -- upstream's walk pages downwards from the target, so it never reaches a newer
       -- ancestor (an overwritten checkpoint can name one as its parent)
       AND w.next_id <= w.target AND w.next_id <> ALL (w.jumps)
@@ -971,16 +960,14 @@ WHERE cw.depth <= w.start + coalesce(w.seeds[array_position(w.active, cw.channel
                                      cardinality(w.ids))
   AND {_first_visit("cw.checkpoint_id")}
 UNION ALL
-SELECT 's', s.depth, s.ch, bl.type, bl.blob, NULL, NULL, NULL,
-       c.checkpoint -> 'channel_values' -> s.ch, bl.version, bl.base_version,
-       base.type, base.blob
-FROM (
-    SELECT w.start + n AS depth, ch, w.ids[n] AS id
-    FROM walk w CROSS JOIN LATERAL unnest(w.active, w.seeds) s(ch, n)
-    WHERE n IS NOT NULL AND {_first_visit("w.ids[n]")}
-) s
+SELECT 's', w.start + s.n, s.ch, bl.type, bl.blob, NULL, NULL, NULL, c.inline, bl.version,
+       bl.base_version, base.type, base.blob
+FROM walk w
+CROSS JOIN LATERAL unnest(w.active, w.seeds) s(ch, n)
 CROSS JOIN LATERAL (
-    SELECT checkpoint FROM checkpoints WHERE {key} AND checkpoint_id = s.id LIMIT 1
+    SELECT checkpoint -> 'channel_versions' ->> s.ch AS version,
+           checkpoint -> 'channel_values' -> s.ch AS inline
+    FROM checkpoints WHERE {key} AND checkpoint_id = w.ids[s.n] LIMIT 1
 ) c
 LEFT JOIN LATERAL (
     SELECT b.version, b.type, b.blob, p.base_version FROM checkpoint_blobs b
@@ -989,7 +976,7 @@ LEFT JOIN LATERAL (
      AND p.channel = b.channel AND p.version = b.version
     WHERE b.thread_id = %(thread_id)s AND b.checkpoint_ns = %(checkpoint_ns)s
       AND b.channel = s.ch AND b.type <> 'empty'
-      AND b.version = c.checkpoint -> 'channel_versions' ->> s.ch
+      AND b.version = c.version
     LIMIT 1
 ) bl ON TRUE
 LEFT JOIN LATERAL (  -- a patched seed's base
@@ -999,7 +986,7 @@ LEFT JOIN LATERAL (  -- a patched seed's base
 ) base ON TRUE
 -- upstream's walk stops at an inline value with no version but returns no seed
 -- (base.py:671, 756); unreachable from a graph, which versions every value it keeps
-WHERE c.checkpoint -> 'channel_versions' ->> s.ch IS NOT NULL
+WHERE c.version IS NOT NULL AND {_first_visit("w.ids[s.n]")}
 """  # noqa: S608 -- interpolates only this module's fixed fragments
 
 
@@ -1211,7 +1198,7 @@ _RETAIN_CHANNELS: LiteralString = """ARRAY(
                         THEN c.metadata -> 'counters_since_delta_snapshot' END) ch
                WHERE c.checkpoint -> 'channel_versions' ? ch)"""
 _RETAIN_ANCHOR: LiteralString = f"""
-    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{{}}'::text[],
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
            {_RETAIN_CHANNELS},
            c.checkpoint_id
     FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[]) AS k(checkpoint_ns, checkpoint_id)

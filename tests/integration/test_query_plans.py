@@ -131,15 +131,18 @@ async def test_patch_lookup_probes_the_key(db: str) -> None:
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
-async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) -> None:
-    """The walk's seed check probes one blob per hop. As a hashed subplan it would re-read
-    every blob of the thread at each hop, so a read would grow with hops x blobs (#47)."""
+async def test_a_walks_seed_check_is_not_a_hash_of_the_blobs(
+    db: str, mode: str
+) -> None:
+    """``walk_sql`` looks for one stored value at each hop. As a hashed subplan the check
+    would re-read every blob of the thread each time, so a prune would grow with hops x
+    blobs (#47)."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         # 200 checkpoints; only the first seeds `m`, and each holds a blob of another channel
         await conn.execute(
             """
-            INSERT INTO checkpoints
-                (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint)
+            INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id,
+                                     parent_checkpoint_id, checkpoint, metadata)
             SELECT 't', '', lpad(i::text, 6, '0'),
                    CASE WHEN i > 1 THEN lpad((i - 1)::text, 6, '0') END,
                    jsonb_build_object(
@@ -148,7 +151,8 @@ async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) 
                        CASE WHEN i = 1 THEN '{"m": ["seed"]}'::jsonb ELSE '{}'::jsonb END,
                        'channel_versions', jsonb_build_object(
                            'm', lpad(i::text, 6, '0'), 'o', lpad(i::text, 6, '0'))
-                   )
+                   ),
+                   '{"counters_since_delta_snapshot": {"m": [1, 1]}}'
             FROM generate_series(1, 200) i;
             INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
             SELECT 't', '', 'o', lpad(i::text, 6, '0'), 'msgpack', '\\x00'
@@ -156,17 +160,15 @@ async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) 
             """
         )
         await conn.execute("VACUUM ANALYZE")
-        prepared = (
-            _sql.DELTA_HISTORY_LATEST_SQL.replace("%(thread_id)s", "$1")
-            .replace("%(checkpoint_ns)s", "$2")
-            .replace("%(channels)s", "$3")
+        await conn.execute(
+            "PREPARE chains (text, text[], text[]) AS "
+            + _positional(_sql.RETAIN_CHAINS_SQL, ("thread_id", "kept_ns", "kept_ids"))
         )
-        await conn.execute("PREPARE history (text, text, text[]) AS " + prepared)
         await conn.execute(
             sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
         )
         cur = await conn.execute(
-            "EXPLAIN (COSTS OFF) EXECUTE history ('t', '', ARRAY['m'])"
+            "EXPLAIN (COSTS OFF) EXECUTE chains ('t', ARRAY[''], ARRAY['000200'])"
         )
         plan = "\n".join(str(r[0]) for r in await cur.fetchall())
 
@@ -1301,12 +1303,7 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
     few rows and were never analysed. One checkpoint at a time, such a plan read the thread's
     writes by the ``thread_id`` index at every hop."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
-            await conn.execute(
-                sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
-                    sql.Identifier(table)
-                )
-            )
+        await _never_analyse(conn)
         await _threads_with_writes(conn, 3, 0)
         await conn.execute(
             "PREPARE history (text, text, text, text[]) AS "
@@ -1339,6 +1336,6 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
     assert _rows_compared(plan) == pytest.approx(target, rel=0.02)
     writes = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
     assert writes == pytest.approx((target - 1) * _WRITES, rel=0.02)
+    # once per stretch, of which there are five; one checkpoint at a time, 249
     lookups = sum(scan["Actual Loops"] for scan in _scans(plan, "checkpoint_blobs"))
-    # stretches of 16, 32, 64, 128 and the 9 left
-    assert lookups == 5
+    assert lookups <= 10

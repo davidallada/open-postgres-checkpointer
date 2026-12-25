@@ -301,7 +301,7 @@ _SHALLOW_STARTS: LiteralString = """starts AS MATERIALIZED (
 # `%(thread_id)s`.
 _SHALLOW_WALK: LiteralString = (
     _core_sql.walk_sql("""
-    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{}'::text[],
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
            ARRAY(SELECT ch
                  FROM jsonb_object_keys(c.metadata -> 'counters_since_delta_snapshot') ch
                  WHERE c.checkpoint -> 'channel_versions' ? ch),
@@ -439,7 +439,7 @@ _REPLAYED_CHANNELS: LiteralString = f"""ARRAY(
 #   version 1 with the input and 2 when it is read; every later run gives it a higher one.
 REWIND_HOLD_SQL: LiteralString = (
     _core_sql.walk_sql(f"""
-    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id, '{{}}'::text[],
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
            {_REPLAYED_CHANNELS},
            c.checkpoint_id
     FROM ({_REWIND_TIPS}

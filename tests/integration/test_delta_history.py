@@ -383,7 +383,7 @@ class _RandomThread:
             )
 
     def history(self, target: str) -> set[tuple[Any, ...]]:
-        """The statement's rows, as (kind, depth, channel, task), walked one by one. The
+        """The history's rows, as (kind, depth, channel, checkpoint), walked one by one. The
         target's own writes are pending ones, also where a loop comes back to it."""
         rows: set[tuple[Any, ...]] = set()
         remaining, seen, cid = set(self.channels), {target}, self.parents[target]
@@ -397,17 +397,32 @@ class _RandomThread:
                 if stored or self.inline[cid].get(ch) is not None:
                     remaining.remove(ch)
                     if version:
-                        rows.add(("s", depth, ch, None))
+                        rows.add(("s", depth, ch, cid))
             cid = self.parents[cid]
         return rows
+
+
+# `walk_sql` from one checkpoint, for the channels asked for: each one's first visit, with
+# the channels that no checkpoint before it seeded
+_ONE_BY_ONE = (
+    _sql.walk_sql("""
+    SELECT checkpoint_ns, 0, checkpoint_id, parent_checkpoint_id, %(channels)s::text[],
+           checkpoint_id
+    FROM checkpoints
+    WHERE thread_id = %(thread_id)s AND checkpoint_id = %(checkpoint_id)s""")  # noqa: S608 -- the saver's own fragment
+    + """SELECT DISTINCT ON (checkpoint_id) depth, checkpoint_id, active, remaining
+         FROM (SELECT *, lag(remaining, 1, '{}') OVER (ORDER BY depth) AS active FROM walk) w
+         ORDER BY checkpoint_id, depth"""
+)
 
 
 async def test_history_of_random_threads_is_a_walk_from_parent_to_parent(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    """The statement reads a stretch of checkpoints at a time. Wherever a stretch ends (a
-    branch, a loop, a missing parent, a full page), the walk goes on as one from parent to
-    parent does, and no checkpoint's rows come twice."""
+    """The history statement reads a stretch of checkpoints at a time. Wherever a stretch
+    ends (a branch, a loop, a missing parent, a full page), the walk goes on as one from
+    parent to parent does, and no checkpoint's rows come twice. ``walk_sql``, by which a
+    prune keeps what a history reads, takes the same way."""
     channels = ["a", "b"]
     rng = random.Random(7)
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
@@ -416,6 +431,7 @@ async def test_history_of_random_threads_is_a_walk_from_parent_to_parent(
             await thread.insert(conn)
             ids = list(thread.parents)
             for target in {ids[-1], *rng.sample(ids, min(len(ids), 25))}:
+                expected = thread.history(target)
                 args = {
                     "thread_id": thread.name,
                     "checkpoint_ns": "",
@@ -423,6 +439,22 @@ async def test_history_of_random_threads_is_a_walk_from_parent_to_parent(
                     "channels": channels,
                 }
                 cur = await conn.execute(_sql.DELTA_HISTORY_BY_ID_SQL, args)
-                rows = [(r[0], r[1], r[2], r[5]) for r in await cur.fetchall()]
-                assert len(rows) == len(set(rows)), (thread.name, target)
-                assert set(rows) == thread.history(target), (thread.name, target)
+                rows = await cur.fetchall()
+                # a write's task is its checkpoint; a seed's row does not name one
+                history = [(r[0], r[1], r[2], r[5]) for r in rows]
+                assert len(history) == len(set(history)), (thread.name, target)
+                assert set(history) == {
+                    (kind, depth, ch, cid if kind == "w" else None)
+                    for kind, depth, ch, cid in expected
+                }, (thread.name, target)
+
+                cur = await conn.execute(_ONE_BY_ONE, args)
+                walked = {
+                    (kind, depth, ch, cid)
+                    for depth, cid, active, remaining in await cur.fetchall()
+                    for ch in active
+                    for kind in ("w", "s")
+                    if kind == "w"
+                    or (ch not in remaining and ch in thread.versions[cid])
+                }
+                assert walked == expected, (thread.name, target)
