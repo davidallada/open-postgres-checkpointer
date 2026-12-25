@@ -12,9 +12,51 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   value is many checkpoints back, as for the files of a Deep Agent, and a new database no longer reads
   every pending write of the thread at each step until its tables are analysed. What is read back and what
   is stored do not change ([ADR-0089](docs/adr/0089-delta-history-reads-stretches.md)).
+- A long chat takes less disk: with messages of 600 characters, all tables and indexes together take 23 %
+  less for 400 messages and 37 % less for 800. The patches between two full copies repeat each other, and
+  the saver now writes the next full copy once they have repeated as many bytes as it takes. It counts in
+  memory: a process that does not keep a thread's base between turns stores what it did before. A value of
+  which a part is taken out for some steps and put back can take more
+  ([ADR-0090](docs/adr/0090-a-new-base-once-its-patches-repeat-its-size.md)).
 
 ### Fixed
 
+- `rehydrate` no longer stops at a value, patch or pending write that does not decompress. One such row
+  ended it and every rerun, and the threads after it stayed unreadable to
+  `langgraph-checkpoint-postgres`. It now rewrites every other row, leaves the damaged ones as they are,
+  then raises `PatchError` and names them. `--dry-run` reports its figures beside a damaged row and warns
+  about it ([ADR-0093](docs/adr/0093-rehydrate-goes-on-past-a-damaged-row.md)).
+- `ext.aexport_thread` raises the same `PatchError` for a lost value that a checkpoint still names. It
+  left the value out of the `ThreadExport` without an error.
+- `opc verify` and `ext.averify` report a row they see in a thread but do not find by its key as
+  `not-found-by-key`, which a damaged index causes, as after a change of the server's collation. They
+  counted such a pending write as checked and reported no problem, and ended in a `KeyError` for such a
+  value. Two rows with one key, which such an index can let in, are reported as `duplicate-key`; only one
+  of them had been checked.
+- Copying, forking or importing a thread works on a database whose `default_transaction_isolation` is
+  `serializable` or `repeatable read`. It could raise `psycopg.errors.SerializationFailure` because
+  other threads were being saved, and for the second of two copies to one new thread id, which now gets
+  the documented `ValueError`.
+- `ThreadConflictError` says that the thread may have been deleted or swept, and how to go on: with a
+  config that holds only the `thread_id`. It said that another writer had moved the head, and to read
+  the thread again, which does not help with a config kept from before a delete. It also names a cause
+  that is easy to miss: a graph that a node calls on its own run's `thread_id`.
+- The README and the guide say that a new thread's first turn is not fenced, so that a second run
+  started before it has ended can be stored beside it, and what happens to a second graph that a node
+  calls on the same `thread_id`.
+- `opc sweep` ends with exit code 1 when an operator cancels its statement with `pg_cancel_backend`, as
+  the other commands do. Once it had deleted a thread of the batch, it went on with the next batch. On a
+  server whose `lc_messages` is not English, a `statement_timeout` now ends it too, as only the message
+  tells the two apart.
+- `max_threads` of `ext.aarchive_expired` and `ext.archive_expired`, and `--max-threads` of `opc archive`,
+  now count archived threads only. **This changes what they mean:** they also counted the threads a call
+  kept. A thread that something writes to during each export, or whose head row stays locked, is kept every
+  time and stays the longest idle, so enough of them kept every call from reaching another thread. One call
+  can now write and discard more bundles than `max_threads`
+  ([ADR-0092](docs/adr/0092-kept-threads-do-not-count.md)).
+- A `PatchError` that the `write` callback of `ext.aarchive_expired` or `ext.archive_expired` raises ends
+  the call, as any other error of `write` does. It was taken for a thread that cannot be read: the thread
+  was listed in `failed` and the call went on.
 - On a connection whose `client_encoding` is `SQL_ASCII`, `setup()` names the encoding and the
   remedy (`client_encoding=utf8`). It failed with `function set_config(bytea, unknown, boolean) does
   not exist`.

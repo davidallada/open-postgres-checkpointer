@@ -1,6 +1,7 @@
 # ADR-0065 — Archive idle threads, then delete what the archive holds
 
-- **Status:** Proposed
+- **Status:** Proposed (one point later amended: a kept thread does not count towards `max_threads` either, by
+  [ADR-0092](0092-kept-threads-do-not-count.md))
 - **Date:** 2026-12-23
 - **Supersedes:** _none_ (extends [ADR-0019](0019-expiry-model.md), [ADR-0052](0052-streamed-export-bundle.md))
 - **Authors:** project maintainers
