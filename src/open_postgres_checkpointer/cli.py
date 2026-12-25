@@ -1673,10 +1673,10 @@ def _add_status_parser(
         "status",
         help="say whether the database is ready for this version, without changing it",
         description=(
-            "Check the migration ledgers, tables and indexes this version needs, and "
-            + "report the patching switch, missing planner statistics, and table sizes. "
-            + "Read-only. Exits with 1 when a check fails; notes do not change the exit "
-            + "status."
+            "Check the migration ledgers, tables and indexes this version needs, and the "
+            + "privileges of a role that writes, and report the patching switch, missing "
+            + "planner statistics, and table sizes. Read-only. Exits with 1 when a "
+            + "check fails; notes do not change the exit status."
         ),
     )
     _add_common_args(status_parser, json_help="emit the status as JSON")

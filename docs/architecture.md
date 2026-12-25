@@ -115,7 +115,7 @@ Seven rules close the main failure modes of patch storage:
 | # | Rule | Rationale |
 |---|---|---|
 | 1 | A writer that does not hold the base fetches it. It never falls back to a full copy just because memory is cold. | Full copy on a miss erases the disk saving; fetching the base preserves 4–6× savings. |
-| 2 | Memory holds base bytes, not ready-built compressors, and is bounded by real size. | Ready-built compressors bloat RSS; raw base bytes fit 200 threads in 64 MiB. |
+| 2 | Memory holds base bytes, not ready-built compressors, and is bounded by their size, without the about 1 KB each one takes besides. | Ready-built compressors bloat RSS; raw base bytes fit 200 threads in 64 MiB. |
 | 3 | Above 1 MiB the hash and chain tables are sized to the base, not only the window. | Default settings leave large appends poorly matched; tuned LDM shrinks a 10 MB append to ~1.5 KB. |
 | 4 | The database refuses a patch whose base row does not exist. | Prevents writing an unreadable patch against a concurrently pruned base. |
 | 5 | Bases are keyed by thread, namespace, channel and version. | Prevents cross-thread or cross-namespace collisions when version strings coincide. |

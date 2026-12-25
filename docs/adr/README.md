@@ -138,3 +138,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0083](0083-sync-calls-on-the-async-saver.md) | The async saver answers synchronous calls from other threads | Accepted |
 | [0084](0084-tcp-user-timeout-default.md) | `tcp_user_timeout` bounds a host that vanishes before a statement is sent | Accepted |
 | [0087](0087-bulk-commands-go-on-past-a-thread.md) | Bulk commands go on past a thread they cannot finish | Proposed |
+| [0088](0088-status-checks-what-a-save-needs.md) | The database status checks the privileges a save needs | Accepted |
