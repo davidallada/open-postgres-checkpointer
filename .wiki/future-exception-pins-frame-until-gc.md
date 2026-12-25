@@ -1,0 +1,48 @@
+---
+type: gotcha
+title: Future exception pins a page on Python 3.12 until gc
+description: An exception stored in a Future in _ListedPages keeps the page alive on Python 3.12 until gc runs; drop the caller's reference to the Future, since editing the traceback does not free it.
+tags: [concurrency, testing]
+generated: {by: okf-wiki/unknown, at: 2026-12-25T07:39:49Z}
+verified:
+  - {by: okf-wiki/unknown, at: 2026-12-25T07:39:49Z, commit: b5ea9ce99778}
+sources:
+  - {id: s1, resource: src/open_postgres_checkpointer/aio.py, title: _ListedPages runs each page step and stores its exception in a Future}
+  - {id: s2, resource: tests/test_listed_pages.py, title: test_a_page_that_fails_to_decode_is_freed_at_once fails only on the 3.12 CI leg}
+  - {id: s3, resource: CPython 3.12.16, title: "observed runtime; 3.11, 3.13.18 and 3.14 free the page at once"}
+---
+
+# Future exception pins a page on Python 3.12 until gc
+
+## Symptom
+
+On Python 3.12.16, `test_a_page_that_fails_to_decode_is_freed_at_once`[^s2] fails: the page whose
+decode raised stays in memory after the exception is stored. Only the 3.12 CI leg fails; 3.11,
+3.13.18 and 3.14 free the page at once.
+
+## What fails
+
+Removing the `_step` frame from `exc.__traceback__` does not free the page on 3.12.16[^s1][^s3].
+With gc disabled, `gc.get_referrers` showed this cycle holding the value: the generator frame that
+raised, the `_step` frame (reached through the generator frame's `f_back`), the lambda's closure
+cell, the Future, the exception, its traceback, and back to the generator frame. A calling frame
+that still refers to the Future keeps the cycle alive until gc runs.
+
+## What works
+
+The frame that sets the exception deletes its own reference to the Future, as `concurrent.futures`
+does, and no function above it holds the Future in an argument, a local or a closure. The test then
+passes on 3.11, 3.12, 3.13 and 3.14. In every caller, drop the reference with `del done`.
+
+## Why
+
+The reference chain above is observed. Why only 3.12 keeps the cycle is unconfirmed; confirm it by
+running the same `gc.get_referrers` probe on 3.12 and 3.13 and comparing the referrers.
+
+The dev container has Python 3.13 only, so a green `just test` there says nothing about 3.12. Run
+one unit test on 3.12 with a scratch environment:
+`UV_PROJECT_ENVIRONMENT=<scratch dir> uv run --frozen -p 3.12 pytest tests/test_listed_pages.py`.
+
+## Verify
+
+- `src/open_postgres_checkpointer/aio.py` :: `class _ListedPages`
