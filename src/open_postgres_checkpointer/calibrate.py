@@ -1694,6 +1694,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.active_threads < 1:
         parser.error("--active-threads must be at least 1")
 
+    _console.escape_stdout()
     try:
         _console.check_conninfo(args.conninfo)
         report = calibrate_sync(
