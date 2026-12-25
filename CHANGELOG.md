@@ -17,8 +17,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `get_state`, `update_state` and `list` raised `RuntimeError: cannot schedule new futures after shutdown`.
 - Leaving the block of `AsyncOpenPostgresCheckpointer` no longer hangs while calls of its synchronous
   methods hold every thread of asyncio's default executor.
-- `OpenPostgresCheckpointer` raises `CheckpointerError` under gevent (`gunicorn -k gevent`) and names what
-  to use instead, `gthread` workers. It hung without an error.
+- `OpenPostgresCheckpointer` raises `CheckpointerError` where it hung without an error under gevent
+  (`gunicorn -k gevent`), and names what to use instead, `gthread` workers: when it is opened on Python
+  3.13.12, 3.14.3 or later, or after gevent patched only threads or only the queue module, and at a call
+  if gevent patched threads after it was opened. Where it works under gevent, nothing changes
+  ([ADR-0094](docs/adr/0094-refuse-the-sync-saver-where-gevent-hangs-it.md)).
 - The error for `list()` of `AsyncOpenPostgresCheckpointer` on its event loop's own thread says to use
   `async for` with `alist()`. It said to await it, which cannot work.
 - Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and

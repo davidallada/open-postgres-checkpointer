@@ -89,20 +89,30 @@ def _collecting() -> bool:
     return list(_gc_phases)[-1] == "start"
 
 
-#: Why a saver is not opened, or a call not made, once gevent has patched Python.
-_UNDER_GEVENT: Final = (
-    "gevent has patched Python's threads, or the select or queue module, and under it this "
-    "saver would never answer: it runs an event loop in a thread of its own. Use it in a "
-    "process that gevent does not patch, such as one of gunicorn's gthread workers"
+#: Whether asyncio sets the result of a job done in a thread without waking the event loop, if
+#: that thread seems to run the loop itself (gh-105836: ``_call_set_state`` in
+#: ``asyncio/futures.py``). Greenlets share one thread, so under gevent every job seems to, and
+#: the loop sleeps on.
+_JOBS_DO_NOT_WAKE_THE_LOOP: Final = sys.version_info >= (3, 14, 3) or (
+    (3, 13, 12) <= sys.version_info < (3, 14)
+)
+
+_USE_THREADS: Final = (
+    "a process that gevent does not patch, such as one of gunicorn's gthread workers"
 )
 
 
-def _gevent_patched(*modules: str) -> bool:
-    """Whether gevent has patched one of ``modules``, asked without importing gevent."""
-    monkey = sys.modules.get("gevent.monkey")
+def _from_gevent(module: str, name: str) -> bool:
+    """Whether gevent has replaced ``module.name``, asked without importing gevent."""
     # not there yet while another thread imports it
-    patched = getattr(monkey, "is_module_patched", None)
-    return patched is not None and any(map(patched, modules))
+    patched = getattr(sys.modules.get("gevent.monkey"), "is_object_patched", None)
+    return patched is not None and patched(module, name)
+
+
+def _threads_are_greenlets() -> bool:
+    """Whether gevent has replaced threads. It calls the module ``threading`` patched also when
+    it has replaced only ``_thread``, which changes nothing here."""
+    return _from_gevent("threading", "get_ident")
 
 
 class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
@@ -190,11 +200,19 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         `SystemExit` raised in `configure`, `reset` or `reconnect_failed`, which run outside any
         call, does not end the program: the pool logs it, as any other error there.
         """
-        if _gevent_patched("threading", "select", "queue"):
-            raise CheckpointerError(_UNDER_GEVENT)
         creator_pid = os.getpid()
-        loop = new_event_loop()
         gate = _LoopGate()
+        # A thread waiting on gevent's queue, or a greenlet on Python's, is never woken.
+        if gate.greenlets != _from_gevent("queue", "SimpleQueue") or (
+            gate.greenlets and _JOBS_DO_NOT_WAKE_THE_LOOP
+        ):
+            msg = (
+                "this saver would never answer under gevent here: asyncio does not wake its "
+                "event loop there from Python 3.13.12 and 3.14.3 on, and on no version if "
+                f"gevent patched only threads or only the queue module. Use {_USE_THREADS}"
+            )
+            raise CheckpointerError(msg)
+        loop = new_event_loop()
         # The stack holds the async block open between two calls on the loop: one enters it
         # below, the other exits it when this block exits.
         stack = AsyncExitStack()
@@ -238,11 +256,14 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # the loop's thread did not survive fork, and the pool's sockets are the parent's
             msg = "this OpenPostgresCheckpointer was created before a fork: create it after fork"
             raise CheckpointerError(msg)
-        # Patched since the block was opened, as gunicorn does after its post_fork hook. The
-        # loop goes on with the select and queue it has.
-        if _gevent_patched("threading"):
+        if _threads_are_greenlets() and not self._gate.greenlets:
             coro.close()
-            raise CheckpointerError(_UNDER_GEVENT)
+            msg = (
+                "gevent patched Python's threads after this saver was opened, as gunicorn does "
+                "after its post_fork hook, and a call would never return: open the saver after "
+                f"that, or use {_USE_THREADS}"
+            )
+            raise CheckpointerError(msg)
         thread = threading.get_ident()
         self._gate.in_call.add(thread)
         try:
@@ -381,7 +402,7 @@ class _LoopGate:
     """Serialises submitting coroutines to the sync saver's loop against stopping it, and
     holds the task of each one still running there."""
 
-    __slots__ = ("calls", "closing", "in_call", "lock")
+    __slots__ = ("calls", "closing", "greenlets", "in_call", "lock")
 
     def __init__(self) -> None:
         # Reentrant: garbage collection under it can close an abandoned iterator, which
@@ -390,6 +411,7 @@ class _LoopGate:
         self.closing = False
         self.in_call: set[int] = set()  # threads making a call, by ident
         self.calls: set[asyncio.Task[Any]] = set()  # used on the loop's thread only
+        self.greenlets = _threads_are_greenlets()  # and so is the loop's thread
 
 
 def _contain_exits(pool_kwargs: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -522,12 +544,12 @@ def _leave(
 ) -> None:
     """End the calls still running, exit the async block and end the loop's ``thread``.
     A block that garbage collection ``collected`` is closed without waiting, since this
-    thread may hold a lock the loop needs: ``_run_loop`` does the rest. So it does once gevent
-    has patched threads: this one would wait forever."""
+    thread may hold a lock the loop needs: ``_run_loop`` does the rest. So it does if gevent
+    patched threads after the block was opened: this one would wait forever."""
     if (
         collected
         or threading.current_thread() is thread
-        or _gevent_patched("threading")
+        or (_threads_are_greenlets() and not gate.greenlets)
     ):
         loop.call_soon_threadsafe(loop.stop)
         return
