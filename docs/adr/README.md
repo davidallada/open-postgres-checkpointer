@@ -146,3 +146,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0091](0091-a-read-leaves-out-what-the-saver-holds.md) | A read leaves out every full copy the saver holds | Proposed |
 | [0092](0092-kept-threads-do-not-count.md) | A thread the archive keeps does not count towards `max_threads` | Proposed |
 | [0093](0093-rehydrate-goes-on-past-a-damaged-row.md) | `rehydrate` goes on past a row that does not decode | Proposed |
+| [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Proposed |
+| [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Proposed |

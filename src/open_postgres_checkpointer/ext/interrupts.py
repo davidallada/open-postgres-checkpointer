@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.reads import (
     _unique,  # pyright: ignore[reportPrivateUsage]
@@ -164,7 +165,7 @@ async def alist_interrupted_threads(
 
     async def load(rows: list[DictRow]) -> list[InterruptedThread]:
         # Not the codec thread, as in `aget_latest_tuples`.
-        return await asyncio.to_thread(decode, rows)
+        return await asyncio.to_thread(without_stop_iteration, decode, rows)
 
     async for thread in saver._paged(  # pyright: ignore[reportPrivateUsage] -- alist's pager
         first,

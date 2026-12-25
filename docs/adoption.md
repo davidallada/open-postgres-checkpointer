@@ -346,6 +346,15 @@ Create the sync saver **after** process fork (for example in a Gunicorn `post_fo
 `worker_process_init` hook), never in a pre-fork master process: a saver created before `fork()`
 refuses calls in child processes with `CheckpointerError`.
 
+Under gevent (`gunicorn -k gevent`) the sync saver works on Python 3.11, 3.12, 3.13 up to 3.13.11 and 3.14
+up to 3.14.2, with one saver open at a time, if gevent has patched everything before the saver is opened.
+gunicorn patches after `post_fork`, so open the saver when the application's module is loaded (without
+`--preload`) or at the first request. On later releases asyncio does not wake the saver's event loop under
+gevent. There, and if gevent patched only threads or only the queue module, opening the saver raises
+`CheckpointerError`; if gevent patched threads after it was opened, the call does. Use threads instead:
+`gunicorn -k gthread --threads 8`. A few partial patches still hang without an error, such as
+`patch_queue()` after the saver was opened ([ADR-0094](adr/0094-refuse-the-sync-saver-where-gevent-hangs-it.md)).
+
 ## Behaviour that differs from upstream's saver
 
 - **Two runs on one thread.** When a second run claims or moves a thread on after a run read it,
@@ -375,9 +384,13 @@ refuses calls in child processes with `CheckpointerError`.
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
   `subgraph.invoke()`, and `asyncio.to_thread(graph.get_state, config)` works, as with
   `AsyncPostgresSaver`. On the event loop's own thread every synchronous method raises
-  `CheckpointerError` and names the method to await; upstream's `put` and `put_writes` hang there, and
+  `CheckpointerError` and names the async one to use; upstream's `put` and `put_writes` hang there, and
   its other methods raise `asyncio.InvalidStateError`
   ([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)).
+  Never call `asyncio.run(subgraph.ainvoke())` in such a tool: the saver's pool belongs to the
+  application's event loop, and calls from a second loop can stall for good and take the application's
+  own calls with them. Call `subgraph.invoke()` there, or make the tool `async def` and await
+  `subgraph.ainvoke()`.
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
   `sweep_expired` on the sync saver) on a schedule: it deletes whole threads that no root put or
   fenced root write of ours touched for `idle_for`, on the database's clock. Make `idle_for` longer
