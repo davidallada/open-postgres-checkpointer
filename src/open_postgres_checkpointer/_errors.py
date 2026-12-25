@@ -1,9 +1,10 @@
 """Errors this package raises on purpose, so a caller can tell them from a database failure,
-and which of those failures a command over many threads goes on after."""
+which of those failures a command over many threads goes on after, and the one error of the
+application's code that no future carries."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar, TypeVarTuple
 
 from psycopg.errors import (
     DeadlockDetected,
@@ -15,7 +16,12 @@ from psycopg.errors import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from psycopg import Error
+
+_T = TypeVar("_T")
+_Args = TypeVarTuple("_Args")
 
 
 class CheckpointerError(Exception):
@@ -93,3 +99,14 @@ def timed_out(e: Error) -> bool:
         isinstance(e, QueryCanceled)
         and e.diag.message_primary == "canceling statement due to statement timeout"
     )
+
+
+def without_stop_iteration(fn: Callable[[*_Args], _T], *args: *_Args) -> _T:
+    """``fn(*args)``, for a call on another thread that runs the application's code, such as a
+    serializer or a cipher: a ``StopIteration`` it raises becomes a ``RuntimeError``. A future
+    does that itself from Python 3.12 on; on 3.11 it ends in no way, and its caller hangs."""
+    try:
+        return fn(*args)
+    except StopIteration as e:
+        msg = "a serializer, a cipher or a callback raised StopIteration"
+        raise RuntimeError(msg) from e

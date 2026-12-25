@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -38,13 +37,6 @@ def _closing_executor() -> Generator[tuple[ThreadPoolExecutor, Callable[[], None
     with ThreadPoolExecutor(1) as executor:
         executor.submit(busy.wait, _TIMEOUT)
         yield executor, close
-
-
-@pytest.fixture
-def no_collector() -> Generator[None]:
-    gc.disable()
-    yield
-    gc.enable()
 
 
 def _page(values: str) -> Iterator[Any]:
@@ -109,6 +101,20 @@ def test_pages_that_wait_when_the_saver_closes_are_still_decoded() -> None:
 
         assert first.result(_TIMEOUT) == ["a", "b"]
         assert second.result(_TIMEOUT) == ["c", "d"]
+
+
+def test_a_page_refused_at_exit_waits_for_the_codec_threads_last_page() -> None:
+    """Python refuses new jobs before its threads have done theirs, and the queue of pages is
+    one thread's at a time."""
+    with ThreadPoolExecutor(1) as executor:
+        pages = _ListedPages(executor)
+        first = pages.decode(_page("abcde"))
+        executor.shutdown(wait=False)  # as Python does at exit
+        second = pages.decode(_page("f"))
+
+        assert first.done()
+        assert second.done()
+    assert (first.result(), second.result()) == (["a", "b", "c", "d", "e"], ["f"])
 
 
 def test_a_page_that_exits_does_not_hold_up_the_next() -> None:

@@ -21,6 +21,7 @@ from open_postgres_checkpointer._errors import (
     CheckpointerError,
     PatchError,
     timed_out,
+    without_stop_iteration,
 )
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.portability import (
@@ -444,10 +445,7 @@ async def _in_thread(callback: Callable[[], None]) -> None:
 
     def call() -> None:
         try:
-            callback()
-        except StopIteration as e:  # a future refuses it, and on Python 3.11 never ends
-            msg = "write or discard raised StopIteration"
-            raise RuntimeError(msg) from e
+            without_stop_iteration(callback)
         except (SystemExit, KeyboardInterrupt) as e:
             raise _ExitError(e) from None
 

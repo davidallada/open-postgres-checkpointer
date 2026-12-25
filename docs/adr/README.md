@@ -145,3 +145,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0090](0090-a-new-base-once-its-patches-repeat-its-size.md) | A new full copy is written once the patches repeat as many bytes as it takes | Proposed |
 | [0092](0092-kept-threads-do-not-count.md) | A thread the archive keeps does not count towards `max_threads` | Proposed |
 | [0093](0093-rehydrate-goes-on-past-a-damaged-row.md) | `rehydrate` goes on past a row that does not decode | Proposed |
+| [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Proposed |
+| [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Proposed |

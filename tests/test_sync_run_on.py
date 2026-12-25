@@ -10,16 +10,23 @@ import signal
 import sys
 import threading
 import time
-from contextlib import AsyncExitStack, contextmanager
+from concurrent.futures import Future
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from open_postgres_checkpointer import CheckpointerError, OpenPostgresCheckpointer
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    CheckpointerError,
+    OpenPostgresCheckpointer,
+)
 from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer.sync import (
+    _JOBS_DO_NOT_WAKE_THE_LOOP,
     _end_calls,
+    _leave,
     _LoopGate,
     _run_loop,
     _run_on,
@@ -29,9 +36,6 @@ from open_postgres_checkpointer.sync import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Iterator
-    from concurrent.futures import Future
-
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
 
 def test_a_call_racing_loop_close_raises_checkpointer_error(
@@ -317,6 +321,146 @@ def test_a_call_made_while_the_loops_thread_closes_the_pool_is_refused() -> None
     loop.call_soon(loop.stop)
     _run_loop(loop, gate, stack)
     assert refused == [True]
+
+
+#: What gevent says it has replaced after each of its patches, read from gevent 26.9.0.
+_GEVENT_PATCHES = {
+    "patch_all()": {"threading.get_ident", "queue.SimpleQueue", "select.select"},
+    "patch_all(thread=False)": {"queue.SimpleQueue", "select.select"},
+    "patch_thread()": {"threading.get_ident"},
+    "patch_thread(threading=False)": {"_thread.get_ident"},
+    "patch_select()": {"select.select"},
+    "patch_queue()": {"queue.SimpleQueue"},
+}
+
+
+def _patched_by_gevent(monkeypatch: pytest.MonkeyPatch, patch: str) -> None:
+    """Stand in for ``gevent.monkey``, which the project does not install, after ``patch``."""
+    replaced = _GEVENT_PATCHES[patch]
+    modules = {name.partition(".")[0] for name in replaced}
+    if "_thread" in modules:
+        modules.add("threading")  # gevent says so though it left that module alone
+    monkey = SimpleNamespace(
+        is_module_patched=modules.__contains__,
+        is_object_patched=lambda module, name: f"{module}.{name}" in replaced,  # pyright: ignore[reportUnknownLambdaType]
+    )
+    monkeypatch.setitem(sys.modules, "gevent.monkey", cast("Any", monkey))
+
+
+async def _answer() -> str:
+    return "answered"
+
+
+def test_the_releases_whose_asyncio_does_not_wake_the_loop() -> None:
+    """asyncio does what the constant says in the Python that runs this test."""
+
+    async def set_on_the_loops_thread() -> bool:
+        job: Future[None] = Future()
+        waiting = asyncio.wrap_future(job)
+        job.set_result(None)
+        return waiting.done()  # else its result comes with a call that wakes the loop
+
+    assert asyncio.run(set_on_the_loops_thread()) is _JOBS_DO_NOT_WAKE_THE_LOOP
+
+
+@pytest.mark.parametrize(
+    ("patch", "jobs_do_not_wake"),
+    [
+        ("patch_all()", True),
+        ("patch_all(thread=False)", False),
+        ("patch_all(thread=False)", True),
+        ("patch_thread()", False),
+        ("patch_thread()", True),
+        ("patch_queue()", False),
+        ("patch_queue()", True),
+    ],
+)
+def test_a_saver_is_not_opened_where_it_would_hang_under_gevent(
+    monkeypatch: pytest.MonkeyPatch, patch: str, jobs_do_not_wake: bool
+) -> None:
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.sync._JOBS_DO_NOT_WAKE_THE_LOOP", jobs_do_not_wake
+    )
+    _patched_by_gevent(monkeypatch, patch)
+    with (
+        pytest.raises(CheckpointerError, match="gthread"),
+        OpenPostgresCheckpointer.from_conn_string("host=/nowhere"),
+    ):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("patch", "jobs_do_not_wake"),
+    [
+        ("patch_all()", False),
+        ("patch_thread(threading=False)", False),
+        ("patch_thread(threading=False)", True),
+        ("patch_select()", False),
+        ("patch_select()", True),
+    ],
+)
+def test_a_saver_opened_where_it_works_under_gevent_answers(
+    monkeypatch: pytest.MonkeyPatch, patch: str, jobs_do_not_wake: bool
+) -> None:
+    @asynccontextmanager
+    async def no_database(*_: object, **__: object) -> AsyncGenerator[object]:
+        yield SimpleNamespace(serde=None)
+
+    monkeypatch.setattr(AsyncOpenPostgresCheckpointer, "from_conn_string", no_database)
+    monkeypatch.setattr(
+        "open_postgres_checkpointer.sync._JOBS_DO_NOT_WAKE_THE_LOOP", jobs_do_not_wake
+    )
+    _patched_by_gevent(monkeypatch, patch)
+    with OpenPostgresCheckpointer.from_conn_string("host=/nowhere") as saver:
+        assert saver._run(_answer()) == "answered"
+    assert saver._loop.is_closed()  # leaving waited for it, as without gevent
+
+
+@pytest.mark.parametrize("patch", ["patch_all()", "patch_thread()"])
+def test_a_call_after_gevent_patched_threads_is_refused(
+    monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """gunicorn patches after its ``post_fork`` hook, where the saver was opened."""
+    with _saver_on_a_loop(monkeypatch) as saver:
+        _patched_by_gevent(monkeypatch, patch)
+        with pytest.raises(CheckpointerError, match="gthread"):
+            saver._run(_answer())
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        "patch_all(thread=False)",
+        "patch_thread(threading=False)",
+        "patch_select()",
+        "patch_queue()",
+    ],
+)
+def test_a_call_after_gevent_patched_no_threads_is_answered(
+    monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    with _saver_on_a_loop(monkeypatch) as saver:
+        _patched_by_gevent(monkeypatch, patch)
+        assert saver._run(_answer()) == "answered"
+
+
+def test_leaving_the_block_after_gevent_patched_threads_does_not_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Else the error of the refused call never reaches the application."""
+    loop, gate, stack = new_event_loop(), _LoopGate(), AsyncExitStack()
+    thread = threading.Thread(target=_run_loop, args=(loop, gate, stack), daemon=True)
+    thread.start()
+    go_on = threading.Event()
+    loop.call_soon_threadsafe(go_on.wait, 10)  # the loop does not answer meanwhile
+    _patched_by_gevent(monkeypatch, "patch_all()")
+
+    _leave(loop, gate, stack, thread, collected=False)
+
+    assert not loop.is_closed()
+    go_on.set()
+    thread.join(timeout=10)
+    assert loop.is_closed()
 
 
 def test_closing_a_generator_that_does_not_end_has_a_limit(
