@@ -18,19 +18,63 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls on its own run's `thread_id`.
 - The README and the guide say that two *first* turns at once on a new thread are not caught, and that a
   second graph called on the same `thread_id` from inside a node is refused.
-- Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
-  puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
-  after each checkpoint that takes longer.
+
+## [1.5.3] - 2026-12-25
+
+### Security
+
+- `OpenPostgresCheckpointer` uses a serializer assigned after it is opened
+  (`saver.serde = EncryptedSerializer(...)`), as `PostgresSaver` does. It ignored one without an error, so
+  values and pending writes were stored unencrypted, and a strict msgpack serializer did not block a
+  type. One passed to `from_conn_string(serde=...)` was used, and `AsyncOpenPostgresCheckpointer` was not
+  affected. Rows already stored stay as they are: with an `EncryptedSerializer` their `type` has no `+`.
+
+### Changed
+
+- A serializer sees the caller's context variables also for stored values, as with
+  `langgraph-checkpoint-postgres`. The saver called it on a thread without them. So a cipher that takes
+  the tenant's key from a `ContextVar` encrypted values with the variable's default and pending writes
+  with the tenant's key, and a run could not resume from an interrupt or go on from a thread
+  `langgraph-checkpoint-postgres` wrote. **If your cipher reads such a variable and the variable has a
+  default:** values stored by earlier releases are encrypted with that default, and are now read with the
+  caller's key. Before you upgrade, let the cipher's `decrypt` try the default key when the caller's does
+  not fit: by the cipher name it is given, if that names the key, or when the authentication of an
+  authenticated cipher such as AES-GCM fails. Keep it until those threads are deleted. Then replace all
+  processes at once, not one by one: an earlier release decrypts values with the default key only, so it
+  cannot read a thread this one has written, also after you go back to it and with `full_copies_only=True`.
+  Only a `decrypt` that finds the key by the cipher name alone works on both. A cipher whose key is fixed
+  when it is created is not affected.
 - `opc status` and `ext.aget_status` fail with `privilege_missing` when the role may write some of the
   tables but lacks a privilege that saving and loading need, and name the `GRANT`. They called the
   database ready, and the first save then failed, for example without `USAGE` on `opc_head_seq`
   ([ADR-0088](docs/adr/0088-status-checks-what-a-save-needs.md)).
-- `opc status` shows the rows and sizes of a partitioned table's partitions. It showed 0 bytes.
-- The guide says what `base_cache_bytes` does not count: about 1 KB for each value held.
 - A save no longer hangs for many minutes when the database host vanishes without closing the
   connection. Connections now default to `tcp_user_timeout=60000`, so it fails after about 60 s on
   Linux over TCP; set the parameter yourself to change it
   ([ADR-0084](docs/adr/0084-tcp-user-timeout-default.md)).
+- An `opc` command whose reader goes away, as in `opc threads | head -1`, ends without a traceback and
+  with exit code 141 in place of 0. It used to exit with 120 or 1, also after its work was committed. A
+  command that failed keeps its own exit code. `opc-calibrate`, `opc-compact` and `opc-rehydrate` do the
+  same ([ADR-0082](docs/adr/0082-exit-code-141-on-a-closed-pipe.md)).
+- The commands refuse a connection URI whose password holds a plain `@` or `/`, and say to write it as
+  `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it. A
+  plain `@` in the database name is refused too, as the two look the same: write it as `%40`.
+- `compact` and `opc compact` go on past a thread that deadlocks or runs into the server's
+  `statement_timeout` or `lock_timeout`. They count it in the new `threads_failed` and name it in the log or
+  on stderr. `opc compact` then exits with 0, as
+  `opc sweep` does; it used to end at that thread with exit code 1
+  ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+- `asweep_expired` logs a thread that a foreign key of the application's own table refers to, and a call that
+  deleted none because of such threads raises the error. The documented loop on `more` never ended when
+  they were the longest idle ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
+
+### Fixed
+
+- Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
+  puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
+  after each checkpoint that takes longer.
+- `opc status` shows the rows and sizes of a partitioned table's partitions. It showed 0 bytes.
+- The guide says what `base_cache_bytes` does not count: about 1 KB for each value held.
 - The `ThreadConflictError` message no longer says the refused run's nodes have all run: under
   `durability="async"` they may have, and `langgraph` 1.3.3 stops the run soon after a save failed.
 - A plain `def` node or tool of an async graph can call `subgraph.invoke()`, and
@@ -90,13 +134,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `SystemExit` raised in a `configure`, `reset` or `reconnect_failed` callback that the sync saver got in
   `pool_kwargs` no longer makes every call wait forever. The pool logs it and goes on, as with any
   other error in the callback.
-- An `opc` command whose reader goes away, as in `opc threads | head -1`, ends without a traceback and
-  with exit code 141 in place of 0. It used to exit with 120 or 1, also after its work was committed. A
-  command that failed keeps its own exit code. `opc-calibrate`, `opc-compact` and `opc-rehydrate` do the
-  same ([ADR-0082](docs/adr/0082-exit-code-141-on-a-closed-pipe.md)).
-- The commands refuse a connection URI whose password holds a plain `@` or `/`, and say to write it as
-  `%40` or `%2F`. libpq took the rest of the password for the host, and the error message showed it. A
-  plain `@` in the database name is refused too, as the two look the same: write it as `%40`.
 - `opc archive --max-threads N` no longer counts a thread that fails, nor `opc sweep --max-threads N` one
   that fails or is locked. `N` such threads kept every run from reaching another one, since they stay the
   longest idle. `opc sweep --dry-run` counts the same way.
@@ -114,19 +151,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still held. The save succeeded, and later reads of the thread raised `PatchError`. This took a subgraph, a
   save without the fence token, or a run that had read the new thread
   ([ADR-0080](docs/adr/0080-a-patch-names-the-row-it-was-made-against.md)).
-- A serializer sees the caller's context variables also for stored values, as with
-  `langgraph-checkpoint-postgres`. The saver called it on a thread without them. So a cipher that takes
-  the tenant's key from a `ContextVar` encrypted values with the variable's default and pending writes
-  with the tenant's key, and a run could not resume from an interrupt or go on from a thread
-  `langgraph-checkpoint-postgres` wrote. **If your cipher reads such a variable and the variable has a
-  default:** values stored by earlier releases are encrypted with that default, and are now read with the
-  caller's key. Before you upgrade, let the cipher's `decrypt` try the default key when the caller's does
-  not fit: by the cipher name it is given, if that names the key, or when the authentication of an
-  authenticated cipher such as AES-GCM fails. Keep it until those threads are deleted. Then replace all
-  processes at once, not one by one: an earlier release decrypts values with the default key only, so it
-  cannot read a thread this one has written, also after you go back to it and with `full_copies_only=True`.
-  Only a `decrypt` that finds the key by the cipher name alone works on both. A cipher whose key is fixed
-  when it is created is not affected.
 - Graphs run on a database or role whose `default_transaction_isolation` is `repeatable read` or
   `serializable`. A run's own saves met at the same row, and about half of the runs failed with
   `psycopg.errors.SerializationFailure`. The statement that lost is now sent once more, at
@@ -137,19 +161,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `psycopg.errors.UntranslatableCharacter` or `InvalidTextRepresentation`, and so did every resume. A
   thread stuck on such a value goes on at its next resume. `langgraph-checkpoint-postgres` reads such a
   value where it reads this saver's others (`full_copies_only=True`, or after `rehydrate`), but still cannot
-  save one itself
+  save one itself. Releases up to 1.5.2 cannot either: after a rollback to one, or on a replica that still
+  runs one, the next turn of such a thread fails, without losing anything
   ([ADR-0086](docs/adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 - `ext.adelete_threads_matching` and `opc delete --filter` go on past a thread whose delete runs into the
   server's `statement_timeout` or `lock_timeout`, list it in `failed` and say why. The error ended the call
   with no thread named, and every later call ended there too
   ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
-- `compact` and `opc compact` go on past a thread that runs into such a timeout or deadlocks. They count it
-  in the new `threads_failed` and name it in the log or on stderr. `opc compact` then exits with 0, as
-  `opc sweep` does; it used to end at that thread with exit code 1
-  ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
-- `asweep_expired` logs a thread that a foreign key of the application's own table refers to, and a call that
-  deleted none because of such threads raises the error. The documented loop on `more` never ended when
-  they were the longest idle ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
 - `opc thin`, `opc prune` and `opc delete --filter` name a thread on stderr that a foreign key of the
   application's own table refers to, with the constraint, and `ext.asweep_thin`, `ext.asweep_older_than`
   and `ext.adelete_threads_matching` log it. They only counted it, or on Postgres 18 ended there if the key

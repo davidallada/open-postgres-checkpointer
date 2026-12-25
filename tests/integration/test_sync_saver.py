@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg import Connection
 
@@ -380,6 +381,48 @@ def test_with_allowlist_reaches_the_async_saver(fresh_db: str) -> None:
 
     assert got is not None
     assert got.checkpoint["channel_values"]["v"] == _Payload("hello")
+
+
+class _Reversed:
+    """Not a cipher, but its bytes do not hold the text either."""
+
+    def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
+        return "reversed", plaintext[::-1]
+
+    def decrypt(self, ciphername: str, ciphertext: bytes) -> bytes:
+        assert ciphername == "reversed"
+        return ciphertext[::-1]
+
+
+@pytest.mark.parametrize("cloned", [False, True])
+def test_a_serializer_assigned_to_an_open_saver_stores_and_reads_every_value(
+    fresh_db: str, cloned: bool
+) -> None:
+    """Upstream's ``from_conn_string`` takes no ``serde``, so code that moves from there
+    assigns one to encrypt. Ignored, it leaves the values in the clear."""
+    strict = JsonPlusSerializer(allowed_msgpack_modules=None)
+    with OpenPostgresCheckpointer.from_conn_string(fresh_db, serde=strict) as saver:
+        saver.setup()
+        if cloned:
+            saver = saver.with_allowlist({(_Payload.__module__, _Payload.__qualname__)})
+        saver.serde = EncryptedSerializer(_Reversed())
+        cp = empty_checkpoint()
+        cp["channel_values"] = {"v": ["the secret"]}
+        cp["channel_versions"] = {"v": "00000000000000000000000000000001.0"}
+        put = saver.put(config("t"), cp, {}, dict(cp["channel_versions"]))
+        saver.put_writes(put, [("v", ["the secret"])], "task")
+        got = saver.get_tuple(put)
+
+    assert got is not None
+    assert got.checkpoint["channel_values"] == {"v": ["the secret"]}
+    assert got.pending_writes == [("task", "v", ["the secret"])]
+    with Connection.connect(fresh_db) as conn:
+        stored = conn.execute(
+            """SELECT type, position('secret'::bytea IN blob) FROM checkpoint_blobs
+               UNION ALL
+               SELECT type, position('secret'::bytea IN blob) FROM checkpoint_writes"""
+        ).fetchall()
+    assert stored == [("msgpack+reversed", 0)] * 2
 
 
 def test_closing_the_sync_saver_closes_its_allowlist_clone(db: str) -> None:
