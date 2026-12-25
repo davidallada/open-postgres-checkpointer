@@ -110,6 +110,7 @@ from langgraph.checkpoint.serde.types import (
 from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
     ForeignKeyViolation,
+    SerializationFailure,
     UniqueViolation,
 )
 from psycopg.rows import dict_row, tuple_row
