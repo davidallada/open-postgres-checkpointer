@@ -53,12 +53,14 @@ A refused `put` first reads the base rows again. If they still hold the same byt
 ## Consequences
 
 - Rows are stored as before in every case that could be read before. No caller sees a new error.
-- A `put` reads one more row per patch, by primary key, and the head row once more. Its p50 is 1.6 % to 2.2 %
-  higher (25 to 40 µs), with or without a patch; that of `get_tuple` moved by −0.1 % to +0.9 %, about as much as two
-  processes of the same code differ (`measured` on a busy host, with a script not kept here). Its p95 was too noisy to tell.
+- A `put` reads one more row per patch, by primary key, and the head row once more. In a chat that grows with
+  every save its p50 was 2.9 % and 3.9 % higher in two measurements, 50 and 110 µs, and that of `get_tuple` about
+  the same (`measured` with this code, the code before it and a copy of that running in turns, a fraction of a
+  second each; the copy's `put` differed by −0.8 % and +0.4 %). In the four-arm runs in `benchmarks/results/`
+  (`-n3-`) both changes are smaller than the difference between two runs of the same code.
 - A refused `put` takes two more round trips, or three when a base changes once more meanwhile.
 - `PUT_SQL` hides the length of its arrays from the planner. Otherwise Postgres priced one lookup per patch far
-  below the 10 a generic plan guesses, planned every `put` again, and p50 rose by 20 %. A test counts the plans.
+  below the 10 a generic plan guesses, and planned every `put` again. A test counts the plans.
 - `PUT_SQL` names `TABLE x` for `SELECT y FROM x` where `x` has one column, and `_sql.shorten` also drops the
   blanks around commas and parentheses, so that `GENERATION_0_PUT_SQL` stays under the size up to which psycopg remembers how
   it parsed a statement ([ADR-0075](0075-delta-history-client-cpu.md)): 4,036 bytes as sent, of 4,096. `PUT_SQL`
