@@ -143,6 +143,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0087](0087-bulk-commands-go-on-past-a-thread.md) | Bulk commands go on past a thread they cannot finish | Proposed (extended by [ADR-0093](0093-rehydrate-goes-on-past-a-damaged-row.md)) |
 | [0088](0088-status-checks-what-a-save-needs.md) | The database status checks the privileges a save needs | Accepted |
 | [0090](0090-a-new-base-once-its-patches-repeat-its-size.md) | A new full copy is written once the patches repeat as many bytes as it takes | Proposed |
+| [0091](0091-a-read-leaves-out-what-the-saver-holds.md) | A read leaves out every full copy the saver holds | Proposed |
 | [0092](0092-kept-threads-do-not-count.md) | A thread the archive keeps does not count towards `max_threads` | Proposed |
 | [0093](0093-rehydrate-goes-on-past-a-damaged-row.md) | `rehydrate` goes on past a row that does not decode | Proposed |
 | [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Proposed |

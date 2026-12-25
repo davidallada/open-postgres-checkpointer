@@ -717,6 +717,53 @@ async def test_warm_get_tuple_does_not_rebuild_zstd_dict_for_cached_base(
     assert dict_calls[0] == 0
 
 
+async def test_a_warm_read_sends_no_full_copy_the_saver_holds(
+    ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether it is a patch's base or the value itself, stored compressed or as the serde
+    wrote it (ADR-0091)."""
+    kept = {"docs": [_hex(1, 40_000)], "file": random.Random(2).randbytes(40_000)}
+    text = [_hex(3, 9_000)]
+    first = await _put_channels(ours, config("t"), "01", {**kept, "m": text}, "01")
+    versions: ChannelVersions = {"docs": "01", "file": "01", "m": "02"}
+    grown = {**kept, "m": [*text, "more"]}
+    await ours.aput(first, new_checkpoint("02", grown, versions), META, {"m": "02"})
+    blobs_sent: dict[str, list[int]] = {}
+    real = ours._fetch_tuples
+
+    async def record(query: Any, params: Any) -> Any:
+        rows = await real(query, params)
+        for r in rows:
+            if r[0] is None:
+                blobs_sent.setdefault(r[11], []).append(len(r[14] or b""))
+        return rows
+
+    monkeypatch.setattr(ours, "_fetch_tuples", record)
+    got = await ours.aget_tuple(config("t"))
+
+    assert got is not None
+    assert got.checkpoint["channel_values"] == grown
+    base, patch = sorted(blobs_sent.pop("m"))
+    assert base == 0
+    assert 0 < patch < 200
+    assert blobs_sent == {"docs": [0], "file": [0]}
+
+
+async def test_a_warm_read_returns_what_another_process_put_in_place_of_a_held_full_copy(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """The row has the version ``ours`` holds and other bytes."""
+    await _put_channels(ours, config("t"), "01", {"docs": [_hex(1, 40_000)]}, "01")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        await other.adelete_thread("t")
+        await _put_channels(other, config("t"), "01", {"docs": ["another"]}, "01")
+
+    got = await ours.aget_tuple(config("t"))
+
+    assert got is not None
+    assert got.checkpoint["channel_values"] == {"docs": ["another"]}
+
+
 async def _base_rows_fetched(
     saver: AsyncOpenPostgresCheckpointer,
     monkeypatch: pytest.MonkeyPatch,
