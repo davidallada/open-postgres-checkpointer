@@ -343,6 +343,31 @@ async def test_a_subgraphs_own_history_goes_back_with_the_thread_when_the_newest
     assert await _notes(app) == {"plain": ["note-0"], "delta": ["note-0"]}
 
 
+async def test_a_run_left_only_in_a_subgraphs_namespace_is_still_deleted(
+    saver: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A subgraph with its own history can outlast the root checkpoints of its run, as
+    after an earlier prune, so the run cannot be looked for in root checkpoints alone."""
+    for ns, checkpoint_id, run, version in (
+        ("sub", "01", "A", "1"),
+        ("sub", "02", "B", "2"),
+        ("", "03", "B", "2"),
+    ):
+        await saver.aput(
+            config("t", run_id=run, checkpoint_ns=ns),
+            new_checkpoint(checkpoint_id, {"m": [run]}, {"m": version}),
+            META,
+            {"m": version},
+        )
+    before = await read_back(saver, "t")
+
+    await saver.adelete_for_runs(["A"])
+
+    after = await read_back(saver, "t")
+    assert after == {k: before[k] for k in (("sub", "02"), ("", "03"))}
+    assert (await blobs(db, "t"))[0] == {("sub", "m", "2"), ("", "m", "2")}
+
+
 async def test_unmatched_runs_and_other_threads_are_untouched(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:

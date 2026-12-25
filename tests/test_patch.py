@@ -379,6 +379,16 @@ def test_a_value_and_base_past_the_window_are_a_full_copy(
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
 
 
+def test_a_patched_value_of_more_than_half_the_window_reads_back() -> None:
+    # its frame asks the reader for a window as large as the value
+    base, raw = bytes(1000), bytes(_patch.WINDOW // 2 + 1)
+    patch = make_patch(base, raw)
+    assert patch is not None
+
+    prefix = zstd.ZstdDict(base, is_raw=True)
+    assert decode(PATCH_PREFIX + "msgpack", patch, prefix, "a value")[1] == raw
+
+
 def test_a_read_decodes_a_shared_base_once_and_keeps_others_only_in_keep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

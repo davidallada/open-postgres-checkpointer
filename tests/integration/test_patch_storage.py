@@ -18,7 +18,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
@@ -28,6 +28,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.serde.types import TASKS, _DeltaSnapshot
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command, Send, interrupt
+from psycopg import AsyncCursor
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -372,6 +373,36 @@ async def test_a_page_decompresses_each_stored_value_once_and_builds_one_diction
     ]
     # 7 stored values: "big", and "m" 01 with its patches 02-06; one base, "m" 01
     assert (decompressed[0], dictionaries[0]) == (7, 1)
+
+
+async def test_a_listing_page_is_sent_each_stored_value_once(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A base is also the value of its own checkpoint and every patch on it names it:
+    sent once for each, a page of a long chat is many times what is stored."""
+    await grow(ours, "t", 12)
+    ((stored,),) = await fetch(
+        db, "SELECT sum(octet_length(blob))::int FROM checkpoint_blobs"
+    )
+    real = AsyncCursor.fetchall
+    received: list[int] = []
+
+    async def count(cur: Any) -> Any:
+        rows = await real(cur)
+        # dicts or tuples, as each cursor was made
+        for row in cast("list[dict[str, Any] | tuple[Any, ...]]", rows):
+            values = row.values() if isinstance(row, dict) else row
+            received.extend(len(v) for v in values if isinstance(v, bytes))
+        return rows
+
+    monkeypatch.setattr(AsyncCursor, "fetchall", count)
+    listed = [t async for t in fresh_reader.alist(config("t"))]
+
+    assert len(listed) == 12
+    assert sum(received) == stored
 
 
 async def test_delta_history_resolves_a_patched_snapshot_seed(

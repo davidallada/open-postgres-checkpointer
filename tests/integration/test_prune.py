@@ -416,19 +416,22 @@ async def test_keep_latest_keeps_a_running_calls_checkpoints_and_drops_a_finishe
     assert await fetch(db, "SELECT 1 FROM checkpoint_writes") == []
 
 
+@pytest.mark.parametrize(
+    ("version", "kept"), [(3, ["03", "04"]), (4, ["04"])], ids=["v3", "v4"]
+)
 async def test_only_a_kept_pre_v4_checkpoint_keeps_the_parent_of_its_pending_sends(
-    ours_full: AsyncOpenPostgresCheckpointer, db: str
+    ours_full: AsyncOpenPostgresCheckpointer, db: str, version: int, kept: list[str]
 ) -> None:
     last = config("t")
     for checkpoint_id in ("01", "02", "03", "04"):
         old = new_checkpoint(checkpoint_id, {}, {})
-        old["v"] = 3
+        old["v"] = version
         last = await ours_full.aput(last, old, {}, {})
         await ours_full.aput_writes(last, [(TASKS, "send")], "task")
 
     await ours_full.aprune(["t"])
 
-    assert await fetch(db, _KEYS) == [("", "03"), ("", "04")]
+    assert await fetch(db, _KEYS) == [("", checkpoint_id) for checkpoint_id in kept]
 
 
 # ── races ───────────────────────────────────────────────────────────────────────────
