@@ -115,6 +115,7 @@ from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
     ForeignKeyViolation,
     NotNullViolation,
+    QueryCanceled,
     SerializationFailure,
     UniqueViolation,
 )
@@ -1284,17 +1285,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     "the run's longest node."
                 )
             else:
-                head = await self._fetch(
-                    _sql.HEAD_SQL, {"thread_id": params["thread_id"]}
-                )
                 msg = (
-                    f"thread {params['thread_id']!r}: another writer moved the head since "
-                    f"this run read it; the put from {params['parent_checkpoint_id']!r} was "
-                    f"refused and wrote nothing (the head is now "
-                    f"{head[0]['head_id'] if head else None!r}). Under the default "
+                    f"thread {params['thread_id']!r}: the put from "
+                    f"{params['parent_checkpoint_id']!r} was refused and wrote nothing: "
+                    f"{await self._why_fenced(params['thread_id'])} Under the default "
                     'durability="async" the run\'s nodes may already have run, and their '
                     'side effects are lost from the thread; durability="sync" stops a run at '
-                    "its refused put. Read the thread again to run on top of the winner."
+                    "its refused put."
                 )
             self._codec_state.thread_conflicts += 1
             raise ThreadConflictError(msg)
@@ -1416,16 +1413,28 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             self._turn_patching_off()
             encoded = [_patch.Encoded(t, raw, None) for t, raw in dumped]
         if refusal == "fenced":
-            head = await self._fetch(_sql.HEAD_SQL, {"thread_id": thread_id})
             msg = (
-                f"thread {thread_id!r}: another writer claimed or moved the head since "
-                + f"this run read it; pending writes for {params['checkpoint_id']!r} "
-                + "were refused and wrote nothing (the head is now "
-                + f"{head[0]['head_id'] if head else None!r}). Read the thread again "
-                + "to run on top of the winner."
+                f"thread {thread_id!r}: pending writes for {params['checkpoint_id']!r} were "
+                f"refused and wrote nothing: {await self._why_fenced(thread_id)}"
             )
             self._codec_state.thread_conflicts += 1
             raise ThreadConflictError(msg)
+
+    async def _why_fenced(self, thread_id: str) -> str:
+        """Why the fence refused a run's put or write, and what to do, for its error."""
+        head = await self._fetch(_sql.HEAD_SQL, {"thread_id": thread_id})
+        if not head:
+            return (
+                "the thread, or the checkpoint the run goes on from, was deleted after the "
+                "run or its config was read. Start again with a config that holds only the "
+                "thread_id: one kept from before the delete is refused every time."
+            )
+        return (
+            "another writer claimed or moved the head since this run read it (the head is "
+            f"now {head[0]['head_id']!r}). Read the thread again to run on top of the "
+            "winner. If the writer is a graph that one of this run's own nodes calls with "
+            "the same thread_id, pass it the node's config or give it its own thread_id."
+        )
 
     def _turn_patching_off(self) -> None:
         """Called when the database refused a put or write because `rehydrate` turned
@@ -1765,7 +1774,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             try:
                 # tuple rows whatever the pool's row factory (upstream's pools use dict_row)
                 async with (
-                    conn.transaction(),
+                    _connection.read_committed(conn),
                     conn.cursor(row_factory=tuple_row) as cur,
                 ):
                     async with _connection.one_round_trip(conn):
@@ -1912,7 +1921,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         The threads this pass skips or fails to delete are added to ``left_alone``, so a
         caller that passes the same set to its next pass tries each thread once; a dry run
         adds every thread it reports. With None the next pass can pick them again, so one that
-        deleted none raises the first error it logged.
+        deleted none raises the first error it logged. With a set, `pg_cancel_backend` is
+        raised also after a delete: the next pass would go on with what an operator stopped.
+        So is a statement timeout where `lc_messages` translates it, as the two then look alike.
         """
         raise_first = left_alone is None
         if left_alone is None:
@@ -1982,7 +1993,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                             break
         except PoolClosed:
             raise  # the application closed it, as when the saver is closed
-        except Error:
+        except Error as e:
             # the report is the only thing that ever names the threads already deleted
             if not swept:
                 raise
@@ -1991,6 +2002,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 len(swept),
                 exc_info=True,
             )
+            # a cancel, or a timeout whose translated message `timed_out` does not know
+            if not raise_first and isinstance(e, QueryCanceled):
+                raise
             more = True
         if raise_first and first_error is not None and not swept:
             raise first_error

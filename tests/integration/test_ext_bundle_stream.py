@@ -62,7 +62,7 @@ else:
     from backports import zstd
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Iterator
+    from collections.abc import AsyncIterable, Awaitable, Callable, Iterator
 
     from langchain_core.runnables import RunnableConfig
 
@@ -73,6 +73,10 @@ _HEADS = "SELECT thread_id, head_id, seq FROM opc_thread_head ORDER BY thread_id
 
 async def _collect(chunks: AsyncIterable[bytes]) -> list[bytes]:
     return [chunk async for chunk in chunks]
+
+
+async def _streamed(saver: AsyncOpenPostgresCheckpointer, thread: str) -> list[bytes]:
+    return await _collect(aexport_thread_stream(saver, thread))
 
 
 def _rows(data: bytes) -> dict[str, list[dict[str, Any]]]:
@@ -602,9 +606,13 @@ async def test_a_side_row_that_outlived_its_value_is_left_out(
 
     data = b"".join([c async for c in aexport_thread_stream(ours, "t")])
     await aimport_thread_stream(ours, [data], target_thread_id="copy")
+    bundle = await aexport_thread(ours, "t")
+    assert bundle is not None
+    await aimport_thread(ours, bundle, target_thread_id="copy-v1")
 
     digest = await athread_digest(ours, "t")
     assert await athread_digest(ours, "copy") == digest is not None
+    assert await athread_digest(ours, "copy-v1") == digest
 
 
 async def test_a_thread_of_nothing_but_leftover_side_rows_streams_nothing(
@@ -617,10 +625,14 @@ async def test_a_thread_of_nothing_but_leftover_side_rows_streams_nothing(
     assert leftovers > 0
 
     assert [c async for c in aexport_thread_stream(ours, "t")] == []
+    assert await aexport_thread(ours, "t") is None
 
 
+@pytest.mark.parametrize("export", [aexport_thread, _streamed], ids=["v1", "stream"])
 async def test_a_lost_value_that_a_checkpoint_names_is_refused(
-    ours: AsyncOpenPostgresCheckpointer, db: str
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    export: Callable[..., Awaitable[object]],
 ) -> None:
     """As in the middle of a restore: only its patch row says that the value was there."""
     await grow(ours, "t", 5)
@@ -628,7 +640,7 @@ async def test_a_lost_value_that_a_checkpoint_names_is_refused(
     await execute(db, "DELETE FROM checkpoint_blobs WHERE version = '04'")
 
     with pytest.raises(PatchError, match=r"channel='m', version='04'\): it is lost"):
-        await _collect(aexport_thread_stream(ours, "t"))
+        await export(ours, "t")
 
 
 async def test_a_patch_whose_base_is_gone_is_still_refused(

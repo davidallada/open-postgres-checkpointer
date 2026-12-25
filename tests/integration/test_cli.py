@@ -25,6 +25,7 @@ from open_postgres_checkpointer.cli import _sweep
 
 from ._lifecycle import (
     backdate,
+    cancel_a_delete_once,
     config,
     execute,
     fail_checkpoint_deletes,
@@ -307,6 +308,41 @@ async def _put_idle(uri: str, *threads: str, checkpoints: int = 1) -> None:
                 )
     for thread in threads:
         await backdate(uri, thread)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("sweep", "--older-than=1h"),
+        ("archive", "--older-than=1h"),
+        ("thin", "--older-than=1h", "--keep-last=1"),
+        ("prune", "--older-than=1h"),
+        ("delete", '--filter={"tenant": "t"}', "--yes"),
+    ],
+    ids=lambda command: command[0],
+)
+async def test_a_bulk_command_ends_when_its_statement_is_cancelled(
+    db: str, tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    """``pg_cancel_backend`` once the first thread is done. It hits one statement only, so a
+    command that started another batch would finish the other threads and exit with 0."""
+    await _put_idle(db, "t1", "t2", "t3", checkpoints=2)
+    await execute(  # `prune` goes by the checkpoint's own time
+        db,
+        """UPDATE checkpoints
+           SET checkpoint = checkpoint || '{"ts": "2020-01-01T00:00:00+00:00"}'""",
+    )
+    await cancel_a_delete_once(db, "t2")
+    if command[0] == "archive":
+        command = (*command, f"--output-dir={tmp_path}")
+
+    proc = _run_opc(*command, db)
+
+    assert proc.returncode == 1, proc.stdout
+    assert "canceling statement due to user request" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert await root_ids(db, "t1") != ["01", "02"]
+    assert await root_ids(db, "t2") == await root_ids(db, "t3") == ["01", "02"]
 
 
 async def test_opc_sweep_filter_deletes_only_the_matching_threads(db: str) -> None:

@@ -279,11 +279,13 @@ collector (the same agent later, or another one) finishes the run, whether it pa
 Every step is an MCP call (the `coder-workspaces` skill). `benchmarks/_coder_run.py` is the only
 part that runs on the workspace. Linux only.
 
-1. **Start.** Create the workspace (template `agent`, `persistence: "ephemeral"`,
-   `docker: "true"`, the public repo as `git_repo`). Check out the commit and run
-   `uv sync --locked --all-groups`. Copy the script outside the checkout, from `origin/main`,
-   so an older commit can use it and the tree stays clean. Then make one call from the
-   repository root:
+1. **Start.** Create the workspace (template `agent-kata`, `persistence: "ephemeral"`,
+   `cpu: "4"`, `memory: "8"`, `disk: "40"`, the public repo as `git_repo`). Docker is on by
+   default. This microVM has no `/proc/pressure`, so `host.contended` judges its load only; read
+   the `steal` field of `/proc/stat` before and after a run too (under 1 % of the CPU time, seen
+   2026-12-25). Check out the commit and run `uv sync --locked --all-groups`. Copy the script
+   outside the checkout, from `origin/main`, so an older commit can use it and the tree stays
+   clean. Then make one call from the repository root:
 
        mkdir -p ~/opc-bench
        git show origin/main:benchmarks/_coder_run.py > ~/opc-bench/_coder_run.py
