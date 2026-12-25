@@ -87,7 +87,7 @@ import time
 import uuid
 import warnings
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -186,17 +186,6 @@ DEFAULT_BASE_CACHE_BYTES: Final = _patch.DEFAULT_BASE_CACHE_BYTES
 #: ``configurable`` into every put of the run; the ``__`` prefix keeps it out of checkpoint
 #: metadata.
 HEAD_TOKEN_KEY: Final = "__opc_head"  # noqa: S105 -- a config key's name, not a secret
-
-
-def _take_step(page: Iterator[_T]) -> list[_T]:
-    """The next items of ``page``: at least one, and more for `_LIST_STEP_SECONDS`."""
-    end = time.perf_counter() + _LIST_STEP_SECONDS
-    items: list[_T] = []
-    for item in page:
-        items.append(item)
-        if time.perf_counter() >= end:
-            break
-    return items
 
 
 def _mint_head_token(
@@ -324,6 +313,67 @@ class SaverStats:
     was deleted (``ForeignKeyViolation``)."""
 
 
+class _ListedPages:
+    """Decodes `alist`'s pages on the codec thread, a step of `_LIST_STEP_SECONDS` at a time.
+
+    The next step queues behind the puts and reads that wait. Pages go one after the other:
+    if several took turns, each would hold its half-decoded values in memory meanwhile. Only
+    the codec thread touches the queue, so listings on several event loops can share it,
+    which an `asyncio.Lock` does not allow.
+    """
+
+    def __init__(self, executor: ThreadPoolExecutor) -> None:
+        self._executor = executor
+        self._pages: deque[
+            tuple[Iterator[CheckpointTuple], Future[list[CheckpointTuple]]]
+        ] = deque()
+        self._decoded: list[CheckpointTuple] = []  # of the first page
+
+    def decode(self, page: Iterator[CheckpointTuple]) -> Future[list[CheckpointTuple]]:
+        """Queue ``page``: the future has all its tuples, or what decoding it raised."""
+        done: Future[list[CheckpointTuple]] = Future()
+        self._executor.submit(self._add, page, done)
+        return done
+
+    def _add(
+        self, page: Iterator[CheckpointTuple], done: Future[list[CheckpointTuple]]
+    ) -> None:
+        self._pages.append((page, done))
+        if len(self._pages) == 1:
+            self._run()
+
+    def _run(self) -> None:
+        while self._pages:
+            if self._step(*self._pages[0]):
+                self._pages.popleft()
+                self._decoded = []
+            if self._pages:
+                # refused once the saver closes: finish here what was queued before that
+                with suppress(RuntimeError):
+                    self._executor.submit(self._run)
+                    return
+
+    def _step(
+        self, page: Iterator[CheckpointTuple], done: Future[list[CheckpointTuple]]
+    ) -> bool:
+        """Decode the next of ``page``'s checkpoints; whether that was the last step."""
+        if done.cancelled():
+            return True
+        end = time.perf_counter() + _LIST_STEP_SECONDS
+        try:
+            for loaded in page:
+                self._decoded.append(loaded)
+                if time.perf_counter() >= end:
+                    return False
+        except BaseException as exc:  # the listing raises it
+            if done.set_running_or_notify_cancel():
+                done.set_exception(exc)
+        else:
+            if done.set_running_or_notify_cancel():
+                done.set_result(self._decoded)
+        return True
+
+
 @dataclass(slots=True)
 class _CodecState:
     """Mutable state shared across a saver and its ``with_allowlist()`` shallow clones.
@@ -336,9 +386,7 @@ class _CodecState:
     """
 
     executor: ThreadPoolExecutor
-    # Held by the listing whose page is being decoded. If the steps of several took turns,
-    # each would keep a half-decoded page in memory meanwhile.
-    listing: asyncio.Lock = field(default_factory=asyncio.Lock)
+    listed_pages: _ListedPages
     closed: bool = False
     patching_off: bool = False
     migrations_checked: bool = False
@@ -526,9 +574,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # Shared mutable state across this saver and with_allowlist() clones: the single
         # codec thread (keeps zstd off the event loop and in one malloc arena), closed
         # flag, patching-off switch, and whether migration ledgers were confirmed current.
-        self._codec_state = _CodecState(
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
-        )
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
+        self._codec_state = _CodecState(executor, _ListedPages(executor))
         # Set on a with_allowlist() clone: the saver that owns the codec thread, kept alive
         # as long as the clone is, because its __del__ shuts that thread.
         self._owner: AsyncOpenPostgresCheckpointer | None = None
@@ -2003,13 +2050,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         async def load(rows: list[tuple[Any, ...]]) -> list[CheckpointTuple]:
             if not rows:
                 return []
+            self._check_open(check_pool=True)
             page = self._iter_page(rows)
-            size = sum(row[0] is not None for row in rows)
-            tuples: list[CheckpointTuple] = []
-            async with self._codec_state.listing:
-                while len(tuples) < size:
-                    tuples += await self._on_codec_thread(lambda: _take_step(page))
-            return tuples
+            return await asyncio.wrap_future(
+                self._codec_state.listed_pages.decode(page)
+            )
 
         def cursor(last_tuple: CheckpointTuple) -> dict[str, Any]:
             """The params of `_sql.AFTER`: the key of the last tuple yielded."""

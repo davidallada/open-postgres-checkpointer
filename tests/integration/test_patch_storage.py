@@ -58,7 +58,7 @@ from ._lifecycle import (
 from .conftest import _Chat, _chat_graph, _DeltaChat, counted_saver
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncGenerator, Callable
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import ChannelVersions
@@ -510,50 +510,78 @@ class _SlowSerde(JsonPlusSerializer):
         return value
 
 
-async def test_a_read_gets_in_between_the_checkpoints_of_a_listing(db: str) -> None:
-    """Both decode on the saver's one codec thread, and a page holds up to 100 checkpoints."""
+class _SlowListing:
+    """A saver that loads slowly, with 30 checkpoints of thread "a" and 5 of thread "b"."""
+
+    def __init__(self, saver: AsyncOpenPostgresCheckpointer, serde: _SlowSerde) -> None:
+        self.saver = saver
+        self.loaded = serde.loaded
+
+    async def count(self, thread: str) -> int:
+        return len([t async for t in self.saver.alist(config(thread))])
+
+    async def begun(self) -> None:
+        while not self.loaded:
+            await asyncio.sleep(0.001)
+
+
+@pytest.fixture
+async def slow(db: str) -> AsyncGenerator[_SlowListing]:
     serde = _SlowSerde()
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
-        await put_step(saver, config("small"), 1, ["small"])
-        last = config("long")
-        for step in range(1, 31):
-            last = await put_step(saver, last, step, [step])
-        serde.loaded.clear()
-
-        async def read() -> None:
-            while not serde.loaded:
-                await asyncio.sleep(0.001)
-            assert await saver.aget_tuple(config("small")) is not None
-
-        async def list_all() -> list[Any]:
-            return [
-                t.checkpoint["channel_values"]["m"]
-                async for t in saver.alist(config("long"))
-            ]
-
-        listed, _ = await asyncio.gather(list_all(), read())
-
-    assert listed == [[step] for step in range(30, 0, -1)]
-    # the listing was at its first checkpoints when the read arrived, not at its last
-    assert serde.loaded.index(["small"]) < 25
-
-
-async def test_only_one_listing_at_a_time_holds_a_half_decoded_page(db: str) -> None:
-    serde = _SlowSerde()
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
-        for thread in ("a", "b"):
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, serde=serde, min_size=4
+    ) as saver:
+        for thread, steps in (("a", 30), ("b", 5)):
             last = config(thread)
-            for step in range(1, 6):
+            for step in range(steps):
                 last = await put_step(saver, last, step, [thread])
         serde.loaded.clear()
+        yield _SlowListing(saver, serde)
 
-        async def list_all(thread: str) -> int:
-            return len([t async for t in saver.alist(config(thread))])
 
-        assert await asyncio.gather(list_all("a"), list_all("b")) == [5, 5]
+async def test_a_read_gets_in_between_the_checkpoints_of_a_listing(
+    slow: _SlowListing,
+) -> None:
+    """Both decode on the saver's one codec thread, and a page holds up to 100 checkpoints."""
+    listing = asyncio.create_task(slow.count("a"))
+    await slow.begun()
+    assert await slow.saver.aget_tuple(config("b")) is not None
 
-    a, b = [["a"]] * 5, [["b"]] * 5
-    assert serde.loaded in (a + b, b + a)
+    assert await listing == 30
+    # the listing was at its first checkpoints when the read arrived, not at its last
+    assert slow.loaded.index(["b"]) < 25
+
+
+async def test_only_one_listing_at_a_time_holds_a_half_decoded_page(
+    slow: _SlowListing,
+) -> None:
+    listing = asyncio.create_task(slow.count("a"))
+    await slow.begun()
+    assert await slow.count("b") == 5
+
+    assert await listing == 30
+    assert slow.loaded == [["a"]] * 30 + [["b"]] * 5
+
+
+async def test_a_listing_waits_for_one_on_another_event_loop(
+    slow: _SlowListing,
+) -> None:
+    """As when a node's worker thread calls asyncio.run() on the application's saver."""
+    listing = asyncio.create_task(slow.count("a"))
+    await slow.begun()
+    theirs = asyncio.wait_for(slow.count("b"), 20)
+    assert await asyncio.to_thread(asyncio.run, theirs) == 5
+
+    assert await listing == 30
+
+
+async def test_a_cancelled_listing_lets_the_next_one_decode(slow: _SlowListing) -> None:
+    listing = asyncio.create_task(slow.count("a"))
+    await slow.begun()
+    listing.cancel()
+
+    assert await slow.count("b") == 5
+    assert len(slow.loaded) < 30
 
 
 async def test_small_pending_writes_compress_on_the_loop_and_large_ones_hop(
