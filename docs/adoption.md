@@ -18,10 +18,13 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   `AsyncConnectionPool.check_connection` on EOF/RST/activity and sweeping remaining dead sockets
   on failure, so a Postgres restart does not fail the next turn; [ADR-0041](adr/0041-default-pool-connection-check.md)),
   along with TCP keepalives (`keepalives=1`, `keepalives_idle=30`, `keepalives_interval=10`,
-  `keepalives_count=3`), `connect_timeout=10`, and `application_name="open-postgres-checkpointer"`
-  when not already set in the connection string, `conn_kwargs`, or `PGCONNECT_TIMEOUT` /
+  `keepalives_count=3`), `tcp_user_timeout=60000`, `connect_timeout=10`, and
+  `application_name="open-postgres-checkpointer"` when not already set in the connection string, `conn_kwargs`, or `PGCONNECT_TIMEOUT` /
   `PGAPPNAME`. A value set only in a `pg_service.conf` entry is not seen and loses to these
   defaults: repeat it in `conn_kwargs`.
+  On Linux over TCP, a host that stops answering fails a call after about 60 s, also one that
+  vanishes just before a save ([ADR-0084](adr/0084-tcp-user-timeout-default.md)); libpq ignores
+  `tcp_user_timeout` on Unix sockets, macOS and Windows.
   Pass `pool_kwargs={"check": AsyncConnectionPool.check_connection}` to ping on every checkout
   (for stricter immediate verification) or `pool_kwargs={"check": None}` to disable it. An async
   application that wants to own its checkpointer pool's lifecycle — for example in a web framework
@@ -95,6 +98,25 @@ with OpenPostgresCheckpointer.from_conn_string(DB_URI) as saver:
     graph = builder.compile(checkpointer=saver)
     graph.invoke(inputs, {"configurable": {"thread_id": "t1"}})
 ```
+
+### An application role beside the owner
+
+When one role owns the tables and runs `opc setup`, and the application connects as another (here
+`app`, with the tables in `public`), the owner grants it this:
+
+```sql
+GRANT USAGE ON SCHEMA public TO app;
+GRANT SELECT ON checkpoint_migrations, opc_migrations TO app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON checkpoints, checkpoint_blobs, checkpoint_writes,
+    opc_blob_patch, opc_patching_off, opc_thread_head TO app;
+GRANT USAGE ON SEQUENCE opc_head_seq TO app;
+-- for tables and sequences a later setup() adds
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO app;
+```
+
+Without the grant on `opc_head_seq`, `setup()`, `opc status` and reads work, and the first save
+fails with `permission denied for sequence opc_head_seq`.
 
 ### Which schema `setup()` uses
 
@@ -237,9 +259,11 @@ upstream's tables in one schema and ours in a later one
 Closing a `graph.stream()` waits for its running nodes and checkpoint writes. When a client
 disconnects, FastAPI leaves the stream of a sync generator endpoint to Python's garbage collector,
 which can close it in the middle of another call. The wait may then never end, and the process hangs.
-The cause is in LangGraph and does not depend on the checkpointer
-([langgraph#9738](https://github.com/langchain-ai/langgraph/issues/9738)): under load, a test app hung
-within 10 seconds in 17 of 18 runs, spread over this saver, LangGraph's own and the in-memory one
+The cause is in LangGraph
+([langgraph#9738](https://github.com/langchain-ai/langgraph/issues/9738)), and no saver is safe from it:
+under load, a test app hung within 10 seconds in 17 of 18 runs, spread over this saver, LangGraph's own
+and the in-memory one. This saver can be hit where upstream's is not: with the default durability, a
+collection during a read hung it on the first call, while upstream's made 1,853 calls without a hang
 ([issue #156](https://github.com/davidallada/open-postgres-checkpointer/issues/156)).
 
 In an ASGI app, use the async saver with `graph.astream()`. The same test ran through 1,301
@@ -267,6 +291,17 @@ def stream_turn(thread_id: str):
 ```
 
 Elsewhere, read a stream to its end or open it with `contextlib.closing`.
+
+Close an async stream too. After a `break` out of `graph.astream()`, the abandoned stream is still a
+run, and an immediate next run on the thread can be refused with `ThreadConflictError`:
+
+```python
+from contextlib import aclosing
+
+async with aclosing(graph.astream(inputs, config)) as stream:
+    async for chunk in stream:
+        break
+```
 
 ### Sync frameworks with separate startup/shutdown hooks (Flask, Django, Celery)
 
@@ -305,8 +340,9 @@ refuses calls in child processes with `CheckpointerError`.
   the first run's next root `put` or `aput_writes` raises `ThreadConflictError` and writes nothing
   ([ADR-0047](adr/0047-fence-aput-writes.md)). The saver does not retry it; the application
   decides whether to read the thread again and re-run. Under the default `durability="async"`,
-  the refused run's nodes have all run by the time the error surfaces; with `durability="sync"`,
-  no node runs after a refused put. Because the fence is optimistic, applications whose interrupt
+  the refused run's nodes may already have run by the time the error surfaces (since `langgraph`
+  1.3.3 the run stops soon after a save failed); with `durability="sync"`, no node runs after a
+  refused put. Because the fence is optimistic, applications whose interrupt
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
@@ -315,11 +351,17 @@ refuses calls in child processes with `CheckpointerError`.
   than your longest run; a run whose thread was swept gets `ThreadConflictError` at its next put.
   Each call deletes at most `max_threads` (100 by default) threads and returns a `SweepReport`;
   call it again while `report.more` is true. Threads counted in `report.failed` are tried again
-  on the next call; one whose delete ran into the server's `statement_timeout` or `lock_timeout` is also
-  logged. A call in which threads timed out and none was deleted raises the timeout
-  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)).
+  on the next call. One whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
+  that a foreign key of a table of your own refers to, is also logged. A call that met such threads and
+  deleted none raises the first of these errors
+  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md),
+  [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). Delete your own rows that
+  refer to a thread first, or declare the key with `ON DELETE CASCADE`.
 
   ```python
+  from datetime import timedelta
+
+  idle_for = timedelta(days=30)
   while (await saver.asweep_expired(idle_for)).more:
       pass
   ```
@@ -342,6 +384,8 @@ refuses calls in child processes with `CheckpointerError`.
   filter every sweep:
 
   ```python
+  from datetime import timedelta
+
   for plan, idle_for in {"free": timedelta(days=30), "paid": timedelta(days=365)}.items():
       while (await saver.asweep_expired(idle_for, filter={"plan": plan})).more:
           pass
@@ -362,6 +406,8 @@ refuses calls in child processes with `CheckpointerError`.
   history:
 
   ```python
+  from datetime import timedelta
+
   from open_postgres_checkpointer.ext import asweep_older_than
 
   month = timedelta(days=30)
@@ -372,7 +418,9 @@ refuses calls in child processes with `CheckpointerError`.
 
   A thread `langgraph-checkpoint-postgres` created after `setup()` is not visited until
   `opc seed-heads` runs. A thread that could not be pruned is counted in `report.failed`; one that ran
-  into a server timeout, or has a `ts` that is not a time, is also logged ([ADR-0070](adr/0070-sweep-by-age.md)).
+  into a server timeout, that a foreign key of a table of your own refers to, or whose `ts` is not a time
+  is also logged ([ADR-0070](adr/0070-sweep-by-age.md),
+  [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)).
 
   The age is counted from the time the client stored in the checkpoint: one whose client clock ran
   behind is deleted early by as much, and a copied thread keeps the original times.
@@ -384,10 +432,13 @@ refuses calls in child processes with `CheckpointerError`.
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
   holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
   back, since a thinned thread is still idle. A thread whose prune fails is counted in `failed`, and
-  one that ran into a server timeout is also logged
-  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)):
+  one that ran into a server timeout, or that a foreign key of a table of your own refers to, is also
+  logged ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md),
+  [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)):
 
   ```python
+  from datetime import timedelta
+
   from open_postgres_checkpointer.ext import asweep_thin
 
   report = await asweep_thin(saver, timedelta(days=7), keep_last=1)
@@ -395,6 +446,14 @@ refuses calls in child processes with `CheckpointerError`.
       report = await asweep_thin(
           saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
       )
+  ```
+- **Forking.** `ext.afork_thread(saver, source, target, checkpoint_id=...)` starts a new thread from a
+  checkpoint. If an interrupt at that checkpoint was already answered, the fork holds the old answer,
+  and `Command(resume=...)` returns it. To be asked again, first run the fork from that checkpoint:
+
+  ```python
+  config = {"configurable": {"thread_id": target, "checkpoint_id": checkpoint_id}}
+  await graph.ainvoke(None, config)
   ```
 - **Archiving idle threads.** `ext.aarchive_expired(saver, idle_for, write, discard=...)` passes each
   idle thread's bundle to your `write`, then deletes the thread, if none of its rows changed since
@@ -407,6 +466,7 @@ refuses calls in child processes with `CheckpointerError`.
 
   ```python
   import uuid
+  from datetime import timedelta
   from open_postgres_checkpointer.ext import aarchive_expired
 
   keys: dict[str, str] = {}
@@ -483,8 +543,12 @@ refuses calls in child processes with `CheckpointerError`.
   - A thread none of whose checkpoints carries the key, because no run passed it or pruning removed the
     ones that did, is not found. Nor is one that holds only pending writes. Copies outside the
     database, such as bundles from `opc archive` and backups, are yours to delete.
-  - `report.failed` names threads whose delete collided with another transaction. Run it again.
-  - Any other error, a `lock_timeout` say, ends the call without a report of the threads it had already
+  - `report.failed` names threads whose delete failed. One that collided with another transaction only
+    needs another run. One that can fail every time is also logged with the reason
+    ([ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). If it ran into the server's
+    `statement_timeout` or `lock_timeout`, run it again with a longer one. If a foreign key of a table of
+    your own refers to the thread, delete your rows first, or declare the key with `ON DELETE CASCADE`.
+  - Any other error, a lost connection say, ends the call without a report of the threads it had already
     deleted. It is safe to run again: those no longer match.
   - Each call reads the `checkpoints` table, at most once, since no index serves the match. On a large
     table raise `max_threads` (100 by default) to make fewer calls.
@@ -743,8 +807,8 @@ initContainers:
 Bound each invocation with `--max-threads` so a large backlog drains steadily across runs. It limits
 the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
 it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
-code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout` is
-named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
+code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
+that a foreign key of a table of your own refers to, is named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
 transaction mode:
 
 ```yaml
@@ -804,8 +868,9 @@ checkpoints (1 by default) and what the kept ones need. `--older-than` needs a u
 which the other commands read as seconds, is refused. `--thread-id` prunes only the threads you name.
 
 Threads it could not prune are counted in `failed`, leave the exit code at 0, and are tried again by
-the next run. One whose stored `ts` is not a time, or whose prune ran into the server's
-`statement_timeout` or `lock_timeout`, can fail on every run and is named on stderr. Any other error,
+the next run. One whose stored `ts` is not a time, that a foreign key of a table of your own refers to,
+or whose prune ran into the server's `statement_timeout` or `lock_timeout`, can fail on every run and is
+named on stderr with the reason. Any other error,
 such as a lost connection or a cancel with `pg_cancel_backend`, ends the run with exit code 1 and no
 summary. So does a `statement_timeout` on a server whose `lc_messages` is not English, since only the
 message tells it from a cancel. What the run had pruned stays pruned; running it again is safe and
@@ -827,8 +892,9 @@ command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
 `opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
 100 to a batch, and tries each once. Threads whose prune failed, also by running into the server's
 `statement_timeout` or `lock_timeout`, are counted in `failed`, leave the exit code at 0, and are tried
-again by the next run. One that ran into a timeout, or holds a value Postgres cannot read, can fail on
-every run and is named on stderr. Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
+again by the next run. One that ran into a timeout, that a foreign key of a table of your own refers to,
+or that holds a value Postgres cannot read, can fail on every run and is named on stderr with the reason.
+Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
 `--after-thread` argument that goes on from where it stopped (`last_thread_id` with `--json`).
 Leave `--max-threads` out of a scheduled job: every run starts from the first thread, and a thread
 that keeps more than `N` checkpoints, for its runs or its `DeltaChannel` history, is picked again
@@ -841,8 +907,10 @@ opc delete --filter '{"user_id": "u1"}' --dry-run  # names every thread u1 has a
 opc delete --filter '{"user_id": "u1"}' --yes      # deletes them
 ```
 
-With `--filter`, each thread goes in its own transaction. One whose delete collides with another
-transaction is kept and named on stderr, the rest are deleted, and the exit code is 1: run it again.
+With `--filter`, each thread goes in its own transaction. One whose delete fails is kept and named on
+stderr, the rest are deleted, and the exit code is 1. If its delete collided with another transaction, run
+it again. If it ran into the server's `statement_timeout` or `lock_timeout`, or a foreign key of a table of
+your own refers to it, stderr also gives that reason: remove it first, or every run fails the same way.
 What the filter matches, copies of a thread included, is under "Closing an account" in
 [Behaviour that differs](#behaviour-that-differs-from-upstreams-saver).
 
@@ -947,6 +1015,8 @@ opc export "$DB_URI" --thread-id t1 --output - | opc import "$DB_URI" --input - 
 - **Import** needs a database `opc setup` has run on and a thread ID with no rows, and prints that ID.
   It runs in one transaction: a truncated or damaged bundle writes nothing. Import only from a trusted
   source: the values are stored as given and reach the application's serializer on the next read.
+- **Size.** An imported thread is stored in upstream's plain rows, as large as upstream's saver would
+  store it, until `opc compact --thread-id ID` compresses them (to full copies, not patches).
 - **Inspect** reads the bundle to its end, so it also finds a truncated or damaged one (exit code 1). It
   never deserializes a value.
 
@@ -1141,6 +1211,12 @@ channels and already-compacted `opc:` rows untouched, and writes rows that
 run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and `checkpoint_writes` afterwards to give the
 space back.
 
+A thread that deadlocks with another transaction or runs into the server's `statement_timeout` or
+`lock_timeout` does not end the run. It is counted in `threads_failed` and named on stderr, and the exit
+code stays 0 ([ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). What was already
+rewritten of it stays and reads back the same, and a run from the start tries the rest again. If it times
+out every time, give that run a longer timeout or a smaller `--batch-bytes`.
+
 From Python ([API reference](api-reference.md#open_postgres_checkpointer.compact)):
 
 ```python
@@ -1182,8 +1258,10 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   growth.
 - A subgraph call stores its whole input, and its first value, as full copies each call
   (an open follow-up).
+- An encrypting serializer, such as LangGraph's `EncryptedSerializer`, gets no patch saving: equal
+  data encrypts to different bytes, so every changed value is stored whole.
 
-The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#numbers)
+The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#benchmarks)
 and the [design notes](design/README.md).
 
 ## Behind a connection pooler

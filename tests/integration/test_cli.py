@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import sys
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, LiteralString
 
 import pytest
 from psycopg import AsyncConnection
@@ -411,6 +411,49 @@ async def test_opc_thin_names_a_thread_whose_prune_times_out(db: str) -> None:
     assert proc.stderr.startswith("opc thin: thread 'bad' was not thinned: ")
     summary = json.loads(proc.stdout)
     assert (proc.returncode, summary["thinned"], summary["failed"]) == (0, 2, 1)
+
+
+@pytest.mark.parametrize("on_delete", ["NO ACTION", "RESTRICT"])
+@pytest.mark.parametrize(
+    ("command", "options", "code", "left"),
+    [
+        ("thin", ("--older-than=1h", "--keep-last=1"), 0, ["02"]),
+        ("prune", ("--older-than=30d",), 0, ["02"]),
+        ("delete", ('--filter={"user_id": "u1"}', "--yes"), 1, []),
+    ],
+    ids=["thin", "prune", "delete"],
+)
+async def test_opc_says_which_key_of_the_application_keeps_a_thread(
+    db: str,
+    command: str,
+    options: tuple[str, ...],
+    code: int,
+    left: list[str],
+    on_delete: LiteralString,
+) -> None:
+    """Running it again never helps: the key fails on every run. Postgres 18 has an error of
+    its own for ``RESTRICT``."""
+    await _put_idle(db, "a", "bad", "c", checkpoints=2)
+    await execute(
+        db,
+        """UPDATE checkpoints SET metadata = metadata || '{"user_id": "u1"}',
+                  checkpoint = checkpoint || '{"ts": "2020-01-01T00:00:00+00:00"}'""",
+    )
+    await execute(
+        db,
+        f"""CREATE TABLE app (t text, ns text, id text, CONSTRAINT app_keeps
+              FOREIGN KEY (t, ns, id) REFERENCES checkpoints ON DELETE {on_delete})""",
+    )
+    await execute(db, "INSERT INTO app VALUES ('bad', '', '01')")
+
+    proc = _run_opc(command, db, *options, "--json")
+
+    assert proc.stderr.startswith(f"opc {command}: thread 'bad' was not ")
+    assert '"app_keeps" on table "app"' in proc.stderr
+    assert proc.returncode == code
+    assert json.loads(proc.stdout)["failed"] == (["bad"] if command == "delete" else 1)
+    assert await root_ids(db, "bad") == ["01", "02"]
+    assert [await root_ids(db, t) for t in ("a", "c")] == [left, left]
 
 
 async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(

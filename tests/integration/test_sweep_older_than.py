@@ -31,6 +31,7 @@ from open_postgres_checkpointer.ext import (
 from ._lifecycle import (
     META,
     all_read_back,
+    assert_named,
     config,
     execute,
     fail_checkpoint_deletes,
@@ -151,9 +152,12 @@ async def test_a_ts_postgres_cannot_read_fails_its_thread_only_and_names_it(
     assert "'bad'" in record.getMessage()
 
 
-@pytest.mark.parametrize("sqlstate", ["23503", "40001", "40P01"])
+@pytest.mark.parametrize("sqlstate", ["23001", "23503", "40001", "40P01"])
 async def test_a_thread_whose_prune_conflicts_is_counted_and_the_pass_goes_on(
-    ours: AsyncOpenPostgresCheckpointer, db: str, sqlstate: str
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    sqlstate: str,
 ) -> None:
     await _daily(ours, db, "bad", "good")
     await fail_checkpoint_deletes(db, "bad", sqlstate)
@@ -164,6 +168,7 @@ async def test_a_thread_whose_prune_conflicts_is_counted_and_the_pass_goes_on(
         threads=1, deleted=2, failed=1, more=False, last_thread_id="good"
     )
     assert await root_ids(db, "bad") == ["01", "02", "03"]
+    assert_named(caplog, "bad", sqlstate)
 
 
 @pytest.mark.parametrize(

@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import shlex
 import sys
 from dataclasses import asdict, dataclass, field, replace
@@ -42,13 +43,15 @@ from psycopg.errors import LockNotAvailable
 from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _console, _patch, _sql
-from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._errors import CONFLICTS, CheckpointerError, timed_out
 from open_postgres_checkpointer._migrations import check_head
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from psycopg.rows import DictRow
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_BATCH_BYTES: Final = 64 * 1024 * 1024
 """Default bound on payload bytes fetched and encoded per batch (64 MiB)."""
@@ -94,6 +97,11 @@ class CompactReport:
     """Threads with at least one blob or pending write rewritten (or to rewrite on dry run)."""
     threads_skipped_locked: int = 0
     """Threads skipped without waiting because another transaction held their head lock."""
+    threads_failed: int = 0
+    """Threads left with rows to compact because a batch deadlocked with another transaction or
+    ran into the server's ``statement_timeout`` or ``lock_timeout``; each is also logged. One
+    whose earlier batches committed counts in ``threads_compacted`` too. A run without
+    ``after_thread`` tries them again."""
     blobs_compressed: int = 0
     """Plain blobs rewritten as ``opc:zstd:*`` compressed full copies."""
     blobs_unchanged: int = 0
@@ -143,7 +151,8 @@ class CompactReport:
             f"Mode:     {mode}",
             f"Threads:  scanned={self.threads_scanned}, "
             + f"compacted={self.threads_compacted}, "
-            + f"skipped_locked={self.threads_skipped_locked}",
+            + f"skipped_locked={self.threads_skipped_locked}, "
+            + f"failed={self.threads_failed}",
             f"Blobs:    compressed={self.blobs_compressed}, "
             + f"unchanged={self.blobs_unchanged}",
             f"Writes:   compressed={self.writes_compressed}, "
@@ -175,6 +184,7 @@ class _Counts:
     threads_scanned: int = 0
     threads_compacted: int = 0
     threads_skipped_locked: int = 0
+    threads_failed: int = 0
     blobs_compressed: int = 0
     blobs_unchanged: int = 0
     writes_compressed: int = 0
@@ -517,7 +527,8 @@ async def _compact_thread(
     counts: _Counts,
 ) -> None:
     """Compact one thread's plain blobs, then its plain pending writes, in memory-bounded
-    batches, one transaction per batch under the thread's head-row lock."""
+    batches, one transaction per batch under the thread's head-row lock. A conflict or a
+    timeout ends the thread and not the run."""
     counts.threads_scanned += 1
     thread_modified = False
     blobs = _Scan()
@@ -573,6 +584,11 @@ async def _compact_thread(
 
             counts.add(blob_tally, write_tally)
             thread_modified = thread_modified or modified
+    except psycopg.Error as e:
+        if not (isinstance(e, CONFLICTS) or timed_out(e)):
+            raise
+        counts.threads_failed += 1
+        _log.warning("thread %r was not fully compacted: %s", thread_id, e)
     finally:
         if thread_modified:
             counts.threads_compacted += 1
@@ -615,7 +631,9 @@ async def compact(
 
     Resumable and idempotent: already-``opc:`` rows and internal ``__*`` channels are left
     untouched, busy threads are skipped without waiting, and every rewritten row stays 100%
-    reversible via ``rehydrate``.
+    reversible via ``rehydrate``. A thread whose batch deadlocks or runs into the server's
+    ``statement_timeout`` or ``lock_timeout`` is counted in ``threads_failed`` and logged, and
+    the call goes on; ``pg_cancel_backend`` ends it.
 
     Args:
         conn_string: libpq connection string or URI (default ``""``, using ``PG*``
@@ -861,15 +879,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     _console.escape_stdout()
     try:
         _console.check_conninfo(args.conninfo)
-        report = compact_sync(
-            args.conninfo,
-            patch_config=patch_config,
-            batch_bytes=args.batch_bytes,
-            max_threads=args.max_threads,
-            after_thread=args.after_thread,
-            thread_ids=args.thread_ids,
-            dry_run=args.dry_run,
-        )
+        with _console.warnings_on_stderr("compact", __name__):
+            report = compact_sync(
+                args.conninfo,
+                patch_config=patch_config,
+                batch_bytes=args.batch_bytes,
+                max_threads=args.max_threads,
+                after_thread=args.after_thread,
+                thread_ids=args.thread_ids,
+                dry_run=args.dry_run,
+            )
     except (CheckpointerError, psycopg.Error, ValueError) as e:
         sys.stderr.write(f"compact: {e}\n")
         sys.exit(1)

@@ -206,8 +206,8 @@ harnesses did.
   savers pay for it.
 - **Workloads:** sequential, one 400-step thread, interleaved arms, 3 repeats; concurrent, K = 8
   and K = 32 threads on one saver. K = 32 is the case that matters: uuid6 ids are always the
-  largest key, so every insert lands on the index's rightmost leaf page, and concurrent puts
-  contend for it. A fan-out graph with 50 subgraph tasks per step confirms that subgraph puts do
+  largest key, and the index sorts descending, so every insert lands on its first leaf page, and
+  concurrent puts contend for it. A fan-out graph with 50 subgraph tasks per step confirms that subgraph puts do
   not touch the partial index.
 - **Metrics:** the benchmark rule's (`put` and `get_tuple` p50 and p95, client CPU, peak RSS, bytes per table and
   index after `VACUUM`, the index in `index_bytes`), plus the listing statement's buffers and p50
@@ -280,7 +280,7 @@ ADR-0029's 1.05× bar and run 2 puts them under it. A cost of at most about
 further repeats were dropped.
 
 What the cost should be (`inferred` from the shape): one btree insert of a 36-byte key per root
-put, on the rightmost leaf; nothing for subgraph puts or `put_writes`. On the `DeltaChannel` graph
+put, on the first leaf; nothing for subgraph puts or `put_writes`. On the `DeltaChannel` graph
 a put stores no value, so the insert is a larger share of it, as it was for the run-id index; that
 index covered every namespace, this one only the root.
 
