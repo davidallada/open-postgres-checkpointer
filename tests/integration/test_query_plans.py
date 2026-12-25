@@ -131,56 +131,17 @@ async def test_patch_lookup_probes_the_key(db: str) -> None:
         assert not scans, "\n\n".join(scans)
 
 
-async def test_delta_history_short_walk_skips_thread_count_initplan(db: str) -> None:
-    """On a normal walk (< 256 hops), the cycle-guard ``SELECT count(*)`` InitPlan must
-    never execute."""
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            """
-            INSERT INTO checkpoints
-                (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint)
-            SELECT 't', '', lpad(i::text, 6, '0'),
-                   CASE WHEN i > 1 THEN lpad((i - 1)::text, 6, '0') END,
-                   jsonb_build_object(
-                       'v', 4,
-                       'channel_values',
-                       CASE WHEN i = 1 THEN '{"m": ["seed"]}'::jsonb ELSE '{}'::jsonb END,
-                       'channel_versions', jsonb_build_object('m', lpad(i::text, 6, '0'))
-                   )
-            FROM generate_series(1, 10) i
-            """
-        )
-        await conn.execute("VACUUM ANALYZE")
-        cur = await conn.execute(
-            "EXPLAIN (ANALYZE, COSTS OFF) " + _sql.DELTA_HISTORY_LATEST_SQL,
-            {"thread_id": "t", "checkpoint_ns": "", "channels": ["m"]},
-        )
-        lines = [str(r[0]) for r in await cur.fetchall()]
-        plan = "\n".join(lines)
-
-    # Locate the specific InitPlan running Aggregate over checkpoints (the cycle-guard
-    # SELECT count(*)) and assert that node itself was never executed.
-    count_initplan_agg = [
-        lines[i + 1]
-        for i, line in enumerate(lines[:-1])
-        if "InitPlan" in line
-        and "Aggregate" in lines[i + 1]
-        and any("checkpoints" in sub for sub in lines[i + 1 : i + 5])
-    ]
-    assert len(count_initplan_agg) == 1, plan
-    assert "never executed" in count_initplan_agg[0], plan
-
-
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
 async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) -> None:
-    """The walk's seed check probes one blob per hop. As a hashed subplan it would re-read
-    every blob of the thread at each hop, so a read would grow with hops x blobs (#47)."""
+    """``walk_sql`` looks for one stored value at each hop. As a hashed subplan the check
+    would re-read every blob of the thread each time, so a prune would grow with hops x
+    blobs (#47)."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         # 200 checkpoints; only the first seeds `m`, and each holds a blob of another channel
         await conn.execute(
             """
-            INSERT INTO checkpoints
-                (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint)
+            INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id,
+                                     parent_checkpoint_id, checkpoint, metadata)
             SELECT 't', '', lpad(i::text, 6, '0'),
                    CASE WHEN i > 1 THEN lpad((i - 1)::text, 6, '0') END,
                    jsonb_build_object(
@@ -189,7 +150,8 @@ async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) 
                        CASE WHEN i = 1 THEN '{"m": ["seed"]}'::jsonb ELSE '{}'::jsonb END,
                        'channel_versions', jsonb_build_object(
                            'm', lpad(i::text, 6, '0'), 'o', lpad(i::text, 6, '0'))
-                   )
+                   ),
+                   '{"counters_since_delta_snapshot": {"m": [1, 1]}}'
             FROM generate_series(1, 200) i;
             INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
             SELECT 't', '', 'o', lpad(i::text, 6, '0'), 'msgpack', '\\x00'
@@ -197,17 +159,15 @@ async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) 
             """
         )
         await conn.execute("VACUUM ANALYZE")
-        prepared = (
-            _sql.DELTA_HISTORY_LATEST_SQL.replace("%(thread_id)s", "$1")
-            .replace("%(checkpoint_ns)s", "$2")
-            .replace("%(channels)s", "$3")
+        await conn.execute(
+            "PREPARE chains (text, text[], text[]) AS "
+            + _positional(_sql.RETAIN_CHAINS_SQL, ("thread_id", "kept_ns", "kept_ids"))
         )
-        await conn.execute("PREPARE history (text, text, text[]) AS " + prepared)
         await conn.execute(
             sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
         )
         cur = await conn.execute(
-            "EXPLAIN (COSTS OFF) EXECUTE history ('t', '', ARRAY['m'])"
+            "EXPLAIN (COSTS OFF) EXECUTE chains ('t', ARRAY[''], ARRAY['000200'])"
         )
         plan = "\n".join(str(r[0]) for r in await cur.fetchall())
 
@@ -1432,3 +1392,128 @@ async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_check
 
     assert len(rows) == found
     assert rows_read(row[0][0]["Plan"], "checkpoints") <= most_read
+
+
+@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+@pytest.mark.parametrize("planned_at", [3, 100])
+async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanalysed(
+    db: str, mode: str, planned_at: int
+) -> None:
+    """A history reads each checkpoint and pending write of its chain once, and looks stored
+    values up by their key, also in a plan cached while the tables held a few rows and were
+    never analysed. One checkpoint at a time, such a plan read the thread's writes by the
+    ``thread_id`` index at every hop.
+
+    A generic plan made when the writes' primary key has just outgrown one page, as with 100
+    checkpoints here, still uses that index, but once per stretch and not per checkpoint."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _never_analyse(conn)
+        await _threads_with_writes(conn, planned_at, 0)
+        await conn.execute(
+            "PREPARE history (text, text, text, text[]) AS "
+            + _positional(
+                _sql.DELTA_HISTORY_BY_ID_SQL,
+                ("thread_id", "checkpoint_ns", "checkpoint_id", "channels"),
+            )
+        )
+        await conn.execute(
+            sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+        )
+        # caches a generic plan
+        await conn.execute("EXECUTE history ('t', '', '000003', ARRAY['m'])")
+        await conn.execute("DELETE FROM checkpoints; DELETE FROM checkpoint_writes")
+        await _threads_with_writes(conn, _CHAIN, _SMALL_THREADS)
+        # none of the versions that the checkpoints name is stored, only others of `m`
+        await conn.execute(
+            """UPDATE checkpoints SET checkpoint = jsonb_build_object('channel_versions',
+                                                       jsonb_build_object('m', checkpoint_id));
+               INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type)
+               SELECT t, '', 'm', 'other-' || i, 'msgpack' FROM rows_of"""
+        )
+        target = _CHAIN - 50
+        cur = await conn.execute(
+            sql.SQL(
+                """EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+                   EXECUTE history ('t', '', {}, ARRAY['m'])"""
+            ).format(sql.Literal(f"{target:06d}"))
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    plan = row[0][0]["Plan"]
+
+    # nothing seeds `m`, so the walk goes to the root
+    assert plan["Actual Rows"] == (target - 1) * (_WRITES - 1)
+    # a plan's rows are rounded averages per loop
+    assert _rows_compared(plan) == pytest.approx(target, rel=0.02)
+    writes = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
+    most = (target - 1) * _WRITES
+    if planned_at == 100 and mode == "force_generic_plan":
+        most = 6 * _CHAIN * _WRITES  # the start and stretches of 16, 32, 64, 128 and 9
+    assert (target - 1) * _WRITES * 0.98 <= writes <= most * 1.02
+    assert rows_read(plan, "checkpoint_blobs") == 0
+
+
+async def test_a_delta_history_keeps_its_cached_plan_after_the_first_statistics(
+    db: str,
+) -> None:
+    """Postgres plans a statement anew at each execution while the cached plan's estimate is
+    above the average of those before. A connection's first history reads are of a new
+    database, so an estimate that jumps with the first statistics means hundreds of plans, of
+    which each costs more than a short walk gains."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _never_analyse(conn)
+        await _threads_with_writes(conn, 3, 0)
+        await conn.execute(
+            "PREPARE history (text, text, text, text[]) AS "
+            + _positional(
+                _sql.DELTA_HISTORY_BY_ID_SQL,
+                ("thread_id", "checkpoint_ns", "checkpoint_id", "channels"),
+            )
+        )
+        for _ in range(6):
+            await conn.execute("EXECUTE history ('t', '', '000003', ARRAY['m'])")
+        await conn.execute("DELETE FROM checkpoints; DELETE FROM checkpoint_writes")
+        await _threads_with_writes(conn, 1_000, 0)
+        await conn.execute(
+            """UPDATE checkpoints SET checkpoint = jsonb_build_object('channel_versions',
+                                                       jsonb_build_object('m', checkpoint_id));
+               INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type)
+               SELECT t, '', 'm', 'other-' || i, 'msgpack' FROM rows_of"""
+        )
+        await conn.execute("ANALYZE")
+        for _ in range(100):
+            await conn.execute("EXECUTE history ('t', '', '000250', ARRAY['m'])")
+        cur = await conn.execute(
+            "SELECT generic_plans, custom_plans FROM pg_prepared_statements"
+            " WHERE name = 'history'"
+        )
+        ((cached, anew),) = await cur.fetchall()
+
+    assert cached + anew == 106
+    assert anew <= 40
+
+
+async def test_a_delta_history_keeps_no_inline_value_while_it_walks(db: str) -> None:
+    """A ``str`` channel is stored in its checkpoint. A page of 256 checkpoints with a long
+    one is larger than ``work_mem``, so holding it would write temporary files."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _threads_with_writes(conn, 256, 0)
+        await conn.execute(
+            """UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{channel_values}',
+                   jsonb_build_object('doc', repeat(checkpoint_id, 10000)))"""
+        )
+        cur = await conn.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + _sql.DELTA_HISTORY_BY_ID_SQL,
+            {
+                "thread_id": "t",
+                "checkpoint_ns": "",
+                "checkpoint_id": "000256",
+                "channels": ["m"],
+            },
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    plan = row[0][0]["Plan"]
+
+    assert plan["Actual Rows"] == 255 * (_WRITES - 1)
+    assert plan["Temp Written Blocks"] == 0

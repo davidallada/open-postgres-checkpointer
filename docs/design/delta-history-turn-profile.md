@@ -289,7 +289,95 @@ for the history fix and a little more.
      ours-core, ledger `2026-12-13-3ec23f6`);
    - make the statement's generic plan robust when the tables are small;
    - accept it as a benchmark artifact and analyse the tables in the harness.
+
+   Since 2026-12-25 such a plan costs much less ([below](#a-stretch-at-a-time)).
 2. **`aput` (+1.7 ms per turn) and `aget_tuple` (+1.4 ms)** are unprofiled.
 3. **Recursion against upstream's two stages.** Upstream reads one page of up to 1,024 rows and
    walks it in Python. Ours walks in a recursive CTE. To read history the way upstream does
    would change the SQL's shape. That is a design decision, not part of this fix.
+   [ADR-0089](../adr/0089-delta-history-reads-stretches.md) kept the walk in the database and changed
+   its step.
+
+## A stretch at a time
+
+On 2026-12-25 the history statement changed from one checkpoint per step to a stretch of them
+([ADR-0089](../adr/0089-delta-history-reads-stretches.md)). It returns the same rows.
+
+**One read.** *Scratch*: both statements ran in turns, in random order, on the same rows and the
+same connection, each with its own prepared plan, and `psql` timed them inside the database's
+container. The host was shared, so read the ratio, not the milliseconds. p50 of 60 reads, base
+`ac3f2eb` against `c7ec318`, on a recorded Deep Agent conversation of 300 turns and 2,100
+checkpoints, which asks for `messages` and `files`:
+
+| turn | base, ms (PG 17) | stretches, ms (PG 17) | ratio, PG 17 | ratio, PG 18 |
+|---|---|---|---|---|
+| 5 | 0.55 | 0.47 | 0.86 | 0.83 |
+| 20 | 1.54 | 0.82 | 0.54 | 0.55 |
+| 50 | 3.66 | 1.06 | 0.29 | 0.32 |
+| 100 | 6.57 | 1.89 | 0.29 | 0.29 |
+| 150 | 1.87 | 0.99 | 0.53 | 0.58 |
+| 200 | 5.59 | 2.32 | 0.41 | 0.42 |
+| 300 | 4.30 | 2.13 | 0.49 | 0.49 |
+
+The base's time follows the hops back to the last stored `files`, which was stored at checkpoints 859
+and 1,720, so it drops at turns 150 and 270.
+
+**A Deep Agent behind a server.** *Scratch*: 100 turns over HTTP with a scripted model, on a loaded
+host, twice for each version, in turns; `ba9be91` against `685506e`, turns 51 to 100, PG 17. The upstream
+saver ran in the same rounds. Milliseconds of `pg_stat_statements`, and Postgres's CPU, for one turn:
+
+| | base | stretches | upstream |
+|---|---|---|---|
+| one history statement (two per turn) | 5.00, 4.15 | 1.63, 1.45 | |
+| all reads of the saver | 11.1, 9.3 | 4.2, 3.6 | 4.6 to 5.6 |
+| Postgres CPU | 25.6, 22.5 | 17.0, 14.8 | 13.7 to 19.2 |
+
+The time of a whole turn varied more between equal runs, 101 to 139 ms for upstream, than between the
+versions.
+
+**Planning.** `psql` with one long-lived plan hides what planning costs. Postgres plans a statement
+anew at each execution while the cached plan's estimate is above the average of those before, and
+the stretch statement takes longer to plan than the walk: 0.30 against 0.20 ms. Its first version
+(`d755d54`) was estimated at 5,900 while the benchmark's tables were young and at 10,000 after their
+first `ANALYZE`, because the planner expects `EXISTS` to fail half the time. So the connections of a new
+database planned nearly every read anew, 83 of 84 on one, and a chat with short walks was slower than
+before. With a join in place of `EXISTS`, and `cardinality(...) > 0` in place of `<> '{}'`, the estimate
+is 2,210 and then 2,290, and a connection plans 8 to 18 of its reads anew. With the walk it was mostly 12
+to 33.
+
+*Scratch*, on Coder: a `W-delta` graph ran, then the saver read the histories of 112 of its checkpoints
+three times with each statement, in random order, on connections used by the graph. The statement's
+time as the client saw it, p50, and the difference per read with its 95 % interval (PG 16):
+
+| version | arm | base, ms | stretches, ms | difference per read, ms |
+|---|---|---|---|---|
+| `d755d54` | ours | 5.33 | 6.45 | +1.17 [+0.89, +1.51] |
+| `d755d54` | ours | 5.34 | 5.84 | +0.61 [+0.44, +0.84] |
+| `d755d54` | ours, no patches | 6.98 | 7.94 | +1.07 [+0.69, +1.48] |
+| `c7ec318` | ours | 7.32 | 6.27 | −0.52 [−1.29, −0.04] |
+| `c7ec318` | ours | 5.04 | 4.23 | −0.71 [−0.98, −0.44] |
+| `c7ec318` | ours, no patches | 8.40 | 7.69 | −0.60 [−1.01, −0.19] |
+
+**The four-arm benchmark.** `just bench-ab ba9be91 685506e` on Coder, the delta arms at 400 turns
+([table](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-25-685506e-stretch-delta-ab2/_ab.md)). The host was not steady:
+upstream's own reads were 24 % faster in the second commit's runs. One case is outside the noise, tables
+without statistics with patches on: the statement's p50 12.9 → 6.0 ms and the whole read's 24.5 → 16.7 ms.
+No case is slower outside the noise, and the bytes stored are the same.
+Every arm at 100 turns and up to 32 threads
+([table](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-25-685506e-stretch-all-ab2/_ab.md))
+gives the same picture: without statistics 7.0 → 4.3 ms, and otherwise no gain or loss that the host's drift
+does not explain. In that run the second commit's turns fell in slower minutes, also on `W-graph`, which
+never sends this statement: upstream's `get` was 32 % slower there.
+
+**Tables that were never analysed.** *Scratch*: `auto_explain` logged the history reads of the
+benchmark's own `W-delta-nostats` cell (400 turns, PG 16, patches on). Most of the pool's connections
+cached a plan that finds pending writes through the `(thread_id)` index, before and after the change:
+
+| plan | base | stretches |
+|---|---|---|
+| writes by `(thread_id)` | 256 reads, 3,952 blocks, 8.99 ms | 260 reads, 434 blocks, 2.11 ms |
+| writes by the primary key | 35 reads, 540 blocks, 1.04 ms | 34 reads, 336 blocks, 0.84 ms |
+
+`EXPLAIN` of a generic plan at 91 table sizes, up to 1,440 checkpoints, shows when that happens: while
+`checkpoint_writes` holds about 60 to 290 rows. It was the same on PG 15, 16 and 18. At no size
+were `checkpoints` or `checkpoint_blobs` read through their `(thread_id)` indexes.
