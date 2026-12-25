@@ -28,8 +28,9 @@ For a value that grows by the same amount each step this is the best moment: a f
 and it pays as soon as the patches have repeated that much.
 
 A patch no larger than the first one starts the count again. The value is then as near to its base as it was after
-one step, so a new base would make no patch smaller. That is the case when a step rewrites a part of
-the value, or fills a part that a later step empties.
+one step, so a new base would mostly make no patch smaller. That is the case when a step rewrites a part of
+the value, or fills a part that a later step empties. It is wrong when the first patch was itself a large one: see
+the case with a section taken out below.
 
 Only patches that were stored count, after their commit. The count is kept with the base in the saver's memory
 and nowhere else.
@@ -44,6 +45,9 @@ and nowhere else.
   still repeats more.
 - **Half or twice the base's size as the limit** — rejected: both took more in six chats of seven, 300 to 2,000
   messages long.
+- **Also keep the first patch size of the base before**, to notice a large first patch — rejected for now: the value
+  whose section comes back after 12 steps took 1.44 instead of 3.44 times the bytes in the encoder, but one whose
+  section leaves and comes back every 12 steps took 1.90 instead of 1.55 times, and it is a third number to keep.
 - **Keep the count in the database** — rejected for now: a column and a write for every patch. See the last
   consequence.
 
@@ -61,19 +65,31 @@ and nowhere else.
   | a chat that is summarized every 70 messages, 600 steps | 1.03 |
   | a document of which each step rewrites a part, of the same or of any size | 1.00 to 1.02 |
   | a document with notes that pile up for 11 steps and are cut to the last three | 1.29 |
+  | a document with notes that pile up for 10 to 30 steps and are emptied, 300 steps | 0.72 to 1.77 |
+  | a document of which a section is out for 11 to 15 steps while notes pile up, then 200 more steps | 1.15 to 3.44 |
 
-  The last one is the worst we found, and we built it for that. A full copy is written early only after its size
-  in bytes was repeated, so the bytes of the patches can at most double.
+  We built the last three to find what the rule does worst, and there is no fixed bound. All of it concerns the parts of
+  one channel: a document and notes in two channels are two values.
+- **The worst case is a section that is taken out and put back.** While it is out, the notes that pile up bring a new
+  full copy, which then lacks the section. Once it is back, every patch holds it again. The first of them already does, so
+  nothing counts as repeated. Through the saver, a document of 60,000 characters whose section of 4,500 was out for 12
+  steps took 319,501 bytes over the next 200 steps instead of 54,600; out for 6 to 11 steps it took the same bytes
+  as before (`measured`). It ends when the value grows, since that counts, or when a patch passes `patch_fraction`,
+  which limits every patch as before.
 - @@DB@@
 - A read still applies at most one patch. The patch is smaller, and the base is nearer to the value's size.
 - More full copies are written: 42 instead of 25 in the chat of 800 messages. @@SPEED@@
 - `opc-calibrate` counts the same way. `patch_fraction` now matters less: from 0.25 to 0.5 the estimates differ by
-  up to 7 %, before by up to 46 %.
+  up to 7 % for chats of 50 to 400 messages, before by up to 46 %. It replays each thread as one process that keeps the
+  base would store it. For processes that do not, see the last consequence: a value above the default that it
+  recommends can then cost them disk.
 - No statement, table or migration changes, and rows stored before are read as before. Savers with and without this
   rule can run side by side.
-- **Not covered:** a process that loads the thread again for each turn, or shares it with others, starts counting at
-  the base it reads. It writes a new full copy early only for what one turn repeats. With four steps a turn it
-  stored what it did before in all the cases above.
+- **Not covered:** a process that no longer holds the thread's base when the next turn starts (a new process for each
+  turn, turns spread over many, or a base that was evicted) starts counting again at the base it reads. It writes a new
+  full copy early only for what one turn repeats. With four steps a turn it stored what it did before in the cases
+  above (`measured` for all but the last row). A process that keeps the base keeps its count, however often it
+  reads the thread.
 
 ## References
 

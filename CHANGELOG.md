@@ -10,8 +10,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A long chat takes far less disk: a chat of 800 messages of 600 characters 40 % less, one of 2,000
   messages 60 % less. The patches between two full copies repeat each other, and the saver now writes the
-  next full copy once they have repeated as many bytes as it takes. A process that loads the thread again
-  for every turn stores what it did before
+  next full copy once they have repeated as many bytes as it takes. It counts in memory: a process that
+  does not keep a thread's base between turns stores what it did before. A value of which a part is taken
+  out for some steps and put back can take more
   ([ADR-0090](docs/adr/0090-a-new-base-once-its-patches-repeat-its-size.md)).
 
 ### Fixed

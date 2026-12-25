@@ -455,7 +455,7 @@ def encode(
     1. under ``config.min_compress_bytes``: ``(typ, raw)`` as is, as upstream stores it;
     2. a patch against ``base``, when a base is given and passes the checks below. The patch
        is at most ``config.patch_fraction`` of the base's stored size, and what the patches
-       on the base repeat is no more than that size (:class:`Repeats`);
+       on the base are counted to repeat is no more than that size (:class:`Repeats`);
     3. a full copy compressed at ``config.compression_level``, when that is smaller than
        ``raw``;
     4. ``(typ, raw)`` as is.
@@ -491,8 +491,8 @@ class Repeats(NamedTuple):
 
     A patch on a value that grows holds all that was added since the base, so it repeats the
     patches before it. The first patch holds one step's change; what a later one is larger by
-    counts as repeated. A patch no larger than the first shows that the value is as near to
-    the base as it was then: a new base would save nothing, and the count starts again.
+    counts as repeated. After a patch no larger than the first the count starts again: the
+    value is as near to the base as it was then, so a new base would mostly save nothing.
     """
 
     first: int = 0

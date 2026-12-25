@@ -318,8 +318,8 @@ it into one of three tiers based on its raw serialized byte length and compressi
 | Tier | Condition | `checkpoint_blobs.type` | Side row in `opc_blob_patch`? | Readable by upstream? |
 |---|---|---|---|---|
 | **1. Plain** | `< 256 B`, incompressible (e.g. encrypted serde), or `full_copies_only=True` | `<serde_type>` (unchanged) | No | Yes |
-| **2. Compressed full copy (base)** | `256 B – 1,023 B`, or first copy / reset copy (patch > 25% of base's stored size, patches on the base repeat more than its stored size, or base > 4× value size) | `opc:zstd:<serde_type>` | No | No (raises loudly) |
-| **3. Flat patch** | `≥ 1,024 B`, eligible base exists, `len(patch) <= 0.25 * base.stored_len`, and the patches on the base repeat at most `base.stored_len` bytes | `opc:zstd-patch:<serde_type>` | Yes (`base_version`) | No (raises loudly) |
+| **2. Compressed full copy (base)** | `256 B – 1,023 B`, or first copy / reset copy (patch > 25% of base's stored size, repeats counted on the base pass its stored size, or base > 4× value size) | `opc:zstd:<serde_type>` | No | No (raises loudly) |
+| **3. Flat patch** | `≥ 1,024 B`, eligible base exists, `len(patch) <= 0.25 * base.stored_len`, and the repeats counted on the base are at most `base.stored_len` bytes | `opc:zstd-patch:<serde_type>` | Yes (`base_version`) | No (raises loudly) |
 
 **The critical invariant: a base is always a full copy, never another patch.** There are no
 multi-hop patch chains. Whether a thread is at step 10 or step 5,000, reading any checkpoint
@@ -643,8 +643,9 @@ Not every value benefits from patching:
   upstream's value storage and slowed wide 50-channel reads. Separating the patch floor at 1 KiB
   brought value storage down to **0.79–1.02×** upstream 3.2.0 and made 50-channel `aget_tuple` reads
   **2.9× faster** (10.06 ms → 3.50 ms; [ADR-0031](adr/0031-patch-floor.md)).
-- **Repeated bytes:** What the patches on a base are larger by than the first of them adds up to at most
-  `base.stored_len`; the next value is a fresh full copy. In a long chat this comes well before the 25%
+- **Repeated bytes:** The saver adds up what each patch on a base is larger by than the first of them, and starts
+  again after one that is no larger. Before that count passes `base.stored_len`, it writes a fresh full copy. It
+  counts only the patches it stored itself while it holds the base. In a long chat this comes well before the 25%
   below: 2,000 messages of 600 characters take 60 % fewer bytes than with the 25% alone
   ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)).
 - **Bidirectional `PATCH_FRACTION = 0.25`:**

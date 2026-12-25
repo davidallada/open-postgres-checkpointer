@@ -6,6 +6,7 @@ import os
 import random
 import re
 import sys
+from dataclasses import replace
 from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,6 +27,7 @@ from open_postgres_checkpointer._patch import (
     Encoded,
     Key,
     PatchConfig,
+    Repeats,
     Stored,
     compress,
     decode,
@@ -207,7 +209,7 @@ def _piled_up_and_emptied(i: int) -> bytes:
 @pytest.mark.parametrize(
     "notes", [_rewritten, _rewritten_in_any_size, _piled_up_and_emptied]
 )
-def test_a_value_that_does_not_grow_away_from_its_base_keeps_it(
+def test_notes_that_are_rewritten_or_soon_emptied_leave_the_document_its_base(
     notes: Callable[[int], bytes],
 ) -> None:
     """A new full copy would cost its bytes and make no later patch smaller."""
@@ -464,6 +466,21 @@ def test_a_patch_counts_on_the_base_it_was_made_against_only() -> None:
     assert held.repeats == (5, 2 + 3)
     assert cache.scope_bases("t", "") == {"a": held}
     assert cache.held == MIN_COMPRESS_BYTES
+
+
+def test_a_patch_as_small_as_the_first_starts_the_count_again() -> None:
+    counted = Repeats().plus(5).plus(9)
+
+    assert counted == (5, 4)
+    assert counted.plus(5) == (5, 0)
+    assert counted.plus(4) == (5, 0)
+
+
+def test_a_base_whose_row_was_rewritten_keeps_its_count() -> None:
+    raw = b"a" * MIN_COMPRESS_BYTES
+    base = replace(Base.from_raw("1", raw, 10, xid="7"), repeats=Repeats(5, 4))
+
+    assert base.on_new_row(raw, "8") == replace(base, xid="8")
 
 
 def test_the_cache_counts_only_bound_evictions() -> None:

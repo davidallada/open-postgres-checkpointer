@@ -1008,11 +1008,10 @@ async def test_a_change_whose_patch_passes_the_fraction_is_a_new_base_for_later_
 async def test_patches_repeat_no_more_bytes_than_their_base_takes(db: str) -> None:
     """Over a chat of many turns: each reads the thread, then saves four steps (ADR-0090)."""
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        last = config("t")
         for step in range(1, 97):
-            if step % 4 == 1:
-                last = config("t")
-                if (read := await saver.aget_tuple(last)) is not None:
-                    last = read.config
+            if step % 4 == 1 and (read := await saver.aget_tuple(last)) is not None:
+                last = read.config
             last = await put_step(saver, last, step, step_value(step))
         assert await all_read_back(saver, "t") == 96
 
