@@ -42,6 +42,7 @@ from ._lifecycle import (
     grow,
     listing_index_valid,
     messages,
+    partition,
     put_step,
     put_values,
     rows_scanned,
@@ -993,29 +994,11 @@ async def test_a_batch_bound_past_one_statements_limit_still_rehydrates(
     assert await _ours_left(db) == (0, 0)
 
 
-async def _partition(uri: str, table: LiteralString) -> None:
-    """Replace the empty ``table`` with one of four hash partitions and the same keys."""
-    await execute(uri, f"CREATE TABLE plain (LIKE {table} INCLUDING ALL)")
-    await execute(uri, f"DROP TABLE {table}")
-    await execute(
-        uri,
-        f"""CREATE TABLE {table} (LIKE plain INCLUDING ALL)
-            PARTITION BY HASH (thread_id)""",
-    )
-    await execute(uri, "DROP TABLE plain")
-    for i in ("0", "1", "2", "3"):
-        await execute(
-            uri,
-            f"""CREATE TABLE {table}_{i} PARTITION OF {table}
-                FOR VALUES WITH (MODULUS 4, REMAINDER {i})""",
-        )
-
-
 async def test_partitions_share_the_blocks_of_one_scan(fresh_db: str) -> None:
     """A scan reads its range of blocks in every partition, and holds all the rows it finds."""
     async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
         await upstream.setup()
-    await _partition(fresh_db, "checkpoint_blobs")
+    await partition(fresh_db, "checkpoint_blobs")
 
     async with await AsyncConnection.connect(fresh_db) as conn:
         blocks = await rehydrate_module._blocks(conn, "checkpoint_blobs")
@@ -1039,8 +1022,8 @@ async def test_rehydrate_of_partitioned_tables_rewrites_each_row_of_ours_and_no_
 
     async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
         await upstream.setup()
-        await _partition(fresh_db, "checkpoint_blobs")
-        await _partition(fresh_db, "checkpoint_writes")
+        await partition(fresh_db, "checkpoint_blobs")
+        await partition(fresh_db, "checkpoint_writes")
         for i in range(6):
             value = rng.randbytes(300)
             at = await put_values(upstream, "plain", f"c{i}", {"m": value})
