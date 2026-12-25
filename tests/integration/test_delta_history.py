@@ -27,6 +27,7 @@ target fails.
 
 from __future__ import annotations
 
+import asyncio
 import random
 import uuid
 from typing import TYPE_CHECKING, Any, cast
@@ -306,11 +307,35 @@ async def test_history_reaches_a_seed_hundreds_of_checkpoints_back(
         assert history == {"log": {"writes": [], "seed": "seed"}}, prune
 
 
+async def test_history_reads_id_columns_with_a_collation_of_their_own(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Postgres refuses a recursive statement whose columns change their collation from one
+    step to the next, so the walk may keep no id in a column that began as a constant."""
+    await _chain(ours, "t", 30, {"messages": 0})
+    before = await ours.aget_delta_channel_history(
+        config=config("t"), channels=["messages"]
+    )
+    await execute(
+        db,
+        """ALTER TABLE checkpoints ALTER checkpoint_id TYPE text COLLATE "C",
+                                   ALTER parent_checkpoint_id TYPE text COLLATE "C\"""",
+    )
+
+    after = await ours.aget_delta_channel_history(
+        config=config("t"), channels=["messages"]
+    )
+
+    assert len(after["messages"]["writes"]) == 29
+    assert after == before
+
+
 class _RandomThread:
     """A root thread as raw rows. A parent is mostly the checkpoint before, else any older
-    one (a branch), any at all (a loop, as reused ids leave), or one that is not stored. A
-    channel's value is mostly not stored, else a blob, an ``empty`` blob or inline. Each
-    checkpoint has one pending write per channel, whose task is the checkpoint."""
+    one (a branch), any at all (a loop, as reused ids leave), one that is not stored, or
+    none. A channel's value is mostly not stored, else a blob, an ``empty`` blob or inline.
+    How often either is odd differs by thread. Each checkpoint has one pending write per
+    channel, whose task is the checkpoint."""
 
     def __init__(self, rng: random.Random, name: str, channels: list[str]) -> None:
         self.name = name
@@ -319,18 +344,14 @@ class _RandomThread:
         self.inline: dict[str, dict[str, Any]] = {}
         self.blobs: dict[tuple[str, str], str] = {}
         self.channels = channels
-        ids = [f"{i:04}" for i in range(rng.choice([1, 5, 17, 60, 200]))]
+        ids = ["", *(f"{i:04}" for i in range(rng.choice([4, 4, 4, 17, 60, 200])))]
+        odd_parents, values = rng.choice([0.05, 0.5]), rng.choice([0.02, 0.2])
         current = dict.fromkeys(channels, 0)
         for i, cid in enumerate(ids):
             parent = ids[i - 1] if i else None
-            if i and (odd := rng.random()) < 0.1:
-                parent = (
-                    ids[rng.randrange(i)]
-                    if odd < 0.06
-                    else rng.choice(ids)
-                    if odd < 0.09
-                    else "0000x"
-                )
+            if i and rng.random() < odd_parents:
+                older, any_id = ids[rng.randrange(i)], rng.choice(ids)
+                parent = rng.choice([older] * 6 + [any_id] * 3 + ["0000x", None])
             self.parents[cid] = parent
             self.versions[cid], self.inline[cid] = {}, {}
             for ch in channels:
@@ -338,9 +359,9 @@ class _RandomThread:
                 version = f"{current[ch]:04}"
                 if rng.random() < 0.97:
                     self.versions[cid][ch] = version
-                if rng.random() < 0.02:
+                if rng.random() < values:
                     self.inline[cid][ch] = rng.choice([i, None])
-                if rng.random() < 0.02:
+                if rng.random() < values:
                     self.blobs[ch, version] = rng.choice(
                         ["empty", "msgpack", "msgpack"]
                     )
@@ -425,12 +446,15 @@ async def test_history_of_random_threads_is_a_walk_from_parent_to_parent(
     prune keeps what a history reads, takes the same way."""
     channels = ["a", "b"]
     rng = random.Random(7)
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        for n in range(40):
+    async with (
+        asyncio.timeout(120),  # a hang guard, not a latency claim
+        await AsyncConnection.connect(db, autocommit=True) as conn,
+    ):
+        for n in range(100):
             thread = _RandomThread(rng, f"t{n}", channels)
             await thread.insert(conn)
             ids = list(thread.parents)
-            for target in {ids[-1], *rng.sample(ids, min(len(ids), 25))}:
+            for target in {ids[-1], *rng.sample(ids, min(len(ids), 12))}:
                 expected = thread.history(target)
                 args = {
                     "thread_id": thread.name,

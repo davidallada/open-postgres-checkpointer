@@ -477,6 +477,21 @@ async def test_delta_history_reads_each_checkpoint_of_a_loop_once(
     assert history == {"a": {"writes": [("t1", "a", 1)]}}
 
 
+async def test_a_loop_back_to_the_start_finds_no_value_there(
+    ours_full: AsyncOpenPostgresCheckpointer,
+) -> None:
+    # c3 -> c1 -> c2 -> c3: the walk goes on to a newer checkpoint, c2, before it comes back
+    await _put(ours_full, config("t", "02"), "01", {}, {"a": "1"})
+    await _put(ours_full, config("t", "03"), "02", {}, {"a": "2"})
+    c3 = await _put(ours_full, config("t", "01"), "03", {"a": 5}, {"a": "3"})
+
+    async with asyncio.timeout(60):  # a hang guard, not a latency claim
+        history = await ours_full.aget_delta_channel_history(config=c3, channels=["a"])
+
+    # a history is what came before the start
+    assert history == {"a": {"writes": []}}
+
+
 async def test_an_inline_value_without_a_version_stops_the_walk_but_seeds_nothing(
     ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
 ) -> None:

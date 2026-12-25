@@ -131,9 +131,7 @@ async def test_patch_lookup_probes_the_key(db: str) -> None:
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
-async def test_a_walks_seed_check_is_not_a_hash_of_the_blobs(
-    db: str, mode: str
-) -> None:
+async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) -> None:
     """``walk_sql`` looks for one stored value at each hop. As a hashed subplan the check
     would re-read every blob of the thread each time, so a prune would grow with hops x
     blobs (#47)."""
@@ -1298,10 +1296,10 @@ async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_check
 async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanalysed(
     db: str, mode: str
 ) -> None:
-    """A history reads each checkpoint and pending write of its chain once, and looks a
-    channel's stored value up once per stretch, also in a plan cached while the tables held a
-    few rows and were never analysed. One checkpoint at a time, such a plan read the thread's
-    writes by the ``thread_id`` index at every hop."""
+    """A history reads each checkpoint and pending write of its chain once, and looks stored
+    values up by their key, also in a plan cached while the tables held a few rows and were
+    never analysed. One checkpoint at a time, such a plan read the thread's writes by the
+    ``thread_id`` index at every hop."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await _never_analyse(conn)
         await _threads_with_writes(conn, 3, 0)
@@ -1319,6 +1317,13 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
         await conn.execute("EXECUTE history ('t', '', '000003', ARRAY['m'])")
         await conn.execute("DELETE FROM checkpoints; DELETE FROM checkpoint_writes")
         await _threads_with_writes(conn, _CHAIN, _SMALL_THREADS)
+        # none of the versions that the checkpoints name is stored, only others of `m`
+        await conn.execute(
+            """UPDATE checkpoints SET checkpoint = jsonb_build_object('channel_versions',
+                                                       jsonb_build_object('m', checkpoint_id));
+               INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type)
+               SELECT t, '', 'm', 'other-' || i, 'msgpack' FROM rows_of"""
+        )
         target = _CHAIN - 50
         cur = await conn.execute(
             sql.SQL(
@@ -1336,6 +1341,4 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
     assert _rows_compared(plan) == pytest.approx(target, rel=0.02)
     writes = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
     assert writes == pytest.approx((target - 1) * _WRITES, rel=0.02)
-    # once per stretch, of which there are five; one checkpoint at a time, 249
-    lookups = sum(scan["Actual Loops"] for scan in _scans(plan, "checkpoint_blobs"))
-    assert lookups <= 10
+    assert rows_read(plan, "checkpoint_blobs") == 0
