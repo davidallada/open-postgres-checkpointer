@@ -997,7 +997,7 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
 - **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
-  whose delete collided with another transaction or was refused by a foreign key, or whose export or
+  whose file lacks a stored row because an index is damaged, whose delete collided with another transaction or was refused by a foreign key, or whose export or
   delete ran into the server's `statement_timeout` or `lock_timeout`, is left whole and listed under
   `failed`, with the reason on stderr; the exit code stays 0, and the thread does not count towards
   `--max-threads`. A full disk ends the run with exit code 1; the threads archived before it stay
@@ -1097,8 +1097,8 @@ or pending write, and a kind:
 - **Repair.** For `side-row-no-value`, see
   [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For the
   other kinds there is none: restore the thread from a backup or a bundle, or delete it. A delete
-  removes a thread's `opc_blob_patch` rows through the foreign keys, so repair those first where
-  `opc status` reports them missing.
+  removes a thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those
+  missing, that section has the order of the steps.
 
 From Python, `ext.averify` (or `verify` for the sync saver) checks up to `max_threads` threads per call:
 

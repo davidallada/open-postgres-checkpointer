@@ -21,8 +21,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   write that does not decompress now names the thread, checkpoint and task.
 - `opc archive` and `ext.aarchive_expired` keep a thread, in `failed`, when its bundle does not hold every
   row they would delete. A damaged index, as after a change of the server's collation, could hide
-  checkpoints and pending writes from the export, and the thread was deleted all the same. An export and
-  `ext.athread_digest` raise `PatchError` for a row they find in the thread but not by its key.
+  checkpoints and pending writes from the export, and the thread was deleted all the same. `opc export`,
+  `ext.aexport_thread_stream` and `ext.athread_digest` raise `PatchError` for a row they find in the
+  thread but not by its key, and for two rows with one key, which such an index can let in.
 - The adoption guide says how to repair a missing foreign key of `opc_blob_patch` that Postgres refuses
   to add because values are gone, and `opc status` points there.
 - `ext.aarchive_expired` logs why a thread failed, and `opc archive` prints it to stderr.

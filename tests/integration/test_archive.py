@@ -958,6 +958,36 @@ async def test_a_thread_with_a_row_that_a_damaged_index_misses_is_kept(
         assert store.discarded == ["t"]
 
 
+async def test_a_thread_with_two_rows_of_one_key_is_kept(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A damaged unique index lets the second one in. In two batches, each read by key finds
+    the same row: the bundle has the right number of rows, and an import refuses it."""
+    await grow(ours, "t", 2)
+    unique = "UPDATE pg_index SET indisunique = {} WHERE indexrelid = 'checkpoints_pkey'::regclass"
+    await execute(db, unique.format("false"))
+    await execute(
+        db,
+        """INSERT INTO checkpoints
+           SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
+                  checkpoint, '{"only": "here"}' FROM checkpoints LIMIT 1""",
+    )
+    await execute(db, unique.format("true"))
+    before = await counts(db, "t")
+    await backdate(db, "t")
+    monkeypatch.setattr(portability, "_STREAM_KEYS", 1)
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport((), (), ("t",), more=False)
+    assert "have one key" in caplog.text
+    assert await counts(db, "t") == before
+
+
 async def test_opc_archive_says_on_stderr_why_a_thread_was_not_archived(
     ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
 ) -> None:

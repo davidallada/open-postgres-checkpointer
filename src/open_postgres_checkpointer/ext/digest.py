@@ -148,7 +148,9 @@ async def athread_digest(
 
     Raises:
         PatchError: a value or pending write does not decode; `averify` lists them all. Or a
-            damaged index misses a row.
+            damaged index shows: a row found in the thread is not found by its key, or two
+            rows have one key. A row that such an index hides from both reads is not in the
+            digest, so it differs from one made when the index was whole.
         MigrationError: there are no checkpoint tables, or a newer version made them.
     """
     tid = str(thread_id)

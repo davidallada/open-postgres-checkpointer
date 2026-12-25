@@ -357,7 +357,7 @@ async def _delete_unchanged(
             if gone and stored != exported:
                 msg = (
                     f"its bundle holds {exported} of {stored} stored rows: an index of a "
-                    + "table is damaged, which REINDEX repairs"
+                    + "table is damaged and hides the others. REINDEX the tables"
                 )
                 raise PatchError(msg)
             deleted = gone

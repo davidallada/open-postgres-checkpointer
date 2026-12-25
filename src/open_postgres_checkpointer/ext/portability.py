@@ -866,18 +866,33 @@ def _base_key(row: DictRow) -> tuple[str, str, str] | None:
     return row["checkpoint_ns"], row["channel"], base_version
 
 
+def _named(row: DictRow, table: _KeyedTable) -> str:
+    return ", ".join(f"{c}={row[c]!r}" for c in table.key)
+
+
 async def _key_batches(
     conn: AsyncConnection[Any], table: _KeyedTable, thread_id: str
 ) -> AsyncGenerator[list[DictRow]]:
     """The table's key rows, in batches of at most ``_STREAM_KEYS`` whose rows, with each
-    base their patches name counted once, fit ``_STREAM_BATCH_BYTES`` as stored."""
+    base their patches name counted once, fit ``_STREAM_BATCH_BYTES`` as stored. Refuses a
+    second row of one key: a read by key finds only one of them."""
     async with conn.cursor(name="opc_export_keys", row_factory=dict_row) as keys:
         keys.itersize = _STREAM_KEYS
         await keys.execute(table.keys_sql, {"thread_id": thread_id})
         batch: list[DictRow] = []
         bases: set[tuple[str, str, str] | None] = set()
         held = 0
+        last: tuple[Any, ...] | None = None
         async for row in keys:
+            key = tuple(row[c] for c in table.key)
+            if key == last:
+                msg = (
+                    f"two rows of thread {thread_id!r} have one key ({_named(row, table)}): "
+                    + "the index of the primary key is damaged. Delete one of them, then "
+                    + "REINDEX the table"
+                )
+                raise PatchError(msg)
+            last = key
             base = _base_key(row)
             alone: int = row["stored"] + row.get("base_stored", 0)
             cost: int = row["stored"] if base in bases else alone
@@ -926,10 +941,10 @@ async def _fetch_whole_batch(
     rows = await _fetch_batch(cur, table, thread_id, batch)
     for key in batch:
         if tuple(key[c] for c in table.key) not in rows:
-            where = ", ".join(f"{c}={key[c]!r}" for c in table.key)
             msg = (
-                f"a stored row of thread {thread_id!r} is not found by its key ({where}): it "
-                + "is lost, or an index of its table is damaged, which REINDEX repairs"
+                f"a stored row of thread {thread_id!r} is not found by its key "
+                + f"({_named(key, table)}): it is lost, or an index of its table is damaged, "
+                + "which REINDEX repairs"
             )
             raise PatchError(msg)
     return rows
@@ -965,8 +980,10 @@ async def aexport_thread_stream(
         thread_id: Thread ID to export.
 
     Raises:
-        PatchError: a value or pending write does not decode, or a row is lost: a patch's
-            value that a checkpoint still names, or any row its table's index misses.
+        PatchError: a value or pending write does not decode, a patch's value is gone that
+            a checkpoint still names, or a damaged index shows: a row found in the thread is
+            not found by its key, or two rows have one key. A row that a damaged index hides
+            from both reads is left out without an error.
     """
     tid = str(thread_id)
     writer = _StreamWriter(tid)
