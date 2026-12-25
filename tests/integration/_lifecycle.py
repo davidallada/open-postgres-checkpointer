@@ -399,6 +399,26 @@ async def execute(
         await conn.execute(query, params)
 
 
+async def restore_blobs_table(uri: str) -> None:
+    """``checkpoint_blobs`` dropped with ``CASCADE`` and restored from a copy, as
+    docs/adoption.md warns about: our foreign keys do not come back."""
+    for statement in (
+        "CREATE TABLE backup (LIKE checkpoint_blobs INCLUDING ALL)",
+        "INSERT INTO backup SELECT * FROM checkpoint_blobs",
+        "DROP TABLE checkpoint_blobs CASCADE",
+        "ALTER TABLE backup RENAME TO checkpoint_blobs",
+        "ALTER INDEX backup_thread_id_idx RENAME TO checkpoint_blobs_thread_id_idx",
+        "ANALYZE",
+    ):
+        await execute(uri, statement)
+
+
+#: Side rows of ``opc_blob_patch`` whose value row is gone.
+LEFTOVER_SIDE_ROWS = """SELECT count(*) FROM opc_blob_patch
+    WHERE (thread_id, checkpoint_ns, channel, version) NOT IN
+          (SELECT thread_id, checkpoint_ns, channel, version FROM checkpoint_blobs)"""
+
+
 async def backdate(uri: str, thread: str) -> None:
     """The database clock, faked: the thread was last written two hours ago."""
     await execute(

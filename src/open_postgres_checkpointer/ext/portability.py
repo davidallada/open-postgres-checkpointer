@@ -333,12 +333,18 @@ def _checkpoint_row(row: DictRow) -> ExportedCheckpoint:
     )
 
 
-def _write_row(row: DictRow) -> ExportedWrite:
+def _write_row(thread_id: str, row: DictRow) -> ExportedWrite:
     """One pending write, decompressed when this saver stored it compressed."""
     typ: str | None = row["type"]
     blob: bytes = row["blob"]
     if typ is not None and typ.startswith(_patch.OUR_PREFIX):
-        typ, blob = _patch.decode(typ, blob, None, "pending write")
+        where = (
+            f"pending write (thread_id={thread_id!r}, "
+            + f"checkpoint_ns={row['checkpoint_ns']!r}, "
+            + f"checkpoint_id={row['checkpoint_id']!r}, "
+            + f"task_id={row['task_id']!r}, idx={row['idx']!r})"
+        )
+        typ, blob = _patch.decode(typ, blob, None, where)
     return ExportedWrite(
         checkpoint_ns=row["checkpoint_ns"],
         checkpoint_id=row["checkpoint_id"],
@@ -361,7 +367,8 @@ def _plain_blobs(
     for (ns, channel, base_version), group in groupby(
         batch, key=lambda r: (r["checkpoint_ns"], r["channel"], r["base_version"])
     ):
-        versions = [r["version"] for r in group]
+        # a key without a row is a side row that outlived its value: bookkeeping, not content
+        versions = [r["version"] for r in group if (ns, channel, r["version"]) in rows]
         encoded: dict[_patch.Key, _patch.Encoded] = {}
         if (base := rows.get((ns, channel, base_version))) is not None:
             encoded[thread_id, ns, channel, base_version] = _patch.Encoded(
@@ -395,7 +402,7 @@ def _build_export(
         thread_id=thread_id,
         checkpoints=tuple(map(_checkpoint_row, cp_rows)),
         blobs=tuple(_plain_blobs(thread_id, blob_rows, stored)),
-        writes=tuple(map(_write_row, write_rows)),
+        writes=tuple(_write_row(thread_id, r) for r in write_rows),
     )
 
 
@@ -762,18 +769,11 @@ class _StreamWriter:
         few stored bytes can decode to many, so the bytes that count are the decoded ones:
         they bound the output and how long one call runs."""
         out: list[bytes] = []
-        if not any(self._counts.values()):
-            out.append(
-                self._record(
-                    {
-                        "kind": "thread",
-                        "format_version": _STREAM_FORMAT_VERSION,
-                        "thread_id": self._thread_id,
-                    }
-                )
-            )
         stop = self._fed + _STREAM_BATCH_BYTES
         for row in rows:
+            if not any(self._counts.values()):  # none before a first row
+                header = {"kind": "thread", "format_version": _STREAM_FORMAT_VERSION}
+                out.append(self._record({**header, "thread_id": self._thread_id}))
             out.append(self._row(row))
             if self._fed >= stop:
                 return b"".join(out), True
@@ -822,11 +822,11 @@ def _plain_checkpoints(
 
 
 def _plain_writes(
-    _thread_id: str,
+    thread_id: str,
     _batch: Sequence[DictRow],
     rows: Mapping[tuple[Any, ...], DictRow],
 ) -> Iterator[ExportedWrite]:
-    return map(_write_row, rows.values())
+    return (_write_row(thread_id, r) for r in rows.values())
 
 
 _STREAM_TABLES: Final = (

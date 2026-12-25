@@ -92,9 +92,7 @@ def _hash_batch(
     batch: Sequence[DictRow],
     rows: Mapping[tuple[Any, ...], DictRow],
 ) -> list[bytes]:
-    # a key without a row is a side row that outlived its value: bookkeeping, not content
-    stored = [key for key in batch if tuple(key[c] for c in table.key) in rows]
-    return [_row_hash(row) for row in table.decode(thread_id, stored, rows)]
+    return [_row_hash(row) for row in table.decode(thread_id, batch, rows)]
 
 
 def _digest(hashes: list[bytes]) -> str | None:

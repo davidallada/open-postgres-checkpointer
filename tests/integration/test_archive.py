@@ -29,11 +29,13 @@ from open_postgres_checkpointer.ext import (
     aexport_thread,
     aimport_thread_stream,
     archive_expired,
+    athread_digest,
     portability,
 )
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
+    LEFTOVER_SIDE_ROWS,
     META,
     backdate,
     big_graph,
@@ -47,6 +49,7 @@ from ._lifecycle import (
     put_checkpoint,
     read_back,
     read_config,
+    restore_blobs_table,
     root_ids,
     run_turns,
     tagged,
@@ -860,3 +863,23 @@ async def test_opc_archive_leaves_no_file_of_a_failed_export(
     assert summary["failed"] == ["t"]
     assert list(tmp_path.iterdir()) == []
     assert len(await root_ids(db, "t")) == 2
+
+
+async def test_a_thread_with_leftover_side_rows_is_archived(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``checkpoint_blobs`` restored without our keys, then pruned."""
+    await grow(ours, "t", 5)
+    await restore_blobs_table(db)
+    await ours.aprune(["t"])
+    ((leftovers,),) = await fetch(db, LEFTOVER_SIDE_ROWS)
+    assert leftovers > 0
+    digest = await athread_digest(ours, "t")
+    await backdate(db, "t")
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport(("t",), (), (), more=False)
+    await aimport_thread_stream(ours, [store.bundles["t"]], target_thread_id="back")
+    assert await athread_digest(ours, "back") == digest is not None

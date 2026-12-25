@@ -31,12 +31,14 @@ from open_postgres_checkpointer.ext import (
     aexport_thread_stream,
     aimport_thread,
     aimport_thread_stream,
+    athread_digest,
     export_thread_stream,
     import_thread_stream,
     portability,
 )
 
 from ._lifecycle import (
+    LEFTOVER_SIDE_ROWS,
     META,
     barrier,
     big_graph,
@@ -44,10 +46,12 @@ from ._lifecycle import (
     counts,
     execute,
     fetch,
+    grow,
     install_barrier,
     messages,
     new_checkpoint,
     read_back,
+    restore_blobs_table,
     run_turns,
 )
 from .conftest import _new_database, _subgraph_graph
@@ -582,3 +586,73 @@ async def test_a_batch_of_tiny_rows_is_bounded_by_their_number(
 
     assert len(rows["write"]) == 90
     assert sizes == [1, 20, 20, 20, 20, 10]
+
+
+# ── side rows without their value, and damage that must still be refused ────────────────
+
+
+async def test_a_side_row_that_outlived_its_value_is_left_out(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await grow(ours, "t", 5)
+    await restore_blobs_table(db)
+    await ours.aprune(["t"])
+    ((leftovers,),) = await fetch(db, LEFTOVER_SIDE_ROWS)
+    assert leftovers > 0
+
+    data = b"".join([c async for c in aexport_thread_stream(ours, "t")])
+    await aimport_thread_stream(ours, [data], target_thread_id="copy")
+
+    digest = await athread_digest(ours, "t")
+    assert await athread_digest(ours, "copy") == digest is not None
+
+
+async def test_a_thread_of_nothing_but_leftover_side_rows_streams_nothing(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await grow(ours, "t", 5)
+    await restore_blobs_table(db)
+    await ours.adelete_thread("t")
+    ((leftovers,),) = await fetch(db, LEFTOVER_SIDE_ROWS)
+    assert leftovers > 0
+
+    assert [c async for c in aexport_thread_stream(ours, "t")] == []
+
+
+async def test_a_patch_whose_base_is_gone_is_still_refused(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await grow(ours, "t", 5)
+    await restore_blobs_table(db)
+    await execute(
+        db,
+        """DELETE FROM checkpoint_blobs
+           WHERE version IN (SELECT base_version FROM opc_blob_patch)""",
+    )
+
+    with pytest.raises(PatchError, match="base row was not found"):
+        await _collect(aexport_thread_stream(ours, "t"))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["v1", "stream"])
+async def test_an_export_names_the_pending_write_that_does_not_decompress(
+    ours: AsyncOpenPostgresCheckpointer, db: str, stream: bool
+) -> None:
+    await grow(ours, "t", 1)
+    head = await ours.aget_tuple(config("t"))
+    assert head is not None
+    await ours.aput_writes(head.config, [("m", "w" * 4000)], "task-1")
+    await execute(db, "UPDATE checkpoint_writes SET blob = 'x' WHERE type LIKE 'opc:%'")
+
+    where = (
+        "thread_id='t', checkpoint_ns='', checkpoint_id='.+', task_id='task-1', idx=0"
+    )
+
+    async def export() -> None:
+        if stream:
+            await _collect(aexport_thread_stream(ours, "t"))
+        else:
+            await aexport_thread(ours, "t")
+
+    with pytest.raises(PatchError, match=where):
+        await export()
