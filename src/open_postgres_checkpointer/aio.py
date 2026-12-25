@@ -118,6 +118,7 @@ from psycopg.types.numeric import Int4, Int8
 from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
 
 from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer._bridge import SyncMethods
 from open_postgres_checkpointer._errors import (
     CheckpointerError,
     PatchError,
@@ -402,7 +403,7 @@ class _Value:
     raw: bytes
 
 
-class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
+class AsyncOpenPostgresCheckpointer(SyncMethods):
     """A LangGraph checkpointer on upstream ``langgraph-checkpoint-postgres``'s tables.
 
     Each operation takes its own connection from ``pool``; nothing serialises the saver.
@@ -412,9 +413,14 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     (``opc_migrations``), and raises [`MigrationError`][open_postgres_checkpointer.MigrationError]
     unless both are at the heads this saver knows; ``setup()`` brings a database there.
 
-    Async only: the synchronous methods are the base class's, which raise
-    ``NotImplementedError``; [`OpenPostgresCheckpointer`][open_postgres_checkpointer.OpenPostgresCheckpointer]
-    is the sync saver.
+    The synchronous methods (``get_tuple``, ``list``, ``put`` and the rest) are for other threads
+    than the event loop's, such as the one LangGraph runs a plain ``def`` node or tool of an async
+    graph in: a graph called there with ``subgraph.invoke()`` inherits this saver. Each runs its async
+    twin on the event loop of the saver's async calls and waits for it. They raise
+    [`CheckpointerError`][open_postgres_checkpointer.CheckpointerError] on that loop's own thread,
+    where the wait would never end, and when the loop is not running
+    ([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)). Code without an event loop uses
+    [`OpenPostgresCheckpointer`][open_postgres_checkpointer.OpenPostgresCheckpointer].
 
     Patches are on by default. ``full_copies_only=True`` writes only rows
     upstream's saver can read, and still reads patches: a fleet deploys with it everywhere,
@@ -538,6 +544,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if self._codec_state.closed:
             msg = "this AsyncOpenPostgresCheckpointer is closed"
             raise CheckpointerError(msg)
+        self._saver_loop.remember()
         return self
 
     async def __aexit__(
@@ -703,6 +710,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                 setup(), or waiting for a table an open transaction holds.
         """
         self._check_open()
+        self._saver_loop.remember()
         # Not _connection: its ledger check refuses a database that is behind, which is
         # the database this method is for.
         async with self.pool.connection() as conn:
@@ -714,6 +722,7 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     async def _connection(self) -> AsyncGenerator[AsyncConnection[Any]]:
         """A pooled autocommit connection; the saver's first one also checks the ledgers."""
         self._check_open()
+        self._saver_loop.remember()
         async with self.pool.connection() as conn:
             _connection.require_autocommit(conn)
             if not self._codec_state.migrations_checked:

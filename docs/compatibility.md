@@ -43,6 +43,13 @@ The promise covers the tables and `from_conn_string`, not upstream's constructor
 | `pipe=` | Not accepted; a put is already one statement |
 | `PostgresSaver(conn)` or `PostgresSaver(pool)` | `TypeError`. Use `OpenPostgresCheckpointer.from_conn_string(conn_string)`; it opens its own pool |
 
+## Synchronous calls
+
+Both savers have every synchronous method of `BaseCheckpointSaver`. On `AsyncOpenPostgresCheckpointer`
+they work from any thread but the event loop's, as on `AsyncPostgresSaver`, and raise
+`CheckpointerError` where they cannot work, not `asyncio.InvalidStateError`
+([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)). `setup()` is a coroutine there, as upstream's is.
+
 ## Versions
 
 The saver targets `langgraph-checkpoint-postgres` 3.2.0 and 3.3.0, whose tables and migrations are

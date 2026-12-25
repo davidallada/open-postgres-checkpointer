@@ -246,6 +246,11 @@ property through the sync saver's own methods, with tests of what only the sync 
 graph, puts from many threads on one read, the sync listing, and the loop's thread ending with the
 saver.
 
+The async saver has the same synchronous methods for the worker threads of an async application
+(`_bridge.py`). They run on the application's loop, which the saver does not own, so they refuse a call
+on that loop's own thread and stop waiting when the loop stops
+([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)).
+
 ## 10. Known limits
 
 1. **The saving depends on the writer holding the base.** After the run's own read on a fresh

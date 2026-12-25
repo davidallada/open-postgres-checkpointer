@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A plain `def` node or tool of an async graph can call `subgraph.invoke()`, and
+  `asyncio.to_thread(graph.get_state, config)` works, on `AsyncOpenPostgresCheckpointer` as on
+  `AsyncPostgresSaver`. Its synchronous methods raised a `NotImplementedError` without a message. They
+  still raise on the event loop's own thread, now with an error that names the method to await
+  ([ADR-0083](docs/adr/0083-sync-calls-on-the-async-saver.md)).
 - `OpenPostgresCheckpointer(pool)`, the form `PostgresSaver` takes, raises a `TypeError` that names
   `from_conn_string`. It named two missing internal arguments.
 - `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later

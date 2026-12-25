@@ -41,7 +41,7 @@ _OPS = [
 ]
 
 
-@pytest.fixture(params=["async", "sync"])
+@pytest.fixture(params=["async", "sync", "threads"])
 async def tier_saver(
     db: str, full_copies: bool, request: Any
 ) -> AsyncIterator[AsyncOpenPostgresCheckpointer | AsAsync]:
@@ -54,7 +54,8 @@ async def tier_saver(
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, full_copies_only=full_copies
     ) as saver:
-        yield saver
+        # "threads": the async saver's synchronous methods, called from worker threads
+        yield AsAsync(saver) if request.param == "threads" else saver
 
 
 def _newest(keys: set[tuple[str, str]], n: int) -> set[tuple[str, str]]:
