@@ -12,6 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   value is gone, as a restore without the foreign keys and a later prune leave it. The export raised
   `KeyError`, and `opc archive` failed on that thread on every run. The export error for a pending
   write that does not decompress now names the thread, checkpoint and task.
+- `opc status` gives a repair that works for a missing foreign key of `opc_blob_patch`: it first
+  deletes the side rows whose value is gone, which made Postgres refuse the key.
 - `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
   run had called the subgraph, its next call began from nothing, and one already going on from it could lose
   its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest
