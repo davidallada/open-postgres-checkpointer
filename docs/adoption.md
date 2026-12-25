@@ -296,6 +296,10 @@ def stream_turn(thread_id: str):
 
 Elsewhere, read a stream to its end or open it with `contextlib.closing`.
 
+The endpoint above works with either saver. With the async one, never leave the close out: a stream
+closed on the event loop's own thread hangs the application if it still has a checkpoint to store,
+because storing it needs that loop. The same happens with LangGraph's `AsyncPostgresSaver`.
+
 Close an async stream too. After a `break` out of `graph.astream()`, the abandoned stream is still a
 run, and an immediate next run on the thread can be refused with `ThreadConflictError`:
 
@@ -351,6 +355,12 @@ refuses calls in child processes with `CheckpointerError`.
   they need to avoid executing the losing node before its write is refused.
 - **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
   them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
+- **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
+  `subgraph.invoke()`, and `asyncio.to_thread(graph.get_state, config)` works, as with
+  `AsyncPostgresSaver`. On the event loop's own thread every synchronous method raises
+  `CheckpointerError` and names the method to await; upstream's `put` and `put_writes` hang there, and
+  its other methods raise `asyncio.InvalidStateError`
+  ([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)).
 - **Expiry.** The saver starts no background task. Call `asweep_expired(idle_for)` (or
   `sweep_expired` on the sync saver) on a schedule: it deletes whole threads that no root put or
   fenced root write of ours touched for `idle_for`, on the database's clock. Make `idle_for` longer

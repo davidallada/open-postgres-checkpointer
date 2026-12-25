@@ -1,6 +1,7 @@
-"""The sync saver behind the async interface, so scenarios written against the async one
-(upstream's conformance suite, which is async only, and the lifecycle property) run through
-the sync saver's own methods (docs/architecture.md §9)."""
+"""A saver's synchronous methods behind the async interface, so scenarios written against the
+async one (upstream's conformance suite, which is async only, and the lifecycle property) run
+through the sync saver's own methods (docs/architecture.md §9), or through the async saver's
+from worker threads."""
 
 from __future__ import annotations
 
@@ -21,13 +22,18 @@ if TYPE_CHECKING:
         DeltaChannelHistory,
     )
 
-    from open_postgres_checkpointer import OpenPostgresCheckpointer
+    from open_postgres_checkpointer import (
+        AsyncOpenPostgresCheckpointer,
+        OpenPostgresCheckpointer,
+    )
 
 
 class AsAsync(BaseCheckpointSaver[str]):
-    """Each async method calls the sync saver's method on a worker thread."""
+    """Each async method calls the saver's synchronous method on a worker thread."""
 
-    def __init__(self, saver: OpenPostgresCheckpointer) -> None:
+    def __init__(
+        self, saver: OpenPostgresCheckpointer | AsyncOpenPostgresCheckpointer
+    ) -> None:
         super().__init__(serde=saver.serde)
         self.saver = saver
 

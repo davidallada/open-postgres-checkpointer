@@ -135,6 +135,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |
 | [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed (extended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
 | [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Proposed |
+| [0083](0083-sync-calls-on-the-async-saver.md) | The async saver answers synchronous calls from other threads | Accepted |
 | [0084](0084-tcp-user-timeout-default.md) | `tcp_user_timeout` bounds a host that vanishes before a statement is sent | Accepted |
 | [0085](0085-resend-once-at-read-committed.md) | A statement that loses to another transaction is sent once more at READ COMMITTED | Proposed |
 | [0086](0086-values-jsonb-refuses-go-to-blobs.md) | Text with a NUL and floats that are not finite are stored as blobs | Proposed |

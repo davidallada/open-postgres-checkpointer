@@ -1,5 +1,6 @@
 """Arguments the saver's prune and sweep refuse before they send a statement: each saver
-here sits on a pool with no connections."""
+here sits on a pool with no connections. And the sync saver's constructor, called as
+upstream's is."""
 
 from __future__ import annotations
 
@@ -8,7 +9,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+)
 from open_postgres_checkpointer.ext import aseed_thread_heads
 
 from .conftest import OpenPool
@@ -16,6 +20,14 @@ from .conftest import OpenPool
 if TYPE_CHECKING:
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"serde": None}])
+def test_the_sync_saver_built_from_a_pool_names_from_conn_string(
+    kwargs: dict[str, Any],
+) -> None:
+    with pytest.raises(TypeError, match=r"from_conn_string.*not from OpenPool"):
+        OpenPostgresCheckpointer(cast("Any", OpenPool()), **kwargs)
 
 
 async def test_asweep_expired_rejects_negative_idle_for() -> None:

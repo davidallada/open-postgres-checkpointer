@@ -41,7 +41,15 @@ The promise covers the tables and `from_conn_string`, not upstream's constructor
 | `AsyncPostgresSaver(pool)` | `AsyncOpenPostgresCheckpointer(pool)`; the pool's connections must be in autocommit mode |
 | `AsyncPostgresSaver(conn)`, one `AsyncConnection` | `TypeError`. Use `from_conn_string(conn_string, max_size=1)` |
 | `pipe=` | Not accepted; a put is already one statement |
-| `PostgresSaver(conn)` or `PostgresSaver(pool)` | `OpenPostgresCheckpointer.from_conn_string(conn_string)` only; it opens its own pool |
+| `PostgresSaver(conn)` or `PostgresSaver(pool)` | `TypeError`. Use `OpenPostgresCheckpointer.from_conn_string(conn_string)`; it opens its own pool |
+
+## Synchronous calls
+
+Both savers have every synchronous method of `BaseCheckpointSaver` but `get_transcript`, whose
+`TranscriptChannel` is not supported. On `AsyncOpenPostgresCheckpointer`
+they work from any thread but the event loop's, as on `AsyncPostgresSaver`, and raise
+`CheckpointerError` where they cannot work, not `asyncio.InvalidStateError`
+([ADR-0083](adr/0083-sync-calls-on-the-async-saver.md)). `setup()` is a coroutine there, as upstream's is.
 
 ## Versions
 

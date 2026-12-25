@@ -27,6 +27,9 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from open_postgres_checkpointer import aio as _aio
+from open_postgres_checkpointer._bridge import Exit as _Exit
+from open_postgres_checkpointer._bridge import drain as _drain
+from open_postgres_checkpointer._bridge import next_page as _next_page
 from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer.aio import (
@@ -63,7 +66,6 @@ if TYPE_CHECKING:
     from open_postgres_checkpointer.aio import SweepReport
 
 _T = TypeVar("_T")
-_DONE: Final = object()
 #: How long leaving the block waits for calls other threads still have running before it
 #: cancels them, and then between two cancellations. psycopg gives its request to the
 #: server to cancel a statement as long: cancelled again before that, it drops the request
@@ -106,9 +108,18 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     def __init__(
         self,
         saver: AsyncOpenPostgresCheckpointer,
-        loop: asyncio.AbstractEventLoop,
-        gate: _LoopGate,
+        loop: asyncio.AbstractEventLoop | None = None,
+        gate: _LoopGate | None = None,
+        **_: object,
     ) -> None:
+        # upstream's form: a connection or a pool, and maybe serde=
+        if loop is None or gate is None:
+            msg = (
+                "build the sync saver with OpenPostgresCheckpointer.from_conn_string("
+                f"conn_string), not from {type(saver).__name__}: it opens its own pool, on "
+                "an event loop of its own"
+            )
+            raise TypeError(msg)
         super().__init__(serde=saver.serde)
         self._saver = saver
         self._loop = loop
@@ -222,18 +233,16 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         connection is back in the pool. Where waiting could deadlock, the close is only
         scheduled."""
         exhausted = False
+
+        def hop() -> tuple[list[_T], bool, Exception | None]:
+            nonlocal exhausted
+            # Read _LIST_PAGE_SIZE dynamically so tests monkeypatching it stay aligned.
+            page = self._run(_next_page(agen, _aio._LIST_PAGE_SIZE))  # pyright: ignore[reportPrivateUsage]
+            exhausted = page[1]
+            return page
+
         try:
-            while not exhausted:
-                # Read _LIST_PAGE_SIZE dynamically so tests monkeypatching it stay aligned.
-                page, exhausted, error = self._run(
-                    _next_page(agen, _aio._LIST_PAGE_SIZE)  # pyright: ignore[reportPrivateUsage]
-                )
-                yield from page
-                if error is not None:
-                    try:
-                        raise error
-                    finally:
-                        del error  # its traceback holds this frame, and so the page
+            yield from _drain(hop)
         finally:
             if (
                 not exhausted
@@ -358,16 +367,6 @@ class _LoopGate:
         self.closing = False
         self.in_call: set[int] = set()  # threads making a call, by ident
         self.calls: set[asyncio.Task[Any]] = set()  # used on the loop's thread only
-
-
-class _Exit(Exception):
-    """Brings the ``SystemExit`` or ``KeyboardInterrupt`` of the caller's own code, such as
-    an iterator it passed in, to the caller. Raised in a task, either would end the loop's
-    thread, and no call would ever return."""
-
-    def __init__(self, exit_: BaseException) -> None:
-        super().__init__(repr(exit_))  # what the pool logs
-        self.exit = exit_
 
 
 def _contain_exits(pool_kwargs: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -561,21 +560,3 @@ async def _closed(aclose: Callable[[], Coroutine[Any, Any, None]]) -> None:
     """``aclose()``, called on the loop only. What it returns must not be made and then
     dropped by a refused call: from Python 3.13 on, that starts closing the generator."""
     await aclose()
-
-
-async def _next_page(
-    agen: AsyncIterator[_T], size: int
-) -> tuple[list[_T], bool, Exception | None]:
-    """Pull up to ``size`` items from ``agen`` in one hop to the event loop without
-    prefetching past ``size``: the items, whether ``agen`` has ended, and the error that
-    ended it, which the caller gets after the items read before it."""
-    page: list[_T] = []
-    for _ in range(size):
-        try:
-            item = await anext(agen, _DONE)
-        except Exception as e:
-            return page, True, e
-        if item is _DONE:
-            return page, True, None
-        page.append(cast("_T", item))
-    return page, False, None
