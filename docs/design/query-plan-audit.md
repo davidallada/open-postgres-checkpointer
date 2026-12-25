@@ -127,7 +127,8 @@ Seven statements look a row up by the thread plus a join column, at each hop of 
 each row of a batch:
 
 - `walk_sql`'s hop, behind `DELTA_HISTORY_LATEST_SQL`, `DELTA_HISTORY_BY_ID_SQL` and
-  `RETAIN_CHAINS_SQL`;
+  `RETAIN_CHAINS_SQL` (the first two have a walk of their own since
+  [ADR-0089](../adr/0089-delta-history-reads-stretches.md));
 - `_channel_history_sql`'s `walk` and `chain` CTEs;
 - `FORK_THREAD_SQL`'s `root_walk` and `sub_walk`;
 - `REHYDRATE_PATCHES_SQL`'s two value lookups.

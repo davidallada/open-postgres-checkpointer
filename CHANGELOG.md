@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Reading the history of a `DeltaChannel` thread costs Postgres much less when the channel's last stored
+  value is many checkpoints back, as for the files of a Deep Agent, and a new database no longer reads
+  every pending write of the thread at each step until its tables are analysed. What is read back and what
+  is stored do not change ([ADR-0089](docs/adr/0089-delta-history-reads-stretches.md)).
+
 ### Fixed
 
 - `opc status` and `ext.aget_status` fail with `privilege_missing` when the role may write some of the
