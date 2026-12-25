@@ -749,8 +749,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   contains the object, through `ext.adelete_threads_matching`. `--yes` and `--dry-run` work as above.
 - `opc threads [CONNINFO]` — lists threads, newest first, for the commands that need a thread ID
   (`--filter`, `--limit`, `--before`, `--json`, `--prepare-threshold {N|none}`). It changes nothing.
-- `opc calibrate [...]` — forwards directly to `opc-calibrate`.
-- `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+- `opc calibrate [...]` — forwards directly to `opc-calibrate` (which takes `--prepare-threshold {N|none}`).
+- `opc rehydrate [...]` — forwards directly to `opc-rehydrate` (which takes `--prepare-threshold {N|none}`).
 - `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
   per channel (`--json`, `--prepare-threshold {N|none}`; see
   [below](#finding-what-holds-the-disk-opc-usage)).
@@ -1344,7 +1344,8 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   ([psycopg](https://www.psycopg.org/psycopg3/docs/advanced/prepare.html#using-prepared-statements-with-pgbouncer)).
   `from_conn_string`'s defaults are tested through PgBouncer 1.26.1 with such a libpq (the test
   skips this case on an older one), and fail with `max_prepared_statements = 0`. Not tested:
-  older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`.
+  older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`, and
+  `--prepare-threshold none` to the commands that connect, `opc rehydrate` and `opc compact` included.
 - **Run `setup()` on a direct connection.** Its migration lock is a session lock
   ([Advisory locks](#advisory-locks)), and in transaction mode the unlock can reach another
   server connection than the one holding it. When that happens `setup()` logs a warning; the lock

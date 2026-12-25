@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `opc rehydrate`, `opc compact` and `opc calibrate` take `--prepare-threshold`, as the other commands
+  do. Behind a PgBouncer that keeps no prepared statements they failed with `prepared statement
+  "_pg3_0" already exists`, so there was no way to roll back through it.
 - Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
   puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
   after each checkpoint that takes longer.

@@ -1637,6 +1637,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "or .pgpass (avoids putting credentials in process arguments)"
         ),
     )
+    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--max-threads",
         type=int,
@@ -1686,6 +1687,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="emit the full calibration report as JSON",
     )
     args = parser.parse_args(argv)
+    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
     if args.max_threads < 1:
         parser.error("--max-threads must be at least 1")
     if args.max_bytes < 1:
@@ -1702,6 +1704,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             active_threads=args.active_threads,
             thread_ids=args.thread_ids,
             thread_query=args.thread_query,
+            conn_kwargs=conn_kwargs,
         )
     except (CheckpointerError, psycopg.Error, ValueError) as e:
         sys.stderr.write(f"calibrate: {e}\n")

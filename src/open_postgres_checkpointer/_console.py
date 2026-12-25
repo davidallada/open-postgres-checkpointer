@@ -10,12 +10,13 @@ import sys
 from contextlib import contextmanager, suppress
 from io import TextIOWrapper
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
 if TYPE_CHECKING:
+    from argparse import ArgumentParser, Namespace
     from collections.abc import Generator
 
 #: Exit code of a command whose reader closed the pipe: the one a shell gives a command that
@@ -24,6 +25,46 @@ CLOSED_PIPE: Final = 141
 #: A URI's hosts, ports and database name. The user and password before them end at the first
 #: "@", unless a "/" comes first: then libpq reads none.
 _AFTER_PASSWORD: Final = re.compile(r"postgres(?:ql)?://(?:[^@/]*@)?([^?]*)")
+
+
+def add_prepare_threshold(parser: ArgumentParser) -> None:
+    parser.add_argument(
+        "--prepare-threshold",
+        default=None,
+        metavar="{N|none}",
+        help=(
+            "prepared-statement threshold passed to psycopg: a non-negative integer or "
+            "'none' to disable prepared statements (e.g. behind older PgBouncer in "
+            "transaction mode; default: psycopg/saver default 0)"
+        ),
+    )
+
+
+def _parse_prepare_threshold(raw: str) -> int | None:
+    """Parse ``--prepare-threshold`` as ``'none'`` or a non-negative integer."""
+    text = raw.strip().lower()
+    if text == "none":
+        return None
+    if text.isascii() and text.isdigit():
+        return int(text)
+    msg = (
+        f"invalid --prepare-threshold value {raw!r}: "
+        "expected 'none' or a non-negative integer"
+    )
+    raise ValueError(msg)
+
+
+def conn_kwargs_from_args(
+    args: Namespace, parser: ArgumentParser
+) -> dict[str, Any] | None:
+    """The ``conn_kwargs`` that ``--prepare-threshold`` asks for, None without it."""
+    if args.prepare_threshold is None:
+        return None
+    try:
+        threshold = _parse_prepare_threshold(args.prepare_threshold)
+    except ValueError as e:
+        parser.error(str(e))
+    return {"prepare_threshold": threshold}
 
 
 def check_conninfo(conninfo: str) -> None:
