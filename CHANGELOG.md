@@ -74,8 +74,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   default:** values stored by earlier releases are encrypted with that default, and are now read with the
   caller's key. Before you upgrade, let the cipher's `decrypt` try the default key when the caller's does
   not fit: by the cipher name it is given, if that names the key, or when the authentication of an
-  authenticated cipher such as AES-GCM fails. Keep it until those threads are deleted. A cipher whose key
-  is fixed when it is created is not affected.
+  authenticated cipher such as AES-GCM fails. Keep it until those threads are deleted. Then replace all
+  processes at once, not one by one: an earlier release decrypts values with the default key only, so it
+  cannot read a thread this one has written, also after you go back to it and with `full_copies_only=True`.
+  Only a `decrypt` that finds the key by the cipher name alone works on both. A cipher whose key is fixed
+  when it is created is not affected.
 - Graphs run on a database or role whose `default_transaction_isolation` is `repeatable read` or
   `serializable`. A run's own saves met at the same row, and about half of the runs failed with
   `psycopg.errors.SerializationFailure`. The statement that lost is now sent once more, at
@@ -84,8 +87,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saved when the rewind began.
 - A plain channel can hold text with a NUL character, `NaN` or an infinity. The save failed with
   `psycopg.errors.UntranslatableCharacter` or `InvalidTextRepresentation`, and so did every resume. A
-  thread stuck on such a value goes on at its next resume. `langgraph-checkpoint-postgres` reads what is
-  stored, but still cannot save such a value itself
+  thread stuck on such a value goes on at its next resume. `langgraph-checkpoint-postgres` reads such a
+  value where it reads this saver's others (`full_copies_only=True`, or after `rehydrate`), but still cannot
+  save one itself
   ([ADR-0086](docs/adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 
 ## [1.5.2] - 2026-12-24

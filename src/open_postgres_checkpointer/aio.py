@@ -329,8 +329,9 @@ class _CodecState:
 
 
 def _fits_jsonb(value: str | float) -> bool:
-    """Whether jsonb can hold ``value``: it takes no NUL character and no NaN or infinity
-    (ADR-0086)."""
+    """Whether ``value`` stays in the checkpoint's jsonb, which takes no NUL character and no
+    NaN or infinity (ADR-0086). It takes no lone surrogate either, but the serializer would
+    store that as ``?``, so such a save fails as it does upstream."""
     if isinstance(value, str):
         return "\0" not in value
     return not isinstance(value, float) or isfinite(value)

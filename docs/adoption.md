@@ -13,7 +13,8 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
 - Any `default_transaction_isolation`. Where it is `repeatable read` or `serializable`, a save that
   loses to another one on the same thread is sent once more, at `read committed`
-  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)).
+  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)). A copy of a thread that a run is writing to can
+  still raise `psycopg.errors.SerializationFailure` there and stores nothing: call it again.
 - A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
   and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
   `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`
@@ -1383,7 +1384,9 @@ once, from one process, then replace the replicas; until a replica is replaced, 
 raises `MigrationError`. Whenever replicas that cannot read our rows are still running
 (upstream's saver, or a release of ours that does not know a newer format), deploy the new one
 with `full_copies_only=True` first. In that mode every row it writes is upstream's, which every
-version reads; drop the flag once no such replica is left.
+version reads; drop the flag once no such replica is left. That does not help an encrypting serializer
+whose key comes from a `ContextVar`: releases up to 1.5.2 read stored values with the variable's default
+key only, so replace those replicas all at once (see the changelog).
 
 ## Advisory locks
 
