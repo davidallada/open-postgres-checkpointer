@@ -73,7 +73,7 @@ never-analysed `W-delta-nostats` workload). **Provenance:** a clean commit, an u
 **Where to run it.** The dev host is shared with other sessions and their dev containers, and is
 often IO-contended ([`.wiki/dev-host-benchmarks-io-contended.md`](.wiki/dev-host-benchmarks-io-contended.md)).
 When a Coder MCP connector is available (the `coder-workspaces` skill), prefer an isolated
-ephemeral workspace: template `agent` with `docker: "true"`, the public repo as `git_repo`, a clean
+ephemeral workspace: template `agent-kata` (a microVM with Docker), the public repo as `git_repo`, a clean
 checkout of each commit, `uv sync --all-groups`, then the run, detached, with a manifest and a
 collector ([benchmarks/README.md](benchmarks/README.md#detached-runs-on-coder)): start it and hand
 back rather than wait. Run one commit at a time, bring each `benchmarks/results/<run>/` directory
