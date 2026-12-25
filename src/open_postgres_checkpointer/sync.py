@@ -89,6 +89,22 @@ def _collecting() -> bool:
     return list(_gc_phases)[-1] == "start"
 
 
+#: Why a saver is not opened, or a call not made, once gevent has patched Python.
+_UNDER_GEVENT: Final = (
+    "gevent has patched Python's threads, or the select or queue module, and under it this "
+    "saver would never answer: it runs an event loop in a thread of its own. Use it in a "
+    "process that gevent does not patch, such as one of gunicorn's gthread workers"
+)
+
+
+def _gevent_patched(*modules: str) -> bool:
+    """Whether gevent has patched one of ``modules``, asked without importing gevent."""
+    monkey = sys.modules.get("gevent.monkey")
+    # not there yet while another thread imports it
+    patched = getattr(monkey, "is_module_patched", None)
+    return patched is not None and any(map(patched, modules))
+
+
 class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     """The synchronous saver:
     [`AsyncOpenPostgresCheckpointer`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer]'s
@@ -174,6 +190,8 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         `SystemExit` raised in `configure`, `reset` or `reconnect_failed`, which run outside any
         call, does not end the program: the pool logs it, as any other error there.
         """
+        if _gevent_patched("threading", "select", "queue"):
+            raise CheckpointerError(_UNDER_GEVENT)
         creator_pid = os.getpid()
         loop = new_event_loop()
         gate = _LoopGate()
@@ -220,6 +238,11 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             # the loop's thread did not survive fork, and the pool's sockets are the parent's
             msg = "this OpenPostgresCheckpointer was created before a fork: create it after fork"
             raise CheckpointerError(msg)
+        # Patched since the block was opened, as gunicorn does after its post_fork hook. The
+        # loop goes on with the select and queue it has.
+        if _gevent_patched("threading"):
+            coro.close()
+            raise CheckpointerError(_UNDER_GEVENT)
         thread = threading.get_ident()
         self._gate.in_call.add(thread)
         try:
@@ -499,8 +522,13 @@ def _leave(
 ) -> None:
     """End the calls still running, exit the async block and end the loop's ``thread``.
     A block that garbage collection ``collected`` is closed without waiting, since this
-    thread may hold a lock the loop needs: ``_run_loop`` does the rest."""
-    if collected or threading.current_thread() is thread:
+    thread may hold a lock the loop needs: ``_run_loop`` does the rest. So it does once gevent
+    has patched threads: this one would wait forever."""
+    if (
+        collected
+        or threading.current_thread() is thread
+        or _gevent_patched("threading")
+    ):
         loop.call_soon_threadsafe(loop.stop)
         return
     closer = _LoopGate()  # the saver's own refuses calls from here on

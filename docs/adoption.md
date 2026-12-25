@@ -344,6 +344,10 @@ Create the sync saver **after** process fork (for example in a Gunicorn `post_fo
 `worker_process_init` hook), never in a pre-fork master process: a saver created before `fork()`
 refuses calls in child processes with `CheckpointerError`.
 
+The sync saver does not work under gevent (`gunicorn -k gevent`), which turns every thread into one: it
+raises `CheckpointerError` when it is opened there, and at the first call when gevent patches later, as
+it does after `post_fork`. Use threads instead: `gunicorn -k gthread --threads 8`.
+
 ## Behaviour that differs from upstream's saver
 
 - **Two runs on one thread.** When a second run claims or moves a thread on after a run read it,

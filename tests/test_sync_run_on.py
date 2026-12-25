@@ -20,6 +20,7 @@ from open_postgres_checkpointer import CheckpointerError, OpenPostgresCheckpoint
 from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer.sync import (
     _end_calls,
+    _leave,
     _LoopGate,
     _run_loop,
     _run_on,
@@ -317,6 +318,62 @@ def test_a_call_made_while_the_loops_thread_closes_the_pool_is_refused() -> None
     loop.call_soon(loop.stop)
     _run_loop(loop, gate, stack)
     assert refused == [True]
+
+
+def _patched_by_gevent(monkeypatch: pytest.MonkeyPatch, *modules: str) -> None:
+    """Make ``gevent.monkey``, which the project does not install, say it patched these."""
+    monkey = SimpleNamespace(is_module_patched=modules.__contains__)
+    monkeypatch.setitem(sys.modules, "gevent.monkey", cast("Any", monkey))
+
+
+@pytest.mark.parametrize("module", ["threading", "select", "queue"])
+def test_a_saver_is_not_opened_under_gevent(
+    monkeypatch: pytest.MonkeyPatch, module: str
+) -> None:
+    """There it would wait for its own loop forever."""
+    _patched_by_gevent(monkeypatch, module)
+    with (
+        pytest.raises(CheckpointerError, match="gthread"),
+        OpenPostgresCheckpointer.from_conn_string("host=/nowhere"),
+    ):
+        pass
+
+
+def test_a_call_after_gevent_patched_threads_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gunicorn patches after its ``post_fork`` hook, where the saver was opened."""
+
+    async def call() -> str:
+        return "answered"
+
+    with _saver_on_a_loop(monkeypatch) as saver:
+        _patched_by_gevent(
+            monkeypatch, "select", "queue"
+        )  # the loop has its own by now
+        assert saver._run(call()) == "answered"
+        _patched_by_gevent(monkeypatch, "threading")
+        with pytest.raises(CheckpointerError, match="gthread"):
+            saver._run(call())
+
+
+def test_leaving_the_block_after_gevent_patched_threads_does_not_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Else the error of the refused call never reaches the application."""
+    loop, gate, stack = new_event_loop(), _LoopGate(), AsyncExitStack()
+    thread = threading.Thread(target=_run_loop, args=(loop, gate, stack), daemon=True)
+    thread.start()
+    go_on = threading.Event()
+    loop.call_soon_threadsafe(go_on.wait, 10)  # the loop does not answer meanwhile
+    _patched_by_gevent(monkeypatch, "threading")
+
+    _leave(loop, gate, stack, thread, collected=False)
+
+    assert not loop.is_closed()
+    go_on.set()
+    thread.join(timeout=10)
+    assert loop.is_closed()
 
 
 def test_closing_a_generator_that_does_not_end_has_a_limit(
