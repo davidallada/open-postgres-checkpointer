@@ -443,12 +443,13 @@ async def test_threads_kept_by_every_call_leave_max_threads_to_the_others(
         await backdate(db, thread)
     store = _BusyStore(ours, "ab")
 
-    reports = [
-        await aarchive_expired(
-            ours, HOUR, store.write, discard=store.discard, max_threads=2
-        )
-        for _ in range(3)
-    ]
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        reports = [
+            await aarchive_expired(
+                ours, HOUR, store.write, discard=store.discard, max_threads=2
+            )
+            for _ in range(3)
+        ]
 
     assert reports == [
         ArchiveReport(("c", "d"), ("a", "b"), (), more=True),
@@ -752,7 +753,8 @@ async def test_a_connection_lost_while_a_changed_thread_is_put_back_keeps_it_and
 async def test_the_sync_twin_archives_and_discards(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    for thread, tenant in (("a", "x"), ("b", "y"), ("c", "x"), ("d", "x")):
+    tenants = {"a": "x", "b": "y", "c": "x", "d": "x", "e": "x"}
+    for thread, tenant in tenants.items():
         await put_checkpoint(ours, tagged(thread, tenant=tenant), "01", ["v"])
         await backdate(db, thread)
     bundles: dict[str, bytes] = {}
@@ -776,7 +778,7 @@ async def test_the_sync_twin_archives_and_discards(
 
     report = await asyncio.to_thread(archive)
 
-    assert report == ArchiveReport(("a", "d"), ("c",), (), more=False)
+    assert report == ArchiveReport(("a", "d"), ("c",), (), more=True)
     assert bundles.pop("c") == b"discarded"
     assert list(bundles) == ["a", "d"]
     await aimport_thread_stream(ours, [bundles["a"]])
