@@ -13,8 +13,8 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
 - Any `default_transaction_isolation`. Where it is `repeatable read` or `serializable`, a save that
   loses to another one on the same thread is sent once more, at `read committed`
-  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)). A copy of a thread that a run is writing to can
-  still raise `psycopg.errors.SerializationFailure` there and stores nothing: call it again.
+  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)). A copy, a fork or an import of a thread
+  always runs at `read committed`.
 - A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
   and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
   `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`
@@ -70,7 +70,9 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
    row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
    `UniqueViolation`; ours retries for up to 120 seconds, then raises `MigrationError`. Run
-   `setup()` again on whichever failed.
+   `setup()` again on whichever failed. On a `SQL_ASCII` database `setup()` refuses a connection
+   without `client_encoding=utf8`: add it to every connection string. Such a database takes only ASCII
+   text in the JSON columns (metadata, and strings and numbers stored inline), with upstream's saver too.
 2. **Deploy with `full_copies_only=True` everywhere.** In that mode every row the saver writes is
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
@@ -355,6 +357,19 @@ refuses calls in child processes with `CheckpointerError`.
   refused put. Because the fence is optimistic, applications whose interrupt
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
+
+  A new thread's first turn is not fenced. It has no checkpoint to read, so its saves are admitted
+  until it ends. A second run that starts in that time can be stored too, without an error, and one
+  of the two messages is then missing from the thread, as with upstream's saver
+  ([ADR-0017](adr/0017-fence-scope.md)). If a double click, a webhook retry or a quick second
+  message can do that, let your application start no run on a new thread before the first has ended.
+- **A graph called on the same thread from inside a node.** When a node or a tool runs a second
+  graph, or `update_state`, on the `thread_id` its own run is on, that is another writer to the
+  fence. One of the two raises `ThreadConflictError`: the outer run at its next save, or the inner
+  one inside the node when a save of the outer run was still under way, as `durability="async"`
+  allows. Only on a new thread's first turn can both be stored, as upstream's saver does on every
+  turn. Pass the inner graph the node's own `config`, which makes it a subgraph, or give it a
+  `thread_id` of its own.
 - **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
   them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
@@ -383,6 +398,10 @@ refuses calls in child processes with `CheckpointerError`.
   while (await saver.asweep_expired(idle_for)).more:
       pass
   ```
+
+  A thread that another transaction holds is skipped and takes a place in `max_threads`, so with that many
+  of them in front this loop picks the same ones again, without a pause, until they are free; `opc sweep`
+  does not, and a larger `max_threads` gets past them.
 
   Or run it from a scheduled job with `opc sweep --older-than 30d` (see
   [Command-line operations](#command-line-operations)).
@@ -479,8 +498,10 @@ refuses calls in child processes with `CheckpointerError`.
   error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
   change. A thread that cannot be read, whose bundle an import would refuse, or that ran into a server
   timeout ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)) is kept and listed
-  in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
-  thread (see [Command-line operations](#command-line-operations)). To write to an object store:
+  in the report's `failed`. `max_threads` counts the archived threads only, so one call can write and
+  discard more bundles than that ([ADR-0092](adr/0092-kept-threads-do-not-count.md)). `opc archive` does
+  this with one file per thread (see [Command-line operations](#command-line-operations)). To write to an
+  object store:
 
   ```python
   import uuid
@@ -702,7 +723,8 @@ refuses calls in child processes with `CheckpointerError`.
   which writes plain upstream-readable rows). By default (`DEFAULT_PATCH_CONFIG`), values under 256
   bytes stay plain (`min_compress_bytes=256`), values under 1 KiB are compressed but never patched
   (`min_patch_bytes=1024`), and patches are kept when at most 25% of their base's stored size
-  (`patch_fraction=0.25`). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
+  (`patch_fraction=0.25`) and until the saver has counted that those on one base repeat as many bytes as it takes
+  ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)). Pass `patch_config=PatchConfig(...)` to override any of these per saver;
   every reader decodes stored values from their type tags regardless of the writer's thresholds
   ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)). On a `DeltaChannel` graph with
   many threads on one saver, `min_compress_bytes=1024` gave 6 to 10 % more turns/s for about 5 % more disk
@@ -749,8 +771,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   contains the object, through `ext.adelete_threads_matching`. `--yes` and `--dry-run` work as above.
 - `opc threads [CONNINFO]` — lists threads, newest first, for the commands that need a thread ID
   (`--filter`, `--limit`, `--before`, `--json`, `--prepare-threshold {N|none}`). It changes nothing.
-- `opc calibrate [...]` — forwards directly to `opc-calibrate`.
-- `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+- `opc calibrate [...]` — forwards directly to `opc-calibrate` (which takes `--prepare-threshold {N|none}`).
+- `opc rehydrate [...]` — forwards directly to `opc-rehydrate` (which takes `--prepare-threshold {N|none}`).
 - `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
   per channel (`--json`, `--prepare-threshold {N|none}`; see
   [below](#finding-what-holds-the-disk-opc-usage)).
@@ -865,8 +887,11 @@ Bound each invocation with `--max-threads` so a large backlog drains steadily ac
 the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
 it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
 code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
-that a foreign key of a table of your own refers to, is named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
-transaction mode:
+that a foreign key of a table of your own refers to, is named on stderr. A cancel with
+`pg_cancel_backend` ends the run with exit code 1 and no summary. So does a `statement_timeout` on a
+server whose `lc_messages` is not English, since only the message tells it from a cancel. The threads
+deleted before it stay deleted. Pass `--prepare-threshold none` if the job connects through an older
+PgBouncer in transaction mode:
 
 ```yaml
 apiVersion: batch/v1
@@ -1022,9 +1047,11 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
 - **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
   whose file lacks a stored row because an index is damaged, whose delete collided with another transaction or was refused by a foreign key, or whose export or
   delete ran into the server's `statement_timeout` or `lock_timeout`, is left whole and listed under
-  `failed`, with the reason on stderr; the exit code stays 0, and the thread does not count towards
-  `--max-threads`. A full disk ends the run with exit code 1; the threads archived before it stay
-  archived.
+  `failed`, with the reason on stderr; the exit code stays 0. A full disk ends the run with exit code 1;
+  the threads archived before it stay archived.
+- **`--max-threads`** counts the archived threads only. A thread that is kept or fails can stay the longest
+  idle, and would take a place in every run. So a run can write and remove more files than that
+  ([ADR-0092](adr/0092-kept-threads-do-not-count.md)).
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
 - `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root
@@ -1098,17 +1125,24 @@ or pending write, and a kind:
 |---|---|
 | `damaged` | The stored bytes do not decode, or a patch does not fit its base's bytes |
 | `damaged-base` | A patch whose base does not decode |
-| `missing-base` | A patch whose base has no row |
+| `missing-base` | A patch whose base is not found: it has no row, or a damaged index hides it |
 | `base-is-patch` | A patch whose base is itself a patch |
 | `no-side-row` | A patch for which `opc_blob_patch` names no base |
 | `side-row-not-patch` | An `opc_blob_patch` row for a value that is not a patch |
 | `side-row-no-value` | An `opc_blob_patch` row for a value that has no row |
+| `not-found-by-key` | A row seen in its thread but not found by its key, so its bytes were not checked: an index of its table is damaged |
+| `duplicate-key` | Two or more rows have this key, and only one was checked: the primary key is damaged |
 
 - **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
   nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
   checkpoints that name a version with no stored value, so the two cannot be told apart. A clean report
   therefore does not prove that a restore brought every row back;
   [`opc digest`](#comparing-two-databases-opc-digest) can, if you ran it before.
+- **A damaged index can hide more than is reported.** An operating system upgrade, or a failover to a
+  host with another C library, can change how text sorts, which damages indexes on text.
+  `not-found-by-key` names the rows that `opc verify` saw and could not find again. Rows, and whole
+  threads, that the index hides from it altogether are not reported. After such a change, `REINDEX` the
+  checkpoint tables first, then run `opc verify`.
 - **Not checked:** upstream's plain rows, which carry no checksum, and the serializer's own type tag:
   nothing is deserialized, so a tag the serializer does not know passes here and fails the read.
 - **Cost.** It reads and decompresses everything this saver stored. `--max-threads N` stops after `N`
@@ -1117,11 +1151,17 @@ or pending write, and a kind:
   problems it had found.
 - **Exit code 1** also means that the check itself failed, for example to connect; then the reason is on
   stderr and no report is printed.
-- **Repair.** For `side-row-no-value`, see
-  [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For the
-  other kinds there is none: restore the thread from a backup or a bundle, or delete it. A delete
-  removes a thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those
-  missing, that section has the order of the steps.
+- **Repair.** For `not-found-by-key` or `missing-base`, first run `REINDEX TABLE` on the checkpoint
+  tables, then `opc verify` again: a damaged index loses no value, and what it caused is then gone from
+  the report. For `duplicate-key`, delete all but one of the rows first: `REINDEX` fails while there are
+  two. For `side-row-no-value`, see
+  [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For
+  `side-row-not-patch`, delete only the value's row in `opc_blob_patch`; the value does not need it. For
+  the other kinds, restore the damaged row or the thread from a backup or a bundle, or delete the thread:
+  [Rows that do not decode](rollback.md#rows-that-do-not-decode) has the steps. A delete removes a
+  thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those missing,
+  [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost) has the order
+  of the steps.
 
 From Python, `ext.averify` (or `verify` for the sync saver) checks up to `max_threads` threads per call:
 
@@ -1216,6 +1256,9 @@ recommended configuration. The text output gives root and subgraph totals and th
 with the most stored bytes; `--json` and `CorpusStats.channel_bytes` list every channel. Both the
 projection and the recommended configuration use zstd level 3, whatever level your savers write
 with; keep another one with `dataclasses.replace(report.recommended_config, compression_level=N)`. The
+replay stores each thread as one process that keeps the thread's base in memory between turns. If yours do not
+(a new process for each turn, or turns spread over many), keep `patch_fraction` at its default when the report
+recommends a higher one ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)). The
 breakdown describes the sample: when `--max-bytes` cut a thread, it covers the shared early
 checkpoint prefix of each cut thread, not the whole database.
 
@@ -1267,8 +1310,8 @@ writes a patch and never changes a thread's fence, so savers can keep running wh
 `aprune(strategy="keep_latest")` or `adelete_for_runs` on a thread compaction is rewriting can fail with
 `SerializationFailure`; retrying it is safe. It
 locks each thread's `opc_thread_head` row with `FOR UPDATE SKIP LOCKED` (skipping threads another
-transaction holds, without waiting), refuses if `opc_patching_off` is set, leaves internal `__*`
-channels and already-compacted `opc:` rows untouched, and writes rows that
+transaction holds, without waiting), refuses if `opc_patching_off` is set (a dry run does not, so its
+savings cannot be had there), leaves internal `__*` channels and already-compacted `opc:` rows untouched, and writes rows that
 [`rehydrate`](rollback.md) turns back into upstream's format. In-place updates leave dead tuples;
 run `VACUUM` (or `pg_repack`) on `checkpoint_blobs` and `checkpoint_writes` afterwards to give the
 space back.
@@ -1344,7 +1387,8 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   ([psycopg](https://www.psycopg.org/psycopg3/docs/advanced/prepare.html#using-prepared-statements-with-pgbouncer)).
   `from_conn_string`'s defaults are tested through PgBouncer 1.26.1 with such a libpq (the test
   skips this case on an older one), and fail with `max_prepared_statements = 0`. Not tested:
-  older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`.
+  older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`, and
+  `--prepare-threshold none` to the commands that connect, `opc rehydrate` and `opc compact` included.
 - **Run `setup()` on a direct connection.** Its migration lock is a session lock
   ([Advisory locks](#advisory-locks)), and in transaction mode the unlock can reach another
   server connection than the one holding it. When that happens `setup()` logs a warning; the lock
@@ -1413,8 +1457,10 @@ What the saver stores beside upstream's rows:
   start with `opc:`, and a custom serde's must not: the saver refuses such a value with
   `CheckpointerError` before writing anything. Values under 256 bytes, values zstd does not shrink, and every value written
   in full-copies mode keep the serde's own type and bytes, as upstream writes them. A value of
-  1 KiB and up is stored as a patch when the saver holds a base for it and the patch is at most a
-  quarter of the base's stored size. Pending writes are compressed by the same rule, never patched.
+  1 KiB and up is stored as a patch when the saver holds a base for it, the patch is at most a
+  quarter of the base's stored size, and what the saver has counted the patches on that base to repeat
+  ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)) is within that size.
+  Pending writes are compressed by the same rule, never patched.
 - **Tables.** `opc_blob_patch` names each patch's base, which is always a full copy, so a read
   applies at most one patch (index `opc_blob_patch_base`). `opc_patching_off` holds `rehydrate`'s
   switch. `opc_thread_head` and the sequence `opc_head_seq` hold each thread's head and
@@ -1462,7 +1508,9 @@ raises `MigrationError`. Whenever replicas that cannot read our rows are still r
 with `full_copies_only=True` first. In that mode every row it writes is upstream's, which every
 version reads; drop the flag once no such replica is left. That does not help an encrypting serializer
 whose key comes from a `ContextVar`: releases up to 1.5.2 read stored values with the variable's default
-key only, so replace those replicas all at once (see the changelog).
+key only, so replace those replicas all at once (see the changelog). Nor can a release up to 1.5.2
+go on with a thread that holds text with a NUL character, `NaN` or an infinity: it reads the thread, and
+its next save fails without storing anything ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 
 ## Advisory locks
 

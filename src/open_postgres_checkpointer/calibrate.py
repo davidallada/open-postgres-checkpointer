@@ -16,7 +16,6 @@ opc-calibrate [--max-threads N] [--max-bytes N] [--active-threads N] [--json] [C
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import math
@@ -837,6 +836,7 @@ class _Calibrator:
                 base_ver = ""
                 base_raw_len = 0
                 base_stored_len = 0
+                repeats = _patch.Repeats()
 
                 for idx, (ver, raw, comp_len) in enumerate(steps):
                     raw_len = len(raw)
@@ -872,7 +872,10 @@ class _Calibrator:
                         if (
                             patch_len is not None
                             and patch_len <= cfg.patch_fraction * base_stored_len
+                            and (more := repeats.plus(patch_len)).total
+                            <= base_stored_len
                         ):
+                            repeats = more
                             side_key = (ver, base_ver)
                             if side_key not in side_cache:
                                 side_cache[side_key] = _estimate_side_row_bytes(
@@ -903,6 +906,7 @@ class _Calibrator:
                         base_ver = ver
                         base_raw_len = raw_len
                         base_stored_len = stored_len
+                        repeats = _patch.Repeats()
                         if raw_len > acc.max_single_base_bytes:
                             acc.max_single_base_bytes = raw_len
                     else:
@@ -1621,7 +1625,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if sys.argv[0].endswith("calibrate.py")
         else None
     )
-    parser = argparse.ArgumentParser(
+    parser = _console.ArgumentParser(
         prog=prog,
         description=(
             "Analyze an existing Postgres LangGraph checkpoint corpus and recommend "
@@ -1637,6 +1641,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "or .pgpass (avoids putting credentials in process arguments)"
         ),
     )
+    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--max-threads",
         type=int,
@@ -1686,6 +1691,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="emit the full calibration report as JSON",
     )
     args = parser.parse_args(argv)
+    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
     if args.max_threads < 1:
         parser.error("--max-threads must be at least 1")
     if args.max_bytes < 1:
@@ -1693,6 +1699,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.active_threads < 1:
         parser.error("--active-threads must be at least 1")
 
+    _console.escape_stdout()
     try:
         _console.check_conninfo(args.conninfo)
         report = calibrate_sync(
@@ -1702,6 +1709,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             active_threads=args.active_threads,
             thread_ids=args.thread_ids,
             thread_query=args.thread_query,
+            conn_kwargs=conn_kwargs,
         )
     except (CheckpointerError, psycopg.Error, ValueError) as e:
         sys.stderr.write(f"calibrate: {e}\n")

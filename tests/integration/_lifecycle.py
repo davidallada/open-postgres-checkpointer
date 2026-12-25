@@ -496,6 +496,28 @@ async def fail_checkpoint_deletes(uri: str, thread: str, sqlstate: str) -> None:
     )
 
 
+async def cancel_a_delete_once(uri: str, thread: str) -> None:
+    """``pg_cancel_backend`` on the first statement that deletes a checkpoint of ``thread``,
+    while it runs. It hits one statement only, so the next one goes through."""
+    await execute(uri, "CREATE SEQUENCE test_deletes")
+    await execute(
+        uri,
+        """CREATE FUNCTION test_cancel() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+               IF nextval('test_deletes') = 1 THEN
+                   PERFORM pg_cancel_backend(pg_backend_pid()), pg_sleep(30);
+               END IF;
+               RETURN OLD;
+           END $$""",
+    )
+    await execute(
+        uri,
+        sql.SQL(
+            """CREATE TRIGGER test_cancel BEFORE DELETE ON checkpoints FOR EACH ROW
+               WHEN (OLD.thread_id = {}) EXECUTE FUNCTION test_cancel()"""
+        ).format(sql.Literal(thread)),
+    )
+
+
 def assert_named(caplog: pytest.LogCaptureFixture, thread: str, sqlstate: str) -> None:
     """After :func:`fail_checkpoint_deletes`: a foreign key's error (class 23) can fail on
     every pass, so the log names ``thread`` and why; a conflict that passes logs nothing."""

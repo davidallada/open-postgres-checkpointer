@@ -57,6 +57,11 @@ class _UnimportableError(CheckpointerError):
     """An import would refuse the bundle, so it must not become the thread's only copy."""
 
 
+class _ExportError(PatchError):
+    """The export's `PatchError`. A type of its own, since `write` may raise a `PatchError`
+    too, which ends the call."""
+
+
 class _ThreadTimeoutError(CheckpointerError):
     """A statement about one thread ran into the server's timeout. A type of its own, since
     `write` may raise the same `psycopg` error for its own database, which ends the call."""
@@ -148,10 +153,11 @@ async def aarchive_expired(
         discard: Removes the bundle `write` stored for a thread that was then kept.
         filter: Only threads whose latest root checkpoint's metadata contains it (`@>`),
             as `asweep_expired` matches.
-        max_threads: Most threads to archive or keep in this call. One that fails does not
-            count: it stays the longest idle, so it would take the place of another thread in
-            every call. While every delete times out, as under a lock on a whole table, one
-            call can thus write and discard the bundle of every idle thread.
+        max_threads: Most threads to archive in this call. One that is kept or fails does not
+            count: it can stay the longest idle, and would take the place of another thread in
+            every call. One call can thus write and discard more bundles than this, and the
+            bundle of every idle thread while every delete times out, as under a lock on a
+            whole table.
 
     Raises:
         ValueError: `idle_for` is negative, `max_threads` is below 1, or `write` returned
@@ -168,14 +174,14 @@ async def aarchive_expired(
             write,
             discard=discard,
             filter=filter,
-            max_threads=max_threads - len(archived) - len(kept),
+            max_threads=max_threads - len(archived),
             left_alone=left_alone,
         )
         archived += report.thread_ids
         kept += report.kept
         failed += report.failed
-        # without a failure the pass used up what was left of max_threads
-        if not (report.failed and report.more):
+        # one kept or failed stays the longest idle: counted, it would take a place each call
+        if len(archived) == max_threads or not report.more:
             return ArchiveReport(archived, kept, failed, report.more)
 
 
@@ -190,7 +196,9 @@ async def _archive_expired(
     left_alone: set[str],
 ) -> ArchiveReport:
     """One ``aarchive_expired`` pass over the idle threads not in ``left_alone``, to which
-    it adds those it keeps or fails on, as the saver's ``_sweep_expired`` does."""
+    it adds those it keeps or fails on, as the saver's ``_sweep_expired`` does. It tries at
+    most ``max_threads``; each is then gone or left out of the next pass, so a caller that
+    goes on while ``more`` is true ends."""
     if idle_for < timedelta(0):
         msg = f"idle_for must be non-negative; got {idle_for!r}"
         raise ValueError(msg)
@@ -229,7 +237,7 @@ async def _archive_expired(
                 exported = await _write_bundle(saver, thread_id, write)
                 if not exported:
                     rows = None  # deleted since: at most its head row is left
-        except (PatchError, _UnimportableError, _ThreadTimeoutError) as e:
+        except (_ExportError, _UnimportableError, _ThreadTimeoutError) as e:
             _log_failed(thread_id, e)
             failed.append(thread_id)
             continue
@@ -274,8 +282,11 @@ async def _write_bundle(
     source = aexport_thread_stream(saver, thread_id)
 
     async def read() -> bytes | None:
-        with _thread_timeouts():
-            return await anext(source, None)
+        try:
+            with _thread_timeouts():
+                return await anext(source, None)
+        except PatchError as e:
+            raise _ExportError(str(e)) from e
 
     async def bundle(first: bytes) -> AsyncGenerator[bytes]:
         nonlocal exported

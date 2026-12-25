@@ -451,6 +451,37 @@ async def test_a_refused_put_names_its_parent_and_the_head_and_points_to_sync_du
     assert 'durability="sync"' in message
 
 
+@pytest.mark.parametrize(
+    "deleted_by", ["our saver", "upstream's saver", "ours, then a subgraph saves"]
+)
+async def test_a_config_kept_from_a_deleted_thread_is_refused_with_the_way_out(
+    racing: Racing, db: str, deleted_by: str
+) -> None:
+    """Reading the thread again does not help: it finds nothing, and `get_state` then
+    returns the config it was given, token and all. The head row does not tell: upstream's
+    delete leaves it, and a subgraph's save that comes after a delete makes a new one."""
+    await put_checkpoint(racing, config("t"), "01")
+    kept = await read_config(racing, "t")
+    if deleted_by == "upstream's saver":
+        async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+            await upstream.adelete_thread("t")
+    else:
+        await racing.adelete_thread("t")
+    if deleted_by == "ours, then a subgraph saves":
+        await put_checkpoint(racing, config("t", checkpoint_ns="sub:1"), "c1")
+
+    way_out = (
+        "it was deleted.*Read it again with a config that holds only the thread_id"
+    )
+    with pytest.raises(ThreadConflictError, match=way_out):
+        await put_checkpoint(racing, kept, "02")
+    with pytest.raises(ThreadConflictError, match=way_out):
+        await racing.aput_writes(kept, [("c", 1)], "task")
+
+    await put_checkpoint(racing, config("t"), "02")
+    assert await root_ids(db, "t") == ["02"]
+
+
 async def test_a_fenced_put_while_patching_is_off_raises_after_the_full_copy_retry(
     racing: Racing, db: str
 ) -> None:

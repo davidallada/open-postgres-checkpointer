@@ -462,6 +462,15 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     ``conn`` must be in autocommit: ``CREATE INDEX CONCURRENTLY`` cannot run in a
     transaction block.
     """
+    # psycopg returns text as bytes then: no name read here would match, nor any read later
+    if conn.info.parameter_status("client_encoding") == "SQL_ASCII":
+        msg = (
+            "the connection's client_encoding is SQL_ASCII, the default on a database "
+            "of that encoding, which this saver cannot use. Add client_encoding=utf8 to "
+            "the connection string, everywhere the application connects. Such a database "
+            "still refuses non-ASCII text in checkpoints' JSON; a UTF8 database does not."
+        )
+        raise MigrationError(msg)
     # 1. Current already: return before any DDL or lock, so a role without CREATE on the
     #    schema can call setup() at boot. A missing ledger falls through to create it, and
     #    another database's ledger is a missing one.

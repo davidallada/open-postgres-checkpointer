@@ -22,7 +22,7 @@
    - **Sync saver:** upstream 3.3.0's `PostgresSaver` holds one lock, on a pool too. Ours does **1.47×** its turns/s with 8 threads at once.
    - **Async saver on one connection**, which is what upstream's `from_conn_string` opens: upstream 3.3.0 holds one lock. Ours, on a pool of 8, does **1.78× / 1.90×** the turns/s of its pipeline mode at 8 / 32 threads.
    - **Async saver on a pool:** upstream takes no lock since 3.3.0, and we have no lead: **0.99× / 1.03×** its turns/s at 8 / 32 threads on a plain graph, **0.97× / 0.87×** on a `DeltaChannel` graph. Up to 3.2.0 it held one lock, and ours did **1.74× / 1.82×** its turns/s on a plain graph and **1.34× / 1.16×** on a `DeltaChannel` graph.
-3. **Optimistic concurrency fence (no silent thread forks)** — Two overlapping runs on the same `thread_id` (double-clicks, webhook retries, worker timeouts) silently fork history upstream. Here, every read embeds a generation token checked inside `put`; the stale writer writes nothing and raises `ThreadConflictError`.
+3. **Optimistic concurrency fence (no silent thread forks)** — Two overlapping runs on the same `thread_id` (double-clicks, webhook retries, worker timeouts) silently fork history upstream. Here, every read embeds a generation token checked inside `put`; the stale writer writes nothing and raises `ThreadConflictError`. A thread's first turn has nothing to read yet, so [a second run that starts before it has ended is not always caught](docs/adoption.md#behaviour-that-differs-from-upstreams-saver).
 4. **Production retention, `DeltaChannel` pruning, & thread operations** — Ships what upstream leaves to manual SQL: `aprune` / `prune` that **works on `DeltaChannel` threads** (upstream raises `NotImplementedError`), history thinning (`keep_last=N`), batched idle-thread expiry (`asweep_expired` / `sweep_expired`), run-scoped cleanup (`adelete_for_runs` / `delete_for_runs`), single-statement thread cloning (`acopy_thread` / `copy_thread`), indexed metadata-filtered thread listing (`alist_threads` / `list_threads`), and advisory-locked `setup()`.
 5. **Off-event-loop codec & deduplicated reads** — The base saver's checkpoint serialization, zstd compression, patching, and decoding run on a single dedicated codec thread per saver (no event-loop blocking or thread-pool allocator fragmentation), while pending writes serialize on the event loop at any size and compress there up to 64 KiB (never hopping in `full_copies_only` mode; [ADR-0049](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adr/0049-small-pending-writes-on-the-event-loop.md)). `alist` deduplicates shared blobs **once per page**, warm `aget_tuple` skips base-blob wire fetches via an LRU `BaseCache`, and `DeltaChannel` history walks the real parent chain.
 6. **Adopt in place, roll out safely, roll back online** — Implements `BaseCheckpointSaver` directly on upstream's existing four tables and reads every row upstream wrote with **no data migration**. Roll out with zero downtime via `full_copies_only=True`, fail loudly if upstream ever touches a patched thread, and roll back online in resumable, memory-bounded batches with `opc-rehydrate`.
@@ -39,7 +39,7 @@ The measured ratios are against 3.2.0 unless they name 3.3.0.
 | **Concurrency, sync saver** | One `threading.Lock` per saver, on a pool too | No saver-wide lock; calls from many threads share the pool (**1.47×** the turns/s of 3.3.0 at 8 threads) |
 | **Write path** | One statement per blob or write, plus the checkpoint, in one atomic pipeline | **One atomic statement** with binary `bytea[]` arrays + dedicated codec thread |
 | **Read path** | Re-fetches unchanged blobs per row in `alist` | Deduplicated `alist` per page + wire-skip `BaseCache` |
-| **Racing writers on one thread** | Silently forks history | **Optimistic fence** raises `ThreadConflictError` |
+| **Racing writers on one thread** | Silently forks history | **Optimistic fence** raises `ThreadConflictError` (once the thread's first turn has ended) |
 | **Retention & pruning** | Refuses `DeltaChannel` threads | `aprune` / `prune` works on `DeltaChannel`, plus `keep_last=N` thinning and `adelete_for_runs` |
 | **Thread operations** | Manual SQL | Indexed `alist_threads` / `list_threads`, `acopy_thread`, `asweep_expired`, advisory-locked `setup()` |
 | **Adoption & rollback** | — | Reads all upstream rows in place; `full_copies_only=True` rollout; online rollback via `opc-rehydrate` |
@@ -130,7 +130,7 @@ await saver.acopy_thread("t1", "t1-fork")
 
 ### Optimistic concurrency fence
 
-Every read mints a lightweight generation token carried through LangGraph's `configurable` dict. If two runs race on the same thread, the stale writer is refused with `ThreadConflictError` instead of silently overwriting or forking history:
+Every read mints a lightweight generation token carried through LangGraph's `configurable` dict. If two runs race on a thread whose first turn has ended, the stale writer is refused with `ThreadConflictError` instead of silently overwriting or forking history:
 
 ```python
 from open_postgres_checkpointer import ThreadConflictError
@@ -153,7 +153,7 @@ checkpoint_blobs
   v1 (base)   ──► opc:zstd:msgpack         (compressed full copy + zstd checksum)
   v2 (patch)  ──► opc:zstd-patch:msgpack   (small delta against v1; 1 hop to decode)
   v3 (patch)  ──► opc:zstd-patch:msgpack   (small delta against v1; still 1 hop)
-  vN (new)    ──► opc:zstd:msgpack         (new base once patch > 25% of base size)
+  vN (new)    ──► opc:zstd:msgpack         (new base once patches repeat its size)
 ```
 
 - **Wire-skip warm reads:** An in-memory LRU `BaseCache` (64 MiB default) caches base bytes and `ZstdDict` prefixes so warm reads fetch neither a held base nor an unchanged large value again.

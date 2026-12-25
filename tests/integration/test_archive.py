@@ -11,6 +11,7 @@ import subprocess
 import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -411,6 +412,71 @@ async def test_a_run_goes_on_after_an_archive_pass_that_kept_its_thread(
     assert (await root_ids(db, "t"))[-2:] == ["zy", "zz"]
 
 
+class _BusyStore(Store):
+    """Each thread in ``busy`` is written to while its bundle is stored, in every call."""
+
+    def __init__(self, saver: AsyncOpenPostgresCheckpointer, busy: str) -> None:
+        super().__init__()
+        self._saver, self._busy = saver, busy
+
+    async def write(self, thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        await super().write(thread_id, chunks)
+        if thread_id in self._busy:
+            await _put_in_a_subgraph(self._saver, thread_id)
+
+
+async def _put_in_a_subgraph(
+    saver: AsyncOpenPostgresCheckpointer, thread_id: str
+) -> None:
+    """The archive keeps the thread, which stays the longest idle: no such put moves the
+    idle clock."""
+    subgraph = config(thread_id, checkpoint_ns="sub:1")
+    await put_checkpoint(saver, subgraph, uuid4().hex, ["n"])
+
+
+async def test_threads_kept_by_every_call_leave_max_threads_to_the_others(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Counted, ``a`` and ``b`` would take both places of every call."""
+    for thread in "abcde":  # the longest idle first
+        await grow(ours, thread, 1)
+        await backdate(db, thread)
+    store = _BusyStore(ours, "ab")
+
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        reports = [
+            await aarchive_expired(
+                ours, HOUR, store.write, discard=store.discard, max_threads=2
+            )
+            for _ in range(3)
+        ]
+
+    assert reports == [
+        ArchiveReport(("c", "d"), ("a", "b"), (), more=True),
+        ArchiveReport(("e",), ("a", "b"), (), more=False),
+        ArchiveReport((), ("a", "b"), (), more=False),
+    ]
+    assert sorted(store.bundles) == ["c", "d", "e"]
+    assert store.discarded == ["a", "b"] * 3
+
+
+async def test_a_call_that_keeps_every_idle_thread_tries_each_once_and_ends(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    for thread in "abc":
+        await grow(ours, thread, 1)
+        await backdate(db, thread)
+    store = _BusyStore(ours, "abc")
+
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        report = await aarchive_expired(
+            ours, HOUR, store.write, discard=store.discard, max_threads=1
+        )
+
+    assert report == ArchiveReport((), ("a", "b", "c"), (), more=False)
+    assert (store.bundles, store.discarded) == ({}, ["a", "b", "c"])
+
+
 # ── failures ────────────────────────────────────────────────────────────────────────────
 
 
@@ -626,6 +692,49 @@ async def test_a_timeout_of_the_callers_own_write_ends_the_call(
     assert [len(await root_ids(db, t)) for t in ("bad", "b", "c")] == [3, 3, 3]
 
 
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_patch_error_of_the_callers_own_write_ends_the_call(
+    ours: AsyncOpenPostgresCheckpointer, db: str, sync: bool
+) -> None:
+    """As any other error of ``write`` does. Only the export's says that the thread cannot be
+    read, and ``write`` can raise one too, such as from a read of another thread."""
+    for thread in ("a", "b", "c"):
+        await grow(ours, thread, 3)
+        await backdate(db, thread)
+    asked: list[str] = []
+
+    def store(thread_id: str) -> None:
+        asked.append(thread_id)
+        if thread_id == "b":
+            msg = "of the store"
+            raise PatchError(msg)
+
+    async def write(thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        async for _ in chunks:
+            pass
+        store(thread_id)
+
+    def write_sync(thread_id: str, chunks: Iterator[bytes]) -> None:
+        for _ in chunks:
+            pass
+        store(thread_id)
+
+    def archive_sync() -> None:
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            archive_expired(saver, HOUR, write_sync, discard=pytest.fail)
+
+    archive = (
+        asyncio.to_thread(archive_sync)
+        if sync
+        else aarchive_expired(ours, HOUR, write, discard=Store().discard)
+    )
+    with pytest.raises(PatchError, match="of the store"):
+        await archive
+
+    assert asked == ["a", "b"]
+    assert [len(await root_ids(db, t)) for t in ("a", "b", "c")] == [0, 3, 3]
+
+
 async def test_a_connection_lost_in_the_delete_keeps_the_bundle(db: str) -> None:
     """The delete may have committed, so the bundle may be the only copy."""
 
@@ -687,7 +796,8 @@ async def test_a_connection_lost_while_a_changed_thread_is_put_back_keeps_it_and
 async def test_the_sync_twin_archives_and_discards(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    for thread, tenant in (("a", "x"), ("b", "y"), ("c", "x"), ("d", "x")):
+    tenants = {"a": "x", "b": "y", "c": "x", "d": "x", "e": "x"}
+    for thread, tenant in tenants.items():
         await put_checkpoint(ours, tagged(thread, tenant=tenant), "01", ["v"])
         await backdate(db, thread)
     bundles: dict[str, bytes] = {}
@@ -711,9 +821,9 @@ async def test_the_sync_twin_archives_and_discards(
 
     report = await asyncio.to_thread(archive)
 
-    assert report == ArchiveReport(("a",), ("c",), (), more=True)
+    assert report == ArchiveReport(("a", "d"), ("c",), (), more=True)
     assert bundles.pop("c") == b"discarded"
-    assert list(bundles) == ["a"]
+    assert list(bundles) == ["a", "d"]
     await aimport_thread_stream(ours, [bundles["a"]])
     assert await root_ids(db, "a") == ["01"]
 
@@ -876,6 +986,43 @@ async def test_opc_archive_tries_each_thread_once_when_all_fail(
 
     assert summary["failed"] == threads
     assert (summary["archived"], summary["more"]) == ([], False)
+
+
+@pytest.mark.parametrize("busy", ["ab", "abc"], ids=["two-kept", "all-kept"])
+async def test_opc_archive_max_threads_does_not_count_a_kept_thread(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    busy: str,
+) -> None:
+    """The threads in ``busy`` are written to during each export, so every run keeps them."""
+    for thread in "abc":  # the longest idle first
+        await grow(ours, thread, 1)
+        await backdate(db, thread)
+    write = cli_module._BundleDir.write
+
+    async def write_to_a_busy_thread(
+        self: cli_module._BundleDir, thread_id: str, chunks: AsyncIterator[bytes], /
+    ) -> None:
+        await write(self, thread_id, chunks)
+        if thread_id in busy:
+            await _put_in_a_subgraph(ours, thread_id)
+
+    monkeypatch.setattr(cli_module._BundleDir, "write", write_to_a_busy_thread)
+
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        first = await _archive(db, tmp_path, max_threads=2)
+        again = await _archive(db, tmp_path, max_threads=2)
+
+    archived = [t for t in "abc" if t not in busy]
+    assert [a["thread_id"] for a in first["archived"]] == archived
+    assert again["archived"] == []
+    assert first["kept"] == again["kept"] == list(busy)
+    assert first["more"] is again["more"] is False
+    assert [p.name for p in tmp_path.iterdir()] == [
+        a["file"] for a in first["archived"]
+    ]
 
 
 async def test_opc_archive_leaves_no_file_of_a_failed_export(

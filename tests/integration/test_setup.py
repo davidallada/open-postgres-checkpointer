@@ -25,9 +25,11 @@ from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 from ._lifecycle import (
     INSERT_BLOB,
     T_CONFIG,
+    all_read_back,
     config,
     execute,
     fetch,
+    grow,
     listing_index_valid,
     opc_ledger,
     schema_of,
@@ -743,3 +745,31 @@ async def test_setup_rebuilds_a_listing_index_an_interrupted_build_left_invalid(
         await saver.setup()
 
     assert await listing_index_valid(db) is True
+
+
+async def test_setup_on_a_sql_ascii_database_names_the_encoding_and_the_remedy(
+    postgres_uri: str,
+) -> None:
+    name = f"ascii_{uuid.uuid4().hex[:12]}"
+    async with await AsyncConnection.connect(postgres_uri, autocommit=True) as admin:
+        await admin.execute(
+            sql.SQL(
+                "CREATE DATABASE {} ENCODING 'SQL_ASCII' LOCALE 'C' TEMPLATE template0"
+            ).format(sql.Identifier(name))
+        )
+        try:
+            uri = make_conninfo(postgres_uri, dbname=name)
+            async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+                with pytest.raises(MigrationError, match="client_encoding=utf8"):
+                    await saver.setup()
+            remedied = make_conninfo(uri, client_encoding="utf8")
+            async with AsyncOpenPostgresCheckpointer.from_conn_string(
+                remedied
+            ) as saver:
+                await saver.setup()
+                await grow(saver, "t", 3)
+                assert await all_read_back(saver, "t") == 3
+        finally:
+            await admin.execute(
+                sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
+            )

@@ -1042,7 +1042,7 @@ async def supervisor(
                 await gf.drop_db(base_uri, gf.bench_db_name(f"core_b7-{kind}_{name}"))
                 continue  # a DeltaChannel root stores no messages copy to patch against
             # What the subgraph's full copies would take as patches against
-            # the root's copy; a patch is kept by encode's own rule (patch_fraction).
+            # the root's copy; a patch is kept by encode's patch_fraction (repeats: not counted).
             async with await AsyncConnection.connect(uri, autocommit=True) as conn:
                 rows = await (await conn.execute(XNS_SQL)).fetchall()
             full = estimate = patched = 0
