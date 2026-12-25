@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A run's first read no longer fetches a large value again that has not changed since the saver last
+  read or wrote it, such as a document kept in the state. With an unchanged 5 MB document, each turn
+  read 1.5 MB of stored values and now reads 420 bytes. It holds for values the base cache holds
+  (`base_cache_bytes`), and `SaverStats.wire_skip_hits` counts them too
+  ([ADR-0091](docs/adr/0091-a-read-leaves-out-what-the-saver-holds.md)).
+
 ### Fixed
 
 - Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and

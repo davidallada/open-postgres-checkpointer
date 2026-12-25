@@ -334,7 +334,10 @@ class Stored:
             return cached
         typ, blob, base_version = self.rows[key]
         if not typ.startswith(PATCH_PREFIX):
-            if key in self._dicts:
+            if key in self._skipped_bases and key in self._cached_bases:
+                held = self._cached_bases[key].prefix
+                decoded = typ.removeprefix(FULL_PREFIX), held.dict_content
+            elif key in self._dicts:
                 if (base_dict := self._dicts[key]) is not None:
                     # A patch on this page already built the dictionary; reuse its bytes
                     # rather than decompressing the blob a second time.

@@ -156,7 +156,7 @@ checkpoint_blobs
   vN (new)    ──► opc:zstd:msgpack         (new base once patch > 25% of base size)
 ```
 
-- **Wire-skip warm reads:** An in-memory LRU `BaseCache` (64 MiB default) caches base bytes and `ZstdDict` prefixes so warm reads skip re-fetching the base blob over the wire.
+- **Wire-skip warm reads:** An in-memory LRU `BaseCache` (64 MiB default) caches base bytes and `ZstdDict` prefixes so warm reads fetch neither a held base nor an unchanged large value again.
 - **Database-enforced integrity:** A `DEFERRABLE INITIALLY DEFERRED` foreign key in `opc_blob_patch` prevents orphaned patches, and zstd content checksums verify every decoded frame.
 - **Off the event loop:** The base saver's checkpoint serialization, compression, and decoding run on a dedicated single codec thread per saver; pending writes serialize on the event loop at any size and compress there up to 64 KiB, never hopping in `full_copies_only` mode ([ADR-0049](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adr/0049-small-pending-writes-on-the-event-loop.md)).
 - **Corpus-driven calibration:** Run `opc calibrate` (or `opc-calibrate`; read-only on either upstream or OPC databases, with optional `--thread-query` SQL filtering) to simulate your actual corpus and tune `PatchConfig` (`min_compress_bytes`, `min_patch_bytes`, `patch_fraction`) and `base_cache_bytes` ([Adopting the saver](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adoption.md#calibrating-configuration-from-existing-data)).

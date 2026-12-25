@@ -647,6 +647,16 @@ def test_stored_wire_skipped_stale_base_raises_stale_cached_base_error() -> None
         stored.raw(k2)
 
 
+def test_a_row_without_bytes_that_no_held_copy_explains_reads_as_an_empty_value() -> (
+    None
+):
+    """A serde may store NULL for a value; a read that skipped nothing sees that too."""
+    key = ("t1", "", "m", "1")
+    stored = Stored({key: Encoded("null", b"", None)}, skipped_bases={key})
+
+    assert stored.raw(key) == ("null", b"")
+
+
 def test_base_cache_scope_bases_tracks_puts_evictions_drops_and_clears() -> None:
     b1 = Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10)
     b2 = Base.from_raw("2", b"b" * MIN_COMPRESS_BYTES, 10)

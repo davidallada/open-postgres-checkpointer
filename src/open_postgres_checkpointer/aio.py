@@ -306,8 +306,8 @@ class SaverStats:
     """Bases the base cache pushed out, least recently used first, to stay within
     ``base_cache_bytes``."""
     wire_skip_hits: int
-    """Bases an ``aget_tuple`` used from the base cache instead of reading them from the
-    database."""
+    """Full copies an ``aget_tuple`` used from the base cache instead of reading them from
+    the database: a patch's base, or the value itself."""
     patch_writes: int
     """Values a put stored as a patch."""
     full_copy_writes: int
