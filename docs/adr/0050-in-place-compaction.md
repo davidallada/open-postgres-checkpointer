@@ -1,6 +1,6 @@
 # ADR-0050 — In-place compaction of existing upstream history (`opc compact`)
 
-- **Status:** Proposed
+- **Status:** Proposed (one point later amended: a thread that times out or deadlocks no longer ends the run, by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md))
 - **Date:** 2026-12-16
 - **Supersedes:** _none_
 - **Authors:** project maintainers

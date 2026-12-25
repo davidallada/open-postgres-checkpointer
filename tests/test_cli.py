@@ -925,7 +925,13 @@ def _unread_stdout() -> Generator[io.TextIOWrapper]:
     [
         (["--yes"], False, 141, ""),
         (["--dry-run"], False, 141, ""),
-        (["--yes"], True, 1, "opc delete: not deleted, run it again: 'kept'\n"),
+        (
+            ["--yes"],
+            True,
+            1,
+            "opc delete: not deleted: 'kept'. "
+            + "Run it again, after removing any cause named above.\n",
+        ),
         ([], False, 2, "opc delete: nothing was deleted; pass --yes to delete\n"),
     ],
     ids=["deleted", "dry-run", "failed", "refused"],

@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
 from psycopg import AsyncConnection, sql
+from psycopg.conninfo import make_conninfo
+from psycopg.errors import QueryCanceled
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -25,10 +27,12 @@ from open_postgres_checkpointer.ext import (
     afork_thread,
     aimport_thread_stream,
     delete_threads_matching,
+    matching,
 )
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
+    assert_named,
     config,
     counts,
     fail_checkpoint_deletes,
@@ -37,6 +41,7 @@ from ._lifecycle import (
     root_ids,
     rows_read,
     tagged,
+    wait_for_lock,
 )
 
 if TYPE_CHECKING:
@@ -156,9 +161,12 @@ async def test_a_loop_from_the_cursor_reaches_every_thread_once(
         assert await root_ids(db, "a") == ["01"]
 
 
-@pytest.mark.parametrize("sqlstate", ["23503", "40001", "40P01"])
+@pytest.mark.parametrize("sqlstate", ["23001", "23503", "40001", "40P01"])
 async def test_a_thread_whose_delete_fails_is_named_and_the_pass_goes_on(
-    ours: AsyncOpenPostgresCheckpointer, db: str, sqlstate: str
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    sqlstate: str,
 ) -> None:
     await _put(ours, "bad", "good")
     await fail_checkpoint_deletes(db, "bad", sqlstate)
@@ -169,6 +177,58 @@ async def test_a_thread_whose_delete_fails_is_named_and_the_pass_goes_on(
         thread_ids=("good",), failed=("bad",), more=False, last_thread_id="good"
     )
     assert await _threads(db) == ["bad"]
+    assert_named(caplog, "bad", sqlstate)
+
+
+_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+
+
+@pytest.mark.parametrize("setting", ["statement_timeout", "lock_timeout"])
+async def test_a_thread_whose_delete_times_out_is_named_and_the_pass_goes_on(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    setting: str,
+) -> None:
+    """Every pass goes in ``thread_id`` order, so one that ended here would never reach the
+    threads after it."""
+    await _put(ours, "a", "bad", "c")
+    uri = make_conninfo(db, options=f"-c {setting}=1s")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
+        await AsyncConnection.connect(db) as holder,
+    ):
+        await holder.execute(_HOLD_BAD)
+        report = await adelete_threads_matching(saver, U1)
+
+    assert report == DeleteReport(
+        thread_ids=("a", "c"), failed=("bad",), more=False, last_thread_id="c"
+    )
+    assert await _threads(db) == ["bad"]
+    assert await root_ids(db, "bad") == ["01"]
+    (record,) = [r for r in caplog.records if r.name == matching.__name__]
+    assert "'bad'" in record.getMessage()
+
+
+async def test_a_delete_that_is_cancelled_on_the_server_ends_the_pass(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``pg_cancel_backend`` has the SQLSTATE of a statement timeout."""
+    await _put(ours, "a", "bad", "c")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_HOLD_BAD)
+        deleting = asyncio.create_task(adelete_threads_matching(ours, U1))
+        await wait_for_lock(db, marker="checkpoints")
+        cancelled = await fetch(
+            db,
+            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+        )
+        assert cancelled == [(True,)]
+        with pytest.raises(QueryCanceled, match="user request"):
+            await deleting
+
+    assert await _threads(db) == ["bad", "c"]
 
 
 @pytest.mark.parametrize(
@@ -335,5 +395,21 @@ async def test_opc_delete_by_filter_pages_past_a_failure_and_exits_with_1(
 
     proc = _opc_delete(db, '--filter={"user_id": "u1"}', "--yes")
     assert proc.returncode == 1
-    assert "not deleted, run it again: 'b'" in proc.stderr
+    assert proc.stderr.startswith("opc delete: not deleted: 'b'. Run it again")
     assert await _threads(db) == ["b"]
+
+
+async def test_opc_delete_by_filter_says_why_a_thread_timed_out(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    await _put(ours, "a", "bad", "c")
+    uri = make_conninfo(db, options="-c lock_timeout=1s")
+    async with await AsyncConnection.connect(db) as holder:
+        await holder.execute(_HOLD_BAD)
+        proc = _opc_delete(uri, '--filter={"user_id": "u1"}', "--yes")
+
+    assert proc.stdout.splitlines() == ["Deleted thread 'a'.", "Deleted thread 'c'."]
+    assert proc.stderr.startswith("opc delete: thread 'bad' was not deleted: ")
+    assert "opc delete: not deleted: 'bad'. Run it again" in proc.stderr
+    assert proc.returncode == 1
+    assert await _threads(db) == ["bad"]
