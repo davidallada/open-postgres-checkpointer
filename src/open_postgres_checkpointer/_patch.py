@@ -453,8 +453,9 @@ def encode(
     """How to store the serde's ``(typ, raw)`` at ``version``. The first that applies:
 
     1. under ``config.min_compress_bytes``: ``(typ, raw)`` as is, as upstream stores it;
-    2. a patch against ``base``, when a base is given, passes the checks below, and the
-       patch is at most ``config.patch_fraction`` of the base's stored size;
+    2. a patch against ``base``, when a base is given and passes the checks below. The patch
+       is at most ``config.patch_fraction`` of the base's stored size, and what the patches
+       on the base are counted to repeat is no more than that size (:class:`Repeats`);
     3. a full copy compressed at ``config.compression_level``, when that is smaller than
        ``raw``;
     4. ``(typ, raw)`` as is.
@@ -472,13 +473,42 @@ def encode(
         and base.raw_len <= max_base_len(len(raw), config.patch_fraction)
     ):
         patch = make_patch(base, raw)
-        if patch is not None and len(patch) <= config.patch_fraction * base.stored_len:
+        if (
+            patch is not None
+            and len(patch) <= config.patch_fraction * base.stored_len
+            and base.repeats.plus(len(patch)).total <= base.stored_len
+        ):
             return Encoded(PATCH_PREFIX + typ, patch, base.version)
     full = compress(raw, config.compression_level)
     # an encrypting serde's output does not compress; upstream's form is then smaller
     if len(full) < len(raw):
         return Encoded(FULL_PREFIX + typ, full, None)
     return Encoded(typ, raw, None)
+
+
+class Repeats(NamedTuple):
+    """How many bytes the patches on one base store again (ADR-0090).
+
+    A patch on a value that grows holds all that was added since the base, so it repeats the
+    patches before it. The first patch holds one step's change; what a later one is larger by
+    counts as repeated. After a patch no larger than the first the count starts again: the
+    value is as near to the base as it was then, so a new base would mostly save nothing.
+    """
+
+    first: int = 0
+    """The size of the first patch; 0 before it."""
+    total: int = 0
+
+    def plus(self, patch_len: int) -> Repeats:
+        """The count with one more patch, of ``patch_len`` bytes."""
+        if not self.first:
+            return Repeats(patch_len)
+        if patch_len <= self.first:
+            return Repeats(self.first)
+        return Repeats(self.first, self.total + patch_len - self.first)
+
+
+_NO_REPEATS: Final = Repeats()
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,6 +529,8 @@ class Base:
     """The `xmin` of the stored row: the transaction that wrote it. Another process can
     store another row under the same version, but that one has another `xmin`. None until the
     row is stored, and the database accepts no patch on such a base (ADR-0080)."""
+    repeats: Repeats = _NO_REPEATS
+    """Of the patches this saver has stored on it since it holds the base."""
 
     @classmethod
     def from_raw(
@@ -571,6 +603,13 @@ class BaseCache:
             self._remove_scope_key(old_key)
             self.held -= old.raw_len
             self.evictions += 1
+
+    def count_patch(self, key: ChannelKey, version: str, patch_len: int) -> None:
+        """Count a stored patch on the base held for ``key``, if that is ``version``."""
+        base = self._bases.get(key)
+        if base is not None and base.version == version:
+            base = replace(base, repeats=base.repeats.plus(patch_len))
+            self._bases[key] = self._by_scope[key[0], key[1]][key[2]] = base
 
     def drop(self, key: ChannelKey) -> None:
         """Forget the base held for ``key``, if any."""

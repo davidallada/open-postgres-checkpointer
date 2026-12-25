@@ -69,7 +69,7 @@ class PatchError(CheckpointerError):
 
 
 class ThreadConflictError(CheckpointerError):
-    """Another writer moved the thread's head since this run read it; the put wrote nothing.
+    """The thread changed or was deleted since this run read it; the put wrote nothing.
 
     Raised from ``aput`` (``put`` on the sync saver) when a run tries to save a checkpoint
     that does not continue from the thread's current head (two runs racing on one thread, or
@@ -78,8 +78,8 @@ class ThreadConflictError(CheckpointerError):
     LangGraph's default ``durability="async"`` the run's nodes may already have run when
     this surfaces (since ``langgraph`` 1.3.3 the run stops soon after a save failed), and
     their side effects are lost from the thread; ``durability="sync"`` stops the run at the
-    refused put. The application decides whether to read the thread again and re-run on top
-    of the winner.
+    refused put. The application decides whether to read the thread again, with a
+    config that holds only the ``thread_id``, and to re-run on top of what it finds.
     """
 
 

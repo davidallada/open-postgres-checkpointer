@@ -58,6 +58,7 @@ from ._lifecycle import (
     backdate,
     barrier,
     big_graph,
+    cancel_a_delete_once,
     clocks_moved,
     config,
     continuing_config,
@@ -1710,6 +1711,30 @@ async def test_a_delete_that_is_cancelled_on_the_server_ends_the_sweep(
             await sweep
 
     assert await root_ids(db, "bad") == await root_ids(db, "b") == ["01"]
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_sweep_cancelled_after_a_delete_names_the_threads_that_are_gone(
+    ours: AsyncOpenPostgresCheckpointer, db: str, sync: bool
+) -> None:
+    """Nothing else ever names them, so a call returns its report in place of the cancel. Only
+    ``opc sweep`` gets the cancel, as it would go on with the next batch."""
+    for thread in ("a", "b", "c"):
+        await put_checkpoint(ours, config(thread), "01")
+    await cancel_a_delete_once(db, "b")
+
+    def sweep_sync() -> SweepReport:
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            return saver.sweep_expired(timedelta(0))
+
+    if sync:
+        report = await asyncio.to_thread(sweep_sync)
+    else:
+        report = await ours.asweep_expired(timedelta(0))
+
+    assert report == SweepReport(swept=1, skipped=0, failed=0, more=True)
+    assert report.thread_ids == ("a",)
+    assert await root_ids(db, "b") == await root_ids(db, "c") == ["01"]
 
 
 async def test_a_timeout_while_the_sweep_looks_for_idle_threads_is_raised(

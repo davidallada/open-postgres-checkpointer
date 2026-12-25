@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import json
 import random
+import sys
 from typing import Any
 
 import psycopg
@@ -181,7 +183,7 @@ def test_growing_chat_corpus_achieves_large_savings_and_keeps_defaults() -> None
     cal = _Calibrator(active_threads=64)
     for t in range(2):
         payloads = [
-            _chat_payload(step, turn_words=90, seed=t) for step in range(1, 101)
+            _chat_payload(step, turn_words=90, seed=t) for step in range(1, 201)
         ]
         cps, blobs, writes = _make_thread(f"chat-{t}", "messages", payloads)
         cal.process_thread(f"chat-{t}", cps, blobs, writes)
@@ -369,6 +371,34 @@ def test_internal_channels_are_never_patched_and_orphaned_blobs_are_counted() ->
     )
     assert report.corpus.blobs_sampled == 6
     assert report.default_estimate.patched_blobs == 0
+
+
+def test_the_default_estimate_is_what_the_saver_stores_for_a_long_chat() -> None:
+    payloads = [_chat_payload(step, turn_words=90) for step in range(1, 201)]
+    cps, blobs, writes = _make_thread("t", "messages", payloads)
+    cache = _patch.BaseCache(_patch.DEFAULT_BASE_CACHE_BYTES, min_base_bytes=256)
+    key = ("t", "", "messages")
+    stored: list[_patch.Encoded] = []
+    for row in blobs:
+        version, raw = row["version"], row["blob"]
+        enc = _patch.encode(
+            row["type"], raw, cache.get(key), version, config=DEFAULT_PATCH_CONFIG
+        )
+        if enc.base_version is None:
+            cache.put(key, _patch.Base.from_raw(version, raw, len(enc.blob)))
+        else:
+            cache.count_patch(key, enc.base_version, len(enc.blob))
+        stored.append(enc)
+
+    cal = _Calibrator(active_threads=64)
+    cal.process_thread("t", cps, blobs, writes)
+    estimate = cal.build_report(
+        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
+    ).default_estimate
+
+    assert estimate.patched_blobs == sum(e.base_version is not None for e in stored)
+    tags = sum(len(e.typ) - len(b["type"]) for e, b in zip(stored, blobs, strict=True))
+    assert estimate.blob_bytes == sum(len(e.blob) for e in stored) + tags
 
 
 def test_opc_encoded_corpus_matches_plain_upstream_simulation() -> None:
@@ -937,6 +967,24 @@ def test_cli_uses_psycopg_event_loop_factory(monkeypatch: pytest.MonkeyPatch) ->
 
     calibrate_module.main(["dbname=x"])
     assert ran_on == made
+
+
+def test_a_report_the_console_cannot_encode_is_printed_with_escapes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = dataclasses.replace(_dummy_report(), notes=("a \u2014 b",))
+
+    def calibrated(*_: object, **__: object) -> CalibrationReport:
+        return report
+
+    monkeypatch.setattr(calibrate_module, "calibrate_sync", calibrated)
+    out = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(out, encoding="latin-1"))
+
+    calibrate_module.main(["dbname=x"])
+
+    sys.stdout.flush()
+    assert b"a \\u2014 b" in out.getvalue()
 
 
 def test_calibrate_sync_forwards_its_arguments_and_returns_the_report(
