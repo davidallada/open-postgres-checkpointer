@@ -40,6 +40,7 @@ from open_postgres_checkpointer.rehydrate import rehydrate
 from ..corpus._rows import CORPUS
 from ..corpus.defaults import generate as defaults
 from ._lifecycle import (
+    META,
     PATCH_TYPE,
     all_read_back,
     big_graph,
@@ -49,6 +50,7 @@ from ._lifecycle import (
     fetch,
     grow,
     messages,
+    new_checkpoint,
     put_step,
     put_values,
     read_config,
@@ -213,6 +215,86 @@ async def test_a_damaged_pending_write_is_named(
             "damaged", "t", "", "b", checkpoint_id="c01", task_id="task", idx=1
         ),
     )
+
+
+async def _change_collation(uri: str, table: LiteralString) -> None:
+    """``table``'s text now sorts as in C, and its primary key keeps the order it was built
+    in, as an upgrade of the server's C library leaves it."""
+    # in a table this small the planner may find a row by the thread alone, which no change
+    # of the order hides
+    await execute(uri, f"DROP INDEX {table}_thread_id_idx")
+    await execute(
+        uri,
+        """UPDATE pg_attribute SET attcollation = '"C"'::regcollation
+           WHERE attrelid = %s::regclass AND attcollation <> 0""",
+        (table,),
+    )
+    await execute(
+        uri,
+        """UPDATE pg_index SET indcollation = replace(
+               indcollation::text, 'default'::regcollation::oid::text,
+               '"C"'::regcollation::oid::text)::oidvector
+           WHERE indrelid = %s::regclass""",
+        (table,),
+    )
+
+
+async def test_a_value_that_a_damaged_index_misses_is_named(
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    db: str,
+) -> None:
+    """In the index's order, a, B, c, a search that sorts B first finds only c."""
+    last = config("t")
+    for i, version in enumerate("aBc"):
+        last = await ours.aput(
+            last,
+            new_checkpoint(f"c{i}", {"m": step_value(i)}, {"m": version}),
+            META,
+            {"m": version},
+        )
+    assert {(v, base) for v, _, base in await stored_forms(db, "t")} == {
+        ("a", None),
+        ("B", "a"),
+        ("c", "a"),
+    }
+    await _assert_clean(ours, db)
+
+    await _change_collation(db, "checkpoint_blobs")
+    report = await averify(fresh_reader)
+
+    assert set(report.problems) == {
+        _value("not-found-by-key", "a"),
+        _value("not-found-by-key", "B"),
+        _value("missing-base", "c"),
+    }
+    assert (report.values, report.writes) == await _ours_in(db)
+    await execute(db, "REINDEX TABLE checkpoint_blobs")
+    await _assert_clean(fresh_reader, db)
+
+
+async def test_a_pending_write_that_a_damaged_index_misses_is_named(
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+    db: str,
+) -> None:
+    last = await grow(ours, "t", 1)
+    for task in "aBc":
+        await ours.aput_writes(last, [("w", messages(9))], task)
+    await _assert_clean(ours, db)
+
+    await _change_collation(db, "checkpoint_writes")
+    report = await averify(fresh_reader)
+
+    assert set(report.problems) == {
+        VerifyProblem(
+            "not-found-by-key", "t", "", "w", checkpoint_id="c01", task_id=task, idx=0
+        )
+        for task in "aB"
+    }
+    assert (report.values, report.writes) == await _ours_in(db)
+    await execute(db, "REINDEX TABLE checkpoint_writes")
+    await _assert_clean(fresh_reader, db)
 
 
 async def test_two_rows_of_one_key_do_not_end_the_check(

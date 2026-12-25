@@ -40,6 +40,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checkpoints and pending writes from the export, and the thread was deleted all the same. `opc export`,
   `ext.aexport_thread_stream` and `ext.athread_digest` raise `PatchError` for a row they find in the
   thread but not by its key, and for two rows with one key, which such an index can let in.
+- `opc verify` and `ext.averify` report a row they see in a thread but do not find by its key as
+  `not-found-by-key`, which a damaged index causes, as after a change of the server's collation. They
+  counted such a pending write as checked and reported no problem, and ended in a `KeyError` for such a
+  value.
 - The adoption guide says how to repair a missing foreign key of `opc_blob_patch` that Postgres refuses
   to add because values are gone, and `opc status` points there.
 - `ext.aarchive_expired` logs why a thread failed, and `opc archive` prints it to stderr.

@@ -1029,11 +1029,11 @@ VERIFY_SNAPSHOT_SQL: LiteralString = (
 )
 
 # One thread's values in our encoding, and every side row, whether or not its value and its
-# base exist: `type` is NULL for a side row without a value, `base_type` for a base that is
-# not there. Side rows are grouped in, and bases probed for, as in STREAM_BLOB_KEYS_SQL.
+# base exist: `type` is NULL for a side row without a value. Side rows are grouped in, and
+# bases probed for, as in STREAM_BLOB_KEYS_SQL.
 VERIFY_BLOB_KEYS_SQL: LiteralString = """
 SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.stored, b.base_version,
-       f.type AS base_type, coalesce(octet_length(f.blob), 0) AS base_stored
+       coalesce(octet_length(f.blob), 0) AS base_stored
 FROM (
     SELECT checkpoint_ns, channel, version, max(type) AS type, max(stored) AS stored,
            max(base_version) AS base_version
@@ -1049,7 +1049,7 @@ FROM (
     HAVING max(type) LIKE 'opc:%%' OR max(base_version) IS NOT NULL
 ) b
 LEFT JOIN LATERAL (
-    SELECT type, blob FROM checkpoint_blobs
+    SELECT blob FROM checkpoint_blobs
     WHERE thread_id = %(thread_id)s AND checkpoint_ns = b.checkpoint_ns
       AND channel = b.channel AND version = b.base_version
     LIMIT 1
@@ -1058,7 +1058,7 @@ ORDER BY b.checkpoint_ns, b.channel, b.version
 """
 
 VERIFY_WRITE_KEYS_SQL: LiteralString = """
-SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, octet_length(blob) AS stored
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type LIKE 'opc:%%'
 ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
