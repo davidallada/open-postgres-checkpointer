@@ -358,6 +358,17 @@ time as the client saw it, p50, and the difference per read with its 95 % interv
 | `c7ec318` | ours | 5.04 | 4.23 | −0.71 [−0.98, −0.44] |
 | `c7ec318` | ours, no patches | 8.40 | 7.69 | −0.60 [−1.01, −0.19] |
 
+**The four-arm benchmark.** `just bench-ab ba9be91 685506e` on Coder, the delta arms at 400 turns
+([table](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-25-685506e-stretch-delta-ab2/_ab.md)). The host was not steady:
+upstream's own reads were 24 % faster in the second commit's runs. One case is outside the noise, tables
+without statistics with patches on: the statement's p50 12.9 → 6.0 ms and the whole read's 24.5 → 16.7 ms.
+No case is slower outside the noise, and the bytes stored are the same.
+Every arm at 100 turns and up to 32 threads
+([table](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-25-685506e-stretch-all-ab2/_ab.md))
+gives the same picture: without statistics 7.0 → 4.3 ms, and otherwise no gain or loss that the host's drift
+does not explain. In that run the second commit's turns fell in slower minutes, also on `W-graph`, which
+never sends this statement: upstream's `get` was 32 % slower there.
+
 **Tables that were never analysed.** *Scratch*: `auto_explain` logged the history reads of the
 benchmark's own `W-delta-nostats` cell (400 turns, PG 16, patches on). Most of the pool's connections
 cached a plan that finds pending writes through the `(thread_id)` index, before and after the change:
