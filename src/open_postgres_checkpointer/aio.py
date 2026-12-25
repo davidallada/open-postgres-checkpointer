@@ -2758,9 +2758,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 seed_rows[base_key] = _patch.Encoded(
                     row["base_type"], row["base_blob"], None
                 )
-            history[channel]["seed"] = self.serde.loads_typed(
-                _patch.Stored(seed_rows).raw(seed_key)
-            )
+            seed = self.serde.loads_typed(_patch.Stored(seed_rows).raw(seed_key))
+            # as in `_load_tuple`, the row's own value beside a stored text wins
+            if type(seed) is str and row["inline"] is not None:
+                seed = row["inline"]
+            history[channel]["seed"] = seed
         return history
 
     def get_next_version(self, current: str | None, channel: None) -> str:  # noqa: ARG002 -- the base signature

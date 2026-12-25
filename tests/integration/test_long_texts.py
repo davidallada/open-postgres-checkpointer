@@ -341,6 +341,20 @@ async def test_a_checkpoint_returns_the_text_a_caller_changed_in_it(
             )
 
 
+async def test_a_field_that_becomes_a_delta_channel_starts_from_the_changed_text(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    await _put(ours, "01", _LONG, "1", new=True)
+    await _put(ours, "02", _OTHER, "1", new=False, parent="01")
+    await _put(ours, "03", "", "2", new=True, parent="02")
+
+    for target, text in (("02", _LONG), ("03", _OTHER)):
+        history = await ours.aget_delta_channel_history(
+            config=config("t", target), channels=["x"]
+        )
+        assert history["x"].get("seed") == text
+
+
 async def test_a_text_named_as_new_leaves_the_older_checkpoints_theirs(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
@@ -363,7 +377,14 @@ async def test_a_value_beside_a_stored_list_reads_as_upstream_reads_it(
         await _put(upstream, "01", "b", "1", new=True)
         await _put(upstream, "02", ["a"], "1", new=True, parent="01")
         listed = [t async for t in upstream.alist(config("t"))]
+        first, second = [
+            await saver.aget_delta_channel_history(
+                config=config("t", "02"), channels=["x"]
+            )
+            for saver in (upstream, ours)
+        ]
     assert [t.checkpoint["channel_values"] for t in listed] == [{"x": ["a"]}] * 2
+    assert first == second == {"x": {"seed": ["a"], "writes": []}}
 
     await _read_everywhere(ours, {"01": ["a"], "02": ["a"]})
 
