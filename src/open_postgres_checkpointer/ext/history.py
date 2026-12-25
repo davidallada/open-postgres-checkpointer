@@ -166,11 +166,13 @@ def _decode_channel_history(
                     raise ValueError(needs_spec)
                 is_delta_channel = True
                 return
-            if found_blob or row["has_inline"]:
-                made += 1
-                yield _make_entry(
-                    thread_id, checkpoint_ns, row, val if found_blob else row["inline"]
-                )
+            # as in core's `_load_tuple`, the row's own value beside a stored text wins
+            if row["has_inline"] and (not found_blob or type(val) is str):
+                val = row["inline"]
+            elif not found_blob:
+                continue
+            made += 1
+            yield _make_entry(thread_id, checkpoint_ns, row, val)
 
     if not is_delta_channel:
         # Handed out undecoded only when no older value can change what was yielded before
@@ -205,11 +207,10 @@ def _decode_channel_history(
         if ver is None:
             return False, None
         found_blob, blob_val = _load_blob(ver)
-        if found_blob:
-            return True, blob_val
-        if row["has_inline"] and row["inline"] is not None:
+        # the rule of `_plain_entries`, but a null is no seed
+        if row["inline"] is not None and (not found_blob or type(blob_val) is str):
             return True, row["inline"]
-        return False, None
+        return found_blob, blob_val
 
     # Walk backwards from earliest_needed to find the nearest checkpoint holding a stored seed.
     start_idx = 0

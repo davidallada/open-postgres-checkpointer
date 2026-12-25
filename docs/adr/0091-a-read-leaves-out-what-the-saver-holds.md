@@ -49,7 +49,8 @@ before.
 - **A plain string gains nothing.** Like upstream's saver, this one stores a `str`, `int`, `float` or `bool` in the
   checkpoint's own row, at any size, and a read needs that row. After 11 turns with an unchanged text of 5 MB the
   checkpoints took 160 MB, and each turn still read it. The same text in a list took 5 MB, and a turn read less than
-  1 kB (`measured`).
+  1 kB (`measured`). [ADR-0096](0096-a-long-text-is-a-value-of-its-own.md) changes this for a `str` of 1,024
+  characters or more.
 - What is stored does not change, nor does what a first read in a process, `list` or a delta history sends.
 - Only a value the cache holds is left out: `base_cache_bytes` bounds it, and `base_cache_bytes=0` or
   `full_copies_only=True` turns it off.

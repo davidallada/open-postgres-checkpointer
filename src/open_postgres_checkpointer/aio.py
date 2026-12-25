@@ -6,7 +6,8 @@ LangGraph saves a checkpoint after every step of a run. Upstream's saver
 (``langgraph-checkpoint-postgres``, ``langgraph/checkpoint/postgres/aio.py``) writes
 each changed channel value again in full, so a list that grows by one item per step costs
 O(N²) bytes. This saver uses the same four tables, reads every row upstream wrote, and
-writes checkpoint rows and values under 256 bytes exactly as upstream does, so a database
+writes checkpoint rows and values under 256 bytes as upstream does, except that a text of
+1,024 characters or more is a value of its own and not in the row (ADR-0096), so a database
 upstream wrote is used as it is ("adopted in place"). A changed value of 1 KiB or more can
 be stored instead as a small zstd *patch* against an earlier copy of the same channel; other
 values and pending writes of 256 bytes or more are zstd-compressed when that is smaller.
@@ -62,6 +63,10 @@ Rules a change must keep
 2. The base cache holds only bases the database has: rows a read returned (primed via
    ``_load_page``), rows ``_fetch_and_encode_missing`` fetched, and a put's new full copies
    once that put has committed.
+   A base's ``text`` follows the same rule, and more hangs on it: ``aput`` leaves that text
+   out of the checkpoint, so its row must be one this saver read or stored (ADR-0096). When
+   the thread is deleted during a subgraph's run, whose puts no fence refuses, the run's later
+   checkpoints lack the text, as they lack an unchanged list.
 3. One put is one statement (``_sql.PUT_SQL``): blobs, patch rows, the checkpoint row and the
    head move commit together or not at all. A refused or failed put wrote nothing, and a
    retried one stores the same rows again.
@@ -449,6 +454,15 @@ def _fits_jsonb(value: str | float) -> bool:
     return not isinstance(value, float) or isfinite(value)
 
 
+def _utf8_len(text: str) -> int:
+    """The bytes of ``text``, or -1 if it has a lone surrogate. A save with one fails, as it
+    does upstream: the serializer would store ``?`` (ADR-0086)."""
+    try:
+        return len(text) if text.isascii() else len(text.encode())
+    except UnicodeEncodeError:
+        return -1
+
+
 def _is_cacheable_channel(channel: str) -> bool:
     """Whether a channel's full copy should be cached as a patch base.
 
@@ -555,7 +569,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
     come from one allocator arena instead of one per worker thread. Pending writes
     serialize on the event loop, and a call's small writes compress there
     too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)). The checkpoint's
-    inline JSON (primitive channel values of any size stay there, if JSON can hold them)
+    inline JSON (numbers, booleans and short texts stay there, if JSON can hold them)
     and its metadata are encoded and decoded by psycopg on the event loop, as upstream's
     are. glibc may still keep freed buffers
     in the process; an operator who needs the resident size close to the cache bound can
@@ -798,6 +812,19 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """Whether this saver may insert bases into ``_base_cache``."""
         return not self._full_copies and not self._codec_state.closed
 
+    def _is_long_text(self, channel: str, value: object) -> bool:
+        """Whether ``value`` is a text stored as a value of its own (ADR-0096). A saver that
+        holds no bases stores none: it could not tell later that the text is stored."""
+        return (
+            type(value) is str  # not a str Enum, which the serde would restore as one
+            and len(value) >= _patch.MIN_TEXT_CHARS
+            and self._can_cache
+            and _is_cacheable_channel(channel)
+            and self.patch_config.min_base_bytes
+            <= _utf8_len(value)
+            <= self._base_cache.bound
+        )
+
     def _dump(self, value: Any) -> tuple[str, bytes]:
         """The serde's ``(type, bytes)`` for ``value``, in bytes nothing else can change.
 
@@ -947,8 +974,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
         # 1. Split the values. As upstream: primitives stay inline in the checkpoint
         # row, everything else goes to checkpoint_blobs, and a _DeltaSnapshot leaves a
-        # `true` marker inline. Unlike upstream, a primitive that jsonb cannot hold is
-        # stored as a blob too. Copies, so the caller's checkpoint is never changed.
+        # `true` marker inline. Unlike upstream, a long text and a primitive that jsonb
+        # cannot hold are stored as blobs too. Copies, so the caller's checkpoint is never
+        # changed.
         inline_values: dict[str, Any] = {}
         blob_values: dict[str, Any] = {}
         for k, v in checkpoint["channel_values"].items():
@@ -959,7 +987,25 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             elif v is None or (
                 isinstance(v, (str, int, float, bool)) and _fits_jsonb(v)
             ):
-                inline_values[k] = v
+                version = str(checkpoint["channel_versions"].get(k))
+                held = self._base_cache.text((thread_id, checkpoint_ns, k))
+                other_version = held is None or held[0] != version
+                # not a subclass of `str`: it may have no hash
+                same = (
+                    not other_version and type(v) is str and held == (version, hash(v))
+                )
+                if (
+                    k in new_versions
+                    and str(new_versions[k]) == version
+                    and (other_version or same)
+                    and self._is_long_text(k, v)
+                ):
+                    blob_values[k] = v
+                elif not same:
+                    # Also a long text that is not known to be stored (the thread may be
+                    # older than ADR-0096) or that differs from the one stored for its
+                    # version, whose row stays: a read takes this one.
+                    inline_values[k] = v
             elif isinstance(v, _TRANSCRIPT_TYPES):
                 # It carries only the entries this checkpoint adds, so stored as a value
                 # it could never be read back. Upstream's serde refuses it; others may not.
@@ -1133,10 +1179,12 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         if self._can_cache:
             for v, e in stored:
                 key = (thread_id, checkpoint_ns, v.channel)
+                value = blob_values[v.channel]
+                text = (v.version, hash(value)) if type(value) is str else None
                 if e.base_version is not None:
-                    self._base_cache.count_patch(key, e.base_version, len(e.blob))
+                    self._base_cache.count_patch(key, e.base_version, len(e.blob), text)
                 elif (new_base := ready_bases.get(v.channel)) is not None:
-                    self._base_cache.put(key, replace(new_base, xid=xid))
+                    self._base_cache.put(key, replace(new_base, xid=xid, text=text))
                 else:
                     # An internal channel, or a value below patch_config.min_base_bytes or
                     # past the cache bound.
@@ -2043,7 +2091,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             raise first_error
         # 3. Drop the swept threads' cached bases, in one scan of the cache. A base of
         # a swept thread held meanwhile is safe, as aput retries a patch whose base is
-        # gone.
+        # gone (for its `text` see rule 2 in the module docstring).
         self._base_cache.drop_threads(set(swept))
         return SweepReport(
             swept=len(swept),
@@ -2163,7 +2211,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     held = cached_bases.get(key[2])
                     if held is not None and held.version == base.version:
                         kept = held.on_new_row(base.prefix.dict_content, base.xid)
-                        primed[i] = (key, kept or base)
+                        if kept is not None:
+                            primed[i] = (key, replace(kept, text=base.text))
                 return tuples, primed
 
             tuples, primed = await self._on_codec_thread(reload)
@@ -2177,6 +2226,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 cached = self._base_cache.get(channel_key)
                 if cached is None or cached.version != base.version:
                     self._base_cache.put(channel_key, base)
+                else:
+                    self._base_cache.note_text(channel_key, base.version, base.text)
         return tuples[0]
 
     async def alist(
@@ -2334,8 +2385,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         checkpoint_rows, stored, xids, skipped = self._index_page(
             rows, prime_bound=prime_bound, cached_bases=cached_bases
         )
+        texts: dict[str, str] = {}
         tuples = [
-            self._load_tuple(row, stored, mint_claim=mint_claim)
+            self._load_tuple(row, stored, mint_claim=mint_claim, texts=texts)
             for row in checkpoint_rows
         ]
         primed: list[tuple[_patch.ChannelKey, _patch.Base]] = []
@@ -2352,7 +2404,12 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     continue
                 base_key = stored.base_key(key)
                 held_base = held.get(channel)
+                text = (version, hash(texts[channel])) if channel in texts else None
                 if held_base is not None and held_base.version == base_key[3]:
+                    if held_base.text != text:
+                        primed.append(
+                            ((t_id, ns, channel), replace(held_base, text=text))
+                        )
                     continue
                 if (
                     base := stored.as_base(
@@ -2361,9 +2418,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         min_base_bytes=self.patch_config.min_base_bytes,
                     )
                 ) is not None:
-                    primed.append(
-                        ((t_id, ns, channel), replace(base, xid=xids[base_key]))
-                    )
+                    base = replace(base, xid=xids[base_key], text=text)
+                    primed.append(((t_id, ns, channel), base))
         # Only aget_tuple passes cached_bases, always on the codec thread: ext calls this on
         # other threads, so the guard keeps the counter's one writer. Reached only when no
         # skipped base turned out stale.
@@ -2455,9 +2511,15 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         return checkpoint_rows, stored, xids, len(skipped_bases)
 
     def _load_tuple(
-        self, row: tuple[Any, ...], stored: _patch.Stored, *, mint_claim: bool = False
+        self,
+        row: tuple[Any, ...],
+        stored: _patch.Stored,
+        *,
+        mint_claim: bool = False,
+        texts: dict[str, str] | None = None,
     ) -> CheckpointTuple:
-        """The tuple of one checkpoint row, its values decoded from the page's ``stored``."""
+        """The tuple of one checkpoint row, its values decoded from the page's ``stored``.
+        ``texts`` gets the stored values that are texts."""
         thread_id: str = row[1]
         checkpoint_ns: str = row[2]
         checkpoint_id: str = row[3]
@@ -2469,14 +2531,23 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         row_pending_writes = row[9]
         row_pending_sends = row[10]
 
-        # 1. Channel values: each stored value the checkpoint names, decoded.
+        # 1. Channel values: each stored value the checkpoint names, decoded. Where the row
+        #    has a value beside a stored text, that is what this checkpoint was given
+        #    (`aput` step 1).
+        inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
         channel_values: dict[str, Any] = {}
         for channel, version in row_versions or ():
             key = (thread_id, checkpoint_ns, channel, version)
             value_row = stored.rows.get(key)
             # "empty" is upstream's type for a channel with no value
             if value_row is not None and value_row.typ != "empty":
-                channel_values[channel] = self.serde.loads_typed(stored.raw(key))
+                value = self.serde.loads_typed(stored.raw(key))
+                if type(value) is str:
+                    if texts is not None:
+                        texts[channel] = value
+                    if inline_values and channel in inline_values:
+                        continue
+                channel_values[channel] = value
 
         # 2. Pending sends: set only on a checkpoint older than format v4, which kept
         #    them as its parent's writes to TASKS. As upstream's _migrate_pending_sends
@@ -2575,10 +2646,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     thread_id, seq, parent_id, read_id
                 )
 
-        # 5. The tuple. Its values are the checkpoint row's inline ones (primitives,
+        # 5. The tuple. Its values are the checkpoint row's inline ones (most primitives,
         #    and a DeltaChannel snapshot's `true` marker; see `aput` step 1) overlaid
         #    with the decoded ones, which replace each marker with its snapshot.
-        inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
         if inline_values is None:
             checkpoint["channel_values"] = channel_values
         elif channel_values:
@@ -2691,9 +2761,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 seed_rows[base_key] = _patch.Encoded(
                     row["base_type"], row["base_blob"], None
                 )
-            history[channel]["seed"] = self.serde.loads_typed(
-                _patch.Stored(seed_rows).raw(seed_key)
-            )
+            seed = self.serde.loads_typed(_patch.Stored(seed_rows).raw(seed_key))
+            # as in `_load_tuple`, the row's own value beside a stored text wins
+            if type(seed) is str and row["inline"] is not None:
+                seed = row["inline"]
+            history[channel]["seed"] = seed
         return history
 
     def get_next_version(self, current: str | None, channel: None) -> str:  # noqa: ARG002 -- the base signature

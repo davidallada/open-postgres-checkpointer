@@ -594,14 +594,16 @@ async def test_a_thread_whose_delete_times_out_fails_alone_and_loses_its_bundle(
 @pytest.mark.parametrize("where", ["rows", "export", "export, sync"])
 async def test_a_thread_whose_reads_time_out_fails_alone(
     ours: AsyncOpenPostgresCheckpointer,
+    ours_full: AsyncOpenPostgresCheckpointer,
     db: str,
     monkeypatch: pytest.MonkeyPatch,
     where: str,
 ) -> None:
     for thread in ("bad", "good"):
         for checkpoint_id in ("01", "02"):
+            # in full copies, so that the text stays in the checkpoint's own row (ADR-0096)
             value = os.urandom(300_000).hex()
-            await put_checkpoint(ours, config(thread), checkpoint_id, value)
+            await put_checkpoint(ours_full, config(thread), checkpoint_id, value)
         await backdate(db, thread)
     if where == "rows":
         monkeypatch.setattr(
