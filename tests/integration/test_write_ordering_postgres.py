@@ -239,13 +239,36 @@ async def test_a_run_refused_by_the_fence_is_recorded_not_raised(fresh_db: str) 
     assert history[0][0] == won[0]
 
 
-class _ReadBeforeEitherPuts(_Jittered):
-    """Once ``go`` is set to a fresh event, holds each put until two are held: each run
-    reads the head before its first put, so both runs have read one head before either
-    writes."""
+class _Pair:
+    """Holds the first to arrive until the second does; later ones pass."""
 
-    go: asyncio.Event | None = None
-    held = 0
+    def __init__(self) -> None:
+        self._arrived = 0
+        self._both = asyncio.Event()
+
+    async def meet(self) -> None:
+        self._arrived += 1
+        if self._arrived == 2:
+            self._both.set()
+        await self._both.wait()
+
+
+class _ReadBeforeEitherWrites(_Jittered):
+    """After ``race()``, neither of two runs goes on from its read before both have read the
+    one head, and neither puts a checkpoint before both are about to. A run that reads the
+    other's finished step, stored as pending writes, takes it over, with its answer."""
+
+    reads: _Pair | None = None
+    puts: _Pair | None = None
+
+    def race(self) -> None:
+        self.reads, self.puts = _Pair(), _Pair()
+
+    async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        found = await super().aget_tuple(config)
+        if self.reads is not None:
+            await self.reads.meet()
+        return found
 
     async def aput(
         self,
@@ -254,11 +277,8 @@ class _ReadBeforeEitherPuts(_Jittered):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
-        if self.go is not None and not self.go.is_set():
-            self.held += 1
-            if self.held == 2:
-                self.go.set()
-            await self.go.wait()
+        if self.puts is not None:
+            await self.puts.meet()
         return await super().aput(config, checkpoint, metadata, new_versions)
 
 
@@ -283,14 +303,14 @@ async def test_two_runs_from_one_head_one_is_refused_and_the_history_is_the_winn
 ) -> None:
     build, first, racing = _FROM_A_HEAD[scenario]
     outcomes: list[Any] = []
-    async with _ReadBeforeEitherPuts.from_conn_string(fresh_db) as s:
+    async with _ReadBeforeEitherWrites.from_conn_string(fresh_db) as s:
         await s.setup()
         s.rng = random.Random(seed)
 
         async def from_one_head(app: Any, inputs: list[Any], d: Durability) -> None:
             for item in first:
                 await app.ainvoke(item, _CONFIG, durability=d)
-            s.go, s.held = asyncio.Event(), 0
+            s.race()
             async with asyncio.timeout(60):  # a hang guard, not a latency claim
                 outcomes.extend(await _fenced_outcomes(app, inputs, d))
 
