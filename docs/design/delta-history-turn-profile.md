@@ -290,7 +290,7 @@ for the history fix and a little more.
    - make the statement's generic plan robust when the tables are small;
    - accept it as a benchmark artifact and analyse the tables in the harness.
 
-   Since 2026-12-25 the statement is robust there ([below](#a-stretch-at-a-time)).
+   Since 2026-12-25 such a plan costs much less ([below](#a-stretch-at-a-time)).
 2. **`aput` (+1.7 ms per turn) and `aget_tuple` (+1.4 ms)** are unprofiled.
 3. **Recursion against upstream's two stages.** Upstream reads one page of up to 1,024 rows and
    walks it in Python. Ours walks in a recursive CTE. To read history the way upstream does
@@ -327,10 +327,16 @@ reads four times each: `W-delta`, which stores the channel every 150 checkpoints
 and p95 2.29 → 2.03 ms (PG 16); `W-send-delta`, about every 133, p50 1.29 → 1.24 ms and p95
 2.18 → 2.13 ms (PG 18). With one channel and small messages the gain is small.
 
-**Tables that were never analysed.** *Scratch*: `auto_explain` logged the history reads of `W-delta`
-turns 100 to 400, on the saver's own pool of four connections, whose plans were cached while the tables
-were empty. The base read 4,682 blocks (p50, patches on, PG 18) and 5,624 (full copies, PG 16), in 9 to
-10 ms. In stretches it read 312 (patches on, PG 16) and 302 (full copies, PG 18), in 1.2 to 1.6 ms. With
-statistics the new statement read 292 and 282 blocks, through the same indexes on `checkpoints`,
-`checkpoint_blobs` and `checkpoint_writes`.
+**Tables that were never analysed.** *Scratch*: `auto_explain` logged the history reads of the
+benchmark's own `W-delta-nostats` cell (400 turns, PG 16, patches on). Most of the pool's connections
+cached a plan that finds pending writes through the `(thread_id)` index, before and after the change:
+
+| plan | base | stretches |
+|---|---|---|
+| writes by `(thread_id)` | 256 reads, 3,952 blocks, 8.99 ms | 260 reads, 434 blocks, 2.11 ms |
+| writes by the primary key | 35 reads, 540 blocks, 1.04 ms | 34 reads, 336 blocks, 0.84 ms |
+
+`EXPLAIN` of a generic plan at 91 table sizes, up to 1,440 checkpoints, shows when that happens: while
+`checkpoint_writes` holds about 70 to 290 rows. It was the same on PG 15, 16 and 18. At no size
+were `checkpoints` or `checkpoint_blobs` read through their `(thread_id)` indexes.
 

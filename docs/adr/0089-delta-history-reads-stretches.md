@@ -55,9 +55,12 @@ copy and rewind.
 
 ## Consequences
 
-- A long walk costs the server less, and it reads through the same indexes whether or not the tables
-  were analysed. Measurements:
-  [delta-history-turn-profile.md](../design/delta-history-turn-profile.md#a-stretch-at-a-time).
+- A long walk costs the server less, also when its plan was cached before the tables were analysed.
+  Measurements: [delta-history-turn-profile.md](../design/delta-history-turn-profile.md#a-stretch-at-a-time).
+- One such plan is still not the best. When a connection makes it while `checkpoint_writes` holds about
+  70 to 290 rows and was never analysed, it finds the writes through the `(thread_id)` index: the
+  planner expects one row either way, and the primary key's index is a level deeper. That reads all
+  writes of the thread, once per stretch instead of once per hop, until the table is analysed.
 - A walk that switches between two branches at every checkpoint takes a page per checkpoint and is
   slower than before. LangGraph writes such a thread only when two forks of it grow in turns.
 - A parent newer than its child also starts a new page. A few of them do not show; a chain in which

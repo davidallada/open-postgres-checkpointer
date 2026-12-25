@@ -1395,16 +1395,20 @@ async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_check
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+@pytest.mark.parametrize("planned_at", [3, 100])
 async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanalysed(
-    db: str, mode: str
+    db: str, mode: str, planned_at: int
 ) -> None:
     """A history reads each checkpoint and pending write of its chain once, and looks stored
     values up by their key, also in a plan cached while the tables held a few rows and were
     never analysed. One checkpoint at a time, such a plan read the thread's writes by the
-    ``thread_id`` index at every hop."""
+    ``thread_id`` index at every hop.
+
+    A generic plan made when the writes' primary key has just outgrown one page, as with 100
+    checkpoints here, still uses that index, but once per stretch and not per checkpoint."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         await _never_analyse(conn)
-        await _threads_with_writes(conn, 3, 0)
+        await _threads_with_writes(conn, planned_at, 0)
         await conn.execute(
             "PREPARE history (text, text, text, text[]) AS "
             + _positional(
@@ -1442,7 +1446,10 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
     # a plan's rows are rounded averages per loop
     assert _rows_compared(plan) == pytest.approx(target, rel=0.02)
     writes = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
-    assert writes == pytest.approx((target - 1) * _WRITES, rel=0.02)
+    most = (target - 1) * _WRITES
+    if planned_at == 100 and mode == "force_generic_plan":
+        most = 6 * _CHAIN * _WRITES  # the start and stretches of 16, 32, 64, 128 and 9
+    assert (target - 1) * _WRITES * 0.98 <= writes <= most * 1.02
     assert rows_read(plan, "checkpoint_blobs") == 0
 
 
