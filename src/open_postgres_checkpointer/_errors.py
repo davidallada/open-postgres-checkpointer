@@ -62,10 +62,11 @@ class ThreadConflictError(CheckpointerError):
     that does not continue from the thread's current head (two runs racing on one thread, or
     a run continuing after the thread was deleted or expired). The saver does not retry it:
     the same put is refused again. Under
-    LangGraph's default ``durability="async"`` the run's nodes have already run when this
-    surfaces, so their side effects happened and are lost from the thread;
-    ``durability="sync"`` stops the run at the refused put. The application decides
-    whether to read the thread again and re-run on top of the winner.
+    LangGraph's default ``durability="async"`` the run's nodes may already have run when
+    this surfaces (since ``langgraph`` 1.3.3 the run stops soon after a save failed), and
+    their side effects are lost from the thread; ``durability="sync"`` stops the run at the
+    refused put. The application decides whether to read the thread again and re-run on top
+    of the winner.
     """
 
 
