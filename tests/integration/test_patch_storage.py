@@ -538,6 +538,24 @@ async def test_a_read_gets_in_between_the_checkpoints_of_a_listing(db: str) -> N
     assert serde.loaded.index(["small"]) < 25
 
 
+async def test_only_one_listing_at_a_time_holds_a_half_decoded_page(db: str) -> None:
+    serde = _SlowSerde()
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
+        for thread in ("a", "b"):
+            last = config(thread)
+            for step in range(1, 6):
+                last = await put_step(saver, last, step, [thread])
+        serde.loaded.clear()
+
+        async def list_all(thread: str) -> int:
+            return len([t async for t in saver.alist(config(thread))])
+
+        assert await asyncio.gather(list_all("a"), list_all("b")) == [5, 5]
+
+    a, b = [["a"]] * 5, [["b"]] * 5
+    assert serde.loaded in (a + b, b + a)
+
+
 async def test_small_pending_writes_compress_on_the_loop_and_large_ones_hop(
     db: str,
     ours: AsyncOpenPostgresCheckpointer,

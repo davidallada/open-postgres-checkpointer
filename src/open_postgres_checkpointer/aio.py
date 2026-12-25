@@ -336,6 +336,9 @@ class _CodecState:
     """
 
     executor: ThreadPoolExecutor
+    # Held by the listing whose page is being decoded. If the steps of several took turns,
+    # each would keep a half-decoded page in memory meanwhile.
+    listing: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
     patching_off: bool = False
     migrations_checked: bool = False
@@ -2003,8 +2006,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             page = self._iter_page(rows)
             size = sum(row[0] is not None for row in rows)
             tuples: list[CheckpointTuple] = []
-            while len(tuples) < size:
-                tuples += await self._on_codec_thread(lambda: _take_step(page))
+            async with self._codec_state.listing:
+                while len(tuples) < size:
+                    tuples += await self._on_codec_thread(lambda: _take_step(page))
             return tuples
 
         def cursor(last_tuple: CheckpointTuple) -> dict[str, Any]:
