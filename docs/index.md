@@ -18,7 +18,8 @@ patches on upstream's own tables — with concurrent-run fencing,
   pool its async saver takes none since 3.3.0, and there we have no lead: **0.87×–1.03×** its
   turns/sec at 8–32 threads ([measurements](design/upstream-3-3-0.md)).
 - **Optimistic concurrent-run fencing:** Two overlapping runs on the same `thread_id` cannot
-  silently fork history — the losing writer writes nothing and raises `ThreadConflictError`.
+  silently fork history — the losing writer writes nothing and raises `ThreadConflictError`. The
+  exception is [two first turns at once](adoption.md#behaviour-that-differs) on a new thread.
 - **Production lifecycle primitives:** Thinning (`keep_last=N`), `aprune` that actually works on
   `DeltaChannel` threads, `adelete_for_runs`, `acopy_thread`, idle-thread expiry
   (`asweep_expired`), and indexed metadata-filtered thread listing (`alist_threads`).

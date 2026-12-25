@@ -13,8 +13,8 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
 - Any `default_transaction_isolation`. Where it is `repeatable read` or `serializable`, a save that
   loses to another one on the same thread is sent once more, at `read committed`
-  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)). A copy of a thread that a run is writing to can
-  still raise `psycopg.errors.SerializationFailure` there and stores nothing: call it again.
+  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)). A copy, a fork or an import of a thread
+  always runs at `read committed`.
 - A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
   and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
   `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`
@@ -355,6 +355,16 @@ refuses calls in child processes with `CheckpointerError`.
   refused put. Because the fence is optimistic, applications whose interrupt
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
+
+  Two first turns at once on a new thread are not caught: neither run has a checkpoint to read, so
+  both are stored and one of the two messages is missing from the thread afterwards, as with
+  upstream's saver ([ADR-0017](adr/0017-fence-scope.md)). If a double click or a
+  webhook retry can start a chat twice, serialize its first turn in your application.
+- **A graph called on the same thread from inside a node.** When a node or a tool runs a second
+  graph, or `update_state`, on the `thread_id` its own run is on, that is another writer to the
+  fence: the outer run's next save raises `ThreadConflictError`, on every turn but a new thread's
+  first. Upstream's saver stores both. Pass the inner graph the node's own `config`, which makes it
+  a subgraph, or give it a `thread_id` of its own.
 - **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
   them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call

@@ -451,6 +451,24 @@ async def test_a_refused_put_names_its_parent_and_the_head_and_points_to_sync_du
     assert 'durability="sync"' in message
 
 
+async def test_a_config_kept_from_a_deleted_thread_is_refused_with_the_way_out(
+    racing: Racing,
+) -> None:
+    """Reading the thread again does not help: it finds nothing, and `get_state` then
+    returns the config it was given, token and all."""
+    await put_checkpoint(racing, config("t"), "01")
+    kept = await read_config(racing, "t")
+    await racing.adelete_thread("t")
+
+    with pytest.raises(ThreadConflictError, match="only the thread_id") as put:
+        await put_checkpoint(racing, kept, "02")
+    with pytest.raises(ThreadConflictError, match="only the thread_id") as write:
+        await racing.aput_writes(kept, [("c", 1)], "task")
+    await put_checkpoint(racing, config("t"), "02")
+
+    assert "another writer" not in str(put.value) + str(write.value)
+
+
 async def test_a_fenced_put_while_patching_is_off_raises_after_the_full_copy_retry(
     racing: Racing, db: str
 ) -> None:
