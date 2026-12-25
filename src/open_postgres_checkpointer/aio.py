@@ -1424,19 +1424,17 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             raise ThreadConflictError(msg)
 
     async def _why_fenced(self, thread_id: str) -> str:
-        """Why the fence refused a run's put or write, and what to do, for its error."""
+        """Why the fence refused a run's put or write, and what to do, for its error. It names
+        every cause: the head row does not tell a delete from another run, since a subgraph's
+        save makes the row anew and upstream's delete leaves it."""
         head = await self._fetch(_sql.HEAD_SQL, {"thread_id": thread_id})
-        if not head:
-            return (
-                "the thread, or the checkpoint the run goes on from, was deleted after the "
-                "run or its config was read. Start again with a config that holds only the "
-                "thread_id: one kept from before the delete is refused every time."
-            )
         return (
-            "another writer claimed or moved the head since this run read it (the head is "
-            f"now {head[0]['head_id']!r}). Read the thread again to run on top of the "
-            "winner. If the writer is a graph that one of this run's own nodes calls with "
-            "the same thread_id, pass it the node's config or give it its own thread_id."
+            "since the thread was read for this run, another run saved to it or it was "
+            "deleted, in whole or in part (its head is now "
+            f"{head[0]['head_id'] if head else None!r}). Read it again with a config that "
+            "holds only the thread_id and go on from there; a config kept from before a "
+            "delete is refused every time. A node that calls a graph on its own run's "
+            "thread_id must pass it the node's config, or the two runs refuse each other."
         )
 
     def _turn_patching_off(self) -> None:
