@@ -30,7 +30,8 @@ time touches the base cache and the serializer.
 ## Consequences
 
 - Nothing changes while the executor takes jobs.
-- After that, a job holds up the other calls of the same saver while it runs.
+- After that, a job holds up the other calls of the same saver while it runs, and with the async saver
+  everything else on the application's event loop.
 - **Only open connections are covered.** A new connection to a host name still fails, because psycopg looks
   the name up in the event loop's own executor, which Python has ended as well. Give the address in the
   connection string too, as `hostaddr`, or open the saver and finish the work earlier.
