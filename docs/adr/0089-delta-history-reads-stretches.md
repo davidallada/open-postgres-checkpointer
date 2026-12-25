@@ -25,7 +25,9 @@ We will read the chain in stretches. A checkpoint's parent is nearly always the 
 step of the recursion reads a page of checkpoints, newest first, from the primary key, and takes the run
 in which each checkpoint is the parent of the one before. The next page starts at the parent of the last
 one, wherever a branch put it. Pages start at 16 checkpoints and double up to 256. Pending writes come
-from one key range per stretch. A stored value is looked up once per version and page.
+from one key range per stretch. A stored value is looked up once per version and page. Of values stored
+in the checkpoint itself, a page keeps only the names of their channels: 256 checkpoints with a long text
+each are many megabytes.
 
 A loop of parents, which reused checkpoint ids can leave, has at least one checkpoint whose parent is
 not older. The walk counts such parents and remembers the 1st, then the 2nd, 4th, 8th and so on
@@ -60,6 +62,10 @@ copy and rewind.
 - A walk that ends at the first checkpoint reads up to 16 of them instead of one.
 - The chain and seed rules now exist twice, here and in `walk_sql`. A test compares this statement with
   a walk written by hand, over random threads with branches, loops and missing parents.
+- PostgreSQL's cost estimate grows with the pending writes of the thread. At 480,000 of them (12,000
+  checkpoints of 40 writes), analysed, it passes `jit_above_cost`: a read of 30 checkpoints then takes about
+  25 ms, and less than 1 ms with `jit = off`. At 240,000 it does not. Before, 12,000 checkpoints of a few writes each
+  could be enough.
 - No id may pass through a column of the recursion that began as a constant: PostgreSQL refuses that when
   the id columns have a collation of their own.
 - The statement is close to the 4,096 bytes that psycopg remembers the parse of
