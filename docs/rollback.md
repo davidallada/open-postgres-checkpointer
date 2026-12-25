@@ -77,8 +77,8 @@ as the row upstream's saver would have written, and deletes the side rows naming
 
 After a disk fault or a bad restore, a compressed value, a patch, a patch's base or a pending write may no
 longer decompress. `rehydrate` leaves such a row exactly as it is, rewrites every other row in the same run,
-and then raises `PatchError`, so the command exits with 1. The message names up to 20 of these rows and
-counts the rest. A damaged base keeps every patch on it. Running it again rewrites what is new and names the
+and then raises `PatchError`, so the command exits with 1. The message names up to 20 of these rows,
+counts the rest, and gives how many rows of ours are left in all. A damaged base keeps every patch on it. Running it again rewrites what is new and names the
 same rows ([ADR-0093](adr/0093-rehydrate-goes-on-past-a-damaged-row.md)).
 
 Upstream's saver then reads every other thread. On a thread that keeps such a row, it raises
@@ -89,7 +89,8 @@ prune of the thread can fail with `ForeignKeyViolation`; its delete works.
 1. **Find them.** `opc verify` lists every one with the [kind of damage](adoption.md#checking-stored-values-opc-verify).
 2. **Repair each** in one of these ways:
     - Restore the row: set its `type` and `blob` to those in a backup. For `damaged-base` and `missing-base`
-      restore the base; the patches on it then decode again.
+      restore the base; the patches on it then decode again. If restoring a `damaged` patch does not help,
+      its base holds a wrong value: restore the base too.
     - If only older checkpoints need it, delete those. This keeps the thread's latest checkpoint and deletes
       every other one that is more than a second old:
       `opc prune --thread-id ID --older-than 1s`

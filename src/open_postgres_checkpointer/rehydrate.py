@@ -22,8 +22,9 @@ have written, and each patch's side row is deleted with it. The steps:
 
 A dry run does none of that: it reports how many rows would be rewritten and how many bytes
 they take now and as plain rows, read from each zstd frame's header (a rewrite can need
-several times the disk the patches took). It logs the rows whose header is damaged, which a
-run would leave as they are; only a run, or ``opc verify``, finds damage behind the header.
+several times the disk the patches took). It logs the rows whose header is damaged or whose
+base is missing, which a run would leave as they are; only a run, or ``opc verify``, finds
+damage behind the header.
 On the command line:
 
 ```bash
@@ -41,7 +42,6 @@ import asyncio
 import logging
 import sys
 import time
-from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple, cast
 
@@ -79,8 +79,8 @@ class RehydrateReport:
     """What one run of ``rehydrate`` found: the rows of ours, by kind, and their bytes.
 
     A row is counted when the scan finds it, unless its frame header, or its base's, is
-    damaged. A row deleted before its batch is rewritten stays counted but is skipped. A dry
-    run fills every field but ``batches``.
+    damaged or its base is missing. A row deleted before its batch is rewritten stays
+    counted but is skipped. A dry run fills every field but ``batches``.
     """
 
     patches: int = 0
@@ -153,20 +153,22 @@ async def _scan(
 def _sized(r: DictRow) -> bool:
     """Set ``r``'s ``size`` and ``base_size``: the bytes its value, and the base of a patch,
     hold decoded, from their frame headers. False, with the reason in ``damage``, when a
-    header does not tell or the base has no row: such a value does not decode."""
+    header does not tell or the base is missing: such a value does not decode."""
     of = ""
     try:
         r["size"] = _patch.frame_len(r["head"] or b"")
         if r["base_version"] is not None:
             of = "its base: "
-            if r["base_type"] is None:
-                r["damage"] = f"{_where(r)}: its base row was not found"
+            if r["base_stored"] is None:
+                r["damage"] = (
+                    f"{_where(r)}: its base has no row, or a row with no value"
+                )
             # A base is a full copy. A compressed one's header records its decoded size;
             # a plain one's stored bytes are its decoded bytes.
             elif r["base_type"].startswith(_patch.FULL_PREFIX):
-                r["base_size"] = _patch.frame_len(r["base_head"] or b"")
+                r["base_size"] = _patch.frame_len(r["base_head"])
             else:
-                r["base_size"] = r["base_stored"] or 0
+                r["base_size"] = r["base_stored"]
     except PatchError as e:
         r["damage"] = f"{_where(r)}: {of}{e}"
     return "damage" not in r
@@ -244,7 +246,7 @@ async def _rewrite(conn: AsyncConnection[Any], batch: Sequence[DictRow]) -> None
     to_fetch = keys + list(bases)
     async with conn.cursor(binary=True, row_factory=dict_row) as cur:
         await cur.execute(_sql.REHYDRATE_FETCH_SQL, _columns(to_fetch))
-        fetched = {_key(r): (r["type"], r["blob"] or b"") for r in await cur.fetchall()}
+        fetched = {_key(r): (r["type"], r["blob"]) for r in await cur.fetchall()}
     # a value deleted since the scan is skipped
     found = {key: r for key, r in zip(keys, batch, strict=True) if key in fetched}
     rows = {
@@ -382,7 +384,8 @@ async def rehydrate(
         batch_bytes: Maximum decoded bytes rewritten per batch (default 64 MiB). More than
             512 MiB counts as 512 MiB: Postgres refuses a statement of 1 GiB.
         dry_run: When True, report rows and bytes to rewrite without modifying the database.
-            Rows whose frame header is damaged are not in the report but in a logged warning.
+            Rows whose frame header is damaged, or whose base is missing, are not in the
+            report but in a logged warning.
         conn_kwargs: Extra keyword arguments passed to `psycopg.AsyncConnection.connect`
             (for example `{"prepare_threshold": None}` behind an older PgBouncer).
             `autocommit=False` is refused with `PoolConfigError`.
@@ -395,8 +398,8 @@ async def rehydrate(
         ValueError: `batch_bytes` is less than 1.
         PoolConfigError: `conn_kwargs` sets `autocommit=False`.
         PatchError: rows that do not decode remain after all passes finish. The message
-            names up to 20 of them.
-        CheckpointerError: other rows in this saver's format remain then.
+            names up to 20 of them and counts every row of this saver's that remains.
+        CheckpointerError: only other rows in this saver's format remain then.
     """
     if batch_bytes < 1:
         msg = f"batch_bytes must be at least 1; got {batch_bytes!r}"
@@ -404,8 +407,8 @@ async def rehydrate(
     budget = min(batch_bytes, _sql.MAX_BATCH_BYTES)
     merged_conn_kwargs = _connection.merge_conn_kwargs(conn_string, conn_kwargs or {})
     report = RehydrateReport()
-    # the rows that do not decode: how many each pass left, and the first ones' reasons
-    damaged = Counter[str]()
+    # the rows that do not decode: how many, and the first ones' reasons
+    damaged = 0
     reasons: list[str] = []
     async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
         await check_head(conn)
@@ -460,33 +463,34 @@ async def rehydrate(
                         await rewrite(conn, batch)
                         report.batches += 1
                 left = [r["damage"] for r in scanned if "damage" in r]
-                damaged[counter] += len(left)
+                damaged += len(left)
                 reasons += left[: _NAMED_ROWS - len(reasons)]
         if dry_run:
             if reasons:
-                _log.warning("%s", _damaged_message(damaged.total(), reasons))
+                _log.warning("%s", _damaged_message(damaged, reasons))
             return report
 
-        # 4. Check that no row of ours is left. A damaged row can be gone by now, with its
-        #    thread.
+        # 4. Check that no row of ours is left.
         async with conn.cursor(row_factory=tuple_row) as cur:
             await cur.execute(_sql.REHYDRATE_LEFT_SQL)
             side_rows, ours_left = cast("tuple[int, int]", await cur.fetchone())
         if (side_rows, ours_left) != (0, 0):
-            problems: list[str] = []
+            msg = (
+                f"{side_rows} patch side rows and {ours_left} values or pending writes "
+                "are still in this saver's format"
+            )
             if reasons:
-                problems.append(_damaged_message(damaged.total(), reasons))
-                side_rows = max(0, side_rows - damaged["patches"])
-                ours_left = max(0, ours_left - damaged.total())
-            if (side_rows, ours_left) != (0, 0):
-                problems.append(
-                    f"{side_rows} patch side rows and {ours_left} values or pending writes "
-                    "are still in this saver's format; re-run rehydrate to catch up with "
-                    "concurrent writers, and if counts do not fall inspect opc_blob_patch "
-                    "and checkpoint_blobs/checkpoint_writes for orphaned opc:% rows"
+                # not less the damaged rows: some can be gone by now, with their thread
+                raise PatchError(
+                    f"{_damaged_message(damaged, reasons)}\n"
+                    f"In all, {msg}, counting any row that is not named here."
                 )
-            error = PatchError if reasons else CheckpointerError
-            raise error("\n".join(problems))
+            msg += (
+                "; re-run rehydrate to catch up with "
+                "concurrent writers, and if counts do not fall inspect opc_blob_patch "
+                "and checkpoint_blobs/checkpoint_writes for orphaned opc:% rows"
+            )
+            raise CheckpointerError(msg)
     return report
 
 

@@ -23,11 +23,15 @@ task and index of a pending write. The message names 20 rows and counts the rest
 - **What counts as damage.** A frame header that gives no size, a failed decompression or checksum, and a
   base that is damaged, missing or itself a patch. Nothing else: a lost connection, a cancel, a timeout, a
   missing privilege, a conflict or a row Postgres itself cannot read ends the run as before.
-- **A damaged base** stays, and so does every patch on it. **A healthy base under a damaged patch** is
-  rewritten: a patch applies to its base's bytes, not to how they are stored, so the patch reads again once
-  its own row is restored.
-- **The last check stays.** Rows of ours beyond the named ones are counted in the same error, and the run
-  succeeds only when no row of ours is left. A damaged row that a delete took meanwhile is no failure.
+- **A damaged base** stays, and so does every patch on it. **A healthy base under a damaged patch** does
+  become a plain row, though a patch still rests on it. Its value is the same, and a patch applies to its
+  base's bytes, not to how they are stored: the patch reads again once its own row is restored.
+- **The last check stays.** The same error gives how many side rows, values and pending writes of ours are
+  left in all, as counted at the end. It does not take the named rows off: some can be gone by then, and the
+  difference would hide another row that is left. The run succeeds only when no row of ours is left, so a
+  damaged row that a delete took meanwhile is no failure.
+- **One pass per row.** The pass over patches leaves a full copy that has a side row to the pass over full
+  copies, which needs no base for it. So no row is named twice, or named and then rewritten.
 - **A dry run succeeds.** It promises the rows and bytes a run would rewrite, and one damaged row does not
   change that for the others. It leaves out the rows whose header, or whose base's, is damaged or missing,
   and names them in a logged warning, which the command prints on stderr. It reads headers only, so a dry
