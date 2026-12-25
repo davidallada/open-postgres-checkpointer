@@ -8,11 +8,13 @@ base's stored size, so a base of one or two messages would be rewritten as a ful
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import operator
 import os
 import random
 import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -492,6 +494,48 @@ async def test_a_read_of_a_missing_thread_never_waits_for_the_codec_thread(
     assert await ours.aget_tuple(config("nobody")) is None
     assert [t async for t in ours.alist(config("nobody"))] == []
     assert calls == []
+
+
+class _SlowSerde(JsonPlusSerializer):
+    """Takes longer than one step of a listing to load a value, and notes which it loaded."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loaded: list[Any] = []
+
+    def loads_typed(self, data: tuple[str, bytes]) -> Any:
+        value = super().loads_typed(data)
+        self.loaded.append(value)
+        time.sleep(0.02)
+        return value
+
+
+async def test_a_read_gets_in_between_the_checkpoints_of_a_listing(db: str) -> None:
+    """Both decode on the saver's one codec thread, and a page holds up to 100 checkpoints."""
+    serde = _SlowSerde()
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver:
+        await put_step(saver, config("small"), 1, ["small"])
+        last = config("long")
+        for step in range(1, 31):
+            last = await put_step(saver, last, step, [step])
+        serde.loaded.clear()
+
+        async def read() -> None:
+            while not serde.loaded:
+                await asyncio.sleep(0.001)
+            assert await saver.aget_tuple(config("small")) is not None
+
+        async def list_all() -> list[Any]:
+            return [
+                t.checkpoint["channel_values"]["m"]
+                async for t in saver.alist(config("long"))
+            ]
+
+        listed, _ = await asyncio.gather(list_all(), read())
+
+    assert listed == [[step] for step in range(30, 0, -1)]
+    # the listing was at its first checkpoints when the read arrived, not at its last
+    assert serde.loaded.index(["small"]) < 25
 
 
 async def test_small_pending_writes_compress_on_the_loop_and_large_ones_hop(

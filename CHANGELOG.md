@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
+  puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
+  after each checkpoint that takes longer.
 - A save no longer hangs for many minutes when the database host vanishes without closing the
   connection. Connections now default to `tcp_user_timeout=60000`, so it fails after about 60 s on
   Linux over TCP; set the parameter yourself to change it
