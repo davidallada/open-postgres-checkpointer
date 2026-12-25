@@ -2167,7 +2167,10 @@ def _run_delete(args: argparse.Namespace) -> None:
     if failed:
         names = ", ".join(map(repr, failed))
         with _console.ignore_closed_pipe():
-            sys.stderr.write(f"opc delete: not deleted, run it again: {names}\n")
+            sys.stderr.write(
+                f"opc delete: not deleted: {names}. "
+                + "Run it again, after removing any cause named above.\n"
+            )
         sys.exit(1)
     if refused:
         with _console.ignore_closed_pipe():

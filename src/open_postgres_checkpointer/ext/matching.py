@@ -30,10 +30,11 @@ class DeleteReport:
     """Threads deleted, or with `dry_run=True` the threads a call would delete, in
     `thread_id` order."""
     failed: tuple[str, ...]
-    """Threads left whole because their delete failed with `ForeignKeyViolation`,
-    `SerializationFailure` or `DeadlockDetected`, or ran into the server's
-    `statement_timeout` or `lock_timeout`, which is also logged, since it can happen on every
-    pass. They still match: a new pass from the start tries them again."""
+    """Threads left whole because their delete failed. They still match: a new pass from the
+    start tries them again. Either another transaction got in the way (`SerializationFailure`
+    or `DeadlockDetected`), or the delete can fail on every pass, and the thread is also
+    logged with the reason: a foreign key of a table of your own refers to it, or the delete
+    ran into the server's `statement_timeout` or `lock_timeout`."""
     more: bool
     """Whether more matching threads were found than the call's `max_threads`."""
     last_thread_id: str | None

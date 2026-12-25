@@ -375,7 +375,9 @@ refuses calls in child processes with `CheckpointerError`.
 
   A thread `langgraph-checkpoint-postgres` created after `setup()` is not visited until
   `opc seed-heads` runs. A thread that could not be pruned is counted in `report.failed`; one that ran
-  into a server timeout, or has a `ts` that is not a time, is also logged ([ADR-0070](adr/0070-sweep-by-age.md)).
+  into a server timeout, that a foreign key of a table of your own refers to, or whose `ts` is not a time
+  is also logged ([ADR-0070](adr/0070-sweep-by-age.md),
+  [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)).
 
   The age is counted from the time the client stored in the checkpoint: one whose client clock ran
   behind is deleted early by as much, and a copied thread keeps the original times.
@@ -387,8 +389,9 @@ refuses calls in child processes with `CheckpointerError`.
   thread as `aprune(keep_last=N)` does, so an old conversation can still be resumed but no longer
   holds its whole history. It does not postpone expiry. Loop on `report.more`, passing the cursor
   back, since a thinned thread is still idle. A thread whose prune fails is counted in `failed`, and
-  one that ran into a server timeout is also logged
-  ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)):
+  one that ran into a server timeout, or that a foreign key of a table of your own refers to, is also
+  logged ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md),
+  [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)):
 
   ```python
   from open_postgres_checkpointer.ext import asweep_thin
@@ -486,10 +489,11 @@ refuses calls in child processes with `CheckpointerError`.
   - A thread none of whose checkpoints carries the key, because no run passed it or pruning removed the
     ones that did, is not found. Nor is one that holds only pending writes. Copies outside the
     database, such as bundles from `opc archive` and backups, are yours to delete.
-  - `report.failed` names threads whose delete collided with another transaction or ran into the server's
-    `statement_timeout` or `lock_timeout`; a timeout is also logged
-    ([ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). Run it again, with a longer
-    timeout for a thread that is too large for this one.
+  - `report.failed` names threads whose delete failed. One that collided with another transaction only
+    needs another run. One that can fail every time is also logged with the reason
+    ([ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)). If it ran into the server's
+    `statement_timeout` or `lock_timeout`, run it again with a longer one. If a foreign key of a table of
+    your own refers to the thread, delete your rows first, or declare the key with `ON DELETE CASCADE`.
   - Any other error, a lost connection say, ends the call without a report of the threads it had already
     deleted. It is safe to run again: those no longer match.
   - Each call reads the `checkpoints` table, at most once, since no index serves the match. On a large
@@ -810,8 +814,9 @@ checkpoints (1 by default) and what the kept ones need. `--older-than` needs a u
 which the other commands read as seconds, is refused. `--thread-id` prunes only the threads you name.
 
 Threads it could not prune are counted in `failed`, leave the exit code at 0, and are tried again by
-the next run. One whose stored `ts` is not a time, or whose prune ran into the server's
-`statement_timeout` or `lock_timeout`, can fail on every run and is named on stderr. Any other error,
+the next run. One whose stored `ts` is not a time, that a foreign key of a table of your own refers to,
+or whose prune ran into the server's `statement_timeout` or `lock_timeout`, can fail on every run and is
+named on stderr with the reason. Any other error,
 such as a lost connection or a cancel with `pg_cancel_backend`, ends the run with exit code 1 and no
 summary. So does a `statement_timeout` on a server whose `lc_messages` is not English, since only the
 message tells it from a cancel. What the run had pruned stays pruned; running it again is safe and
@@ -833,8 +838,9 @@ command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
 `opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
 100 to a batch, and tries each once. Threads whose prune failed, also by running into the server's
 `statement_timeout` or `lock_timeout`, are counted in `failed`, leave the exit code at 0, and are tried
-again by the next run. One that ran into a timeout, or holds a value Postgres cannot read, can fail on
-every run and is named on stderr. Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
+again by the next run. One that ran into a timeout, that a foreign key of a table of your own refers to,
+or that holds a value Postgres cannot read, can fail on every run and is named on stderr with the reason.
+Other errors end the run as they end `opc prune`. With `--max-threads` it prints the
 `--after-thread` argument that goes on from where it stopped (`last_thread_id` with `--json`).
 Leave `--max-threads` out of a scheduled job: every run starts from the first thread, and a thread
 that keeps more than `N` checkpoints, for its runs or its `DeltaChannel` history, is picked again
@@ -847,9 +853,10 @@ opc delete --filter '{"user_id": "u1"}' --dry-run  # names every thread u1 has a
 opc delete --filter '{"user_id": "u1"}' --yes      # deletes them
 ```
 
-With `--filter`, each thread goes in its own transaction. One whose delete collides with another
-transaction or runs into the server's `statement_timeout` or `lock_timeout` is kept and named on stderr,
-the rest are deleted, and the exit code is 1: run it again.
+With `--filter`, each thread goes in its own transaction. One whose delete fails is kept and named on
+stderr, the rest are deleted, and the exit code is 1. If its delete collided with another transaction, run
+it again. If it ran into the server's `statement_timeout` or `lock_timeout`, or a foreign key of a table of
+your own refers to it, stderr also gives that reason: remove it first, or every run fails the same way.
 What the filter matches, copies of a thread included, is under "Closing an account" in
 [Behaviour that differs](#behaviour-that-differs-from-upstreams-saver).
 

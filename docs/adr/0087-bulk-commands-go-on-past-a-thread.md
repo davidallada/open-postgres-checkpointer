@@ -18,7 +18,9 @@ stopped for good at one thread:
   `thread_id` order, so after a timeout every rerun ended at the same thread.
 - `asweep_expired` counted a thread that a foreign key of the application's own table refers to, and said
   nothing. Such a thread stays the longest idle. With `max_threads` of them, the documented loop on `more`
-  never ended and no other thread was deleted.
+  never ended and no other thread was deleted. Thinning and pruning by age were as silent about such a
+  thread, and on Postgres 18 a key with `ON DELETE RESTRICT`, which has an error of its own there, ended
+  their pass.
 
 ## Decision
 
@@ -27,6 +29,10 @@ call is logged with its ID, and the call goes on. `pg_cancel_backend` still ends
 
 - `adelete_threads_matching` lists a thread that timed out in `failed` and logs why. `opc delete --filter`
   prints that on stderr and still exits with 1 when a thread failed.
+- `asweep_thin`, `asweep_older_than` and `adelete_threads_matching` log a thread that a foreign key
+  refers to. A prune can also meet a key of ours, when a put meanwhile stored a patch against a value it
+  deletes. That passes, and costs one log line, which names the constraint. Only `SerializationFailure`
+  and `DeadlockDetected` are counted without one.
 - `compact` counts a thread that timed out or met a conflict in the new field `threads_failed`, and logs
   it. Batches committed before the failure stay: each is its own transaction, and a thread compacted in
   part reads back the same. `opc compact` prints the warning on stderr and exits with 0, as `opc sweep`,
@@ -51,6 +57,9 @@ call is logged with its ID, and the call goes on. `pg_cancel_backend` still ends
 - A loop on `asweep_expired(...).more` that used to spin now raises `ForeignKeyViolation`, or
   `RestrictViolation` on Postgres 18 for a key with `ON DELETE RESTRICT`. The application has to delete its
   own rows first, or declare the key with `ON DELETE CASCADE`.
+- A single call raises too, also when `more` would be false, if such threads are the only idle ones. A
+  scheduled job that calls `asweep_expired` without handling the error starts to fail then. `opc sweep`
+  does not: it names the threads on stderr and exits with 0.
 - With a timeout set too low, each thread waits for it before the call goes on.
 
 ## References

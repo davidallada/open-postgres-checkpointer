@@ -32,6 +32,7 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
+    assert_named,
     config,
     counts,
     fail_checkpoint_deletes,
@@ -162,7 +163,10 @@ async def test_a_loop_from_the_cursor_reaches_every_thread_once(
 
 @pytest.mark.parametrize("sqlstate", ["23001", "23503", "40001", "40P01"])
 async def test_a_thread_whose_delete_fails_is_named_and_the_pass_goes_on(
-    ours: AsyncOpenPostgresCheckpointer, db: str, sqlstate: str
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    sqlstate: str,
 ) -> None:
     await _put(ours, "bad", "good")
     await fail_checkpoint_deletes(db, "bad", sqlstate)
@@ -173,6 +177,7 @@ async def test_a_thread_whose_delete_fails_is_named_and_the_pass_goes_on(
         thread_ids=("good",), failed=("bad",), more=False, last_thread_id="good"
     )
     assert await _threads(db) == ["bad"]
+    assert_named(caplog, "bad", sqlstate)
 
 
 _HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
@@ -390,7 +395,7 @@ async def test_opc_delete_by_filter_pages_past_a_failure_and_exits_with_1(
 
     proc = _opc_delete(db, '--filter={"user_id": "u1"}', "--yes")
     assert proc.returncode == 1
-    assert "not deleted, run it again: 'b'" in proc.stderr
+    assert proc.stderr.startswith("opc delete: not deleted: 'b'. Run it again")
     assert await _threads(db) == ["b"]
 
 
@@ -405,6 +410,6 @@ async def test_opc_delete_by_filter_says_why_a_thread_timed_out(
 
     assert proc.stdout.splitlines() == ["Deleted thread 'a'.", "Deleted thread 'c'."]
     assert proc.stderr.startswith("opc delete: thread 'bad' was not deleted: ")
-    assert proc.stderr.endswith("opc delete: not deleted, run it again: 'bad'\n")
+    assert "opc delete: not deleted: 'bad'. Run it again" in proc.stderr
     assert proc.returncode == 1
     assert await _threads(db) == ["bad"]
