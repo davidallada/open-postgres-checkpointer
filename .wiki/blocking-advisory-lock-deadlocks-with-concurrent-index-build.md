@@ -6,6 +6,7 @@ tags: [concurrency, psycopg, sql]
 generated: {by: okf-wiki/unknown, at: 2026-11-30T17:03:28Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-11-30T17:03:28Z, commit: 920e49ff5498}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:07:10Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: https://github.com/langchain-ai/langgraph/issues/9941, title: Upstream issue whose fix attempt hit this}
   - {id: s2, resource: "benchmark session 2026-11-30, PostgreSQL 15 and 16, psycopg", title: "Measured: holder build cancelled by 5 s statement_timeout with non-autocommit or pipeline waiter, 0.0 s with autocommit waiter"}

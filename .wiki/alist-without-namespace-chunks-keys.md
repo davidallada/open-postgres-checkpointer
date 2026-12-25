@@ -3,11 +3,12 @@ type: decision
 title: alist without a namespace reads keys once, then pages by primary key
 description: alist with no namespace reads matching keys once, then loads 100 per page by primary-key probe; no index orders checkpoints across namespaces, so keyset paging re-reads rows.
 tags: [sql, namespaces]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:31:02Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:05:53Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:02Z, commit: 64a390cebd3b}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:05:53Z, commit: 7f70dac94e4e}
 sources:
-  - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "alist across namespaces loads by primary-key probe"}
+  - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: alist across namespaces loads by primary-key probe}
 ---
 
 # alist without a namespace reads keys once, then pages by primary key
@@ -37,5 +38,5 @@ step of the cross-namespace path.
 
 ## Verify
 
-- `src/open_postgres_checkpointer/_sql.py` :: `def list_keys_sql(where: LiteralString) -> LiteralString:`
+- `src/open_postgres_checkpointer/_sql.py` :: `list_keys_sql`
 - `src/open_postgres_checkpointer/aio.py` :: `_LIST_PAGE_SIZE = 100`

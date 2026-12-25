@@ -3,13 +3,13 @@ type: convention
 title: Key every lifecycle statement and in-memory map on (thread_id, checkpoint_ns)
 description: Deletes, reclaims, base memories and result maps must key on (thread_id, checkpoint_ns[, checkpoint_id]); a checkpointer=True subgraph keeps one namespace per thread, so select its rows by lineage.
 tags: [sql, lifecycle, namespaces, subgraphs, data-loss]
-generated: {by: okf-wiki/unknown, at: 2026-12-07T17:08:11Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:09:29Z}
 verified:
-  - {by: okf-wiki/claude-opus-5-5, at: 2026-11-12T05:30:38Z, commit: db6537e999c3}
   - {by: okf-wiki/claude-opus-5-5, at: 2026-11-12T05:30:45Z, commit: db6537e999c3}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:16Z, commit: c10cfc9e06e1}
   - {by: okf-wiki/unknown, at: 2026-12-07T17:08:07Z, commit: dcd79a0e56e3}
   - {by: okf-wiki/unknown, at: 2026-12-07T17:08:11Z, commit: dcd79a0e56e3}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:09:29Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: docs/architecture.md, title: "Write rule 5: bases keyed by thread, namespace, channel and version"}
   - {id: s2, resource: langgraph 1.2.24 langgraph/pregel/main.py, title: "_own_checkpoint_config, lines 869-884"}
@@ -21,9 +21,10 @@ sources:
 
 ## Rule
 
-Any statement that deletes or reclaims by a scope must match it on both `thread_id` and
-`checkpoint_ns` (`EXISTS (… ts.thread_id = x.thread_id AND ts.checkpoint_ns = x.checkpoint_ns)`),
-never `thread_id IN (SELECT thread_id …)`. Any Python map built from multi-row results, and the
+Any statement that deletes or reclaims a run's or a namespace's rows must match it on both
+`thread_id` and `checkpoint_ns`, or on `(checkpoint_ns, checkpoint_id)` against a kept set
+(`RETAIN_DELETE_SQL`), never on `thread_id` alone. A whole-thread delete (`DELETE_THREADS_SQL`,
+`SWEEP_DELETE_SQL`) takes every namespace by design and keys on `thread_id` alone. Any Python map built from multi-row results, and the
 writer's memory of patch bases, must key on the full scope — `(thread_id, checkpoint_ns,
 checkpoint_id)` for rows, plus channel and version for bases — never a bare id or version[^s1].
 A `checkpointer=True` subgraph's rows are selected per checkpoint by lineage, through

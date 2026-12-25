@@ -1,24 +1,26 @@
 ---
 type: gotcha
 title: Cold-pool benchmarks measure PUT_SQL planning, not execution
-description: A put p50 that jumps when each run opens a fresh saver is Postgres planning PUT_SQL, not execution; run s1_large_threads --warm beside the default to tell planning from steady state.
+description: A put p50 that jumps when each run opens a fresh saver is Postgres planning PUT_SQL, not execution; run large_threads.py --warm beside the default to tell planning from steady state.
 tags: [benchmarks, psycopg]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:45:33Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-11-14T15:21:40Z, commit: efc11c78ace8}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:33Z, commit: c10cfc9e06e1}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z, commit: 7f70dac94e4e}
 sources:
-  - {id: s1, resource: benchmarks/s1_large_threads.py, title: grow opens one saver per run unless --warm is passed}
-  - {id: s2, resource: git show efc11c7, title: Add a warm mode to the large-thread benchmark}
-  - {id: s3, resource: git show 071182f, title: "Fence/expiry merge where the DeltaChannel put p50 rose"}
+  - {id: s1, resource: benchmarks/large_threads.py, title: grow opens one saver per run unless --warm is passed}
+  - {id: s2, resource: git show efc11c7, title: Add a warm mode to the large-thread benchmark (commit not in this clone; not re-checked)}
+  - {id: s3, resource: git show 071182f, title: Fence/expiry merge where the DeltaChannel put p50 rose (commit not in this clone; not re-checked)}
 ---
 
 # Cold-pool benchmarks measure PUT_SQL planning, not execution
 
 ## Symptom
 
-On a dedicated-host bisect of `s1_large_threads`, the DeltaChannel put p50 rose from 2.4–2.9 ms to
-3.1–4.3 ms after adding fence/head-row logic[^s3]. Each run opened a fresh saver and pool[^s1].
+On a dedicated-host bisect of `large_threads.py` (its commits are not in this clone, so the figures
+below are not re-checked), the DeltaChannel put p50 rose from 2.4–2.9 ms to 3.1–4.3 ms after adding
+fence/head-row logic[^s3]. Each run opened a fresh saver and pool[^s1].
 
 ## What fails
 
@@ -33,15 +35,16 @@ On a dedicated-host bisect of `s1_large_threads`, the DeltaChannel put p50 rose 
 
 ## What works
 
-Run `s1_large_threads --warm` beside the default. It holds one saver and pool for every run, so
-prepared statements and the base cache stay warm[^s2]; the gap between the two modes is the
-planning cost. Which mode an acceptance bar is judged on is a separate decision (ADR-0030).
+Run `large_threads.py --warm` beside the default; the `large` case in `benchmarks/run_all.py` runs
+the warm mode. It holds one saver and pool for every run, so prepared statements and the base cache
+stay warm[^s2]; the gap between the two modes is the planning cost. Which mode an acceptance bar is
+judged on is a separate decision (ADR-0030).
 
 ## Why
 
 Planning is paid once per connection per variant, so a short run on a fresh pool is dominated by
-it. A warm run amortises it away[^s2]; that the production worker behaves the same way is inferred,
-not measured.
+it. A warm run amortises it away[^s2]. Inferred: the production worker behaves the same way; confirm
+by timing a worker's first puts on a fresh pool against its steady-state puts.
 
 Other ways a benchmark reading misleads: host IO stalls can inflate put timings even on a warm
 run ([dev-host-benchmarks-io-contended](./dev-host-benchmarks-io-contended.md)), and raw relation
@@ -49,4 +52,4 @@ size overstates disk ([core-set-disk-looks-bigger-half-empty-pages](./core-set-d
 
 ## Verify
 
-- `benchmarks/s1_large_threads.py` :: `grow`
+- `benchmarks/large_threads.py` :: `grow`

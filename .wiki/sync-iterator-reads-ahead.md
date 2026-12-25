@@ -3,12 +3,14 @@ type: gotcha
 title: The sync saver's iterator reads ahead of its caller
 description: "A sync twin built on saver._iterate: the async generator can end while the caller has taken one item, since it is read 100 items ahead. Track what was taken in a generator around _iterate."
 tags: [concurrency, data-loss]
-generated: {by: okf-wiki/unknown, at: 2026-12-23T19:16:02Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:05:54Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z, commit: 600679e023c8}
   - {by: okf-wiki/unknown, at: 2026-12-23T19:16:02Z, commit: 600679e023c8}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:05:54Z, commit: 7f70dac94e4e}
 sources:
-  - {id: s1, resource: src/open_postgres_checkpointer/sync.py, title: _iterate pulls a page of _LIST_PAGE_SIZE items per hop; _next_page reads a closed generator as ended}
+  - {id: s1, resource: src/open_postgres_checkpointer/sync.py, title: _iterate pulls a page of _LIST_PAGE_SIZE items per hop}
+  - {id: s3, resource: src/open_postgres_checkpointer/_bridge.py, title: next_page raises CheckpointerError when its event loop has closed the generator}
   - {id: s2, resource: https://github.com/davidallada/open-postgres-checkpointer/pull/198, title: Delete an archived thread only when its whole bundle was stored}
 ---
 
@@ -26,9 +28,9 @@ everything". `_iterate` pulls up to `_LIST_PAGE_SIZE` (100) items in one hop to 
 hands them out[^s1]. So with fewer than 100 items the generator has ended before the caller has the
 second one. A test with an async consumer does not see it.
 
-The end of the iterator is no proof either. When the call is cancelled, by Ctrl-C for example, its
-generator is closed. A consumer still running on another thread then sees a normal end, because
-`_next_page` reads a closed generator as one that has no more items[^s1].
+The end of the iterator is no proof either. When the loop closes the generator first, as on Ctrl-C
+or when `asyncio.run()` returns, the next page raises `CheckpointerError` ("this listing was cut
+short") rather than ending, so a cut-short call is not read as complete[^s3].
 
 ## What works
 
@@ -42,5 +44,6 @@ A page per hop keeps the sync `list` fast: each hop crosses threads.
 
 ## Verify
 
-- `src/open_postgres_checkpointer/sync.py` :: `_next_page(agen, _aio._LIST_PAGE_SIZE)`
+- `src/open_postgres_checkpointer/sync.py` :: `_iterate`
+- `src/open_postgres_checkpointer/_bridge.py` :: `next_page`
 - `src/open_postgres_checkpointer/aio.py` :: `_LIST_PAGE_SIZE = 100`

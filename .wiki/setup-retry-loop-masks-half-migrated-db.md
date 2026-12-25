@@ -7,6 +7,7 @@ generated: {by: okf-wiki/unknown, at: 2026-12-02T23:45:17Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:04Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:17Z, commit: c10cfc9e06e1}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:07:10Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_migrations.py, title: "migrate(), _RACE_ERRORS, _drop_if_invalid and the opc_* migration comments"}
 ---
