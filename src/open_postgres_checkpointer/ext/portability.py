@@ -866,33 +866,22 @@ def _base_key(row: DictRow) -> tuple[str, str, str] | None:
     return row["checkpoint_ns"], row["channel"], base_version
 
 
-def _named(row: DictRow, table: _KeyedTable) -> str:
-    return ", ".join(f"{c}={row[c]!r}" for c in table.key)
+def _key(table: _KeyedTable, row: DictRow) -> tuple[Any, ...]:
+    return tuple(row[c] for c in table.key)
 
 
 async def _key_batches(
     conn: AsyncConnection[Any], table: _KeyedTable, thread_id: str
 ) -> AsyncGenerator[list[DictRow]]:
     """The table's key rows, in batches of at most ``_STREAM_KEYS`` whose rows, with each
-    base their patches name counted once, fit ``_STREAM_BATCH_BYTES`` as stored. Refuses a
-    second row of one key: a read by key finds only one of them."""
+    base their patches name counted once, fit ``_STREAM_BATCH_BYTES`` as stored."""
     async with conn.cursor(name="opc_export_keys", row_factory=dict_row) as keys:
         keys.itersize = _STREAM_KEYS
         await keys.execute(table.keys_sql, {"thread_id": thread_id})
         batch: list[DictRow] = []
         bases: set[tuple[str, str, str] | None] = set()
         held = 0
-        last: tuple[Any, ...] | None = None
         async for row in keys:
-            key = tuple(row[c] for c in table.key)
-            if key == last:
-                msg = (
-                    f"two rows of thread {thread_id!r} have one key ({_named(row, table)}): "
-                    + "the index of the primary key is damaged. Delete one of them, then "
-                    + "REINDEX the table"
-                )
-                raise PatchError(msg)
-            last = key
             base = _base_key(row)
             alone: int = row["stored"] + row.get("base_stored", 0)
             cost: int = row["stored"] if base in bases else alone
@@ -916,7 +905,7 @@ async def _fetch_batch(
     batch: Sequence[DictRow],
 ) -> dict[tuple[Any, ...], DictRow]:
     """The batch's rows, and after them the bases its patches name, by key."""
-    wanted = dict.fromkeys(tuple(r[c] for c in table.key) for r in batch)
+    wanted = dict.fromkeys(_key(table, r) for r in batch)
     wanted |= dict.fromkeys(base for r in batch if (base := _base_key(r)) is not None)
     columns = zip(*wanted, strict=True)
     await cur.execute(
@@ -926,28 +915,40 @@ async def _fetch_batch(
             **{c: list(v) for c, v in zip(table.key, columns, strict=True)},
         },
     )
-    found = {tuple(r[c] for c in table.key): r for r in await cur.fetchall()}
+    found = {_key(table, r): r for r in await cur.fetchall()}
     return {key: found[key] for key in wanted if key in found}
 
 
-async def _fetch_whole_batch(
+async def _whole_batches(
+    conn: AsyncConnection[Any],
     cur: AsyncCursor[DictRow],
     table: _KeyedTable,
     thread_id: str,
-    batch: Sequence[DictRow],
-) -> dict[tuple[Any, ...], DictRow]:
-    """``_fetch_batch``, refusing a batch that lacks a row. Both reads are of one snapshot, so
-    the thread is damaged: without the row, a bundle or a digest would pass for whole."""
-    rows = await _fetch_batch(cur, table, thread_id, batch)
-    for key in batch:
-        if tuple(key[c] for c in table.key) not in rows:
-            msg = (
-                f"a stored row of thread {thread_id!r} is not found by its key "
-                + f"({_named(key, table)}): it is lost, or an index of its table is damaged, "
-                + "which REINDEX repairs"
-            )
-            raise PatchError(msg)
-    return rows
+) -> AsyncGenerator[tuple[list[DictRow], dict[tuple[Any, ...], DictRow]]]:
+    """Each of ``_key_batches`` with its ``_fetch_batch``, refusing a key without a row and a
+    second row of one key. Both reads are of one snapshot, so such a thread is damaged, and
+    a bundle or a digest of what they found would pass for whole."""
+    last: tuple[Any, ...] | None = None
+    # closed here, not by the garbage collector: its cursor must be gone before the
+    # connection is back in the pool
+    async with aclosing(_key_batches(conn, table, thread_id)) as batches:
+        async for batch in batches:
+            rows = await _fetch_batch(cur, table, thread_id, batch)
+            for row in batch:
+                key = _key(table, row)
+                if key not in rows:
+                    what = "is not found by its key"
+                    cause = "it is lost, or an index of its table is damaged, which REINDEX repairs"
+                elif key == last:
+                    what = "has the key of another row"
+                    cause = "the primary key is damaged. Delete one of them, then REINDEX the table"
+                else:
+                    last = key
+                    continue
+                where = ", ".join(f"{c}={row[c]!r}" for c in table.key)
+                msg = f"a stored row of thread {thread_id!r} {what} ({where}): {cause}"
+                raise PatchError(msg)
+            yield batch, rows
 
 
 async def aexport_thread_stream(
@@ -994,11 +995,8 @@ async def aexport_thread_stream(
     ):
         await cur.execute(_core_sql.SNAPSHOT_SQL)
         for table in _STREAM_TABLES:
-            # closed here, not by the garbage collector: its cursor must be gone before
-            # the connection is back in the pool
-            async with aclosing(_key_batches(conn, table, tid)) as batches:
-                async for batch in batches:
-                    fetched = await _fetch_whole_batch(cur, table, tid, batch)
+            async with aclosing(_whole_batches(conn, cur, table, tid)) as batches:
+                async for batch, fetched in batches:
                     rows = table.decode(tid, batch, fetched)
                     more = True
                     while more:
@@ -1046,6 +1044,10 @@ class _StreamReader:
         """The exported thread's ID, once the first batch of rows is out."""
         assert self._thread_id is not None  # noqa: S101 -- finish() refuses a stream without it
         return self._thread_id
+
+    @property
+    def row_count(self) -> int:
+        return sum(self._counts.values())
 
     def read(self, chunk: bytes) -> tuple[list[_ExportedRow], bool]:
         """Take ``chunk`` in; returns the rows read once they make a batch, else none, and

@@ -44,6 +44,7 @@ from ._lifecycle import (
     all_read_back,
     big_graph,
     config,
+    duplicate_a_row,
     execute,
     fetch,
     grow,
@@ -212,6 +213,22 @@ async def test_a_damaged_pending_write_is_named(
             "damaged", "t", "", "b", checkpoint_id="c01", task_id="task", idx=1
         ),
     )
+
+
+async def test_two_rows_of_one_key_do_not_end_the_check(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """An export refuses such a thread, but the report goes on to the others' problems."""
+    last = await grow(ours, "t", 1)
+    await ours.aput_writes(last, [("a", messages(9))], "task")
+    await duplicate_a_row(db, "checkpoint_writes")
+    last = await grow(ours, "u", 1)
+    await ours.aput_writes(last, [("a", messages(9))], "task")
+    await execute(db, f"UPDATE checkpoint_writes SET {_FLIP} WHERE thread_id = 'u'")  # noqa: S608
+
+    report = await averify(ours)
+
+    assert [(p.kind, p.thread_id) for p in report.problems] == [("damaged", "u")]
 
 
 async def test_a_side_row_whose_whole_thread_is_gone_is_found(

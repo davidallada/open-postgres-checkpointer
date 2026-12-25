@@ -174,12 +174,9 @@ async def athread_digest(
                 keys_sql = keys_sql.replace(_ext_sql.STREAM_LOST_KEYS, "")
                 table = stream._replace(keys_sql=keys_sql)
                 async with aclosing(
-                    portability._key_batches(conn, table, tid)  # pyright: ignore[reportPrivateUsage]
+                    portability._whole_batches(conn, cur, table, tid)  # pyright: ignore[reportPrivateUsage]
                 ) as batches:
-                    async for batch in batches:
-                        rows = await portability._fetch_whole_batch(  # pyright: ignore[reportPrivateUsage]
-                            cur, table, tid, batch
-                        )
+                    async for batch, rows in batches:
                         # a worker thread, as in aexport_thread
                         hashes += await asyncio.to_thread(
                             _hash_batch, table, tid, batch, rows

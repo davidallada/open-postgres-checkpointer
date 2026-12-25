@@ -42,6 +42,7 @@ from ._lifecycle import (
     big_graph,
     config,
     counts,
+    duplicate_a_row,
     execute,
     fail_checkpoint_deletes,
     fetch,
@@ -967,15 +968,7 @@ async def test_a_thread_with_two_rows_of_one_key_is_kept(
     """A damaged unique index lets the second one in. In two batches, each read by key finds
     the same row: the bundle has the right number of rows, and an import refuses it."""
     await grow(ours, "t", 2)
-    unique = "UPDATE pg_index SET indisunique = {} WHERE indexrelid = 'checkpoints_pkey'::regclass"
-    await execute(db, unique.format("false"))
-    await execute(
-        db,
-        """INSERT INTO checkpoints
-           SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
-                  checkpoint, '{"only": "here"}' FROM checkpoints LIMIT 1""",
-    )
-    await execute(db, unique.format("true"))
+    await duplicate_a_row(db, "checkpoints")
     before = await counts(db, "t")
     await backdate(db, "t")
     monkeypatch.setattr(portability, "_STREAM_KEYS", 1)
@@ -984,7 +977,7 @@ async def test_a_thread_with_two_rows_of_one_key_is_kept(
     report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
 
     assert report == ArchiveReport((), (), ("t",), more=False)
-    assert "have one key" in caplog.text
+    assert "has the key of another row" in caplog.text
     assert await counts(db, "t") == before
 
 

@@ -287,7 +287,7 @@ async def _write_bundle(
                 yield chunk
                 chunk = await read()
         await _read_back(reader, None)
-        exported = sum(reader._counts.values())  # pyright: ignore[reportPrivateUsage]
+        exported = reader.row_count
 
     async with aclosing(source):
         first = await read()
@@ -351,15 +351,16 @@ async def _delete_unchanged(
                 return False  # a writer holds the head row, or moved it since the pick
             await cur.execute(_ext_sql.ARCHIVE_DELETE_SQL, params)
             gone, deleted_rows = cast("tuple[bool, str | None]", await cur.fetchone())
-            if gone and deleted_rows != rows:
-                raise psycopg.Rollback
-            stored = deleted_rows.count(",") + 1 if deleted_rows else 0
-            if gone and stored != exported:
-                msg = (
-                    f"its bundle holds {exported} of {stored} stored rows: an index of a "
-                    + "table is damaged and hides the others. REINDEX the tables"
-                )
-                raise PatchError(msg)
+            if gone:
+                if deleted_rows != rows:
+                    raise psycopg.Rollback
+                stored = deleted_rows.count(",") + 1 if deleted_rows else 0
+                if stored != exported:
+                    msg = (
+                        f"its bundle holds {exported} of {stored} stored rows: an index of a "
+                        + "table is damaged and hides the others. REINDEX the tables"
+                    )
+                    raise PatchError(msg)
             deleted = gone
     if deleted:
         saver._base_cache.drop_threads({candidate["thread_id"]})  # pyright: ignore[reportPrivateUsage]

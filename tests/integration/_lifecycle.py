@@ -415,6 +415,15 @@ async def restore_blobs_table(uri: str) -> None:
         await execute(uri, statement)
 
 
+async def duplicate_a_row(uri: str, table: LiteralString) -> None:
+    """A second row with the key of one of ``table``'s, as a damaged unique index lets in."""
+    unique = f"""UPDATE pg_index SET indisunique = %s
+                 WHERE indexrelid = '{table}_pkey'::regclass"""  # noqa: S608
+    await execute(uri, unique, (False,))
+    await execute(uri, f"INSERT INTO {table} SELECT * FROM {table} LIMIT 1")  # noqa: S608
+    await execute(uri, unique, (True,))
+
+
 #: Side rows of ``opc_blob_patch`` whose value row is gone.
 LEFTOVER_SIDE_ROWS = """SELECT count(*) FROM opc_blob_patch
     WHERE (thread_id, checkpoint_ns, channel, version) NOT IN
