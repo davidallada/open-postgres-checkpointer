@@ -11,7 +11,7 @@ A saver keeps the bytes of each channel's latest full copy, to patch the next va
 starts with `get_tuple`, which names the copies it holds, and Postgres sends a patch's base without its
 bytes when it is one of them. A value that is itself a full copy came with its bytes, held or not.
 
-So a large value that never changes, such as a document kept in the state, was read from disk, sent and
+So a large value that never changes, such as a list of documents kept in the state, was read from disk, sent and
 decompressed at the start of every run. With a document of 5 MB a turn read 1,486,160 bytes of stored values
 on average, of which 420 were not the document (`measured`, Postgres 16, 20 turns of a chat with replies of
 600 characters).
@@ -46,6 +46,10 @@ before.
 - The four-arm runs are in the ledger (`9699ea4-uv-r1`, `077f9a5-uv-r1`). The bytes stored agree to 0.1 % on every arm
   and workload. Their times do not compare the two versions: upstream's own `put` took 1.1 to 3.6 times as long in the
   first run as in the second.
+- **A plain string gains nothing.** Like upstream's saver, this one stores a `str`, `int`, `float` or `bool` in the
+  checkpoint's own row, at any size, and a read needs that row. After 11 turns with an unchanged text of 5 MB the
+  checkpoints took 160 MB, and each turn still read it. The same text in a list took 5 MB, and a turn read less than
+  1 kB (`measured`).
 - What is stored does not change, nor does what a first read in a process, `list` or a delta history sends.
 - Only a value the cache holds is left out: `base_cache_bytes` bounds it, and `base_cache_bytes=0` or
   `full_copies_only=True` turns it off.
