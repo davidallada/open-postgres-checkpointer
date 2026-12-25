@@ -1154,10 +1154,13 @@ or pending write, and a kind:
   tables, then `opc verify` again: a damaged index loses no value, and what it caused is then gone from
   the report. For `duplicate-key`, delete all but one of the rows first: `REINDEX` fails while there are
   two. For `side-row-no-value`, see
-  [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For the
-  other kinds there is none: restore the thread from a backup or a bundle, or delete it. A delete
-  removes a thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those
-  missing, that section has the order of the steps.
+  [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For
+  `side-row-not-patch`, delete only the value's row in `opc_blob_patch`; the value does not need it. For
+  the other kinds, restore the damaged row or the thread from a backup or a bundle, or delete the thread:
+  [Rows that do not decode](rollback.md#rows-that-do-not-decode) has the steps. A delete removes a
+  thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those missing,
+  [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost) has the order
+  of the steps.
 
 From Python, `ext.averify` (or `verify` for the sync saver) checks up to `max_threads` threads per call:
 
