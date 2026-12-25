@@ -289,7 +289,48 @@ for the history fix and a little more.
      ours-core, ledger `2026-12-13-3ec23f6`);
    - make the statement's generic plan robust when the tables are small;
    - accept it as a benchmark artifact and analyse the tables in the harness.
+
+   Since 2026-12-25 the statement is robust there ([below](#a-stretch-at-a-time)).
 2. **`aput` (+1.7 ms per turn) and `aget_tuple` (+1.4 ms)** are unprofiled.
 3. **Recursion against upstream's two stages.** Upstream reads one page of up to 1,024 rows and
    walks it in Python. Ours walks in a recursive CTE. To read history the way upstream does
    would change the SQL's shape. That is a design decision, not part of this fix.
+   [ADR-0089](../adr/0089-delta-history-reads-stretches.md) kept the walk in the database and changed
+   its step.
+
+## A stretch at a time
+
+On 2026-12-25 the history statement changed from one checkpoint per step to a stretch of them
+([ADR-0089](../adr/0089-delta-history-reads-stretches.md)). It returns the same rows.
+
+**One read.** *Scratch*: both statements ran in turns, in random order, on the same rows and the
+same connection, each with its own prepared plan, and `psql` timed them inside the database's
+container. The host was shared, so read the ratio, not the milliseconds. p50 of 60 reads, base
+`ac3f2eb` against `1264879`, on a recorded Deep Agent conversation of 300 turns and 2,100
+checkpoints, which asks for `messages` and `files`:
+
+| turn | base, ms (PG 17) | stretches, ms (PG 17) | ratio, PG 17 | ratio, PG 18 |
+|---|---|---|---|---|
+| 5 | 0.80 | 0.65 | 0.80 | 0.77 |
+| 20 | 2.25 | 1.25 | 0.55 | 0.56 |
+| 50 | 5.51 | 1.61 | 0.29 | 0.32 |
+| 100 | 9.59 | 2.69 | 0.28 | 0.30 |
+| 150 | 2.65 | 1.49 | 0.56 | 0.60 |
+| 200 | 7.87 | 3.36 | 0.43 | 0.42 |
+| 300 | 6.53 | 3.12 | 0.48 | 0.51 |
+
+The base's time follows the hops back to the last stored `files`, which was stored at checkpoints 859
+and 1,720, so it drops at turns 150 and 270.
+
+The same comparison on the four-arm benchmark's own graphs, 400 turns with one delta channel, 300
+reads four times each: `W-delta`, which stores the channel every 150 checkpoints, p50 1.26 → 1.11 ms
+and p95 2.29 → 2.03 ms (PG 16); `W-send-delta`, about every 133, p50 1.29 → 1.24 ms and p95
+2.18 → 2.13 ms (PG 18). With one channel and small messages the gain is small.
+
+**Tables that were never analysed.** *Scratch*: `auto_explain` logged the history reads of `W-delta`
+turns 100 to 400, on the saver's own pool of four connections, whose plans were cached while the tables
+were empty. The base read 4,682 blocks (p50, patches on, PG 18) and 5,624 (full copies, PG 16), in 9 to
+10 ms. In stretches it read 312 (patches on, PG 16) and 302 (full copies, PG 18), in 1.2 to 1.6 ms. With
+statistics the new statement read 292 and 282 blocks, through the same indexes on `checkpoints`,
+`checkpoint_blobs` and `checkpoint_writes`.
+

@@ -10,13 +10,14 @@
 `aget_delta_channel_history` walked the parent chain in one recursive statement, one checkpoint per
 hop, with a key probe for the checkpoint, one per channel for its stored value and one for its pending
 writes. The walk ends when every channel asked for is seeded, so the channel that stores a value least
-often decides its length. A Deep Agent asks for `messages`, stored about every 90 checkpoints, and
-`files`, stored about every 1,000: at turn 100 each turn walked all 700 checkpoints of the thread.
+often decides its length. A Deep Agent asks for `messages` and `files`. In a recorded conversation of
+300 turns, 7 checkpoints each, `messages` was stored about every 88 checkpoints and `files` about every
+860: at turn 100 each turn walked all 700 checkpoints of the thread.
 
 Two plan choices made it worse. A generic plan cached while the tables were empty, as every pool
 connection of a new database has, found a checkpoint's pending writes through the `(thread_id)` index
 and so read all writes of the thread at each hop, until the tables were analysed. And the loop guard's
-`SELECT count(*)` was priced for the whole thread although it rarely ran: on a thread of 12,000
+`SELECT count(*)` was priced for the whole thread although it rarely ran: on one thread of 12,000
 checkpoints the custom plan passed `jit_above_cost`, and compiling took longer than the walk.
 
 ## Decision
@@ -24,7 +25,8 @@ checkpoints the custom plan passed `jit_above_cost`, and compiling took longer t
 We will read the chain in stretches. A checkpoint's parent is nearly always the next older one, so each
 step of the recursion reads a page of checkpoints, newest first, from the primary key, and takes the run
 in which each checkpoint is the parent of the one before. The next page starts at the parent of the last
-one, wherever a branch put it. Pages start at 16 checkpoints and double up to 256. Pending writes come
+one, wherever a branch put it. The first page is of 16 checkpoints, each later one of twice the last
+stretch, at most 256: pages grow along a straight chain and shrink after a branch. Pending writes come
 from one key range per stretch. A stored value is looked up once per version and page. Of values stored
 in the checkpoint itself, a page keeps only the names of their channels: 256 checkpoints with a long text
 each are many megabytes.
@@ -37,7 +39,7 @@ which is nearly every one, pays nothing for the check. A host whose clock lags l
 without a loop.
 
 The rows are the same as before, in every column, and so is the Python that reads them. `walk_sql` stays
-as it is for the statements that need every hop as a row, none of which runs in a turn: prune, a fork's
+for the statements that need every hop as a row, none of which runs in a turn: prune, a fork's
 copy and rewind.
 
 ## Alternatives considered
@@ -53,8 +55,9 @@ copy and rewind.
 
 ## Consequences
 
-- A long walk costs the server a fraction of what it did, and no longer depends on whether the
-  tables were analysed. Measurements: [delta-history-turn-profile.md](../design/delta-history-turn-profile.md#a-stretch-at-a-time).
+- A long walk costs the server less, and it reads through the same indexes whether or not the tables
+  were analysed. Measurements:
+  [delta-history-turn-profile.md](../design/delta-history-turn-profile.md#a-stretch-at-a-time).
 - A walk that switches between two branches at every checkpoint takes a page per checkpoint and is
   slower than before. LangGraph writes such a thread only when two forks of it grow in turns.
 - A parent newer than its child also starts a new page. A few of them do not show; a chain in which
