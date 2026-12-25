@@ -695,12 +695,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self._codec_state.closed = True
         self._base_cache.clear()
         executor = self._codec_state.executor
+        # Not the default executor: synchronous calls that wait for this loop can hold all of
+        # its threads.
+        closer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-close")
         try:
             # Drain queued jobs instead of cancelling them: cancelling a future turns it
             # into a bare CancelledError on callers (e.g. a TaskGroup or LangGraph).
-            await asyncio.get_running_loop().run_in_executor(
-                None, lambda: executor.shutdown(wait=True)
-            )
+            await asyncio.get_running_loop().run_in_executor(closer, executor.shutdown)
         except RuntimeError:
             # No thread can be started to wait on: the interpreter is exiting (an atexit
             # hook) and has already joined the codec thread.
@@ -708,6 +709,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         except BaseException:
             executor.shutdown(wait=False)
             raise
+        finally:
+            closer.shutdown(wait=False)
 
     @classmethod
     @asynccontextmanager

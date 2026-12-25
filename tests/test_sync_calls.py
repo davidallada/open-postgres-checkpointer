@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
@@ -396,6 +397,30 @@ def test_ctrl_c_in_the_waiting_thread_cancels_the_call(
         with pytest.raises(KeyboardInterrupt):
             saver.get_tuple(_CONFIG)
         assert cancelled.wait(timeout=10)
+
+
+async def test_closing_does_not_wait_for_a_thread_that_a_call_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker threads of the application can hold all of asyncio's own, waiting for calls
+    that only end once the block has been left."""
+    started, over = asyncio.Event(), asyncio.Event()
+
+    async def blocked() -> None:
+        started.set()
+        await over.wait()
+
+    _answers(monkeypatch, blocked)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+    saver = _saver()
+    call = asyncio.create_task(asyncio.to_thread(saver.get_tuple, _CONFIG))
+    try:
+        async with asyncio.timeout(10):  # a hang guard, not a latency claim
+            await started.wait()
+            await saver.aclose()
+    finally:
+        over.set()
+        await call
 
 
 async def test_the_callers_contextvars_reach_the_call(
