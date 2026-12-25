@@ -28,6 +28,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from open_postgres_checkpointer import aio as _aio
 from open_postgres_checkpointer._bridge import Exit as _Exit
+from open_postgres_checkpointer._bridge import drain as _drain
 from open_postgres_checkpointer._bridge import next_page as _next_page
 from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer._errors import CheckpointerError
@@ -232,18 +233,16 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         connection is back in the pool. Where waiting could deadlock, the close is only
         scheduled."""
         exhausted = False
+
+        def hop() -> tuple[list[_T], bool, Exception | None]:
+            nonlocal exhausted
+            # Read _LIST_PAGE_SIZE dynamically so tests monkeypatching it stay aligned.
+            page = self._run(_next_page(agen, _aio._LIST_PAGE_SIZE))  # pyright: ignore[reportPrivateUsage]
+            exhausted = page[1]
+            return page
+
         try:
-            while not exhausted:
-                # Read _LIST_PAGE_SIZE dynamically so tests monkeypatching it stay aligned.
-                page, exhausted, error = self._run(
-                    _next_page(agen, _aio._LIST_PAGE_SIZE)  # pyright: ignore[reportPrivateUsage]
-                )
-                yield from page
-                if error is not None:
-                    try:
-                        raise error
-                    finally:
-                        del error  # its traceback holds this frame, and so the page
+            yield from _drain(hop)
         finally:
             if (
                 not exhausted

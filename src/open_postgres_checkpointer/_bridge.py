@@ -77,6 +77,22 @@ async def next_page(
     return page, False, None
 
 
+def drain(
+    hop: Callable[[], tuple[list[_T], bool, Exception | None]],
+) -> Iterator[_T]:
+    """The items of the pages ``hop`` returns, each from one ``next_page`` on the loop, then
+    the error that ended them."""
+    ended = False
+    while not ended:
+        page, ended, error = hop()
+        yield from page
+        if error is not None:
+            try:
+                raise error
+            finally:
+                del error  # its traceback holds this frame, and so the page
+
+
 class SaverLoop:
     """The event loop a saver's async calls run on, and the way onto it from other threads.
     A saver shares it with its ``with_allowlist()`` clones."""
@@ -196,18 +212,12 @@ class SyncMethods(BaseCheckpointSaver[str]):
         # two items, and waiting for the close could hang, since garbage collection can drop
         # this generator on the loop's own thread.
         items = self.alist(config, filter=filter, before=before, limit=limit)
-        ended = False
-        while not ended:
-            page, ended, error = self._saver_loop.run(
+        yield from drain(
+            lambda: self._saver_loop.run(
                 "alist",
                 lambda: next_page(items, aio._LIST_PAGE_SIZE),  # pyright: ignore[reportPrivateUsage]
             )
-            yield from page
-            if error is not None:
-                try:
-                    raise error
-                finally:
-                    del error  # its traceback holds this frame, and so the page
+        )
 
     def put(
         self,
