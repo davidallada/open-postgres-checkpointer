@@ -40,6 +40,7 @@ ProblemKind = Literal[
     "side-row-not-patch",
     "side-row-no-value",
     "not-found-by-key",
+    "duplicate-key",
 ]
 
 
@@ -60,7 +61,9 @@ class VerifyProblem:
     - `side-row-not-patch`: an `opc_blob_patch` row for a value that is not a patch.
     - `side-row-no-value`: an `opc_blob_patch` row for a value that has no row.
     - `not-found-by-key`: a row seen in its thread but not found by its key, so its bytes
-      were not checked: an index of its table is damaged, which `REINDEX` repairs."""
+      were not checked: an index of its table is damaged, which `REINDEX` repairs.
+    - `duplicate-key`: two or more rows have this key, and only one was checked: the primary
+      key is damaged. Delete all but one, then `REINDEX` the table."""
     thread_id: str
     checkpoint_ns: str
     channel: str
@@ -234,10 +237,10 @@ async def _check_table(
             rows = await portability._fetch_batch(cur, table, thread_id, batch)  # pyright: ignore[reportPrivateUsage]
             found: list[DictRow] = []
             for key in batch:
+                if key["copies"] > 1:
+                    problems.append(_problem("duplicate-key", thread_id, key))
                 # a side row without its value has no row to find, and a kind of its own
-                if (
-                    key.get("type", "") is None or portability._key(table, key) in rows  # pyright: ignore[reportPrivateUsage]
-                ):
+                if key["copies"] == 0 or portability._key(table, key) in rows:  # pyright: ignore[reportPrivateUsage]
                     found.append(key)
                 else:
                     problems.append(_problem("not-found-by-key", thread_id, key))

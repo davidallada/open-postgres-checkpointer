@@ -1104,6 +1104,7 @@ or pending write, and a kind:
 | `side-row-not-patch` | An `opc_blob_patch` row for a value that is not a patch |
 | `side-row-no-value` | An `opc_blob_patch` row for a value that has no row |
 | `not-found-by-key` | A row seen in its thread but not found by its key, so its bytes were not checked: an index of its table is damaged |
+| `duplicate-key` | Two or more rows have this key, and only one was checked: the primary key is damaged |
 
 - **A missing row is not reported.** When a value's row is missing altogether, `opc verify` says
   nothing, and a run then goes on silently with that channel missing. LangGraph itself writes
@@ -1125,7 +1126,8 @@ or pending write, and a kind:
   stderr and no report is printed.
 - **Repair.** For `not-found-by-key` or `missing-base`, first run `REINDEX TABLE` on the checkpoint
   tables, then `opc verify` again: a damaged index loses no value, and what it caused is then gone from
-  the report. For `side-row-no-value`, see
+  the report. For `duplicate-key`, delete all but one of the rows first: `REINDEX` fails while there are
+  two. For `side-row-no-value`, see
   [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For the
   other kinds there is none: restore the thread from a backup or a bundle, or delete it. A delete
   removes a thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those

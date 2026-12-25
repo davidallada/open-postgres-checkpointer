@@ -1029,14 +1029,14 @@ VERIFY_SNAPSHOT_SQL: LiteralString = (
 )
 
 # One thread's values in our encoding, and every side row, whether or not its value and its
-# base exist: `type` is NULL for a side row without a value. Side rows are grouped in, and
-# bases probed for, as in STREAM_BLOB_KEYS_SQL.
+# base exist: `copies`, the key's rows, is 0 and `type` NULL for a side row without a value.
+# Side rows are grouped in, and bases probed for, as in STREAM_BLOB_KEYS_SQL.
 VERIFY_BLOB_KEYS_SQL: LiteralString = """
-SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.stored, b.base_version,
+SELECT b.checkpoint_ns, b.channel, b.version, b.type, b.copies, b.stored, b.base_version,
        coalesce(octet_length(f.blob), 0) AS base_stored
 FROM (
-    SELECT checkpoint_ns, channel, version, max(type) AS type, max(stored) AS stored,
-           max(base_version) AS base_version
+    SELECT checkpoint_ns, channel, version, max(type) AS type, count(type) AS copies,
+           max(stored) AS stored, max(base_version) AS base_version
     FROM (
         SELECT checkpoint_ns, channel, version, type,
                coalesce(octet_length(blob), 0) AS stored, NULL::text AS base_version
@@ -1058,9 +1058,11 @@ ORDER BY b.checkpoint_ns, b.channel, b.version
 """
 
 VERIFY_WRITE_KEYS_SQL: LiteralString = """
-SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, octet_length(blob) AS stored
+SELECT checkpoint_ns, checkpoint_id, task_id, idx, max(channel) AS channel,
+       count(*) AS copies, max(octet_length(blob)) AS stored
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s AND type LIKE 'opc:%%'
+GROUP BY checkpoint_ns, checkpoint_id, task_id, idx
 ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 """
 
