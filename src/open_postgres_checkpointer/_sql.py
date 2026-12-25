@@ -917,6 +917,11 @@ def delta_history_sql(target: LiteralString) -> LiteralString:
     repeat. It is looked for only after a jump; without ``w.jumps`` in its condition, Postgres
     would compute the depth of every write row first. A seed never repeats: from then on its
     channel is no longer looked for.
+
+    A connection plans the statement anew at each read while the cached plan's estimate is above
+    the average of its first ones, so the estimate must not grow much when the tables get their
+    first statistics. Hence ``cardinality(...) > 0``, which the planner expects to end more walks
+    than ``<> '{}'``, and a join to the stored value, where it expects EXISTS to fail half the time.
     """
     key = _LATEST
     return f"""
@@ -959,22 +964,22 @@ AS (
         )
         SELECT array_agg(id ORDER BY n) AS ids,
                (array_agg(parent ORDER BY n DESC))[1] AS next_id,
-               -- per channel, the nearest checkpoint that seeds it, by `walk_sql`'s rule and
-               -- with its OFFSET 0: with an inline value, or as the first of a version that
-               -- is stored. So a version is looked up once, not at each checkpoint of it
+               -- per channel, the nearest checkpoint that seeds it, by `walk_sql`'s rule: with
+               -- an inline value, or as the first of a version that is stored. So a version is
+               -- looked up once, not at each checkpoint of it
                ARRAY(SELECT least(
                    (SELECT min(n) FROM page WHERE linked AND ch = ANY (inline)),
                    (SELECT n
                     FROM (SELECT versions ->> ch AS version, min(n) AS n
                           FROM page WHERE linked GROUP BY 1 ORDER BY 2) v
-                    WHERE EXISTS (
+                    CROSS JOIN LATERAL (
                         SELECT 1 FROM checkpoint_blobs WHERE {key} AND channel = ch
-                          AND version = v.version AND type <> 'empty' OFFSET 0)
+                          AND version = v.version AND type <> 'empty' LIMIT 1) b
                     LIMIT 1)
                )::int FROM unnest(w.remaining) WITH ORDINALITY c(ch, i) ORDER BY i) AS seeds
         FROM page WHERE linked
     ) r
-    WHERE w.remaining <> '{{}}' AND r.ids IS NOT NULL
+    WHERE cardinality(w.remaining) > 0 AND r.ids IS NOT NULL
       -- upstream's walk pages downwards from the target, so it never reaches a newer
       -- ancestor (an overwritten checkpoint can name one as its parent). Back at the target,
       -- the rest would only repeat

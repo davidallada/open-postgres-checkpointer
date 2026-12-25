@@ -1453,6 +1453,46 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
     assert rows_read(plan, "checkpoint_blobs") == 0
 
 
+async def test_a_delta_history_keeps_its_cached_plan_after_the_first_statistics(
+    db: str,
+) -> None:
+    """Postgres plans a statement anew at each execution while the cached plan's estimate is
+    above the average of those before. A connection's first history reads are of a new
+    database, so an estimate that jumps with the first statistics means hundreds of plans, of
+    which each costs more than a short walk gains."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _never_analyse(conn)
+        await _threads_with_writes(conn, 3, 0)
+        await conn.execute(
+            "PREPARE history (text, text, text, text[]) AS "
+            + _positional(
+                _sql.DELTA_HISTORY_BY_ID_SQL,
+                ("thread_id", "checkpoint_ns", "checkpoint_id", "channels"),
+            )
+        )
+        for _ in range(6):
+            await conn.execute("EXECUTE history ('t', '', '000003', ARRAY['m'])")
+        await conn.execute("DELETE FROM checkpoints; DELETE FROM checkpoint_writes")
+        await _threads_with_writes(conn, 1_000, 0)
+        await conn.execute(
+            """UPDATE checkpoints SET checkpoint = jsonb_build_object('channel_versions',
+                                                       jsonb_build_object('m', checkpoint_id));
+               INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type)
+               SELECT t, '', 'm', 'other-' || i, 'msgpack' FROM rows_of"""
+        )
+        await conn.execute("ANALYZE")
+        for _ in range(100):
+            await conn.execute("EXECUTE history ('t', '', '000250', ARRAY['m'])")
+        cur = await conn.execute(
+            "SELECT generic_plans, custom_plans FROM pg_prepared_statements"
+            " WHERE name = 'history'"
+        )
+        ((cached, anew),) = await cur.fetchall()
+
+    assert cached + anew == 106
+    assert anew <= 40
+
+
 async def test_a_delta_history_keeps_no_inline_value_while_it_walks(db: str) -> None:
     """A ``str`` channel is stored in its checkpoint. A page of 256 checkpoints with a long
     one is larger than ``work_mem``, so holding it would write temporary files."""
