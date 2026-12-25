@@ -90,7 +90,7 @@ import warnings
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
@@ -315,6 +315,12 @@ class SaverStats:
     was deleted (``ForeignKeyViolation``)."""
 
 
+class _ListedPage(NamedTuple):
+    context: Context
+    tuples: Iterator[CheckpointTuple]
+    done: Future[list[CheckpointTuple]]
+
+
 class _ListedPages:
     """Decodes `alist`'s pages on the codec thread, a step of `_LIST_STEP_SECONDS` at a time.
 
@@ -326,7 +332,7 @@ class _ListedPages:
 
     def __init__(self, executor: ThreadPoolExecutor) -> None:
         self._executor = executor
-        self._pages: deque[Callable[[], bool]] = deque()  # each decodes its next step
+        self._pages: deque[_ListedPage] = deque()
         self._decoded: list[CheckpointTuple] = []  # of the first page
 
     def decode(self, page: Iterator[CheckpointTuple]) -> Future[list[CheckpointTuple]]:
@@ -335,48 +341,52 @@ class _ListedPages:
         A serializer sees the caller's context variables, such as a cipher its tenant's key.
         """
         done: Future[list[CheckpointTuple]] = Future()
-        context = copy_context()
-        self._executor.submit(self._add, lambda: context.run(self._step, page, done))
+        self._executor.submit(self._add, _ListedPage(copy_context(), page, done))
         return done
 
-    def _add(self, step: Callable[[], bool]) -> None:
-        self._pages.append(step)
+    def _add(self, page: _ListedPage) -> None:
+        self._pages.append(page)
         if len(self._pages) == 1:
-            self._run()
+            self._submit()
+
+    def _submit(self) -> None:
+        with suppress(RuntimeError):
+            self._executor.submit(self._run)
+            return
+        while self._pages:  # the saver closes: finish here what was queued before that
+            self._step()
 
     def _run(self) -> None:
-        while self._pages:
-            if self._pages[0]():
-                self._pages.popleft()
-                self._decoded = []
-            if self._pages:
-                # refused once the saver closes: finish here what was queued before that
-                with suppress(RuntimeError):
-                    self._executor.submit(self._run)
-                    return
+        self._step()
+        if self._pages:
+            self._submit()
 
-    def _step(
-        self, page: Iterator[CheckpointTuple], done: Future[list[CheckpointTuple]]
-    ) -> bool:
-        """Decode the next of ``page``'s checkpoints; whether that was the last step."""
-        if done.cancelled():
-            return True
-        end = time.perf_counter() + _LIST_STEP_SECONDS
+    def _step(self) -> None:
+        """Decode the next checkpoints of the first page."""
+        context, tuples, done = self._pages[0]
         try:
-            for loaded in page:
-                self._decoded.append(loaded)
-                if time.perf_counter() >= end:
-                    return False
+            if not done.cancelled() and context.run(self._decode_some, tuples):
+                return
         except BaseException as exc:  # the listing raises it
-            # Take this frame, which refers to `done`, out of the traceback: a cycle would keep
-            # the page and the saver in memory until the garbage collector runs.
-            exc.__traceback__ = exc.__traceback__ and exc.__traceback__.tb_next
             if done.set_running_or_notify_cancel():
                 done.set_exception(exc)
         else:
             if done.set_running_or_notify_cancel():
                 done.set_result(self._decoded)
-        return True
+        # The exception refers to this frame, and on Python 3.12 to all that called it. One that
+        # refers to `done` would keep the page and the saver until the garbage collector runs.
+        del done
+        self._pages.popleft()
+        self._decoded = []
+
+    def _decode_some(self, tuples: Iterator[CheckpointTuple]) -> bool:
+        """Decode for `_LIST_STEP_SECONDS`, at least one checkpoint; whether more may follow."""
+        end = time.perf_counter() + _LIST_STEP_SECONDS
+        for loaded in tuples:
+            self._decoded.append(loaded)
+            if time.perf_counter() >= end:
+                return True
+        return False
 
 
 @dataclass(slots=True)
