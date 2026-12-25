@@ -605,7 +605,7 @@ def _with_bases(*, skip: bool) -> LiteralString:
     """The CTEs ``vals`` and ``wanted``: every value a ``keys`` CTE names, which the caller
     defines first with ``thread_id``, ``checkpoint_ns``, ``channel`` and ``version``, plus
     each patch's base; a base is a full copy, so one step finds them all. ``skip`` is
-    `_read_sql`'s, and adds the ``is_base_only`` column it needs.
+    `_read_sql`'s, and adds the ``is_base_only`` column that ``ext/_sql.py`` reads.
     """
     # With one checkpoint each channel is in `vals` once, so a patch's base is never also
     # a named value of that channel: UNION ALL loses nothing and keeps the flag exact.
@@ -649,10 +649,11 @@ def _read_sql(page: LiteralString, *, skip: bool = False) -> LiteralString:
     and (before format v4) its pending sends. Text goes into the writes' ``bytea`` arrays
     through ``convert_to``: a ``::bytea`` cast would read backslashes in it as escapes.
 
-    ``skip`` is for a ``page`` of one checkpoint: a base fetched only as a patch's base
-    comes back with a NULL ``blob`` when ``%(skip_channels)s``/``%(skip_versions)s`` name
-    it (the caller holds it in ``BaseCache``), which saves detoasting and sending it while
-    still checking that the row exists and reading its type.
+    ``skip`` is for a ``page`` of one checkpoint: a full copy that
+    ``%(skip_channels)s``/``%(skip_versions)s`` name, a value or a patch's base, comes back
+    with a NULL ``blob`` (the caller holds it in ``BaseCache``), which saves detoasting and
+    sending it. Its row still comes, with its type and the ``xid`` that tells the caller
+    whether it is the one held (ADR-0091).
     """
     skip_cte: LiteralString = (
         """,
@@ -664,7 +665,7 @@ skip AS MATERIALIZED (
         else ""
     )
     blob: LiteralString = (
-        """CASE WHEN k.is_base_only AND EXISTS (
+        """CASE WHEN EXISTS (
         SELECT 1 FROM skip s WHERE s.channel = k.channel AND s.version = k.version
     ) THEN NULL::bytea ELSE bl.blob END"""
         if skip

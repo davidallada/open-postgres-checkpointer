@@ -311,8 +311,8 @@ class SaverStats:
     """Bases the base cache pushed out, least recently used first, to stay within
     ``base_cache_bytes``."""
     wire_skip_hits: int
-    """Bases an ``aget_tuple`` used from the base cache instead of reading them from the
-    database."""
+    """Full copies an ``aget_tuple`` used from the base cache instead of reading them from
+    the database: a patch's base, or the value itself."""
     patch_writes: int
     """Values a put stored as a patch."""
     full_copy_writes: int
@@ -2089,9 +2089,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         thread_id: str = configurable["thread_id"]
         checkpoint_ns: str = configurable.get("checkpoint_ns", "")
         checkpoint_id = get_checkpoint_id(config)
-        # Snapshot cached Base objects on the event loop so warm patched reads can skip
-        # transferring base blobs over the wire, reuse their pre-built ZstdDicts, and
-        # skip priming channels whose base is already held.
+        # Snapshot cached Base objects on the event loop so warm reads can skip
+        # transferring held full copies over the wire, reuse their pre-built ZstdDicts,
+        # and skip priming channels whose base is already held.
         prime_bound = (
             None
             if self._full_copies
@@ -2385,8 +2385,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         cached_bases: Mapping[str, _patch.Base] | None = None,
     ) -> tuple[list[tuple[Any, ...]], _patch.Stored, dict[_patch.Key, str], int]:
         """`_load_page`'s first part, which decodes nothing: the page's checkpoint rows in
-        the statement's order, its stored values, their rows' ``xmin``, and how many bases
-        came without bytes."""
+        the statement's order, its stored values, their rows' ``xmin``, and how many full
+        copies came without bytes."""
         value_rows: dict[_patch.Key, _patch.Encoded] = {}
         xids: dict[_patch.Key, str] = {}
         skipped_bases: set[_patch.Key] = set()

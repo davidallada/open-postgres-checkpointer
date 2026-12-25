@@ -39,8 +39,8 @@ def _channel_values_sql(page: LiteralString) -> LiteralString:
 
     Each thread has a ``c`` row per requested channel, and none when it has no checkpoint.
     A base that ``%(held_threads)s``/``%(held_channels)s``/``%(held_versions)s`` name comes
-    back with a NULL ``blob``, as in core's ``_read_sql``: the caller holds it in the base
-    cache."""
+    back with a NULL ``blob``: the caller holds it in the base cache. Unlike core's
+    ``_read_sql`` this sends a named value's own bytes, and no ``xmin``."""
     bases = _core_sql._with_bases(skip=True)  # pyright: ignore[reportPrivateUsage]
     return f"""
 WITH cp AS MATERIALIZED ({page}
