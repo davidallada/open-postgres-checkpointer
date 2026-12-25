@@ -49,6 +49,7 @@ from ._lifecycle import (
     grow,
     messages,
     put_step,
+    put_values,
     run_value,
     step_value,
     stored_forms,
@@ -103,6 +104,31 @@ async def test_a_writer_whose_base_was_pruned_by_another_process_writes_a_full_c
     ]
     assert await all_read_back(ours, "t") == 2
     assert await all_read_back(fresh_reader, "t") == 2
+
+
+async def test_a_put_with_one_of_its_two_bases_pruned_is_stored(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fresh_reader: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """The base that is left does not stand in for the one that is gone."""
+    a, b = random.Random(1).randbytes(6000), random.Random(2).randbytes(6000)
+    await put_values(ours, "t", "01", {"a": a, "b": b})
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        rewritten = {"a": random.Random(3).randbytes(6000), "b": b + b"1"}
+        await put_values(other, "t", "02", rewritten, parent="01")
+        await other.aprune(["t"])
+    assert await fetch(
+        db, "SELECT channel FROM checkpoint_blobs WHERE version LIKE 'v-01-%%'"
+    ) == [("b",)]
+    values = {"a": a + b"2", "b": b + b"2"}
+
+    # `ours` still holds both of checkpoint 1's copies as its bases
+    await put_values(ours, "t", "03", values, parent="02")
+
+    read = await fresh_reader.aget_tuple(config("t"))
+    assert read is not None
+    assert read.checkpoint["channel_values"] == values
 
 
 async def test_threads_whose_version_strings_coincide_read_their_own_values(

@@ -1830,6 +1830,49 @@ async def test_a_filtered_sweep_takes_only_threads_whose_latest_root_checkpoint_
     assert left == [("b1",), ("was-a",), ("writes-only",)]
 
 
+async def test_a_filtered_sweep_goes_by_the_newest_root_checkpoints_metadata_alone(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """A chat that was free and is now paid stays, whatever its older checkpoints or a
+    subgraph's newer one say. The other rows and the analysis make Postgres plan as on a
+    used table, where an unordered read need not return the newest checkpoint first."""
+    for checkpoint_id, plan in (("01", "free"), ("02", "free"), ("03", "paid")):
+        await put_checkpoint(ours, tagged("t", plan=plan), checkpoint_id)
+    subgraph = config("t", checkpoint_ns="child:1")
+    await put_checkpoint(ours, {**subgraph, "metadata": {"plan": "free"}}, "04")
+    await execute(
+        db,
+        """INSERT INTO checkpoints (thread_id, checkpoint_id, checkpoint, metadata)
+           SELECT 'other' || g, '01', '{}', '{}' FROM generate_series(1, 5000) g""",
+    )
+    await execute(db, "VACUUM ANALYZE checkpoints")
+
+    free = await ours.asweep_expired(timedelta(0), filter={"plan": "free"})
+    paid = await ours.asweep_expired(timedelta(0), filter={"plan": "paid"})
+
+    assert (free.thread_ids, paid.thread_ids) == ((), ("t",))
+
+
+async def test_a_sweep_limited_by_max_threads_takes_the_longest_idle_threads_first(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """Idle time runs against the order the threads were written in, so rows taken as the
+    table holds them are the wrong ones."""
+    for thread, days in (("newer", 2), ("older", 3), ("oldest", 30)):
+        await put_checkpoint(ours, config(thread), "01")
+        await execute(
+            db,
+            """UPDATE opc_thread_head SET touched_at = now() - make_interval(days => %s)
+               WHERE thread_id = %s""",
+            (days, thread),
+        )
+
+    first = await ours.asweep_expired(timedelta(days=1), max_threads=1)
+    second = await ours.asweep_expired(timedelta(days=1), max_threads=1)
+
+    assert (first.thread_ids, second.thread_ids) == (("oldest",), ("older",))
+
+
 async def test_a_sweep_names_the_threads_it_deleted_and_not_the_ones_it_left(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

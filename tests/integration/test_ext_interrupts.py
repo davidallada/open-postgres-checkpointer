@@ -231,6 +231,23 @@ async def _check(
     return status
 
 
+async def test_a_second_question_replaces_the_one_upstreams_run_stored(db: str) -> None:
+    """A chat upstream left at a question goes on under our saver: the node's next
+    question takes the stored place of the first, or the thread shows an answered one."""
+    builder = _graph(_ask_twice)
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours,
+        AsyncPostgresSaver.from_conn_string(db) as upstream,
+    ):
+        await builder.compile(checkpointer=upstream).ainvoke(_START, _config("t"))
+        app = builder.compile(checkpointer=ours)
+
+        await app.ainvoke(_RESUME, _config("t"))
+
+        state = await app.aget_state(_config("t"))
+    assert [i.value for i in state.interrupts] == ["second"]
+
+
 @pytest.mark.parametrize("durability", ["sync", "async", "exit"])
 @pytest.mark.parametrize("writer", ["ours", "upstream"])
 async def test_both_equal_aget_state_after_every_step(
