@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from langgraph.checkpoint.serde.types import ERROR
-from psycopg import AsyncConnection, sql
+from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import ForeignKeyViolation, InsufficientPrivilege
 from psycopg.rows import dict_row
@@ -32,7 +32,10 @@ from open_postgres_checkpointer.ext import (
     averify,
     get_status,
 )
-from open_postgres_checkpointer.ext.status import _NEEDED_PRIVILEGES
+from open_postgres_checkpointer.ext.status import (
+    _MISSING_PRIVILEGES_SQL,
+    _NEEDED_PRIVILEGES,
+)
 
 from ._lifecycle import (
     LEFTOVER_SIDE_ROWS,
@@ -580,6 +583,29 @@ async def test_a_role_that_cannot_save_is_a_failure_whose_statement_repairs_it(
 
         assert (await _status(uri)).failures == ()
         await _save_and_load(uri, "t2")
+
+
+async def test_a_setup_that_ends_between_two_reads_of_the_catalog(
+    fresh_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The role then lacks privileges on a table that was not there a moment before."""
+    await _migrate_to(fresh_db, len(_migrations.MIGRATIONS), 4)
+    real = AsyncCursor.execute
+
+    async def execute_after_setup(cur: Any, query: Any, *args: Any, **kw: Any) -> Any:
+        if query == _MISSING_PRIVILEGES_SQL:
+            async with AsyncOpenPostgresCheckpointer.from_conn_string(
+                fresh_db
+            ) as owner:
+                await owner.setup()
+        return await real(cur, query, *args, **kw)
+
+    async with _role(fresh_db, "INSERT ON checkpoints") as (_, uri):
+        monkeypatch.setattr(AsyncCursor, "execute", execute_after_setup)
+        status = await _status(uri)
+
+    assert ("privilege_missing", "opc_thread_head") in _found(status.failures)
+    assert "opc_thread_head" not in {t.name for t in status.tables}
 
 
 async def test_a_partitioned_tables_rows_and_sizes_are_its_partitions(db: str) -> None:

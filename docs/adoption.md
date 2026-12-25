@@ -117,7 +117,8 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO app;
 
 Without the grant on `opc_head_seq`, `setup()` and reads work, and the first save fails with
 `permission denied for sequence opc_head_seq`. Run [`opc status`](#checking-a-database-opc-status) as
-the application's role: it names each privilege that saving and loading need and the role lacks.
+the application's role: if the role may write some of the tables, it names each privilege that saving
+and loading need and the role lacks.
 
 ### Which schema `setup()` uses
 

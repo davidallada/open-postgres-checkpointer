@@ -34,7 +34,8 @@ itself cannot be read, and the command fails with Postgres's own message.
 
 ## Consequences
 
-- `opc status` can now exit with 1 where it exited with 0: for a role that could not save.
+- `opc status` can now exit with 1 where it exited with 0: for a role that could not save. That includes
+  one for maintenance only, which may update and delete but not insert.
 - It has to run as the application's role to say anything about it. An owner lacks nothing.
 - The list is written by hand. A test takes each privilege away and expects both the failure and a failing
   save or load, so a needless entry fails it. A role with just these privileges saves and loads in another, so

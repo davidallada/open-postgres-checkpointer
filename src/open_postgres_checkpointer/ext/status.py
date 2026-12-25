@@ -96,8 +96,8 @@ _NEEDED_PRIVILEGES: Final = {
 # A table without rows can have pages: those of deleted rows, until VACUUM truncates them. One
 # that VACUUM or ANALYZE found empty (``reltuples`` 0) may have rows again once it has grown.
 #
-# A partitioned table holds nothing itself: its rows and sizes are its partitions'. Its own
-# statistics come only from an ANALYZE that names it, so none are asked for.
+# A partitioned table holds nothing itself: its rows and sizes are its partitions'. Autovacuum
+# analyzes only those, so no statistics of its own are asked for.
 _RELATIONS_SQL: Final[LiteralString] = """
 SELECT r.name, n.nspname AS schema, format('%%I.%%I', n.nspname, c.relname) AS qualified,
        t.estimated_rows,
@@ -132,18 +132,20 @@ CROSS JOIN LATERAL (
 _MISSING_PRIVILEGES_SQL: Final[LiteralString] = """
 WITH needed AS (
     SELECT n.name, n.privilege, n.position,
+           format('%%I.%%I', s.nspname, c.relname) AS qualified,
            CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE, UPDATE')
                 ELSE has_table_privilege(c.oid, n.privilege) END AS granted
     FROM unnest(%(names)s::text[], %(privileges)s::text[])
          WITH ORDINALITY AS n(name, privilege, position)
     JOIN pg_class c ON c.oid = to_regclass(n.name)
+    JOIN pg_namespace s ON s.oid = c.relnamespace
 )
-SELECT name, string_agg(privilege, ', ' ORDER BY position) AS privileges,
+SELECT name, qualified, string_agg(privilege, ', ' ORDER BY position) AS privileges,
        quote_ident(current_user) AS role
 FROM needed
 WHERE NOT granted
   AND EXISTS (SELECT FROM needed WHERE granted AND privilege IN ('INSERT', 'UPDATE'))
-GROUP BY name
+GROUP BY name, qualified
 ORDER BY min(position)
 """
 
@@ -459,7 +461,8 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
             f"role {row['role']} lacks {row['privileges']} on {row['name']}, so saving or "
             + f"loading fails: as its owner, run GRANT {row['privileges']} ON "
             + ("SEQUENCE " if row["name"] in _SEQUENCES else "")
-            + f"{existing[row['name']]} TO {row['role']}",
+            + f"{row['qualified']} TO {row['role']}"
+            + (" on the primary" if in_recovery else ""),
         )
         for row in missing_privileges
     ]
