@@ -65,6 +65,7 @@ def _foreign_keys(create_table: str) -> Iterator[tuple[str, str]]:
 
 _EXPECTED: Final = tuple(_expected())
 _TABLES: Final = [e.name for e in _EXPECTED if e.kind == "TABLE"]
+_SEQUENCES: Final = frozenset(e.name for e in _EXPECTED if e.kind == "SEQUENCE")
 # The tables whose size grows with the threads. The others hold a handful of rows, too few
 # for autovacuum ever to analyze them.
 _THREAD_TABLES: Final = frozenset(
@@ -77,21 +78,33 @@ _THREAD_TABLES: Final = frozenset(
     }
 )
 
+# What saving and loading need of a role, and no more: DELETE is for deletes alone. SELECT on
+# `opc_patching_off` and the ledgers is not listed, because reading a status needs it too.
+_NEEDED_PRIVILEGES: Final = {
+    "checkpoints": ("SELECT", "INSERT", "UPDATE"),
+    "checkpoint_blobs": ("SELECT", "INSERT"),
+    "checkpoint_writes": ("SELECT", "INSERT", "UPDATE"),
+    "opc_blob_patch": ("SELECT", "INSERT"),
+    "opc_thread_head": ("SELECT", "INSERT", "UPDATE"),
+    "opc_head_seq": ("USAGE",),
+}
+
 # to_regclass resolves a name through the connection's search_path, as the saver's own
 # statements do. pg_stats shows a role only the tables it can SELECT from, and none whose
 # row security applies to it, so for those "no row" is no answer: NULL.
 #
 # A table without rows can have pages: those of deleted rows, until VACUUM truncates them. One
 # that VACUUM or ANALYZE found empty (``reltuples`` 0) may have rows again once it has grown.
+#
+# A partitioned table holds nothing itself: its rows and sizes are its partitions'. Autovacuum
+# analyzes only those, so no statistics of its own are asked for.
 _RELATIONS_SQL: Final[LiteralString] = """
 SELECT r.name, n.nspname AS schema, format('%%I.%%I', n.nspname, c.relname) AS qualified,
-       CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint END AS estimated_rows,
-       CASE WHEN NOT pg_is_in_recovery() THEN pg_stat_get_dead_tuples(c.oid) END AS dead_rows,
+       t.estimated_rows,
+       CASE WHEN NOT pg_is_in_recovery() THEN t.dead_rows END AS dead_rows,
        pg_relation_size(c.oid) > CASE WHEN c.reltuples = 0
            THEN c.relpages * current_setting('block_size')::bigint ELSE 0 END AS may_have_rows,
-       pg_table_size(c.oid) - t.bytes AS table_bytes,
-       pg_indexes_size(c.oid) AS index_bytes,
-       t.bytes AS toast_bytes,
+       t.table_bytes, t.index_bytes, t.toast_bytes,
        CASE WHEN EXISTS (SELECT 1 FROM pg_stats s
                          WHERE s.schemaname = n.nspname AND s.tablename = c.relname)
             THEN true
@@ -101,9 +114,39 @@ FROM unnest(%(names)s::text[]) AS r(name)
 JOIN pg_class c ON c.oid = to_regclass(r.name)
 JOIN pg_namespace n ON n.oid = c.relnamespace
 CROSS JOIN LATERAL (
-    SELECT CASE WHEN c.reltoastrelid = 0 THEN 0
-                ELSE pg_total_relation_size(c.reltoastrelid) END AS bytes
+    SELECT CASE WHEN min(p.reltuples) >= 0 THEN sum(p.reltuples)::bigint END AS estimated_rows,
+           coalesce(sum(pg_stat_get_dead_tuples(p.oid)), 0)::bigint AS dead_rows,
+           coalesce(sum(pg_table_size(p.oid) - toast.bytes), 0)::bigint AS table_bytes,
+           coalesce(sum(pg_indexes_size(p.oid)), 0)::bigint AS index_bytes,
+           coalesce(sum(toast.bytes), 0)::bigint AS toast_bytes
+    FROM (SELECT c.oid AS relid UNION SELECT relid FROM pg_partition_tree(c.oid)) part
+    JOIN pg_class p ON p.oid = part.relid AND p.relkind <> 'p'
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN p.reltoastrelid = 0 THEN 0
+                    ELSE pg_total_relation_size(p.reltoastrelid) END AS bytes
+    ) toast
 ) t
+"""
+
+# A role that may write none of the tables only reads: nothing is missing for that.
+_MISSING_PRIVILEGES_SQL: Final[LiteralString] = """
+WITH needed AS (
+    SELECT n.name, n.privilege, n.position,
+           format('%%I.%%I', s.nspname, c.relname) AS qualified,
+           CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE, UPDATE')
+                ELSE has_table_privilege(c.oid, n.privilege) END AS granted
+    FROM unnest(%(names)s::text[], %(privileges)s::text[])
+         WITH ORDINALITY AS n(name, privilege, position)
+    JOIN pg_class c ON c.oid = to_regclass(n.name)
+    JOIN pg_namespace s ON s.oid = c.relnamespace
+)
+SELECT name, qualified, string_agg(privilege, ', ' ORDER BY position) AS privileges,
+       quote_ident(current_user) AS role
+FROM needed
+WHERE NOT granted
+  AND EXISTS (SELECT FROM needed WHERE granted AND privilege IN ('INSERT', 'UPDATE'))
+GROUP BY name, qualified
+ORDER BY min(position)
 """
 
 _INDEXES_SQL: Final[LiteralString] = """
@@ -137,6 +180,7 @@ class StatusFinding:
         "index_missing",
         "index_invalid",
         "foreign_key_missing",
+        "privilege_missing",
         "patching_off",
         "no_statistics",
     ]
@@ -353,7 +397,9 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
 
     The role needs `SELECT` on `checkpoint_migrations`, `opc_migrations` and
     `opc_patching_off` where they exist. Without it on the other tables, their
-    `has_statistics` is `None`. Whether the role may do what the saver does is not checked.
+    `has_statistics` is `None`. A role that may write some of the tables but lacks a privilege
+    that saving and loading need is a failure; one that may write none of them only reads
+    ([ADR-0088](adr/0088-status-checks-what-a-save-needs.md)).
 
     Args:
         saver: Checkpointer whose database to read.
@@ -379,6 +425,15 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
             indexes = await cur.fetchall()
             await cur.execute(_FOREIGN_KEYS_SQL, {"names": _TABLES})
             foreign_keys = await cur.fetchall()
+            needed = [(n, p) for n, ps in _NEEDED_PRIVILEGES.items() for p in ps]
+            await cur.execute(
+                _MISSING_PRIVILEGES_SQL,
+                {
+                    "names": [name for name, _ in needed],
+                    "privileges": [privilege for _, privilege in needed],
+                },
+            )
+            missing_privileges = await cur.fetchall()
             switch: list[DictRow] = []
             if "opc_patching_off" in relations:
                 await cur.execute("SELECT since FROM opc_patching_off")
@@ -399,6 +454,18 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
     existing = {name: row["qualified"] for name, row in relations.items()}
     for failed, finding in _object_findings(recorded, existing, indexes, foreign_keys):
         (failures if failed else notes).append(finding)
+    failures += [
+        StatusFinding(
+            "privilege_missing",
+            row["name"],
+            f"role {row['role']} lacks {row['privileges']} on {row['name']}, so saving or "
+            + f"loading fails: as its owner, run GRANT {row['privileges']} ON "
+            + ("SEQUENCE " if row["name"] in _SEQUENCES else "")
+            + f"{row['qualified']} TO {row['role']}"
+            + (" on the primary" if in_recovery else ""),
+        )
+        for row in missing_privileges
+    ]
 
     since = switch[0]["since"] if switch else None
     if since is not None:

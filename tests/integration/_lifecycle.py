@@ -440,6 +440,24 @@ async def set_default_isolation(uri: str, level: str) -> None:
     )
 
 
+async def partition(uri: str, table: LiteralString) -> None:
+    """Replace the empty ``table`` with one of four hash partitions and the same keys."""
+    await execute(uri, f"CREATE TABLE plain (LIKE {table} INCLUDING ALL)")
+    await execute(uri, f"DROP TABLE {table}")
+    await execute(
+        uri,
+        f"""CREATE TABLE {table} (LIKE plain INCLUDING ALL)
+            PARTITION BY HASH (thread_id)""",
+    )
+    await execute(uri, "DROP TABLE plain")
+    for i in ("0", "1", "2", "3"):
+        await execute(
+            uri,
+            f"""CREATE TABLE {table}_{i} PARTITION OF {table}
+                FOR VALUES WITH (MODULUS 4, REMAINDER {i})""",
+        )
+
+
 async def backdate(uri: str, thread: str) -> None:
     """The database clock, faked: the thread was last written two hours ago."""
     await execute(
