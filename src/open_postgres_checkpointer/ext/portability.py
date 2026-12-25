@@ -45,7 +45,7 @@ from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4
 
-from open_postgres_checkpointer import _patch
+from open_postgres_checkpointer import _connection, _patch
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -631,7 +631,10 @@ async def _import_transaction(
     )
     async with saver._connection() as conn:  # pyright: ignore[reportPrivateUsage]
         try:
-            async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+            async with (
+                _connection.read_committed(conn),
+                conn.cursor(row_factory=tuple_row) as cur,
+            ):
                 await cur.execute(_core_sql.COPY_LOCK_SQL, {"target": target})
                 await cur.execute(_core_sql.COPY_TARGET_ROWS_SQL, {"target": target})
                 (existing,) = cast("tuple[int]", await cur.fetchone())

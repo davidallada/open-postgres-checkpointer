@@ -13,8 +13,8 @@ the same database, without migrating data. The way back is [Rolling back](rollba
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
 - Any `default_transaction_isolation`. Where it is `repeatable read` or `serializable`, a save that
   loses to another one on the same thread is sent once more, at `read committed`
-  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)). A copy of a thread that a run is writing to can
-  still raise `psycopg.errors.SerializationFailure` there and stores nothing: call it again.
+  ([ADR-0085](adr/0085-resend-once-at-read-committed.md)). A copy, a fork or an import of a thread
+  always runs at `read committed`.
 - A pool sized for your concurrency. `from_conn_string` defaults to a fixed pool of 4 connections
   and accepts `min_size`, `max_size`, `pool_kwargs` and `conn_kwargs` on both
   `AsyncOpenPostgresCheckpointer` and `OpenPostgresCheckpointer`. By default, `from_conn_string`
@@ -70,7 +70,9 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    sequence `opc_head_seq`, and the index `opc_checkpoints_root_latest` on `checkpoints`) and gives each existing thread a head
    row. Do not run it while upstream's own `setup()` runs: upstream's `setup()` can fail with a raw
    `UniqueViolation`; ours retries for up to 120 seconds, then raises `MigrationError`. Run
-   `setup()` again on whichever failed.
+   `setup()` again on whichever failed. On a `SQL_ASCII` database `setup()` refuses a connection
+   without `client_encoding=utf8`: add it to every connection string. Such a database takes only ASCII
+   text in the JSON columns (metadata, and strings and numbers stored inline), with upstream's saver too.
 2. **Deploy with `full_copies_only=True` everywhere.** In that mode every row the saver writes is
    upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
@@ -355,6 +357,16 @@ refuses calls in child processes with `CheckpointerError`.
   refused put. Because the fence is optimistic, applications whose interrupt
   nodes have side effects should still serialize resumes per `thread_id` above the checkpointer if
   they need to avoid executing the losing node before its write is refused.
+
+  Two first turns at once on a new thread are not caught: neither run has a checkpoint to read, so
+  both are stored and one of the two messages is missing from the thread afterwards, as with
+  upstream's saver ([ADR-0017](adr/0017-fence-scope.md)). If a double click or a
+  webhook retry can start a chat twice, serialize its first turn in your application.
+- **A graph called on the same thread from inside a node.** When a node or a tool runs a second
+  graph, or `update_state`, on the `thread_id` its own run is on, that is another writer to the
+  fence: the outer run's next save raises `ThreadConflictError`, on every turn but a new thread's
+  first. Upstream's saver stores both. Pass the inner graph the node's own `config`, which makes it
+  a subgraph, or give it a `thread_id` of its own.
 - **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
   them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
@@ -383,6 +395,10 @@ refuses calls in child processes with `CheckpointerError`.
   while (await saver.asweep_expired(idle_for)).more:
       pass
   ```
+
+  A thread that another transaction holds is skipped and takes a place in `max_threads`, so with that many
+  of them in front this loop picks the same ones again, without a pause, until they are free; `opc sweep`
+  does not, and a larger `max_threads` gets past them.
 
   Or run it from a scheduled job with `opc sweep --older-than 30d` (see
   [Command-line operations](#command-line-operations)).
@@ -479,8 +495,10 @@ refuses calls in child processes with `CheckpointerError`.
   error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
   change. A thread that cannot be read, whose bundle an import would refuse, or that ran into a server
   timeout ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)) is kept and listed
-  in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
-  thread (see [Command-line operations](#command-line-operations)). To write to an object store:
+  in the report's `failed`. `max_threads` counts the archived threads only, so one call can write and
+  discard more bundles than that ([ADR-0092](adr/0092-kept-threads-do-not-count.md)). `opc archive` does
+  this with one file per thread (see [Command-line operations](#command-line-operations)). To write to an
+  object store:
 
   ```python
   import uuid
@@ -749,8 +767,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   contains the object, through `ext.adelete_threads_matching`. `--yes` and `--dry-run` work as above.
 - `opc threads [CONNINFO]` — lists threads, newest first, for the commands that need a thread ID
   (`--filter`, `--limit`, `--before`, `--json`, `--prepare-threshold {N|none}`). It changes nothing.
-- `opc calibrate [...]` — forwards directly to `opc-calibrate`.
-- `opc rehydrate [...]` — forwards directly to `opc-rehydrate`.
+- `opc calibrate [...]` — forwards directly to `opc-calibrate` (which takes `--prepare-threshold {N|none}`).
+- `opc rehydrate [...]` — forwards directly to `opc-rehydrate` (which takes `--prepare-threshold {N|none}`).
 - `opc usage {--thread-id ID | --top N} [CONNINFO]` — reports the rows and stored bytes of threads,
   per channel (`--json`, `--prepare-threshold {N|none}`; see
   [below](#finding-what-holds-the-disk-opc-usage)).
@@ -865,8 +883,11 @@ Bound each invocation with `--max-threads` so a large backlog drains steadily ac
 the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
 it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
 code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
-that a foreign key of a table of your own refers to, is named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
-transaction mode:
+that a foreign key of a table of your own refers to, is named on stderr. A cancel with
+`pg_cancel_backend` ends the run with exit code 1 and no summary. So does a `statement_timeout` on a
+server whose `lc_messages` is not English, since only the message tells it from a cancel. The threads
+deleted before it stay deleted. Pass `--prepare-threshold none` if the job connects through an older
+PgBouncer in transaction mode:
 
 ```yaml
 apiVersion: batch/v1
@@ -1022,9 +1043,11 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
 - **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
   whose file lacks a stored row because an index is damaged, whose delete collided with another transaction or was refused by a foreign key, or whose export or
   delete ran into the server's `statement_timeout` or `lock_timeout`, is left whole and listed under
-  `failed`, with the reason on stderr; the exit code stays 0, and the thread does not count towards
-  `--max-threads`. A full disk ends the run with exit code 1; the threads archived before it stay
-  archived.
+  `failed`, with the reason on stderr; the exit code stays 0. A full disk ends the run with exit code 1;
+  the threads archived before it stay archived.
+- **`--max-threads`** counts the archived threads only. A thread that is kept or fails can stay the longest
+  idle, and would take a place in every run. So a run can write and remove more files than that
+  ([ADR-0092](adr/0092-kept-threads-do-not-count.md)).
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
 - `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root
@@ -1354,7 +1377,8 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   ([psycopg](https://www.psycopg.org/psycopg3/docs/advanced/prepare.html#using-prepared-statements-with-pgbouncer)).
   `from_conn_string`'s defaults are tested through PgBouncer 1.26.1 with such a libpq (the test
   skips this case on an older one), and fail with `max_prepared_statements = 0`. Not tested:
-  older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`.
+  older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`, and
+  `--prepare-threshold none` to the commands that connect, `opc rehydrate` and `opc compact` included.
 - **Run `setup()` on a direct connection.** Its migration lock is a session lock
   ([Advisory locks](#advisory-locks)), and in transaction mode the unlock can reach another
   server connection than the one holding it. When that happens `setup()` logs a warning; the lock

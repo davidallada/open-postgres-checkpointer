@@ -15,6 +15,40 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counted such a pending write as checked and reported no problem, and ended in a `KeyError` for such a
   value. Two rows with one key, which such an index can let in, are reported as `duplicate-key`; only one
   of them had been checked.
+- Copying, forking or importing a thread works on a database whose `default_transaction_isolation` is
+  `serializable` or `repeatable read`. It could raise `psycopg.errors.SerializationFailure` because
+  other threads were being saved, and for the second of two copies to one new thread id, which now gets
+  the documented `ValueError`.
+- `ThreadConflictError` says so when the thread was deleted or swept, and how to go on: start with a
+  config that holds only the `thread_id`. It said that another writer had moved the head, and to read
+  the thread again, which does not help. It also names a cause that is easy to miss: a graph that a node
+  calls on its own run's `thread_id`.
+- The README and the guide say that two *first* turns at once on a new thread are not caught, and that a
+  second graph called on the same `thread_id` from inside a node is refused.
+- `opc sweep` ends with exit code 1 when an operator cancels its statement with `pg_cancel_backend`, as
+  the other commands do. Once it had deleted a thread of the batch, it went on with the next batch. On a
+  server whose `lc_messages` is not English, a `statement_timeout` now ends it too, as only the message
+  tells the two apart.
+- `max_threads` of `ext.aarchive_expired` and `ext.archive_expired`, and `--max-threads` of `opc archive`,
+  now count archived threads only. **This changes what they mean:** they also counted the threads a call
+  kept. A thread that something writes to during each export, or whose head row stays locked, is kept every
+  time and stays the longest idle, so enough of them kept every call from reaching another thread. One call
+  can now write and discard more bundles than `max_threads`
+  ([ADR-0092](docs/adr/0092-kept-threads-do-not-count.md)).
+- A `PatchError` that the `write` callback of `ext.aarchive_expired` or `ext.archive_expired` raises ends
+  the call, as any other error of `write` does. It was taken for a thread that cannot be read: the thread
+  was listed in `failed` and the call went on.
+- On a connection whose `client_encoding` is `SQL_ASCII`, `setup()` names the encoding and the
+  remedy (`client_encoding=utf8`). It failed with `function set_config(bytea, unknown, boolean) does
+  not exist`.
+- A connection string given in the wrong place (`opc <url> status`, or twice) is no longer printed
+  with its password by the argument error. Every command leaves it out, and `opc inspect`, which takes a
+  file, refuses one.
+- `opc-calibrate` prints its report on a console that cannot encode all of it, with escapes, as the other
+  commands do. It ended with a `UnicodeEncodeError` and printed nothing.
+- `opc rehydrate`, `opc compact` and `opc calibrate` take `--prepare-threshold`, as the other commands
+  do. Behind a PgBouncer that keeps no prepared statements they failed with `prepared statement
+  "_pg3_0" already exists`, so there was no way to roll back through it.
 
 ## [1.5.3] - 2026-12-25
 
