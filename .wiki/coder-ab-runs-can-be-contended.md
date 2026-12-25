@@ -1,18 +1,21 @@
 ---
 type: gotcha
 title: A/B runs on a Coder workspace can still be contended; check each run before quoting
-description: "just bench-ab on a Coder workspace can table contended runs, and contended ignores CPU steal: check each run's contended, the steal and the upstream arm before quoting."
+description: just bench-ab on a Coder workspace can table contended runs, and even uncontended four-arm runs of one commit differ 14 to 31 %; compare versions in rounds, not whole runs.
 tags: [benchmarks]
 triggers:
   commands: [just bench-ab, benchmarks/_ab.py]
-generated: {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T07:12:12Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-22T10:01:43Z, commit: a66c4c01b395}
   - {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z, commit: 600679e023c8}
+  - {by: okf-wiki/unknown, at: 2026-12-25T07:11:54Z, commit: f90a235b0e1f}
+  - {by: okf-wiki/unknown, at: 2026-12-25T07:12:12Z, commit: f90a235b0e1f}
 sources:
   - {id: s1, resource: benchmarks/_ab.py, title: "bench-ab runs base, fix, base, fix and tables every run it is given"}
   - {id: s2, resource: https://github.com/davidallada/open-postgres-checkpointer/pull/138, title: "PR 138 branch feat/compression-level, _ab.md of deac8ae against 19522ce"}
   - {id: s3, resource: benchmarks/_facts.py, title: contended is computed from the load average and PSI io full only}
+  - {id: s4, resource: fix/warm-patch-base, title: uncommitted measurements of 2026-12-25 on a Coder workspace; the script ships in that branch's pull request}
 ---
 
 # A/B runs on a Coder workspace can still be contended; check each run before quoting
@@ -28,6 +31,10 @@ Spot reads of `/proc/pressure/io` taken during those runs showed full avg10 of a
 Inferred: the contention came in bursts that the spot reads missed. Confirm by sampling PSI io at
 the `HOST_SAMPLE_S` interval during a run.
 
+On 2026-12-25, two uncontended half-length four-arm runs of commit 712c00e on a 16-vCPU guest differed
+by +28.6 % (upstream) and +13.7 % (ours) in put p50, and by +35.0 % and +30.5 % in get p50, as
+geometric means over all workloads[^s4]. Neither run was flagged contended.
+
 ## What fails
 
 - `bench-ab` neither stops nor repeats a contended run[^s1].
@@ -35,6 +42,11 @@ the `HOST_SAMPLE_S` interval during a run.
 - `contended: false` does not mean a quiet host. It looks at the load average and at IO stalls, not at
   CPU time the hypervisor gave to others (steal)[^s3]. Reported from an A/B of 2026-12-23, not committed
   and not measured again: with 3 to 26 % steal the upstream arm moved by -22 to +61 %.
+- Whole four-arm runs of one commit cannot show a cost of a few percent. Observed: whole runs fall into
+  a fast or a slow phase, so a branch with fewer runs in the fast phase looks 15 to 30 % slower on reads,
+  and the upstream arm does not cancel that out[^s4].
+- Pinning does not help. Observed: a fixed Python loop pinned to one vCPU took 19 to 51 ms within seconds,
+  on every one of the 16 vCPUs[^s4].
 
 ## What works
 
@@ -42,9 +54,15 @@ the `HOST_SAMPLE_S` interval during a run.
 - Repeat only the contended runs. Each repeat is a single `run_all.py --ledger --tag r1 --case four-arm --`
   in a clean checkout of each commit, started after a quiet minute and watched so that it stops at
   the contention limit. Three such repeats were all uncontended (seen 2026-12-22).
+- Compare versions in rounds, not whole runs. Observed on 2026-12-25: one worker process per version,
+  one Postgres with one database each, rounds of about 0.3 s per version in random order, and a base
+  copy as control. Over 445 rounds the control's put p50 differed by +0.4 % (standard error 0.8) at a
+  load of 3.5 to 12.5, and a real +3.9 % (standard error 0.7) showed[^s4]. Separate processes of the
+  same code still differed by up to 3 % at p25 of a long read, so repeat with new processes before
+  trusting a gap under about 3 %[^s4].
 - Then run `_ab.py --summarize <base dirs> <fix dirs>`. It writes `_ab.md` into the last directory
   named, so name a fix directory last, and do not commit the `_ab.md` of the first try. The four
-  clean runs tabled with any tags[^s1].
+  clean runs tabled with any tags[^s1]. Use these tables for run-level checks, not for a few-percent cost.
 - Sample steal during a run (the eighth number of the `cpu` line in `/proc/stat`), and compare base with
   base in alternating blocks. If those two differ, the host does not give a verdict.
 - Use the upstream arm to tell host drift from a real change. Upstream runs none of our code.
@@ -56,6 +74,9 @@ the `HOST_SAMPLE_S` interval during a run.
   against the base. The upstream arm, which runs none of our code, read +19.2% on the same row.
   Comparing with the upstream arm showed the shift was the host.
 - The table is in `benchmarks/results/2026-12-22-deac8ae-r2/_ab.md`.
+- Inferred: the host moves the guest's vCPUs between fast and slow cores. Confirm by running a fixed
+  loop on every vCPU continuously through one whole run and checking whether the slow phases line up
+  across vCPUs.
 
 ## Verify
 
