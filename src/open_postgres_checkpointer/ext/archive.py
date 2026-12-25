@@ -57,6 +57,11 @@ class _UnimportableError(CheckpointerError):
     """An import would refuse the bundle, so it must not become the thread's only copy."""
 
 
+class _ExportError(PatchError):
+    """The export's `PatchError`. A type of its own, since `write` may raise a `PatchError`
+    too, which ends the call."""
+
+
 class _ThreadTimeoutError(CheckpointerError):
     """A statement about one thread ran into the server's timeout. A type of its own, since
     `write` may raise the same `psycopg` error for its own database, which ends the call."""
@@ -232,7 +237,7 @@ async def _archive_expired(
                 exported = await _write_bundle(saver, thread_id, write)
                 if not exported:
                     rows = None  # deleted since: at most its head row is left
-        except (PatchError, _UnimportableError, _ThreadTimeoutError) as e:
+        except (_ExportError, _UnimportableError, _ThreadTimeoutError) as e:
             _log_failed(thread_id, e)
             failed.append(thread_id)
             continue
@@ -277,8 +282,11 @@ async def _write_bundle(
     source = aexport_thread_stream(saver, thread_id)
 
     async def read() -> bytes | None:
-        with _thread_timeouts():
-            return await anext(source, None)
+        try:
+            with _thread_timeouts():
+                return await anext(source, None)
+        except PatchError as e:
+            raise _ExportError(str(e)) from e
 
     async def bundle(first: bytes) -> AsyncGenerator[bytes]:
         nonlocal exported

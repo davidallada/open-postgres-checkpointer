@@ -692,6 +692,49 @@ async def test_a_timeout_of_the_callers_own_write_ends_the_call(
     assert [len(await root_ids(db, t)) for t in ("bad", "b", "c")] == [3, 3, 3]
 
 
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_patch_error_of_the_callers_own_write_ends_the_call(
+    ours: AsyncOpenPostgresCheckpointer, db: str, sync: bool
+) -> None:
+    """As any other error of ``write`` does. Only the export's says that the thread cannot be
+    read, and ``write`` can raise one too, such as from a read of another thread."""
+    for thread in ("a", "b", "c"):
+        await grow(ours, thread, 3)
+        await backdate(db, thread)
+    asked: list[str] = []
+
+    def store(thread_id: str) -> None:
+        asked.append(thread_id)
+        if thread_id == "b":
+            msg = "of the store"
+            raise PatchError(msg)
+
+    async def write(thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
+        async for _ in chunks:
+            pass
+        store(thread_id)
+
+    def write_sync(thread_id: str, chunks: Iterator[bytes]) -> None:
+        for _ in chunks:
+            pass
+        store(thread_id)
+
+    def archive_sync() -> None:
+        with OpenPostgresCheckpointer.from_conn_string(db) as saver:
+            archive_expired(saver, HOUR, write_sync, discard=pytest.fail)
+
+    archive = (
+        asyncio.to_thread(archive_sync)
+        if sync
+        else aarchive_expired(ours, HOUR, write, discard=Store().discard)
+    )
+    with pytest.raises(PatchError, match="of the store"):
+        await archive
+
+    assert asked == ["a", "b"]
+    assert [len(await root_ids(db, t)) for t in ("a", "b", "c")] == [0, 3, 3]
+
+
 async def test_a_connection_lost_in_the_delete_keeps_the_bundle(db: str) -> None:
     """The delete may have committed, so the bundle may be the only copy."""
 

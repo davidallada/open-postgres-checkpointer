@@ -21,6 +21,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   time and stays the longest idle, so enough of them kept every call from reaching another thread. One call
   can now write and discard more bundles than `max_threads`
   ([ADR-0092](docs/adr/0092-kept-threads-do-not-count.md)).
+- A `PatchError` that the `write` callback of `ext.aarchive_expired` or `ext.archive_expired` raises ends
+  the call, as any other error of `write` does. It was taken for a thread that cannot be read: the thread
+  was listed in `failed` and the call went on.
 - `opc status` and `ext.aget_status` fail with `privilege_missing` when the role may write some of the
   tables but lacks a privilege that saving and loading need, and name the `GRANT`. They called the
   database ready, and the first save then failed, for example without `USAGE` on `opc_head_seq`
