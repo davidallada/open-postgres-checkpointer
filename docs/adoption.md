@@ -386,6 +386,10 @@ refuses calls in child processes with `CheckpointerError`.
       pass
   ```
 
+  A thread that another transaction holds is skipped and takes a place in `max_threads`, so with that many
+  of them in front this loop picks the same ones again, without a pause, until they are free; `opc sweep`
+  does not, and a larger `max_threads` gets past them.
+
   Or run it from a scheduled job with `opc sweep --older-than 30d` (see
   [Command-line operations](#command-line-operations)).
 
@@ -481,8 +485,10 @@ refuses calls in child processes with `CheckpointerError`.
   error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
   change. A thread that cannot be read, whose bundle an import would refuse, or that ran into a server
   timeout ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)) is kept and listed
-  in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
-  thread (see [Command-line operations](#command-line-operations)). To write to an object store:
+  in the report's `failed`. `max_threads` counts the archived threads only, so one call can write and
+  discard more bundles than that ([ADR-0092](adr/0092-kept-threads-do-not-count.md)). `opc archive` does
+  this with one file per thread (see [Command-line operations](#command-line-operations)). To write to an
+  object store:
 
   ```python
   import uuid
@@ -867,8 +873,11 @@ Bound each invocation with `--max-threads` so a large backlog drains steadily ac
 the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
 it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
 code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
-that a foreign key of a table of your own refers to, is named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
-transaction mode:
+that a foreign key of a table of your own refers to, is named on stderr. A cancel with
+`pg_cancel_backend` ends the run with exit code 1 and no summary. So does a `statement_timeout` on a
+server whose `lc_messages` is not English, since only the message tells it from a cancel. The threads
+deleted before it stay deleted. Pass `--prepare-threshold none` if the job connects through an older
+PgBouncer in transaction mode:
 
 ```yaml
 apiVersion: batch/v1
@@ -1024,9 +1033,11 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
 - **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
   whose file lacks a stored row because an index is damaged, whose delete collided with another transaction or was refused by a foreign key, or whose export or
   delete ran into the server's `statement_timeout` or `lock_timeout`, is left whole and listed under
-  `failed`, with the reason on stderr; the exit code stays 0, and the thread does not count towards
-  `--max-threads`. A full disk ends the run with exit code 1; the threads archived before it stay
-  archived.
+  `failed`, with the reason on stderr; the exit code stays 0. A full disk ends the run with exit code 1;
+  the threads archived before it stay archived.
+- **`--max-threads`** counts the archived threads only. A thread that is kept or fails can stay the longest
+  idle, and would take a place in every run. So a run can write and remove more files than that
+  ([ADR-0092](adr/0092-kept-threads-do-not-count.md)).
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
 - `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root

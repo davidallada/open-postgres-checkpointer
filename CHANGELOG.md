@@ -8,6 +8,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `opc sweep` ends with exit code 1 when an operator cancels its statement with `pg_cancel_backend`, as
+  the other commands do. Once it had deleted a thread of the batch, it went on with the next batch. On a
+  server whose `lc_messages` is not English, a `statement_timeout` now ends it too, as only the message
+  tells the two apart.
+- `max_threads` of `ext.aarchive_expired` and `ext.archive_expired`, and `--max-threads` of `opc archive`,
+  now count archived threads only. **This changes what they mean:** they also counted the threads a call
+  kept. A thread that something writes to during each export, or whose head row stays locked, is kept every
+  time and stays the longest idle, so enough of them kept every call from reaching another thread. One call
+  can now write and discard more bundles than `max_threads`
+  ([ADR-0092](docs/adr/0092-kept-threads-do-not-count.md)).
+- A `PatchError` that the `write` callback of `ext.aarchive_expired` or `ext.archive_expired` raises ends
+  the call, as any other error of `write` does. It was taken for a thread that cannot be read: the thread
+  was listed in `failed` and the call went on.
 - On a connection whose `client_encoding` is `SQL_ASCII`, `setup()` names the encoding and the
   remedy (`client_encoding=utf8`). It failed with `function set_config(bytea, unknown, boolean) does
   not exist`.

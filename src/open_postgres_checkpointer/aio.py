@@ -115,6 +115,7 @@ from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
     ForeignKeyViolation,
     NotNullViolation,
+    QueryCanceled,
     SerializationFailure,
     UniqueViolation,
 )
@@ -1915,7 +1916,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         The threads this pass skips or fails to delete are added to ``left_alone``, so a
         caller that passes the same set to its next pass tries each thread once; a dry run
         adds every thread it reports. With None the next pass can pick them again, so one that
-        deleted none raises the first error it logged.
+        deleted none raises the first error it logged. With a set, `pg_cancel_backend` is
+        raised also after a delete: the next pass would go on with what an operator stopped.
+        So is a statement timeout where `lc_messages` translates it, as the two then look alike.
         """
         raise_first = left_alone is None
         if left_alone is None:
@@ -1985,7 +1988,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                             break
         except PoolClosed:
             raise  # the application closed it, as when the saver is closed
-        except Error:
+        except Error as e:
             # the report is the only thing that ever names the threads already deleted
             if not swept:
                 raise
@@ -1994,6 +1997,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 len(swept),
                 exc_info=True,
             )
+            # a cancel, or a timeout whose translated message `timed_out` does not know
+            if not raise_first and isinstance(e, QueryCanceled):
+                raise
             more = True
         if raise_first and first_error is not None and not swept:
             raise first_error
