@@ -913,7 +913,7 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
 - **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
-  whose delete collided with another transaction, or whose export or
+  whose delete collided with another transaction or was refused by a foreign key, or whose export or
   delete ran into the server's `statement_timeout` or `lock_timeout`, is left whole and listed under
   `failed`, with the reason on stderr; the exit code stays 0, and the thread does not count towards
   `--max-threads`. A full disk ends the run with exit code 1; the threads archived before it stay

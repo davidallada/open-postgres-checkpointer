@@ -10,7 +10,12 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
-from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
+from psycopg.errors import (
+    DeadlockDetected,
+    ForeignKeyViolation,
+    RestrictViolation,
+    SerializationFailure,
+)
 from psycopg.rows import DictRow, tuple_row
 from psycopg.types.json import Jsonb
 
@@ -91,8 +96,9 @@ class ArchiveReport:
     failed: tuple[str, ...]
     """Threads left whole because a stored value could not be read (`PatchError`), an import
     would refuse the bundle (a value of 1 GiB), the delete failed with
-    `ForeignKeyViolation`, `SerializationFailure` or `DeadlockDetected`, or the export or the
-    delete ran into the server's `statement_timeout` or `lock_timeout`."""
+    `ForeignKeyViolation`, `RestrictViolation`, `SerializationFailure` or `DeadlockDetected`,
+    or the export or the delete ran into the server's `statement_timeout` or
+    `lock_timeout`."""
     more: bool
     """Whether idle threads are left that this call did not try."""
 
@@ -234,6 +240,7 @@ async def _archive_expired(
                 deleted = await _delete_unchanged(saver, candidate, idle_for, rows)
         except (
             ForeignKeyViolation,
+            RestrictViolation,  # ON DELETE RESTRICT on Postgres 18
             SerializationFailure,
             DeadlockDetected,
             _ThreadTimeoutError,

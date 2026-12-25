@@ -433,6 +433,29 @@ async def test_a_failed_delete_and_an_unreadable_thread_are_counted_and_the_pass
     assert len(await root_ids(db, "damaged")) == len(await root_ids(db, "locked")) == 2
 
 
+@pytest.mark.parametrize("sqlstate", ["23503", "23001"], ids=["fk", "restrict"])
+async def test_a_thread_an_applications_key_holds_fails_alone_with_its_reason(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    sqlstate: str,
+) -> None:
+    """A key to ``checkpoints`` of the application's own: Postgres 18 raises 23001 for
+    ``ON DELETE RESTRICT``."""
+    for thread in ("held", "good"):  # "held" is the longest idle
+        await grow(ours, thread, 2)
+        await backdate(db, thread)
+    await fail_checkpoint_deletes(db, "held", sqlstate)
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport(("good",), (), ("held",), more=False)
+    assert store.discarded == ["held"]
+    assert "thread 'held' was not archived: injected" in caplog.text
+    assert len(await root_ids(db, "held")) == 2
+
+
 @pytest.mark.parametrize("how", ["raises", "stops early"])
 async def test_a_write_that_does_not_store_the_whole_bundle_deletes_nothing(
     ours: AsyncOpenPostgresCheckpointer, db: str, how: str
