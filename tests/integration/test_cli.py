@@ -309,6 +309,55 @@ async def _put_idle(uri: str, *threads: str, checkpoints: int = 1) -> None:
         await backdate(uri, thread)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("sweep", "--older-than=1h"),
+        ("archive", "--older-than=1h"),
+        ("thin", "--older-than=1h", "--keep-last=1"),
+        ("prune", "--older-than=1h"),
+        ("delete", '--filter={"tenant": "t"}', "--yes"),
+    ],
+    ids=lambda command: command[0],
+)
+async def test_a_bulk_command_ends_when_its_statement_is_cancelled(
+    db: str, tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    """``pg_cancel_backend`` once the first thread is done. It hits one statement only, so a
+    command that started another batch would finish the other threads and exit with 0."""
+    await _put_idle(db, "t1", "t2", "t3", checkpoints=2)
+    await execute(  # `prune` goes by the checkpoint's own time
+        db,
+        """UPDATE checkpoints
+           SET checkpoint = checkpoint || '{"ts": "2020-01-01T00:00:00+00:00"}'""",
+    )
+    await execute(db, "CREATE SEQUENCE deletes")
+    await execute(
+        db,
+        """CREATE FUNCTION cancel_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+               IF nextval('deletes') = 1 THEN
+                   PERFORM pg_cancel_backend(pg_backend_pid()), pg_sleep(30);
+               END IF;
+               RETURN OLD;
+           END $$""",
+    )
+    await execute(
+        db,
+        """CREATE TRIGGER cancel_once BEFORE DELETE ON checkpoints FOR EACH ROW
+           WHEN (OLD.thread_id = 't2') EXECUTE FUNCTION cancel_once()""",
+    )
+    if command[0] == "archive":
+        command = (*command, f"--output-dir={tmp_path}")
+
+    proc = _run_opc(*command, db)
+
+    assert proc.returncode == 1, proc.stdout
+    assert "canceling statement due to user request" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert await root_ids(db, "t1") != ["01", "02"]
+    assert await root_ids(db, "t2") == await root_ids(db, "t3") == ["01", "02"]
+
+
 async def test_opc_sweep_filter_deletes_only_the_matching_threads(db: str) -> None:
     await _put_idle(db, "a1", "a2", "b1")
     sweep = ("sweep", db, "--older-than", "1h", "--filter", '{"tenant": "a"}', "--json")
