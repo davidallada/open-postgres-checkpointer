@@ -479,8 +479,10 @@ refuses calls in child processes with `CheckpointerError`.
   error `chunks` raises. `discard` removes the bundle of a thread that was kept because it did
   change. A thread that cannot be read, whose bundle an import would refuse, or that ran into a server
   timeout ([ADR-0079](adr/0079-thinning-goes-on-after-a-timeout.md)) is kept and listed
-  in the report's `failed`; it does not count towards `max_threads`. `opc archive` does this with one file per
-  thread (see [Command-line operations](#command-line-operations)). To write to an object store:
+  in the report's `failed`. `max_threads` counts the archived threads only, so one call can write and
+  discard more bundles than that ([ADR-0092](adr/0092-kept-threads-do-not-count.md)). `opc archive` does
+  this with one file per thread (see [Command-line operations](#command-line-operations)). To write to an
+  object store:
 
   ```python
   import uuid
@@ -1022,9 +1024,11 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
 - **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
   whose file lacks a stored row because an index is damaged, whose delete collided with another transaction or was refused by a foreign key, or whose export or
   delete ran into the server's `statement_timeout` or `lock_timeout`, is left whole and listed under
-  `failed`, with the reason on stderr; the exit code stays 0, and the thread does not count towards
-  `--max-threads`. A full disk ends the run with exit code 1; the threads archived before it stay
-  archived.
+  `failed`, with the reason on stderr; the exit code stays 0. A full disk ends the run with exit code 1;
+  the threads archived before it stay archived.
+- **`--max-threads`** counts the archived threads only. A thread that is kept or fails can stay the longest
+  idle, and would take a place in every run. So a run can write and remove more files than that
+  ([ADR-0092](adr/0092-kept-threads-do-not-count.md)).
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
 - `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root

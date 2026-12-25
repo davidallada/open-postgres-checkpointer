@@ -13,6 +13,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   after each checkpoint that takes longer.
 - `opc sweep` ends with exit code 1 when an operator cancels its statement with `pg_cancel_backend`, as
   the other commands do. Once it had deleted a thread of the batch, it went on with the next batch.
+- `max_threads` of `ext.aarchive_expired` and `ext.archive_expired`, and `--max-threads` of `opc archive`,
+  now count archived threads only. **This changes what they mean:** they also counted the threads a call
+  kept. A thread that something writes to during each export, or whose head row stays locked, is kept every
+  time and stays the longest idle, so enough of them kept every call from reaching another thread. One call
+  can now write and discard more bundles than `max_threads`
+  ([ADR-0092](docs/adr/0092-kept-threads-do-not-count.md)).
 - `opc status` and `ext.aget_status` fail with `privilege_missing` when the role may write some of the
   tables but lacks a privilege that saving and loading need, and name the `GRANT`. They called the
   database ready, and the first save then failed, for example without `USAGE` on `opc_head_seq`
