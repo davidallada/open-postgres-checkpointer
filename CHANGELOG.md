@@ -14,8 +14,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   as a list is. It was stored whole in every checkpoint, as `langgraph-checkpoint-postgres` does: an unchanged
   text of 5 MB took 160 MB after 11 turns and now takes 5.2 MB. A thread written before keeps its text in each
   checkpoint until the text changes. `full_copies_only=True` and `base_cache_bytes=0` store text as before.
-  Version 1.5.3 can go on with such a thread, so a rolling deploy works.
-  Two things change for code of your own that works on stored checkpoints
+  Version 1.5.3 reads and continues a thread whose text is stored the new way, so a rolling deploy works.
+  Three things to know for code of your own that works on stored checkpoints
   ([ADR-0096](docs/adr/0096-a-long-text-is-a-value-of-its-own.md)):
   - SQL that reads such a text from `checkpoint -> 'channel_values'` no longer finds it there: use
     `ext.aget_channel_values`.
