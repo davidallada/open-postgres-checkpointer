@@ -6,6 +6,7 @@ import os
 import random
 import re
 import sys
+from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,7 @@ import pytest
 
 from open_postgres_checkpointer import PatchError, _patch, _sql
 from open_postgres_checkpointer._patch import (
+    DEFAULT_BASE_CACHE_BYTES,
     DEFAULT_PATCH_CONFIG,
     FULL_PREFIX,
     MIN_COMPRESS_BYTES,
@@ -34,7 +36,7 @@ from open_postgres_checkpointer._patch import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
 _FIXTURES = Path(__file__).parent / "fixtures"
 _KEY: Key = ("t", "", "m", "2")
@@ -148,6 +150,70 @@ def test_a_version_is_never_patched_against_itself() -> None:
     )
 
     assert (typ, base_version) == (FULL_PREFIX + "msgpack", None)
+
+
+def _stored_in_turn(values: Iterable[bytes], *, count: bool = True) -> list[Encoded]:
+    """The rows of one channel's ``values``, each encoded as the saver does it; without
+    ``count``, as if it did not count what the patches repeat."""
+    cache = BaseCache(DEFAULT_BASE_CACHE_BYTES, min_base_bytes=MIN_COMPRESS_BYTES)
+    key = ("t", "", "c")
+    rows: list[Encoded] = []
+    for i, raw in enumerate(values):
+        row = encode(
+            "msgpack", raw, cache.get(key), str(i), config=DEFAULT_PATCH_CONFIG
+        )
+        if row.base_version is None:
+            cache.put(key, Base.from_raw(str(i), raw, len(row.blob)))
+        elif count:
+            cache.count_patch(key, row.base_version, len(row.blob))
+        rows.append(row)
+    return rows
+
+
+def _bytes(rows: list[Encoded]) -> int:
+    return sum(len(row.blob) for row in rows)
+
+
+def _message(i: int, chars: int = 600) -> bytes:
+    """A message whose text compresses about as prose does, unlike any other's."""
+    return " ".join(random.Random(i).choices(_WORDS, k=chars // 5)).encode()
+
+
+def test_a_long_chat_is_stored_in_far_fewer_bytes_than_by_patch_size_alone() -> None:
+    chat = list(accumulate(_message(i) for i in range(400)))
+
+    rows = _stored_in_turn(chat)
+
+    assert _bytes(rows) < 0.75 * _bytes(_stored_in_turn(chat, count=False))
+    stored = Stored({("t", "", "c", str(i)): row for i, row in enumerate(rows)})
+    assert [stored.raw(key)[1] for key in stored.rows] == chat
+
+
+_DOCUMENT = _text(60_000)
+
+
+def _rewritten(i: int) -> bytes:
+    return _message(i, 1_500)
+
+
+def _rewritten_in_any_size(i: int) -> bytes:
+    return _message(i, random.Random(i).randrange(100, 4_000))
+
+
+def _piled_up_and_emptied(i: int) -> bytes:
+    return b"".join(_message(1_000 + i - j) for j in range(i % 10))
+
+
+@pytest.mark.parametrize(
+    "notes", [_rewritten, _rewritten_in_any_size, _piled_up_and_emptied]
+)
+def test_a_value_that_does_not_grow_away_from_its_base_keeps_it(
+    notes: Callable[[int], bytes],
+) -> None:
+    """A new full copy would cost its bytes and make no later patch smaller."""
+    rows = _stored_in_turn(_DOCUMENT + notes(i) for i in range(300))
+
+    assert [row.base_version for row in rows] == [None, *["0"] * 299]
 
 
 @pytest.mark.parametrize("size", [1_300_000, 3_100_000, 10_000_000])
@@ -382,6 +448,22 @@ def test_the_cache_evicts_the_least_recently_used_base_past_its_bound() -> None:
     assert cache.get(("t", "", "b")) is None
     assert cache.get(("t", "", "a")) is not None
     assert cache.held == 2 * size
+
+
+def test_a_patch_counts_on_the_base_it_was_made_against_only() -> None:
+    cache = BaseCache(bound=MIN_COMPRESS_BYTES, min_base_bytes=MIN_COMPRESS_BYTES)
+    key = ("t", "", "a")
+    cache.count_patch(key, "1", 5)  # none held
+    cache.put(key, Base.from_raw("1", b"a" * MIN_COMPRESS_BYTES, 10))
+
+    for version, size in (("1", 5), ("0", 70), ("1", 7), ("1", 8)):
+        cache.count_patch(key, version, size)
+
+    held = cache.get(key)
+    assert held is not None
+    assert held.repeats == (5, 2 + 3)
+    assert cache.scope_bases("t", "") == {"a": held}
+    assert cache.held == MIN_COMPRESS_BYTES
 
 
 def test_the_cache_counts_only_bound_evictions() -> None:

@@ -318,8 +318,8 @@ it into one of three tiers based on its raw serialized byte length and compressi
 | Tier | Condition | `checkpoint_blobs.type` | Side row in `opc_blob_patch`? | Readable by upstream? |
 |---|---|---|---|---|
 | **1. Plain** | `< 256 B`, incompressible (e.g. encrypted serde), or `full_copies_only=True` | `<serde_type>` (unchanged) | No | Yes |
-| **2. Compressed full copy (base)** | `256 B – 1,023 B`, or first copy / reset copy (patch > 25% of base's stored size, or base > 4× value size) | `opc:zstd:<serde_type>` | No | No (raises loudly) |
-| **3. Flat patch** | `≥ 1,024 B`, eligible base exists, and `len(patch) <= 0.25 * base.stored_len` | `opc:zstd-patch:<serde_type>` | Yes (`base_version`) | No (raises loudly) |
+| **2. Compressed full copy (base)** | `256 B – 1,023 B`, or first copy / reset copy (patch > 25% of base's stored size, patches on the base repeat more than its stored size, or base > 4× value size) | `opc:zstd:<serde_type>` | No | No (raises loudly) |
+| **3. Flat patch** | `≥ 1,024 B`, eligible base exists, `len(patch) <= 0.25 * base.stored_len`, and the patches on the base repeat at most `base.stored_len` bytes | `opc:zstd-patch:<serde_type>` | Yes (`base_version`) | No (raises loudly) |
 
 **The critical invariant: a base is always a full copy, never another patch.** There are no
 multi-hop patch chains. Whether a thread is at step 10 or step 5,000, reading any checkpoint
@@ -334,8 +334,8 @@ flowchart LR
         [U1..A2]
         (compressed full copy)"]
         B2["v9: New Base B1
-        (auto-rebased when patch
-        exceeds 25% of B0)"]
+        (auto-rebased when the patches
+        repeat as much as B0 takes)"]
     end
 
     subgraph P0["Patches against B0 (opc:zstd-patch:msgpack)"]
@@ -359,9 +359,11 @@ flowchart LR
     P10 -.->|"opc_blob_patch -> B1"| B2
 ```
 
-When a channel grows enough that the delta against `B0` exceeds `25%` of `B0`'s compressed size,
+Each patch on a growing channel holds everything since `B0`, so it repeats the patches before it. When
+they have repeated as many bytes as `B0` takes, or one patch exceeds `25%` of `B0`'s compressed size,
 the saver automatically writes a new compressed full copy `B1`, and subsequent steps patch against
-`B1` — keeping every patch small without ever creating chains. Conversely, if a channel *shrinks*
+`B1` — keeping every patch small without ever creating chains
+([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)). Conversely, if a channel *shrinks*
 dramatically (e.g., a conversation is summarized or truncated so `base.raw_len > 4 * len(raw)`),
 `max_base_len` refuses to patch against the huge old base and writes a fresh small full copy
 instead, so future reads don't have to decode a giant discarded base.
@@ -641,6 +643,10 @@ Not every value benefits from patching:
   upstream's value storage and slowed wide 50-channel reads. Separating the patch floor at 1 KiB
   brought value storage down to **0.79–1.02×** upstream 3.2.0 and made 50-channel `aget_tuple` reads
   **2.9× faster** (10.06 ms → 3.50 ms; [ADR-0031](adr/0031-patch-floor.md)).
+- **Repeated bytes:** What the patches on a base are larger by than the first of them adds up to at most
+  `base.stored_len`; the next value is a fresh full copy. In a long chat this comes well before the 25%
+  below: 2,000 messages of 600 characters take 60 % fewer bytes than with the 25% alone
+  ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)).
 - **Bidirectional `PATCH_FRACTION = 0.25`:**
   1. Rejects patches larger than `0.25 * base.stored_len` → triggers automatic rebasing to a fresh
      full copy.

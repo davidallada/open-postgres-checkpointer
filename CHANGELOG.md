@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A long chat takes far less disk: a chat of 800 messages of 600 characters 40 % less, one of 2,000
+  messages 60 % less. The patches between two full copies repeat each other, and the saver now writes the
+  next full copy once they have repeated as many bytes as it takes. A process that loads the thread again
+  for every turn stores what it did before
+  ([ADR-0090](docs/adr/0090-a-new-base-once-its-patches-repeat-its-size.md)).
+
 ### Fixed
 
 - Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and

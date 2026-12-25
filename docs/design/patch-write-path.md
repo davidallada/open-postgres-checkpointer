@@ -18,7 +18,8 @@ writes and reads it, and the choices that are not in [architecture.md](../archit
 - Every zstd frame carries its content checksum. A patch applied to any bytes other than its base's
   fails the checksum and raises `PatchError`; a test sabotages the base to show it
   (`tests/test_patch.py::test_a_patch_applied_to_other_bytes_fails_its_checksum`, `measured`).
-- A patch is kept only when it is at most a quarter of its base's stored size ([write path](../architecture.md#4-write-path) step 2);
+- A patch is kept only when it is at most a quarter of its base's stored size, and only until the
+  patches on that base repeat as many bytes as the base takes ([write path](../architecture.md#4-write-path) step 2);
   otherwise the value is written as a full copy and becomes the new base.
 - `opc_blob_patch` and our ledger `opc_migrations` were added in stage 3 (later stages added
   `opc_patching_off`, `opc_thread_head`, `opc_head_seq` and `opc_checkpoints_root_latest`; see

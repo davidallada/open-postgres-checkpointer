@@ -1096,18 +1096,15 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         #   `rehydrate` refused the put, and then no later put patches at all.
         if self._can_cache:
             for v, e in stored:
-                if e.typ.startswith(_patch.PATCH_PREFIX) or not _is_cacheable_channel(
-                    v.channel
-                ):
-                    continue
-                if (new_base := ready_bases.get(v.channel)) is not None:
-                    self._base_cache.put(
-                        (thread_id, checkpoint_ns, v.channel),
-                        replace(new_base, xid=xid),
-                    )
+                key = (thread_id, checkpoint_ns, v.channel)
+                if e.base_version is not None:
+                    self._base_cache.count_patch(key, e.base_version, len(e.blob))
+                elif (new_base := ready_bases.get(v.channel)) is not None:
+                    self._base_cache.put(key, replace(new_base, xid=xid))
                 else:
-                    # Value is below patch_config.min_base_bytes or past the cache bound.
-                    self._base_cache.drop((thread_id, checkpoint_ns, v.channel))
+                    # An internal channel, or a value below patch_config.min_base_bytes or
+                    # past the cache bound.
+                    self._base_cache.drop(key)
         return {
             "configurable": {
                 "thread_id": thread_id,

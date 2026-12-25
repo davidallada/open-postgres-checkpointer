@@ -96,8 +96,9 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
    that run find their base in memory.
 2. On `put`, each changed channel of at least `min_patch_bytes` (default `MIN_PATCH_BYTES`,
    `1024`) is patched against its base. If the patch is at most `patch_fraction` (default
-   `PATCH_FRACTION`, `0.25`) of the base's stored size, the patch is stored; otherwise a compressed
-   full copy is stored and becomes the new base. Values under `min_compress_bytes` (default
+   `PATCH_FRACTION`, `0.25`) of the base's stored size, and the patches on the base repeat no more
+   bytes than that size ([ADR-0090](adr/0090-a-new-base-once-its-patches-repeat-its-size.md)), the
+   patch is stored; otherwise a compressed full copy is stored and becomes the new base. Values under `min_compress_bytes` (default
    `MIN_COMPRESS_BYTES`, `256`) stay plain. All three thresholds are configurable via
    `PatchConfig` and can be calibrated against an existing database with `opc-calibrate`
    ([ADR-0045](adr/0045-configurable-patch-thresholds-and-calibration.md)). So is the zstd level of

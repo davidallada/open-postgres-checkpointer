@@ -44,6 +44,7 @@ from ._lifecycle import (
     FULL_TYPE,
     META,
     PATCH_TYPE,
+    all_read_back,
     config,
     execute,
     fetch,
@@ -1002,6 +1003,34 @@ async def test_a_change_whose_patch_passes_the_fraction_is_a_new_base_for_later_
         async for t in fresh_reader.alist(config("t"))
     ]
     assert got == steps[::-1]
+
+
+async def test_patches_repeat_no_more_bytes_than_their_base_takes(db: str) -> None:
+    """Over a chat of many turns: each reads the thread, then saves four steps (ADR-0090)."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        for step in range(1, 97):
+            if step % 4 == 1:
+                last = config("t")
+                if (read := await saver.aget_tuple(last)) is not None:
+                    last = read.config
+            last = await put_step(saver, last, step, step_value(step))
+        assert await all_read_back(saver, "t") == 96
+
+    patches: dict[tuple[str, int], list[int]] = {}
+    for base_version, base_size, size in await fetch(
+        db,
+        """SELECT p.base_version, octet_length(base.blob), octet_length(b.blob)
+           FROM opc_blob_patch p
+           JOIN checkpoint_blobs b USING (thread_id, checkpoint_ns, channel, version)
+           JOIN checkpoint_blobs base
+             ON (base.thread_id, base.checkpoint_ns, base.channel, base.version)
+              = (p.thread_id, p.checkpoint_ns, p.channel, p.base_version)
+           ORDER BY b.version""",
+    ):
+        patches.setdefault((base_version, base_size), []).append(size)
+    assert sum(map(len, patches.values())) > 80
+    for (_, base_size), sizes in patches.items():
+        assert sum(size - sizes[0] for size in sizes) <= base_size
 
 
 async def test_many_channels_with_coinciding_versions_each_patch_against_their_own_base(

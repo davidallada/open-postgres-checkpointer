@@ -837,6 +837,7 @@ class _Calibrator:
                 base_ver = ""
                 base_raw_len = 0
                 base_stored_len = 0
+                repeats = _patch.Repeats()
 
                 for idx, (ver, raw, comp_len) in enumerate(steps):
                     raw_len = len(raw)
@@ -872,7 +873,10 @@ class _Calibrator:
                         if (
                             patch_len is not None
                             and patch_len <= cfg.patch_fraction * base_stored_len
+                            and (more := repeats.plus(patch_len)).total
+                            <= base_stored_len
                         ):
+                            repeats = more
                             side_key = (ver, base_ver)
                             if side_key not in side_cache:
                                 side_cache[side_key] = _estimate_side_row_bytes(
@@ -903,6 +907,7 @@ class _Calibrator:
                         base_ver = ver
                         base_raw_len = raw_len
                         base_stored_len = stored_len
+                        repeats = _patch.Repeats()
                         if raw_len > acc.max_single_base_bytes:
                             acc.max_single_base_bytes = raw_len
                     else:
