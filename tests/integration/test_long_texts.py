@@ -9,6 +9,7 @@ the text out of a later checkpoint only if it knows that this version of it is s
 from __future__ import annotations
 
 import random
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import pytest
@@ -18,6 +19,7 @@ from psycopg.errors import InvalidTextRepresentation
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
+    CheckpointerError,
     OpenPostgresCheckpointer,
     PatchConfig,
 )
@@ -30,7 +32,7 @@ from open_postgres_checkpointer.ext import (
 )
 from open_postgres_checkpointer.rehydrate import rehydrate
 
-from ._lifecycle import META, config, fetch, new_checkpoint
+from ._lifecycle import META, config, execute, fetch, new_checkpoint
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -179,6 +181,22 @@ async def test_a_text_another_process_let_grow_is_not_stored_again(
     assert await _kept_in(db) == []
 
 
+async def test_a_text_that_grew_on_a_rewritten_copy_is_not_stored_again(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """The read finds that the copy the saver holds has a new row, and loads it again."""
+    await _put(ours, "01", _LONG, "1", new=True)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as another:
+        await another.aget_tuple(config("t"))
+        await _put(another, "02", _LONG + "more", "2", new=True, parent="01")
+    await execute(db, "UPDATE checkpoint_blobs SET type = type WHERE version = '1'")
+    await ours.aget_tuple(config("t"))
+
+    await _put(ours, "03", _LONG + "more", "2", new=False, parent="02")
+
+    assert await _kept_in(db) == []
+
+
 @pytest.mark.parametrize(
     "options",
     [{"full_copies_only": True}, {"base_cache_bytes": 0}, {"base_cache_bytes": 999}],
@@ -206,6 +224,25 @@ async def test_a_config_that_holds_no_base_that_small_keeps_it_in_the_checkpoint
         await _put(saver, "01", _LONG, "1", new=True)
 
     assert await _kept_in(db) == ["01"]
+
+
+async def test_a_text_that_no_read_would_find_or_know_stays_in_the_checkpoint(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """One without a version, a ``str`` Enum, and LangGraph's own input channel."""
+
+    class Text(StrEnum):
+        LONG = _LONG
+
+    values = {"unversioned": _LONG, "enum": Text.LONG, "__start__": _LONG}
+    checkpoint = new_checkpoint("01", values, {"enum": "1", "__start__": "1"})
+    await ours.aput(config("t"), checkpoint, META, dict.fromkeys(values, "1"))
+
+    got = await ours.aget_tuple(config("t"))
+    assert got is not None
+    assert got.checkpoint["channel_values"] == dict.fromkeys(values, _LONG)
+    assert type(got.checkpoint["channel_values"]["enum"]) is str
+    assert await fetch(db, "SELECT channel FROM checkpoint_blobs") == []
 
 
 async def test_a_lone_surrogate_still_fails_the_save(
@@ -281,24 +318,36 @@ async def test_a_text_whose_base_left_the_cache_is_kept_in_the_checkpoint(
 
 @pytest.mark.parametrize("text", [_OTHER, "short", None], ids=["long", "short", "none"])
 @pytest.mark.parametrize("new", [False, True], ids=["unnamed", "named-as-new"])
-async def test_a_text_a_caller_changed_in_a_checkpoint_it_read_is_what_that_one_returns(
+async def test_a_text_changed_in_a_checkpoint_that_was_read_needs_a_new_version(
     db: str, ours: AsyncOpenPostgresCheckpointer, text: str | None, *, new: bool
 ) -> None:
-    """As with upstream, where the checkpoint's own row has it: a script that takes a name
-    out of stored texts must not find it again."""
+    """Readers take the text stored for that version, so the change would be lost."""
     await _put(ours, "01", _LONG, "1", new=True)
-    read = await ours.aget_tuple(config("t"))
-    assert read is not None
-    read.checkpoint["channel_values"]["x"] = text
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as another:
+        await another.aget_tuple(config("t"))
+        for saver in (ours, another):
+            with pytest.raises(CheckpointerError, match="its version is still '1'"):
+                await _put(saver, "02", text, "1", new=new, parent="01")
 
-    await ours.aput(config("t"), read.checkpoint, META, {"x": "1"} if new else {})
-    await _put(ours, "02", text, "1", new=False, parent="01")
+        await _put(another, "02", text, "2", new=True, parent="01")
 
-    await _read_everywhere(ours, {"01": text, "02": text})
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as fresh:
-        await fresh.aget_tuple(config("t"))
-        await _put(fresh, "03", text, "1", new=False, parent="02")
-        await _read_everywhere(fresh, {"01": text, "02": text, "03": text})
+    await _read_everywhere(ours, {"01": _LONG, "02": text})
+
+
+async def test_a_change_the_saver_cannot_notice_is_lost_as_in_a_list(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """Not wanted, but the same for every reader, upstream after ``rehydrate`` included."""
+    await _put(ours, "01", _LONG, "1", new=True)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as another:
+        await _put(another, "02", _OTHER, "1", new=False, parent="01")
+
+    await _read_everywhere(ours, {"01": _LONG, "02": _LONG})
+    await rehydrate(db)
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        got = await upstream.aget_tuple(config("t"))
+    assert got is not None
+    assert got.checkpoint["channel_values"] == {"x": _LONG}
 
 
 # ── the rest of the library ───────────────────────────────────────────────────

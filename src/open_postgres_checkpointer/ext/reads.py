@@ -186,10 +186,7 @@ def _decode_channel_values(
         if row["is_delta"]:
             raise _delta_channel_error(thread_id, channel)
         version: str | None = row["version"]
-        # as in core's `_load_tuple`, a `true` can stand for a stored value
-        if version is not None and not (
-            row["has_inline"] and row["inline"] is not True
-        ):
+        if version is not None:
             key = (thread_id, checkpoint_ns, channel, version)
             vrow = stored.rows.get(key)
             if vrow is not None and vrow.typ != "empty":

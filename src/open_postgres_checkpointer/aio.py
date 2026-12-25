@@ -63,7 +63,9 @@ Rules a change must keep
    ``_load_page``), rows ``_fetch_and_encode_missing`` fetched, and a put's new full copies
    once that put has committed.
    A base's ``text`` follows the same rule, and more hangs on it: ``aput`` leaves that text
-   out of the checkpoint, so its row must be one this saver read or stored (ADR-0096).
+   out of the checkpoint, so its row must be one this saver read or stored (ADR-0096). When
+   the thread is deleted during a subgraph's run, whose puts no fence refuses, the run's later
+   checkpoints lack the text, as they lack an unchanged list.
 3. One put is one statement (``_sql.PUT_SQL``): blobs, patch rows, the checkpoint row and the
    head move commit together or not at all. A refused or failed put wrote nothing, and a
    retried one stores the same rows again.
@@ -963,7 +965,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             ThreadConflictError: the fence refused the put; nothing was written and the
                 saver does not retry it.
             CheckpointerError: a channel is a `TranscriptChannel`, which this saver does not
-                support; nothing was written.
+                support, or a long text was changed and kept its version; nothing was written.
         """
         configurable = config.get("configurable", {})
         thread_id = configurable["thread_id"]
@@ -984,19 +986,27 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             elif v is None or (
                 isinstance(v, (str, int, float, bool)) and _fits_jsonb(v)
             ):
-                if not self._is_long_text(k, v):
-                    inline_values[k] = v
-                    continue
                 version = str(checkpoint["channel_versions"].get(k))
                 held = self._base_cache.text((thread_id, checkpoint_ns, k))
-                if held != (version, hash(v)) and (
-                    k not in new_versions or (held is not None and held[0] == version)
+                is_held = held is not None and held[0] == version
+                if is_held and held != (version, hash(v)):
+                    # A reader takes the text stored for this version, so `v` would be lost.
+                    msg = (
+                        f"channel {k!r} has changed, but its version is still {version!r}: "
+                        "nothing of this checkpoint was stored. Give the channel a new "
+                        "version in `channel_versions` and in `new_versions`"
+                    )
+                    raise CheckpointerError(msg)
+                if (
+                    k in new_versions
+                    and str(new_versions[k]) == version
+                    and self._is_long_text(k, v)
                 ):
-                    # Not known to be stored: an older version of this saver kept it here,
-                    # or the caller changed it and kept its version.
-                    inline_values[k] = v
-                elif k in new_versions:
                     blob_values[k] = v
+                elif not is_held:
+                    # Also a long text not known to be stored: the thread may be older
+                    # than ADR-0096.
+                    inline_values[k] = v
             elif isinstance(v, _TRANSCRIPT_TYPES):
                 # It carries only the entries this checkpoint adds, so stored as a value
                 # it could never be read back. Upstream's serde refuses it; others may not.
@@ -2082,7 +2092,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             raise first_error
         # 3. Drop the swept threads' cached bases, in one scan of the cache. A base of
         # a swept thread held meanwhile is safe, as aput retries a patch whose base is
-        # gone.
+        # gone (for its `text` see rule 2 in the module docstring).
         self._base_cache.drop_threads(set(swept))
         return SweepReport(
             swept=len(swept),
@@ -2376,9 +2386,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         checkpoint_rows, stored, xids, skipped = self._index_page(
             rows, prime_bound=prime_bound, cached_bases=cached_bases
         )
-        texts: dict[str, str] = {}
         tuples = [
-            self._load_tuple(row, stored, mint_claim=mint_claim, texts=texts)
+            self._load_tuple(row, stored, mint_claim=mint_claim)
             for row in checkpoint_rows
         ]
         primed: list[tuple[_patch.ChannelKey, _patch.Base]] = []
@@ -2395,7 +2404,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     continue
                 base_key = stored.base_key(key)
                 held_base = held.get(channel)
-                text = (version, hash(texts[channel])) if channel in texts else None
+                value = tuples[0].checkpoint["channel_values"].get(channel)
+                text = (version, hash(value)) if type(value) is str else None
                 if held_base is not None and held_base.version == base_key[3]:
                     if held_base.text != text:
                         primed.append(
@@ -2502,15 +2512,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         return checkpoint_rows, stored, xids, len(skipped_bases)
 
     def _load_tuple(
-        self,
-        row: tuple[Any, ...],
-        stored: _patch.Stored,
-        *,
-        mint_claim: bool = False,
-        texts: dict[str, str] | None = None,
+        self, row: tuple[Any, ...], stored: _patch.Stored, *, mint_claim: bool = False
     ) -> CheckpointTuple:
-        """The tuple of one checkpoint row, its values decoded from the page's ``stored``.
-        ``texts`` gets those of them that are texts."""
+        """The tuple of one checkpoint row, its values decoded from the page's ``stored``."""
         thread_id: str = row[1]
         checkpoint_ns: str = row[2]
         checkpoint_id: str = row[3]
@@ -2522,25 +2526,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         row_pending_writes = row[9]
         row_pending_sends = row[10]
 
-        # 1. Channel values: each stored value the checkpoint names, decoded. One that the
-        #    row also has is the same, unless a caller changed it there and kept its version.
-        inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
+        # 1. Channel values: each stored value the checkpoint names, decoded.
         channel_values: dict[str, Any] = {}
         for channel, version in row_versions or ():
             key = (thread_id, checkpoint_ns, channel, version)
             value_row = stored.rows.get(key)
             # "empty" is upstream's type for a channel with no value
             if value_row is not None and value_row.typ != "empty":
-                value = self.serde.loads_typed(stored.raw(key))
-                if (
-                    inline_values
-                    and (inline := inline_values.get(channel, True)) is not True
-                    and inline != value
-                ):
-                    continue
-                channel_values[channel] = value
-                if texts is not None and type(value) is str:
-                    texts[channel] = value
+                channel_values[channel] = self.serde.loads_typed(stored.raw(key))
 
         # 2. Pending sends: set only on a checkpoint older than format v4, which kept
         #    them as its parent's writes to TASKS. As upstream's _migrate_pending_sends
@@ -2642,6 +2635,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # 5. The tuple. Its values are the checkpoint row's inline ones (most primitives,
         #    and a DeltaChannel snapshot's `true` marker; see `aput` step 1) overlaid
         #    with the decoded ones, which replace each marker with its snapshot.
+        inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
         if inline_values is None:
             checkpoint["channel_values"] = channel_values
         elif channel_values:

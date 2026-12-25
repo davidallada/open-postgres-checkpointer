@@ -10,13 +10,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A state field that is a plain text of 1,024 characters or more is stored once, and as a patch when it grows,
   as a list is. It was stored whole in every checkpoint, as `langgraph-checkpoint-postgres` does: an unchanged
-  text of 5 MB took 160 MB after 11 turns and now takes 5.2 MB. **SQL of your own that reads such a text from
-  `checkpoint -> 'channel_values'` no longer finds it there**: use `ext.aget_channel_values`. A thread written before
-  keeps its text in each checkpoint until the text changes. `full_copies_only=True` and `base_cache_bytes=0`
-  store text as before ([ADR-0096](docs/adr/0096-a-long-text-is-a-value-of-its-own.md)).
+  text of 5 MB took 160 MB after 11 turns and now takes 5.2 MB. A thread written before keeps its text in each
+  checkpoint until the text changes. `full_copies_only=True` and `base_cache_bytes=0` store text as before.
+  Two things change for code of your own that works on stored checkpoints
+  ([ADR-0096](docs/adr/0096-a-long-text-is-a-value-of-its-own.md)):
+  - SQL that reads such a text from `checkpoint -> 'channel_values'` no longer finds it there: use
+    `ext.aget_channel_values`.
+  - A script that changes such a text has to give the channel a new version, as for a list. Without one the
+    save raises `CheckpointerError`, or, on a saver that did not read that checkpoint, the change is lost.
 - A run's first read no longer fetches a large value again that has not changed since the saver last
-  read or wrote it, such as a list of documents or a long text kept in the state. With an unchanged one of 5 MB, a turn of
-  a short chat read 1.5 MB of stored values and now reads about 420 bytes: `get_tuple` takes 2.8 ms instead of
+  read or wrote it, such as a list of documents or a long text kept in the state. With an unchanged one of
+  5 MB, a turn of a short chat read 1.5 MB of stored values and now reads about 420 bytes: `get_tuple` takes 2.8 ms instead of
   22.7 ms at p50. It holds for values the base cache holds (`base_cache_bytes`), and
   `SaverStats.wire_skip_hits` counts them too
   ([ADR-0091](docs/adr/0091-a-read-leaves-out-what-the-saver-holds.md)).
