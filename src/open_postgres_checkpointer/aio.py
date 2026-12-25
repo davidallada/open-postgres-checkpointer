@@ -66,7 +66,8 @@ Rules a change must keep
 4. No lock in the saver: LangGraph sends one run's puts in order, and two runs on one thread
    meet the fence inside the database.
 5. Serializing, compressing, patching and decoding run on the saver's one codec thread
-   (``_on_codec_thread``), never on the event loop. Two exceptions:
+   (``_on_codec_thread``, and ``_ListedPages`` for ``alist``), never on the event loop. Two
+   exceptions:
    ``aput_writes`` serializes on the event loop and compresses there
    too when its writes total at most ``_INLINE_WRITES_BYTES`` (ADR-0049), and a delta
    history decompresses up to that many bytes of small writes there before the codec
@@ -83,12 +84,13 @@ import asyncio
 import json
 import logging
 import random
+import time
 import uuid
 import warnings
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from math import isfinite
@@ -137,6 +139,7 @@ if TYPE_CHECKING:
         Awaitable,
         Callable,
         Collection,
+        Iterator,
         Mapping,
         Sequence,
     )
@@ -168,6 +171,12 @@ _log = logging.getLogger(__name__)
 
 # Rows read per `alist` round trip; also bounds the values one page holds in memory.
 _LIST_PAGE_SIZE = 100
+
+# How long `alist` decodes on the codec thread before it lets the saver's waiting puts and
+# reads go first. One checkpoint always loads whole, as it does for `aget_tuple`. Not
+# `asyncio.to_thread`: `def` nodes waiting for a synchronous `list` hold its threads, and
+# enough of them would leave none to decode on.
+_LIST_STEP_SECONDS: Final = 0.005
 
 # The most bytes of pending writes that one `aput_writes` compresses, or one delta history
 # decompresses, on the event loop (rule 5 above).
@@ -308,6 +317,81 @@ class SaverStats:
     was deleted (``ForeignKeyViolation``)."""
 
 
+class _ListedPage(NamedTuple):
+    context: Context
+    tuples: Iterator[CheckpointTuple]
+    done: Future[list[CheckpointTuple]]
+
+
+class _ListedPages:
+    """Decodes `alist`'s pages on the codec thread, a step of `_LIST_STEP_SECONDS` at a time.
+
+    The next step queues behind the puts and reads that wait. Pages go one after the other:
+    if several took turns, each would hold its half-decoded values in memory meanwhile. Only
+    the codec thread touches the queue, so listings on several event loops can share it,
+    which an `asyncio.Lock` does not allow.
+    """
+
+    def __init__(self, executor: ThreadPoolExecutor) -> None:
+        self._executor = executor
+        self._pages: deque[_ListedPage] = deque()
+        self._decoded: list[CheckpointTuple] = []  # of the first page
+
+    def decode(self, page: Iterator[CheckpointTuple]) -> Future[list[CheckpointTuple]]:
+        """Queue ``page``: the future has all its tuples, or what decoding it raised.
+
+        A serializer sees the caller's context variables, such as a cipher its tenant's key.
+        """
+        done: Future[list[CheckpointTuple]] = Future()
+        self._executor.submit(self._add, [_ListedPage(copy_context(), page, done)])
+        return done
+
+    def _add(self, new: list[_ListedPage]) -> None:
+        self._pages.append(new.pop())  # out of the call's arguments too, see `_step`
+        if len(self._pages) == 1:
+            self._submit()
+
+    def _submit(self) -> None:
+        with suppress(RuntimeError):
+            self._executor.submit(self._run)
+            return
+        while self._pages:  # the saver closes: finish here what was queued before that
+            self._step()
+
+    def _run(self) -> None:
+        self._step()
+        if self._pages:
+            self._submit()
+
+    def _step(self) -> None:
+        """Decode the next checkpoints of the first page."""
+        context, tuples, done = self._pages[0]
+        try:
+            if not done.cancelled() and context.run(self._decode_some, tuples):
+                return
+        except BaseException as exc:  # the listing raises it
+            if done.set_running_or_notify_cancel():
+                done.set_exception(exc)
+        else:
+            if done.set_running_or_notify_cancel():
+                done.set_result(self._decoded)
+        # The exception's traceback leads to this frame and its callers. If one still had `done`,
+        # that cycle would keep the page and the saver until the garbage collector runs. So would
+        # `context` if the application keeps the exception where a variable leads to it.
+        del done, context
+        self._pages.popleft()
+        self._decoded = []
+
+    def _decode_some(self, tuples: Iterator[CheckpointTuple]) -> bool:
+        """Decode for `_LIST_STEP_SECONDS`, at least one checkpoint; whether more may follow."""
+        end = time.perf_counter() + _LIST_STEP_SECONDS
+        for loaded in tuples:
+            self._decoded.append(loaded)
+            if time.perf_counter() >= end:
+                return True
+        return False
+
+
 @dataclass(slots=True)
 class _CodecState:
     """Mutable state shared across a saver and its ``with_allowlist()`` shallow clones.
@@ -320,6 +404,7 @@ class _CodecState:
     """
 
     executor: ThreadPoolExecutor
+    listed_pages: _ListedPages
     closed: bool = False
     patching_off: bool = False
     migrations_checked: bool = False
@@ -517,9 +602,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # Shared mutable state across this saver and with_allowlist() clones: the single
         # codec thread (keeps zstd off the event loop and in one malloc arena), closed
         # flag, patching-off switch, and whether migration ledgers were confirmed current.
-        self._codec_state = _CodecState(
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
-        )
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
+        self._codec_state = _CodecState(executor, _ListedPages(executor))
         # Set on a with_allowlist() clone: the saver that owns the codec thread, kept alive
         # as long as the clone is, because its __del__ shuts that thread.
         self._owner: AsyncOpenPostgresCheckpointer | None = None
@@ -2015,8 +2099,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         async def load(rows: list[tuple[Any, ...]]) -> list[CheckpointTuple]:
             if not rows:
                 return []
-            tuples, _ = await self._on_codec_thread(lambda: self._load_page(rows))
-            return tuples
+            self._check_open(check_pool=True)
+            page = self._iter_page(rows)
+            return await asyncio.wrap_future(
+                self._codec_state.listed_pages.decode(page)
+            )
 
         def cursor(last_tuple: CheckpointTuple) -> dict[str, Any]:
             """The params of `_sql.AFTER`: the key of the last tuple yielded."""
@@ -2118,6 +2205,59 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         type, blob, base_version)``. A *checkpoint row* has ``n`` set; a *value row* has
         ``n`` NULL.
         """
+        checkpoint_rows, stored, skipped = self._index_page(
+            rows, prime_bound=prime_bound, cached_bases=cached_bases
+        )
+        tuples = [
+            self._load_tuple(row, stored, mint_claim=mint_claim)
+            for row in checkpoint_rows
+        ]
+        primed: list[tuple[_patch.ChannelKey, _patch.Base]] = []
+        if prime_bound is not None and checkpoint_rows:
+            row = checkpoint_rows[0]
+            t_id: str = row[1]
+            ns: str = row[2]
+            held = cached_bases or {}
+            for channel, version in row[8] or ():
+                if not _is_cacheable_channel(channel):
+                    continue
+                key = (t_id, ns, channel, version)
+                if key not in stored.rows or stored.rows[key].typ == "empty":
+                    continue
+                base_key = stored.base_key(key)
+                held_base = held.get(channel)
+                if held_base is not None and held_base.version == base_key[3]:
+                    continue
+                if (
+                    base := stored.as_base(
+                        base_key,
+                        prime_bound,
+                        min_base_bytes=self.patch_config.min_base_bytes,
+                    )
+                ) is not None:
+                    primed.append(((t_id, ns, channel), base))
+        # Only aget_tuple passes cached_bases, always on the codec thread: ext calls this on
+        # other threads, so the guard keeps the counter's one writer. Reached only when no
+        # skipped base turned out stale.
+        if cached_bases:
+            self._codec_state.wire_skip_hits += skipped
+        return tuples, primed
+
+    def _iter_page(self, rows: Sequence[tuple[Any, ...]]) -> Iterator[CheckpointTuple]:
+        """`_load_page`'s tuples, each decoded when it is asked for."""
+        checkpoint_rows, stored, _ = self._index_page(rows)
+        for row in checkpoint_rows:
+            yield self._load_tuple(row, stored)
+
+    def _index_page(
+        self,
+        rows: Sequence[tuple[Any, ...]],
+        *,
+        prime_bound: int | None = None,
+        cached_bases: Mapping[str, _patch.Base] | None = None,
+    ) -> tuple[list[tuple[Any, ...]], _patch.Stored, int]:
+        """`_load_page`'s first part, which decodes nothing: the page's checkpoint rows in
+        the statement's order, its stored values, and how many bases came without bytes."""
         value_rows: dict[_patch.Key, _patch.Encoded] = {}
         skipped_bases: set[_patch.Key] = set()
         checkpoint_rows: list[tuple[Any, ...]] = []
@@ -2178,174 +2318,146 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             cached_bases=stored_cached_bases or None,
             skipped_bases=skipped_bases or None,
         )
-        tuples: list[CheckpointTuple] = []
-        for row in checkpoint_rows:
-            thread_id: str = row[1]
-            checkpoint_ns: str = row[2]
-            checkpoint_id: str = row[3]
-            parent_id: str | None = row[4]
-            checkpoint: dict[str, Any] = row[5]
-            row_metadata: CheckpointMetadata = row[6]
-            head_seq: int | None = row[7]
-            row_versions = row[8]
-            row_pending_writes = row[9]
-            row_pending_sends = row[10]
+        return checkpoint_rows, stored, len(skipped_bases)
 
-            # 1. Channel values: each stored value the checkpoint names, decoded.
-            channel_values: dict[str, Any] = {}
-            for channel, version in row_versions or ():
-                key = (thread_id, checkpoint_ns, channel, version)
-                value_row = stored.rows.get(key)
-                # "empty" is upstream's type for a channel with no value
-                if value_row is not None and value_row.typ != "empty":
-                    channel_values[channel] = self.serde.loads_typed(stored.raw(key))
+    def _load_tuple(
+        self, row: tuple[Any, ...], stored: _patch.Stored, *, mint_claim: bool = False
+    ) -> CheckpointTuple:
+        """The tuple of one checkpoint row, its values decoded from the page's ``stored``."""
+        thread_id: str = row[1]
+        checkpoint_ns: str = row[2]
+        checkpoint_id: str = row[3]
+        parent_id: str | None = row[4]
+        checkpoint: dict[str, Any] = row[5]
+        row_metadata: CheckpointMetadata = row[6]
+        head_seq: int | None = row[7]
+        row_versions = row[8]
+        row_pending_writes = row[9]
+        row_pending_sends = row[10]
 
-            # 2. Pending sends: set only on a checkpoint older than format v4, which kept
-            #    them as its parent's writes to TASKS. As upstream's _migrate_pending_sends
-            #    (langgraph/checkpoint/postgres/base.py:558-576), but the sends are each
-            #    row's own parent's, by thread and namespace: upstream's alist reads them by
-            #    the page's first thread (langgraph/checkpoint/postgres/aio.py:164-170),
-            #    wrong across threads.
-            if row_pending_sends:
-                pending_sends = [
+        # 1. Channel values: each stored value the checkpoint names, decoded.
+        channel_values: dict[str, Any] = {}
+        for channel, version in row_versions or ():
+            key = (thread_id, checkpoint_ns, channel, version)
+            value_row = stored.rows.get(key)
+            # "empty" is upstream's type for a channel with no value
+            if value_row is not None and value_row.typ != "empty":
+                channel_values[channel] = self.serde.loads_typed(stored.raw(key))
+
+        # 2. Pending sends: set only on a checkpoint older than format v4, which kept
+        #    them as its parent's writes to TASKS. As upstream's _migrate_pending_sends
+        #    (langgraph/checkpoint/postgres/base.py:558-576), but the sends are each
+        #    row's own parent's, by thread and namespace: upstream's alist reads them by
+        #    the page's first thread (langgraph/checkpoint/postgres/aio.py:164-170),
+        #    wrong across threads.
+        if row_pending_sends:
+            pending_sends = [
+                self.serde.loads_typed(
+                    _patch.decode(typ.decode(), blob, None, "pending send")
+                )
+                for typ, blob in row_pending_sends
+            ]
+            # Upstream stores the list as a channel value and loads it back with the
+            # others; the same round trip returns the objects its read would.
+            channel_values[TASKS] = self.serde.loads_typed(
+                self.serde.dumps_typed(pending_sends)
+            )
+            versions = checkpoint["channel_versions"]
+            versions[TASKS] = (
+                max(versions.values())
+                if versions
+                else self.get_next_version(None, None)
+            )
+
+        # 3. Pending writes, in the order live execution applied them. Each is the
+        #    SQL's array of task_id, channel, type, blob, task_path, idx, all bytes.
+        writes: list[list[bytes]] = row_pending_writes or []
+        if not writes:
+            pending_writes: list[PendingWrite] = []
+        elif len(writes) == 1:
+            task_id, channel, typ, blob, _task_path, _idx = writes[0]
+            pending_writes = [
+                (
+                    task_id.decode(),
+                    channel.decode(),
                     self.serde.loads_typed(
-                        _patch.decode(typ.decode(), blob, None, "pending send")
-                    )
-                    for typ, blob in row_pending_sends
-                ]
-                # Upstream stores the list as a channel value and loads it back with the
-                # others; the same round trip returns the objects its read would.
-                channel_values[TASKS] = self.serde.loads_typed(
-                    self.serde.dumps_typed(pending_sends)
+                        _patch.decode(typ.decode(), blob, None, "pending write")
+                    ),
                 )
-                versions = checkpoint["channel_versions"]
-                versions[TASKS] = (
-                    max(versions.values())
-                    if versions
-                    else self.get_next_version(None, None)
+            ]
+        else:
+            decoded_writes = [
+                (
+                    writes_sort_key(
+                        task_path=w[4].decode(),
+                        task_id=(tid := w[0].decode()),
+                        idx=int(w[5]),
+                    ),
+                    tid,
+                    w[1],
+                    w[2],
+                    w[3],
                 )
+                for w in writes
+            ]
+            decoded_writes.sort(key=lambda item: item[0])
+            pending_writes = [
+                (
+                    tid,
+                    channel.decode(),
+                    self.serde.loads_typed(
+                        _patch.decode(typ.decode(), blob, None, "pending write")
+                    ),
+                )
+                for _, tid, channel, typ, blob in decoded_writes
+            ]
 
-            # 3. Pending writes, in the order live execution applied them. Each is the
-            #    SQL's array of task_id, channel, type, blob, task_path, idx, all bytes.
-            writes: list[list[bytes]] = row_pending_writes or []
-            if not writes:
-                pending_writes: list[PendingWrite] = []
-            elif len(writes) == 1:
-                task_id, channel, typ, blob, _task_path, _idx = writes[0]
-                pending_writes = [
-                    (
-                        task_id.decode(),
-                        channel.decode(),
-                        self.serde.loads_typed(
-                            _patch.decode(typ.decode(), blob, None, "pending write")
-                        ),
-                    )
-                ]
-            else:
-                decoded_writes = [
-                    (
-                        writes_sort_key(
-                            task_path=w[4].decode(),
-                            task_id=(tid := w[0].decode()),
-                            idx=int(w[5]),
-                        ),
-                        tid,
-                        w[1],
-                        w[2],
-                        w[3],
-                    )
-                    for w in writes
-                ]
-                decoded_writes.sort(key=lambda item: item[0])
-                pending_writes = [
-                    (
-                        tid,
-                        channel.decode(),
-                        self.serde.loads_typed(
-                            _patch.decode(typ.decode(), blob, None, "pending write")
-                        ),
-                    )
-                    for _, tid, channel, typ, blob in decoded_writes
-                ]
-
-            # 4. Configs. A root-namespace one carries the fence's token (subgraph
-            #    namespaces are not fenced); so does its parent's, because
-            #    `update_state(as_node="__copy__")` puts against the parent.
-            config: dict[str, Any] = {
+        # 4. Configs. A root-namespace one carries the fence's token (subgraph
+        #    namespaces are not fenced); so does its parent's, because
+        #    `update_state(as_node="__copy__")` puts against the parent.
+        config: dict[str, Any] = {
+            "thread_id": thread_id,
+            "checkpoint_ns": checkpoint_ns,
+            "checkpoint_id": checkpoint_id,
+        }
+        parent_config: dict[str, Any] | None = (
+            {
                 "thread_id": thread_id,
                 "checkpoint_ns": checkpoint_ns,
-                "checkpoint_id": checkpoint_id,
+                "checkpoint_id": parent_id,
             }
-            parent_config: dict[str, Any] | None = (
-                {
-                    "thread_id": thread_id,
-                    "checkpoint_ns": checkpoint_ns,
-                    "checkpoint_id": parent_id,
-                }
-                if parent_id
-                else None
+            if parent_id
+            else None
+        )
+        if checkpoint_ns == "":
+            # generation 0: the thread has no head row yet
+            seq = head_seq or 0
+            read_id = uuid.uuid4().hex if mint_claim else None
+            config[HEAD_TOKEN_KEY] = _mint_head_token(
+                thread_id, seq, checkpoint_id, read_id
             )
-            if checkpoint_ns == "":
-                # generation 0: the thread has no head row yet
-                seq = head_seq or 0
-                read_id = uuid.uuid4().hex if mint_claim else None
-                config[HEAD_TOKEN_KEY] = _mint_head_token(
-                    thread_id, seq, checkpoint_id, read_id
+            if parent_config is not None and parent_id:
+                parent_config[HEAD_TOKEN_KEY] = _mint_head_token(
+                    thread_id, seq, parent_id, read_id
                 )
-                if parent_config is not None and parent_id:
-                    parent_config[HEAD_TOKEN_KEY] = _mint_head_token(
-                        thread_id, seq, parent_id, read_id
-                    )
 
-            # 5. The tuple. Its values are the checkpoint row's inline ones (primitives,
-            #    and a DeltaChannel snapshot's `true` marker; see `aput` step 1) overlaid
-            #    with the decoded ones, which replace each marker with its snapshot.
-            inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
-            if inline_values is None:
-                checkpoint["channel_values"] = channel_values
-            elif channel_values:
-                inline_values.update(channel_values)
-            tuples.append(
-                CheckpointTuple(
-                    config={"configurable": config},
-                    checkpoint=cast("Checkpoint", checkpoint),
-                    metadata=row_metadata,
-                    parent_config={"configurable": parent_config}
-                    if parent_config is not None
-                    else None,
-                    pending_writes=pending_writes,
-                )
-            )
-        primed: list[tuple[_patch.ChannelKey, _patch.Base]] = []
-        if prime_bound is not None and checkpoint_rows:
-            row = checkpoint_rows[0]
-            t_id: str = row[1]
-            ns: str = row[2]
-            held = cached_bases or {}
-            for channel, version in row[8] or ():
-                if not _is_cacheable_channel(channel):
-                    continue
-                key = (t_id, ns, channel, version)
-                if key not in stored.rows or stored.rows[key].typ == "empty":
-                    continue
-                base_key = stored.base_key(key)
-                held_base = held.get(channel)
-                if held_base is not None and held_base.version == base_key[3]:
-                    continue
-                if (
-                    base := stored.as_base(
-                        base_key,
-                        prime_bound,
-                        min_base_bytes=self.patch_config.min_base_bytes,
-                    )
-                ) is not None:
-                    primed.append(((t_id, ns, channel), base))
-        # Only aget_tuple passes cached_bases, always on the codec thread: ext calls this on
-        # other threads, so the guard keeps the counter's one writer. Reached only when no
-        # skipped base turned out stale.
-        if cached_bases:
-            self._codec_state.wire_skip_hits += len(skipped_bases)
-        return tuples, primed
+        # 5. The tuple. Its values are the checkpoint row's inline ones (primitives,
+        #    and a DeltaChannel snapshot's `true` marker; see `aput` step 1) overlaid
+        #    with the decoded ones, which replace each marker with its snapshot.
+        inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
+        if inline_values is None:
+            checkpoint["channel_values"] = channel_values
+        elif channel_values:
+            inline_values.update(channel_values)
+        return CheckpointTuple(
+            config={"configurable": config},
+            checkpoint=cast("Checkpoint", checkpoint),
+            metadata=row_metadata,
+            parent_config={"configurable": parent_config}
+            if parent_config is not None
+            else None,
+            pending_writes=pending_writes,
+        )
 
     async def aget_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]

@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Listing checkpoints (`alist`, `aget_state_history`) no longer holds up the saver's other reads and
+  puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
+  after each checkpoint that takes longer.
 - `opc status` and `ext.aget_status` fail with `privilege_missing` when the role may write some of the
   tables but lacks a privilege that saving and loading need, and name the `GRANT`. They called the
   database ready, and the first save then failed, for example without `USAGE` on `opc_head_seq`

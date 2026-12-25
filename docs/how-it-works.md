@@ -712,7 +712,8 @@ query plans:
   `alist_interrupted_threads` decode with
   `asyncio.to_thread` instead, so a long decode does not hold up live puts and reads.
   `aimport_thread_stream` and `averify` decompress there too. `aget_channel_values` and
-  `aget_delta_channel_history` stay on the codec thread.
+  `aget_delta_channel_history` stay on the codec thread. `alist` decodes its page there in steps of about
+  5 ms, so the puts and reads that wait go in between.
 - **Pending writes serialize on the event loop:** `aput_writes` serializes on the event loop and
   hops to the codec thread only to compress a large call's writes
   ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)).
