@@ -37,6 +37,7 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
         threads_scanned=5,
         threads_compacted=3,
         threads_skipped_locked=1,
+        threads_failed=2,
         blobs_compressed=4,
         blobs_unchanged=2,
         writes_compressed=6,
@@ -57,6 +58,7 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     assert payload["threads_scanned"] == 5
     assert payload["threads_compacted"] == 3
     assert payload["threads_skipped_locked"] == 1
+    assert payload["threads_failed"] == 2
     assert "blobs_patched" not in payload
     assert payload["blobs_compressed"] == 4
     assert payload["blobs_unchanged"] == 2
@@ -73,7 +75,7 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     assert "Compaction Report" in text
     assert "patched" not in text
     assert "compressed=4" in text
-    assert "skipped_locked=1" in text
+    assert "skipped_locked=1, failed=2" in text
     assert "--after-thread=t-05" in text
 
     dry_text = compact_module.CompactReport(dry_run=True).format_text()

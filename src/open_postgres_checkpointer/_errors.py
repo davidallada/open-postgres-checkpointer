@@ -1,11 +1,18 @@
 """Errors this package raises on purpose, so a caller can tell them from a database failure,
-and which of those failures was a timeout."""
+and which of those failures a command over many threads goes on after."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from psycopg.errors import LockNotAvailable, QueryCanceled
+from psycopg.errors import (
+    DeadlockDetected,
+    ForeignKeyViolation,
+    LockNotAvailable,
+    QueryCanceled,
+    RestrictViolation,
+    SerializationFailure,
+)
 
 if TYPE_CHECKING:
     from psycopg import Error
@@ -68,6 +75,14 @@ class ThreadConflictError(CheckpointerError):
     refused put. The application decides whether to read the thread again and re-run on top
     of the winner.
     """
+
+
+#: Another transaction got in the way: the same statement can pass when sent again.
+CONFLICTS = (SerializationFailure, DeadlockDetected)
+
+#: A foreign key refers to the row. Postgres 18 has an error of its own for a key with
+#: ``ON DELETE RESTRICT``.
+REFERENCED = (ForeignKeyViolation, RestrictViolation)
 
 
 def timed_out(e: Error) -> bool:

@@ -8,15 +8,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from psycopg import DataError, Error
-from psycopg.errors import (
-    DeadlockDetected,
-    ForeignKeyViolation,
-    SerializationFailure,
-)
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
-from open_postgres_checkpointer._errors import timed_out
+from open_postgres_checkpointer._errors import CONFLICTS, REFERENCED, timed_out
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -33,20 +28,23 @@ async def prune_each(
     prune: Callable[[str], Awaitable[object]],
     warn: Callable[[str, Error], None],
 ) -> list[str]:
-    """``prune`` each thread, going on past one that fails for a reason of its own. Returns
-    the threads that did not. One per call: a prune of several stops at the first that fails.
+    """``prune`` (or delete) each thread, going on past one that fails for a reason of its own.
+    Returns the threads that did not. One per call: a prune of several stops at the first that
+    fails.
 
     ``warn`` is called for one that can fail on every pass, unlike one that another
-    transaction changed meanwhile: a stored value Postgres cannot read, and a statement or
-    lock timeout that a long history or a held row runs into."""
+    transaction changed meanwhile: a stored value Postgres cannot read, a statement or lock
+    timeout that a long history or a held row runs into, and a foreign key. That is a key of
+    the application's own table, or now and then ours, when a put meanwhile stored a patch
+    against a value the prune deletes: the error names the constraint."""
     pruned: list[str] = []
     for thread_id in thread_ids:
         try:
             await prune(thread_id)
-        except (ForeignKeyViolation, SerializationFailure, DeadlockDetected):
+        except CONFLICTS:
             continue
         except Error as e:
-            if not (isinstance(e, DataError) or timed_out(e)):
+            if not (isinstance(e, (DataError, *REFERENCED)) or timed_out(e)):
                 raise
             warn(thread_id, e)
             continue
@@ -63,9 +61,10 @@ class ThinReport:
     run lost nothing and is named all the same."""
     failed: int
     """Threads left as they were: a writer changed the thread or a delete of it ran meanwhile
-    (see `aprune`), the prune ran into the server's `statement_timeout` or `lock_timeout`, or
-    a checkpoint's `v` is not a number. The last three are also logged as a warning, since
-    they can fail on every pass. The next pass tries them all again. A prune cancelled on the
+    (see `aprune`), a foreign key of a table of your own refers to a checkpoint the prune
+    deletes, the prune ran into the server's `statement_timeout` or `lock_timeout`, or a
+    checkpoint's `v` is not a number. The last four are also logged as a warning, since they
+    can fail on every pass. The next pass tries them all again. A prune cancelled on the
     server (`pg_cancel_backend`) is not counted: it ends the pass."""
     more: bool
     """Whether more threads were found than the call's `max_threads`."""

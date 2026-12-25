@@ -22,6 +22,7 @@ from open_postgres_checkpointer.ext import ThinReport, asweep_thin, sweep_thin
 from ._lifecycle import (
     META,
     all_read_back,
+    assert_named,
     backdate,
     clocks_moved,
     config,
@@ -195,9 +196,12 @@ async def test_a_thread_upstream_wrote_since_our_last_put_is_left_whole(
     assert len(await root_ids(db, "t")) == 4
 
 
-@pytest.mark.parametrize("sqlstate", ["23503", "40001"])
+@pytest.mark.parametrize("sqlstate", ["23001", "23503", "40001"])
 async def test_a_thread_whose_prune_fails_is_counted_and_the_pass_goes_on(
-    ours: AsyncOpenPostgresCheckpointer, db: str, sqlstate: str
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    sqlstate: str,
 ) -> None:
     for thread in ("bad", "good"):
         await grow(ours, thread, 3)
@@ -210,6 +214,7 @@ async def test_a_thread_whose_prune_fails_is_counted_and_the_pass_goes_on(
     )
     assert await all_read_back(ours, "bad") == 3
     assert await all_read_back(ours, "good") == 1
+    assert_named(caplog, "bad", sqlstate)
 
 
 async def test_a_thread_whose_prune_deadlocks_is_counted_and_the_pass_goes_on(
