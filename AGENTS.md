@@ -91,10 +91,6 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
 
 ## Dependency holds
 
-- **pytest is held at 9.1.1 in `uv.lock`** until langsmith stops calling
-  `asyncio.iscoroutinefunction` (deprecated on Python 3.14; it turns into a test-collection failure).
-  Re-apply with `uv lock --upgrade-package pytest==9.1.1`, never by editing the lock. Why:
-  [`.wiki/langsmith-plugin-masks-py314-deprecation.md`](.wiki/langsmith-plugin-masks-py314-deprecation.md).
 - `langgraph-checkpoint-postgres` is pinned to 3.3.0 in the test group; the weekly `upstream-drift`
   workflow upgrades langgraph, the checkpoint packages, psycopg, psycopg-pool and
   backports.zstd, then runs the
