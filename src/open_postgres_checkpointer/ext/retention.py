@@ -8,16 +8,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from psycopg import DataError, Error
-from psycopg.errors import (
-    DeadlockDetected,
-    ForeignKeyViolation,
-    RestrictViolation,
-    SerializationFailure,
-)
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
-from open_postgres_checkpointer._errors import timed_out
+from open_postgres_checkpointer._errors import CONFLICTS, REFERENCED, timed_out
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -47,12 +41,10 @@ async def prune_each(
     for thread_id in thread_ids:
         try:
             await prune(thread_id)
-        except (SerializationFailure, DeadlockDetected):
+        except CONFLICTS:
             continue
         except Error as e:
-            # Postgres 18 raises RestrictViolation for a key with ON DELETE RESTRICT
-            lasting = (DataError, ForeignKeyViolation, RestrictViolation)
-            if not (isinstance(e, lasting) or timed_out(e)):
+            if not (isinstance(e, (DataError, *REFERENCED)) or timed_out(e)):
                 raise
             warn(thread_id, e)
             continue

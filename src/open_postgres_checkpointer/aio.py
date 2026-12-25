@@ -107,10 +107,7 @@ from langgraph.checkpoint.serde.types import (
 )
 from psycopg import AsyncConnection, Connection, Error
 from psycopg.errors import (
-    DeadlockDetected,
     ForeignKeyViolation,
-    RestrictViolation,
-    SerializationFailure,
     UniqueViolation,
 )
 from psycopg.rows import dict_row, tuple_row
@@ -120,6 +117,8 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
 
 from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._errors import (
+    CONFLICTS,
+    REFERENCED,
     CheckpointerError,
     PatchError,
     ThreadConflictError,
@@ -1766,17 +1765,13 @@ class AsyncOpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                             deleted = await self._sweep_thread(
                                 conn, candidate, idle_for
                             )
-                        except (SerializationFailure, DeadlockDetected):
+                        except CONFLICTS:
                             failed += 1
                             left_alone.add(candidate["thread_id"])
                         except Error as e:
                             # By a table of the application's, not by a new patch: a put
-                            # needs the head row, which the sweep holds. Postgres 18 raises
-                            # RestrictViolation for a key with ON DELETE RESTRICT.
-                            referenced = isinstance(
-                                e, (ForeignKeyViolation, RestrictViolation)
-                            )
-                            if not (referenced or timed_out(e)):
+                            # needs the head row, which the sweep holds.
+                            if not (isinstance(e, REFERENCED) or timed_out(e)):
                                 raise
                             first_error = first_error or e
                             failed += 1

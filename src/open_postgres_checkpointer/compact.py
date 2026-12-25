@@ -39,11 +39,11 @@ from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 
 import psycopg
 from psycopg import AsyncConnection
-from psycopg.errors import DeadlockDetected, LockNotAvailable, SerializationFailure
+from psycopg.errors import LockNotAvailable
 from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _console, _patch, _sql
-from open_postgres_checkpointer._errors import CheckpointerError, timed_out
+from open_postgres_checkpointer._errors import CONFLICTS, CheckpointerError, timed_out
 from open_postgres_checkpointer._migrations import check_head
 
 if TYPE_CHECKING:
@@ -585,8 +585,7 @@ async def _compact_thread(
             counts.add(blob_tally, write_tally)
             thread_modified = thread_modified or modified
     except psycopg.Error as e:
-        conflict = isinstance(e, (DeadlockDetected, SerializationFailure))
-        if not (conflict or timed_out(e)):
+        if not (isinstance(e, CONFLICTS) or timed_out(e)):
             raise
         counts.threads_failed += 1
         _log.warning("thread %r was not fully compacted: %s", thread_id, e)
