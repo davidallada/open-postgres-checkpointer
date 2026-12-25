@@ -33,7 +33,6 @@ The switch stays on afterwards: patches cannot be turned back on for a rehydrate
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import logging
 import sys
@@ -450,7 +449,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if sys.argv[0].endswith("rehydrate.py")
         else None
     )
-    parser = argparse.ArgumentParser(
+    parser = _console.ArgumentParser(
         prog=prog,
         description=(
             "Rewrite every patch, compressed copy and compressed pending write as a row "
@@ -466,6 +465,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "or .pgpass (avoids putting credentials in process arguments)"
         ),
     )
+    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -482,6 +482,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         ),
     )
     args = parser.parse_args(argv)
+    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
     if args.batch_bytes < 1:
         parser.error("--batch-bytes must be at least 1")
     # The package installs a NullHandler, so attach a stderr handler for CLI runs
@@ -493,7 +494,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         _console.check_conninfo(args.conninfo)
         report = rehydrate_sync(
-            args.conninfo, batch_bytes=args.batch_bytes, dry_run=args.dry_run
+            args.conninfo,
+            batch_bytes=args.batch_bytes,
+            dry_run=args.dry_run,
+            conn_kwargs=conn_kwargs,
         )
     except (CheckpointerError, psycopg.Error, ValueError) as e:
         sys.stderr.write(f"rehydrate: {e}\n")

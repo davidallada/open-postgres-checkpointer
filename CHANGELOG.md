@@ -21,6 +21,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `PatchError` that the `write` callback of `ext.aarchive_expired` or `ext.archive_expired` raises ends
   the call, as any other error of `write` does. It was taken for a thread that cannot be read: the thread
   was listed in `failed` and the call went on.
+- On a connection whose `client_encoding` is `SQL_ASCII`, `setup()` names the encoding and the
+  remedy (`client_encoding=utf8`). It failed with `function set_config(bytea, unknown, boolean) does
+  not exist`.
+- A connection string given in the wrong place (`opc <url> status`, or twice) is no longer printed
+  with its password by the argument error. Every command leaves it out, and `opc inspect`, which takes a
+  file, refuses one.
+- `opc-calibrate` prints its report on a console that cannot encode all of it, with escapes, as the other
+  commands do. It ended with a `UnicodeEncodeError` and printed nothing.
+- `opc rehydrate`, `opc compact` and `opc calibrate` take `--prepare-threshold`, as the other commands
+  do. Behind a PgBouncer that keeps no prepared statements they failed with `prepared statement
+  "_pg3_0" already exists`, so there was no way to roll back through it.
 
 ## [1.5.3] - 2026-12-25
 

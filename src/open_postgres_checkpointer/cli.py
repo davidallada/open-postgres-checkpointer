@@ -28,7 +28,6 @@ Also runnable via ``python -m open_postgres_checkpointer``.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import hashlib
 import json
@@ -55,6 +54,7 @@ from open_postgres_checkpointer.__version__ import __version__
 from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 
 if TYPE_CHECKING:
+    import argparse
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
@@ -90,12 +90,6 @@ _CONNINFO_HELP: Final = (
     "a libpq connection string or URI; omit to use PG* environment variables "
     + "or .pgpass (avoids putting credentials in process arguments)"
 )
-_PREPARE_THRESHOLD_HELP: Final = (
-    "prepared-statement threshold passed to psycopg: a non-negative integer or "
-    + "'none' to disable prepared statements (e.g. behind older PgBouncer in "
-    + "transaction mode; default: psycopg/saver default 0)"
-)
-
 _FILTER_HELP: Final = (
     "only threads whose latest root checkpoint's metadata contains this non-empty JSON "
     + """object, e.g. '{"tenant": "a"}' (default: every idle thread)"""
@@ -239,32 +233,6 @@ def parse_duration(raw: str) -> timedelta:
     except OverflowError as e:
         msg = f"invalid duration {raw!r}: duration is out of range"
         raise ValueError(msg) from e
-
-
-def _parse_prepare_threshold(raw: str) -> int | None:
-    """Parse ``--prepare-threshold`` as ``'none'`` or a non-negative integer."""
-    text = raw.strip().lower()
-    if text == "none":
-        return None
-    if text.isascii() and text.isdigit():
-        return int(text)
-    msg = (
-        f"invalid --prepare-threshold value {raw!r}: "
-        + "expected 'none' or a non-negative integer"
-    )
-    raise ValueError(msg)
-
-
-def _conn_kwargs_from_args(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> dict[str, Any] | None:
-    if args.prepare_threshold is None:
-        return None
-    try:
-        threshold = _parse_prepare_threshold(args.prepare_threshold)
-    except ValueError as e:
-        parser.error(str(e))
-    return {"prepare_threshold": threshold}
 
 
 # Far more than metadata needs. The depth Python's parser and Postgres each give up at depends
@@ -1177,19 +1145,14 @@ def _prog_name() -> str | None:
 
 def _add_common_args(parser: argparse.ArgumentParser, *, json_help: str) -> None:
     parser.add_argument("conninfo", nargs="?", default="", help=_CONNINFO_HELP)
-    parser.add_argument(
-        "--prepare-threshold",
-        default=None,
-        metavar="{N|none}",
-        help=_PREPARE_THRESHOLD_HELP,
-    )
+    _console.add_prepare_threshold(parser)
     parser.add_argument("--json", action="store_true", dest="as_json", help=json_help)
 
 
 def _build_parser() -> tuple[
     argparse.ArgumentParser, argparse.ArgumentParser, argparse.ArgumentParser
 ]:
-    parser = argparse.ArgumentParser(
+    parser = _console.ArgumentParser(
         prog=_prog_name(),
         description=(
             "Operational CLI for Open Postgres Checkpointer: schema setup, "
@@ -1203,7 +1166,11 @@ def _build_parser() -> tuple[
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True, title="commands")
+    # typed as argparse's own parser, which the ``_add_*_parser`` functions take
+    subparsers = cast(
+        "argparse._SubParsersAction[argparse.ArgumentParser]",  # pyright: ignore[reportPrivateUsage]
+        parser.add_subparsers(dest="command", required=True, title="commands"),
+    )
 
     setup_parser = subparsers.add_parser(
         "setup",
@@ -1393,7 +1360,10 @@ def _add_bundle_parsers(
         ),
     )
     inspect_parser.add_argument(
-        "file", metavar="FILE", help="bundle to read, or '-' for stdin"
+        "file",
+        type=_console.not_a_conninfo,
+        metavar="FILE",
+        help="bundle to read, or '-' for stdin",
     )
     inspect_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="emit the report as JSON"
@@ -1456,12 +1426,7 @@ def _add_digest_parser(
         ),
     )
     parser.add_argument("conninfo", nargs="?", default="", help=_CONNINFO_HELP)
-    parser.add_argument(
-        "--prepare-threshold",
-        default=None,
-        metavar="{N|none}",
-        help=_PREPARE_THRESHOLD_HELP,
-    )
+    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--thread-id",
         action="append",
@@ -1808,7 +1773,7 @@ def _forward(
 
 
 def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) -> None:
-    conn_kwargs = _conn_kwargs_from_args(args, setup_parser)
+    conn_kwargs = _console.conn_kwargs_from_args(args, setup_parser)
     with _console.warnings_on_stderr("opc setup", _migrations.__name__):
         result = _run_async("setup", _setup(args.conninfo, conn_kwargs=conn_kwargs))
 
@@ -1834,7 +1799,7 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
     if args.max_threads is not None and args.max_threads < 1:
         sweep_parser.error("--max-threads must be at least 1")
     metadata_filter = _filter_from_args(args, sweep_parser)
-    conn_kwargs = _conn_kwargs_from_args(args, sweep_parser)
+    conn_kwargs = _console.conn_kwargs_from_args(args, sweep_parser)
 
     with _console.warnings_on_stderr("opc sweep", aio.__name__):
         summary = _run_async(
@@ -1864,7 +1829,7 @@ def _run_usage(args: argparse.Namespace) -> None:
             args.conninfo,
             thread_ids=args.thread_ids,
             top=args.top,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
         ),
     )
     text = json.dumps(report, indent=2) if args.as_json else _format_usage(report)
@@ -1918,7 +1883,7 @@ def _run_seed_heads(args: argparse.Namespace) -> None:
             max_threads=args.max_threads,
             after_thread=args.after_thread,
             dry_run=args.dry_run,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
         ),
     )
     if args.as_json:
@@ -1942,7 +1907,7 @@ def _run_export(args: argparse.Namespace) -> None:
                 thread_id=args.thread_id,
                 output=args.output,
                 force=args.force,
-                conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+                conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
             ),
         )
     text = (
@@ -1962,7 +1927,7 @@ def _run_import(args: argparse.Namespace) -> None:
                 args.conninfo,
                 source=args.input,
                 target_thread_id=args.target_thread_id,
-                conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+                conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
             ),
         )
     text = json.dumps(summary, indent=2) if args.as_json else summary["thread_id"]
@@ -1992,7 +1957,7 @@ def _run_verify(args: argparse.Namespace) -> None:
             thread_ids=args.thread_ids,
             after_thread=args.after_thread,
             max_threads=args.max_threads,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
         ),
     )
     text = (
@@ -2019,7 +1984,7 @@ def _run_digest(args: argparse.Namespace) -> None:
             thread_ids=args.thread_ids,
             after_thread=args.after_thread,
             max_threads=args.max_threads,
-            conn_kwargs=_conn_kwargs_from_args(args, args.parser),
+            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
         ),
     )
     if not complete:
@@ -2042,7 +2007,7 @@ def _run_archive(args: argparse.Namespace) -> None:
         output_dir=args.output_dir,
         metadata_filter=_filter_from_args(args, parser),
         max_threads=args.max_threads,
-        conn_kwargs=_conn_kwargs_from_args(args, parser),
+        conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     # names why a thread failed, which it can do on every run
     with _console.warnings_on_stderr("opc archive", archive.__name__):
@@ -2080,7 +2045,7 @@ def _run_thin(args: argparse.Namespace) -> None:
         metadata_filter=_filter_from_args(args, parser),
         max_threads=args.max_threads,
         after_thread=args.after_thread,
-        conn_kwargs=_conn_kwargs_from_args(args, parser),
+        conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     # names the threads that can fail again on every run
     with _console.warnings_on_stderr("opc thin", retention.__name__):
@@ -2117,7 +2082,7 @@ def _run_prune(args: argparse.Namespace) -> None:
         metadata_filter=_filter_from_args(args, parser),
         max_threads=args.max_threads,
         after_thread=args.after_thread,
-        conn_kwargs=_conn_kwargs_from_args(args, parser),
+        conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     # names the threads that will fail again on every run
     with _console.warnings_on_stderr("opc prune", age.__name__):
@@ -2132,7 +2097,7 @@ def _run_delete(args: argparse.Namespace) -> None:
     from open_postgres_checkpointer.ext import matching
 
     metadata_filter = _filter_from_args(args, args.parser)
-    conn_kwargs = _conn_kwargs_from_args(args, args.parser)
+    conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
     coro = (
         _delete(
             args.conninfo,
@@ -2182,7 +2147,9 @@ def _run_delete(args: argparse.Namespace) -> None:
 def _run_status(args: argparse.Namespace) -> None:
     status = _run_async(
         "status",
-        _status(args.conninfo, conn_kwargs=_conn_kwargs_from_args(args, args.parser)),
+        _status(
+            args.conninfo, conn_kwargs=_console.conn_kwargs_from_args(args, args.parser)
+        ),
     )
     text = (
         json.dumps(status.to_dict(), indent=2)
@@ -2217,7 +2184,7 @@ def _run_threads(args: argparse.Namespace) -> None:
             metadata_filter=_filter_from_args(args, parser),
             before=before,
             limit=args.limit,
-            conn_kwargs=_conn_kwargs_from_args(args, parser),
+            conn_kwargs=_console.conn_kwargs_from_args(args, parser),
         ),
     )
     if args.as_json:
