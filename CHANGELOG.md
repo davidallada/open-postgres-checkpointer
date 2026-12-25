@@ -12,7 +12,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   puts while it decodes a page of up to 100 checkpoints. It lets them go first about every 5 ms, or
   after each checkpoint that takes longer.
 - `opc sweep` ends with exit code 1 when an operator cancels its statement with `pg_cancel_backend`, as
-  the other commands do. Once it had deleted a thread of the batch, it went on with the next batch.
+  the other commands do. Once it had deleted a thread of the batch, it went on with the next batch. On a
+  server whose `lc_messages` is not English, a `statement_timeout` now ends it too, as only the message
+  tells the two apart.
 - `max_threads` of `ext.aarchive_expired` and `ext.archive_expired`, and `--max-threads` of `opc archive`,
   now count archived threads only. **This changes what they mean:** they also counted the threads a call
   kept. A thread that something writes to during each export, or whose head row stays locked, is kept every

@@ -867,8 +867,11 @@ Bound each invocation with `--max-threads` so a large backlog drains steadily ac
 the threads a run deletes, not how long it takes: one that is locked or fails does not count, since
 it stays the longest idle, and enough of them would keep every run from reaching another thread. The exit
 code stays 0, and a thread whose delete ran into the server's `statement_timeout` or `lock_timeout`, or
-that a foreign key of a table of your own refers to, is named on stderr. Pass `--prepare-threshold none` if the job connects through an older PgBouncer in
-transaction mode:
+that a foreign key of a table of your own refers to, is named on stderr. A cancel with
+`pg_cancel_backend` ends the run with exit code 1 and no summary. So does a `statement_timeout` on a
+server whose `lc_messages` is not English, since only the message tells it from a cancel. The threads
+deleted before it stay deleted. Pass `--prepare-threshold none` if the job connects through an older
+PgBouncer in transaction mode:
 
 ```yaml
 apiVersion: batch/v1

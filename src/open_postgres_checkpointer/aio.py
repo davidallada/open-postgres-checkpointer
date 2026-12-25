@@ -1918,6 +1918,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         adds every thread it reports. With None the next pass can pick them again, so one that
         deleted none raises the first error it logged. With a set, `pg_cancel_backend` is
         raised also after a delete: the next pass would go on with what an operator stopped.
+        So is a statement timeout where `lc_messages` translates it, as the two then look alike.
         """
         raise_first = left_alone is None
         if left_alone is None:
@@ -1996,7 +1997,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 len(swept),
                 exc_info=True,
             )
-            # not a timeout: the loop above goes on after one
+            # a cancel, or a timeout whose translated message `timed_out` does not know
             if not raise_first and isinstance(e, QueryCanceled):
                 raise
             more = True

@@ -25,6 +25,7 @@ from open_postgres_checkpointer.cli import _sweep
 
 from ._lifecycle import (
     backdate,
+    cancel_a_delete_once,
     config,
     execute,
     fail_checkpoint_deletes,
@@ -331,21 +332,7 @@ async def test_a_bulk_command_ends_when_its_statement_is_cancelled(
         """UPDATE checkpoints
            SET checkpoint = checkpoint || '{"ts": "2020-01-01T00:00:00+00:00"}'""",
     )
-    await execute(db, "CREATE SEQUENCE deletes")
-    await execute(
-        db,
-        """CREATE FUNCTION cancel_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-               IF nextval('deletes') = 1 THEN
-                   PERFORM pg_cancel_backend(pg_backend_pid()), pg_sleep(30);
-               END IF;
-               RETURN OLD;
-           END $$""",
-    )
-    await execute(
-        db,
-        """CREATE TRIGGER cancel_once BEFORE DELETE ON checkpoints FOR EACH ROW
-           WHEN (OLD.thread_id = 't2') EXECUTE FUNCTION cancel_once()""",
-    )
+    await cancel_a_delete_once(db, "t2")
     if command[0] == "archive":
         command = (*command, f"--output-dir={tmp_path}")
 
