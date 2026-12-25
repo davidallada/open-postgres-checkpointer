@@ -90,6 +90,7 @@ import warnings
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
@@ -325,27 +326,27 @@ class _ListedPages:
 
     def __init__(self, executor: ThreadPoolExecutor) -> None:
         self._executor = executor
-        self._pages: deque[
-            tuple[Iterator[CheckpointTuple], Future[list[CheckpointTuple]]]
-        ] = deque()
+        self._pages: deque[Callable[[], bool]] = deque()  # each decodes its next step
         self._decoded: list[CheckpointTuple] = []  # of the first page
 
     def decode(self, page: Iterator[CheckpointTuple]) -> Future[list[CheckpointTuple]]:
-        """Queue ``page``: the future has all its tuples, or what decoding it raised."""
+        """Queue ``page``: the future has all its tuples, or what decoding it raised.
+
+        A serializer sees the caller's context variables, such as a cipher its tenant's key.
+        """
         done: Future[list[CheckpointTuple]] = Future()
-        self._executor.submit(self._add, page, done)
+        context = copy_context()
+        self._executor.submit(self._add, lambda: context.run(self._step, page, done))
         return done
 
-    def _add(
-        self, page: Iterator[CheckpointTuple], done: Future[list[CheckpointTuple]]
-    ) -> None:
-        self._pages.append((page, done))
+    def _add(self, step: Callable[[], bool]) -> None:
+        self._pages.append(step)
         if len(self._pages) == 1:
             self._run()
 
     def _run(self) -> None:
         while self._pages:
-            if self._step(*self._pages[0]):
+            if self._pages[0]():
                 self._pages.popleft()
                 self._decoded = []
             if self._pages:

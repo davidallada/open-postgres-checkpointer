@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import gc
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -42,3 +44,20 @@ def test_a_page_that_fails_to_decode_is_freed_at_once() -> None:
     del value, done
 
     assert freed() is None
+
+
+def test_every_step_of_a_page_sees_the_callers_context_variables() -> None:
+    """A cipher may read its tenant's key from one."""
+    tenant = ContextVar("tenant", default="no tenant")
+
+    def page() -> Iterator[Any]:
+        yield tenant.get()
+        time.sleep(0.01)  # longer than a step
+        yield tenant.get()
+        yield tenant.get()
+
+    tenant.set("a")
+    with ThreadPoolExecutor(1) as executor:
+        done = _ListedPages(executor).decode(page())
+        tenant.set("b")
+        assert done.result() == ["a", "a", "a"]
