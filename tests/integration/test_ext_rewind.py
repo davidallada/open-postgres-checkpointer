@@ -56,6 +56,7 @@ from ._lifecycle import (
     read_config,
     root_ids,
     run_turns,
+    set_default_isolation,
     step_value,
     user_message,
     wait_for_lock,
@@ -633,6 +634,35 @@ async def test_a_subgraph_put_that_commits_first_is_deleted_by_the_rewind(
 
     assert report.subgraph_checkpoints == 1
     assert await namespaces(db, "t") == {""}
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["rewind", "dry-run"])
+async def test_a_rewind_on_a_repeatable_read_database_sees_what_it_waited_for(
+    ours: AsyncOpenPostgresCheckpointer, db: str, dry_run: bool
+) -> None:
+    """It waits for the subgraph put, and needs a snapshot taken after that wait, which only
+    READ COMMITTED gives; a database may default to another level."""
+    await grow(ours, "t", 3)
+    await set_default_isolation(db, "repeatable read")
+    await install_barrier(db, "checkpoints", "t")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db) as rewinder,
+        barrier(db) as held,
+    ):
+        put = asyncio.create_task(
+            put_values(ours, "t", "c03s", {"m": messages(3)}, ns="child")
+        )
+        await held.reached()
+        rewind = asyncio.create_task(
+            arewind_thread(rewinder, config("t", "c02"), dry_run=dry_run)
+        )
+        await held.reached(waiting=2)
+        await held.release()
+        await put
+        report = await rewind
+
+    assert report.subgraph_checkpoints == 1
+    assert await namespaces(db, "t") == ({"", "child"} if dry_run else {""})
 
 
 @pytest.mark.parametrize("name", ["plain", "delta", "own-history-subgraph"])

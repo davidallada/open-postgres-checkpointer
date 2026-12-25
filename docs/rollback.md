@@ -66,7 +66,9 @@ as the row upstream's saver would have written, and deletes the side rows naming
 
 3. **Deploy upstream's saver.** It reads every thread again. The switch stays set, so patching
    cannot be turned back on for this database, unless you [drop our tables](#dropping-our-tables) and
-   run `setup()` again, which turns it back on.
+   run `setup()` again, which turns it back on. A thread with a plain channel whose value is text with a
+   NUL character, `NaN` or an infinity can be read but not continued: upstream's saver cannot store such
+   a value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
 
 ## Dropping our tables
 

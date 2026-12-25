@@ -28,7 +28,7 @@ from psycopg import (
     OperationalError,
     sql,
 )
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.conninfo import make_conninfo
 from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg_pool import AsyncConnectionPool
 
@@ -77,6 +77,7 @@ from ._lifecycle import (
     read_config,
     root_ids,
     run_turns,
+    set_default_isolation,
     tagged,
     user_message,
     wait_for_lock,
@@ -608,15 +609,6 @@ async def test_a_write_committing_after_the_sweeps_snapshot_but_before_its_lock_
     assert await head_row(db, "t") is None
 
 
-async def _repeatable_read_by_default(db: str) -> None:
-    await execute(
-        db,
-        sql.SQL(
-            "ALTER DATABASE {} SET default_transaction_isolation = 'repeatable read'"
-        ).format(sql.Identifier(conninfo_to_dict(db)["dbname"])),  # pyright: ignore[reportArgumentType]
-    )
-
-
 async def _archive(saver: AsyncOpenPostgresCheckpointer) -> None:
     async def write(_thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
         async for _ in chunks:
@@ -641,7 +633,7 @@ async def test_expiry_on_a_repeatable_read_database_leaves_no_rows_without_a_hea
     """The delete needs a snapshot newer than its lock's, which only READ COMMITTED gives;
     a database may default to another level, and the delete must not inherit it."""
     await put_checkpoint(ours, config("t"), "01")
-    await _repeatable_read_by_default(db)
+    await set_default_isolation(db, "repeatable read")
     async with _sweeper_held_before_its_lock(db) as (sweeper, held):
         expiring = asyncio.create_task(expire(sweeper))
         await held.reached()  # past its snapshot, the head row not yet locked
@@ -975,7 +967,7 @@ async def test_writes_racing_a_delete_on_a_repeatable_read_database_are_deleted_
     were uncommitted."""
     await put_checkpoint(ours, config("t"), "01")
     await install_barrier(db, "checkpoint_writes", "t")
-    await _repeatable_read_by_default(db)
+    await set_default_isolation(db, "repeatable read")
     async with (
         AsyncOpenPostgresCheckpointer.from_conn_string(db) as deleter,
         barrier(db) as held,
