@@ -781,10 +781,44 @@ threads, and exits with 1 when a check fails:
 | `FAIL` | a migration ledger missing, behind or ahead; a table, sequence or primary key gone; a foreign key of `opc_blob_patch` gone or changed; `opc_blob_patch_base` or `opc_checkpoints_root_latest` missing or invalid | 1 |
 | `note` | patching switched off by `rehydrate`; a table with rows and no planner statistics; one of upstream's `*_thread_id_idx` indexes missing or invalid, or another invalid index | 0 |
 
-Where one statement repairs a finding, its message gives it. Adding a foreign key back blocks writes
-while Postgres checks the rows, and is refused while a patch names a value that is gone. Restoring
-`checkpoint_blobs` after a `DROP TABLE ... CASCADE` does not bring these keys back, so run
-`opc status` again after a restore.
+Where a repair is SQL, the finding's message gives it. Adding a foreign key back blocks writes
+while Postgres checks the rows. Restoring `checkpoint_blobs` after a `DROP TABLE ... CASCADE` does
+not bring these keys back, so run `opc status` again after a restore.
+
+#### Repairing after the foreign keys were lost
+
+Without the keys, a prune or a delete removes values and leaves their `opc_blob_patch` rows. Postgres
+then refuses to add the key, `opc verify` reports `side-row-no-value`, `opc delete` does not remove
+the rows and `rehydrate` does not finish. The leftover rows have to go first. The delete below cannot
+be undone, and a patch without its row can never be read again, so stop the savers and check:
+
+1. **The two tables belong together.** If your path spans two schemas, name the schema in every
+   statement here, and see
+   [Repairing tables split over two schemas](#repairing-tables-split-over-two-schemas) first: beside
+   another `checkpoint_blobs`, every row looks like a leftover.
+2. **`checkpoint_blobs` is whole.** After a restore, bring back every missing row of it before you go on.
+3. **Your role sees every row.** Row level security that hides rows of `checkpoint_blobs` makes their
+   patches look like leftovers.
+
+```sql
+SELECT count(*) AS patches, count(*) FILTER (WHERE b.thread_id IS NULL) AS leftovers
+FROM opc_blob_patch p LEFT JOIN checkpoint_blobs b
+    USING (thread_id, checkpoint_ns, channel, version);
+```
+
+`leftovers` should be about what was pruned or deleted since the keys were lost. If it is all or nearly
+all of `patches`, stop: one of the three points does not hold. Otherwise delete them and run the
+`ALTER TABLE` statements of `opc status`:
+
+```sql
+DELETE FROM opc_blob_patch p WHERE NOT EXISTS (
+    SELECT 1 FROM checkpoint_blobs b WHERE b.thread_id = p.thread_id
+    AND b.checkpoint_ns = p.checkpoint_ns AND b.channel = p.channel AND b.version = p.version);
+```
+
+**This does not repair a patch whose base is gone** (`missing-base` in `opc verify`): the value is still
+there and cannot be read, and Postgres goes on refusing the base's key. Restore the base. Or delete the
+thread, then its leftover rows as above, and only then import a backup or a bundle of it.
 
 `opc status` does not check that the role has the privileges the saver needs. The rest of the output is each table's
 estimated and dead rows, and the bytes in its rows, indexes and TOAST. A `?` is a number the server
@@ -973,10 +1007,11 @@ command: ["opc", "archive", "--older-than", "90d", "--output-dir", "/archive", "
   thread's file, and `opc inspect FILE` names the thread. Only the owner can read them (mode `0600`):
   they hold the messages in the clear.
 - **Failures.** A thread with a value that cannot be read or that an import would refuse (1 GiB),
-  whose delete collided with another transaction, or whose export or delete ran into the server's
-  `statement_timeout` or `lock_timeout`, is left whole and listed under `failed`; the exit code stays 0,
-  and the thread does not count towards `--max-threads`. A full disk ends the
-  run with exit code 1; the threads archived before it stay archived.
+  whose file lacks a stored row because an index is damaged, whose delete collided with another transaction or was refused by a foreign key, or whose export or
+  delete ran into the server's `statement_timeout` or `lock_timeout`, is left whole and listed under
+  `failed`, with the reason on stderr; the exit code stays 0, and the thread does not count towards
+  `--max-threads`. A full disk ends the run with exit code 1; the threads archived before it stay
+  archived.
 - **After a crash** there may be a `.bundle.partial` file, which is not an archive, or a `.bundle`
   whose thread still exists. The next run writes that thread another file.
 - `--filter` takes one non-empty JSON object, matched against the metadata of each thread's latest root
@@ -1069,7 +1104,11 @@ or pending write, and a kind:
   problems it had found.
 - **Exit code 1** also means that the check itself failed, for example to connect; then the reason is on
   stderr and no report is printed.
-- **Repair.** There is none: restore the thread from a backup or a bundle, or delete it.
+- **Repair.** For `side-row-no-value`, see
+  [Repairing after the foreign keys were lost](#repairing-after-the-foreign-keys-were-lost). For the
+  other kinds there is none: restore the thread from a backup or a bundle, or delete it. A delete
+  removes a thread's `opc_blob_patch` rows through the foreign keys: where `opc status` reports those
+  missing, that section has the order of the steps.
 
 From Python, `ext.averify` (or `verify` for the sync saver) checks up to `max_threads` threads per call:
 

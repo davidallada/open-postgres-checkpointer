@@ -21,6 +21,7 @@ from psycopg.errors import QueryCanceled
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     OpenPostgresCheckpointer,
+    PatchError,
 )
 from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.ext import (
@@ -29,16 +30,19 @@ from open_postgres_checkpointer.ext import (
     aexport_thread,
     aimport_thread_stream,
     archive_expired,
+    athread_digest,
     portability,
 )
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
+    LEFTOVER_SIDE_ROWS,
     META,
     backdate,
     big_graph,
     config,
     counts,
+    duplicate_a_row,
     execute,
     fail_checkpoint_deletes,
     fetch,
@@ -47,6 +51,7 @@ from ._lifecycle import (
     put_checkpoint,
     read_back,
     read_config,
+    restore_blobs_table,
     root_ids,
     run_turns,
     tagged,
@@ -428,6 +433,29 @@ async def test_a_failed_delete_and_an_unreadable_thread_are_counted_and_the_pass
     assert sorted(report.failed) == ["damaged", "locked"]
     assert store.discarded == ["locked"]
     assert len(await root_ids(db, "damaged")) == len(await root_ids(db, "locked")) == 2
+
+
+@pytest.mark.parametrize("sqlstate", ["23503", "23001"], ids=["fk", "restrict"])
+async def test_a_thread_an_applications_key_holds_fails_alone_with_its_reason(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    caplog: pytest.LogCaptureFixture,
+    sqlstate: str,
+) -> None:
+    """A key to ``checkpoints`` of the application's own: Postgres 18 raises 23001 for
+    ``ON DELETE RESTRICT``."""
+    for thread in ("held", "good"):  # "held" is the longest idle
+        await grow(ours, thread, 2)
+        await backdate(db, thread)
+    await fail_checkpoint_deletes(db, "held", sqlstate)
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport(("good",), (), ("held",), more=False)
+    assert store.discarded == ["held"]
+    assert "thread 'held' was not archived: injected" in caplog.text
+    assert len(await root_ids(db, "held")) == 2
 
 
 @pytest.mark.parametrize("how", ["raises", "stops early"])
@@ -860,3 +888,126 @@ async def test_opc_archive_leaves_no_file_of_a_failed_export(
     assert summary["failed"] == ["t"]
     assert list(tmp_path.iterdir()) == []
     assert len(await root_ids(db, "t")) == 2
+
+
+async def test_a_thread_with_leftover_side_rows_is_archived(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """``checkpoint_blobs`` restored without our keys, then pruned."""
+    await grow(ours, "t", 5)
+    await restore_blobs_table(db)
+    await ours.aprune(["t"])
+    ((leftovers,),) = await fetch(db, LEFTOVER_SIDE_ROWS)
+    assert leftovers > 0
+    digest = await athread_digest(ours, "t")
+    await backdate(db, "t")
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport(("t",), (), (), more=False)
+    await aimport_thread_stream(ours, [store.bundles["t"]], target_thread_id="back")
+    assert await athread_digest(ours, "back") == digest is not None
+
+
+@pytest.mark.parametrize("damaged", portability._STREAM_TABLES, ids=lambda t: t.key[-1])
+@pytest.mark.parametrize("by_key", [True, False], ids=["read-by-key", "scan"])
+async def test_a_thread_with_a_row_that_a_damaged_index_misses_is_kept(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    damaged: portability._StreamTable,
+    by_key: bool,
+) -> None:
+    """As a change of the server's collation leaves the primary keys. The export's scan of
+    the thread, or its read of a row the scan found, goes by such an index."""
+    last = await grow(ours, "t", 2)
+    await ours.aput_writes(last, [("m", "w")], "task")
+    before = await counts(db, "t")
+    await backdate(db, "t")
+    fetch_batch, key_batches = portability._fetch_batch, portability._key_batches
+
+    async def fetch_less(cur: Any, table: Any, thread: str, batch: Any) -> Any:
+        rows = await fetch_batch(cur, table, thread, batch)
+        if table.rows_sql == damaged.rows_sql:
+            del rows[tuple(batch[-1][c] for c in table.key)]
+        return rows
+
+    async def scan_less(conn: Any, table: Any, thread: str) -> Any:
+        async for batch in key_batches(conn, table, thread):
+            less = batch[:-1] if table.rows_sql == damaged.rows_sql else batch
+            if less:
+                yield less
+
+    if by_key:
+        monkeypatch.setattr(portability, "_fetch_batch", fetch_less)
+    else:
+        monkeypatch.setattr(portability, "_key_batches", scan_less)
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport((), (), ("t",), more=False)
+    assert await counts(db, "t") == before
+    if by_key:
+        assert "is not found by its key" in caplog.text
+        with pytest.raises(PatchError, match="is not found by its key"):
+            await athread_digest(ours, "t")
+    else:
+        assert "its bundle holds 4 of 5 stored rows" in caplog.text
+        assert store.discarded == ["t"]
+
+
+async def test_a_thread_with_two_rows_of_one_key_is_kept(
+    ours: AsyncOpenPostgresCheckpointer,
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A damaged unique index lets the second one in. In two batches, each read by key finds
+    the same row: the bundle has the right number of rows, and an import refuses it."""
+    await grow(ours, "t", 2)
+    await duplicate_a_row(db, "checkpoints")
+    before = await counts(db, "t")
+    await backdate(db, "t")
+    monkeypatch.setattr(portability, "_STREAM_KEYS", 1)
+    store = Store()
+
+    report = await aarchive_expired(ours, HOUR, store.write, discard=store.discard)
+
+    assert report == ArchiveReport((), (), ("t",), more=False)
+    assert "has the key of another row" in caplog.text
+    assert await counts(db, "t") == before
+
+
+async def test_opc_archive_says_on_stderr_why_a_thread_was_not_archived(
+    ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
+) -> None:
+    for thread in ("damaged", "locked"):
+        await grow(ours, thread, 2)
+        await backdate(db, thread)
+    await execute(
+        db,
+        "UPDATE checkpoint_blobs SET type = 'opc:zstd:x', blob = 'x' WHERE thread_id = 'damaged'",
+    )
+    await fail_checkpoint_deletes(db, "locked", "40P01")
+
+    result = await asyncio.to_thread(
+        _opc,
+        "archive",
+        db,
+        "--older-than",
+        "1h",
+        "--output-dir",
+        str(tmp_path),
+        "--json",
+    )
+
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout)
+    assert set(summary) == {"archived", "kept", "failed", "more", "batches"}
+    assert sorted(summary["failed"]) == ["damaged", "locked"]
+    assert "opc archive: thread 'damaged' was not archived: " in result.stderr
+    assert "opc archive: thread 'locked' was not archived: injected" in result.stderr
+    assert "Traceback" not in result.stderr

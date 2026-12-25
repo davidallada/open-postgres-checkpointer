@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import uuid
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from psycopg import AsyncConnection, sql
 from psycopg.conninfo import make_conninfo
+from psycopg.errors import ForeignKeyViolation
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -21,13 +24,26 @@ from open_postgres_checkpointer import (
     _migrations,
 )
 from open_postgres_checkpointer._errors import PoolConfigError
-from open_postgres_checkpointer.ext import DatabaseStatus, aget_status, get_status
+from open_postgres_checkpointer.ext import (
+    DatabaseStatus,
+    aget_status,
+    averify,
+    get_status,
+)
 
-from ._lifecycle import execute, fetch, grow
+from ._lifecycle import (
+    LEFTOVER_SIDE_ROWS,
+    all_read_back,
+    execute,
+    fetch,
+    grow,
+    restore_blobs_table,
+)
 from .test_setup import _migrate_to
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from typing import LiteralString
 
     from open_postgres_checkpointer.ext import StatusFinding
 
@@ -178,15 +194,7 @@ async def test_a_restored_table_lost_the_foreign_keys_that_pointed_at_it(
     dropped one does not bring them back."""
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await grow(saver, "t", 5)
-    for statement in (
-        "CREATE TABLE backup (LIKE checkpoint_blobs INCLUDING ALL)",
-        "INSERT INTO backup SELECT * FROM checkpoint_blobs",
-        "DROP TABLE checkpoint_blobs CASCADE",
-        "ALTER TABLE backup RENAME TO checkpoint_blobs",
-        "ALTER INDEX backup_thread_id_idx RENAME TO checkpoint_blobs_thread_id_idx",
-        "ANALYZE",
-    ):
-        await execute(db, statement)
+    await restore_blobs_table(db)
     status = await _status(db)
     assert _found(status.failures) == [("foreign_key_missing", "opc_blob_patch")] * 2, (
         status.failures
@@ -199,6 +207,119 @@ async def test_a_restored_table_lost_the_foreign_keys_that_pointed_at_it(
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await saver.adelete_thread("t")
     assert await fetch(db, "SELECT count(*) FROM opc_blob_patch") == [(0,)]
+
+
+_SIDE_ROWS = "SELECT * FROM opc_blob_patch ORDER BY 1, 2, 3, 4"
+_ROWS_WITH_A_VALUE = """SELECT p.* FROM opc_blob_patch p
+    JOIN checkpoint_blobs b USING (thread_id, checkpoint_ns, channel, version)
+    ORDER BY 1, 2, 3, 4"""
+
+
+def _repair_guide() -> list[LiteralString]:
+    """The SQL of the guide's section on lost foreign keys: the count, then the delete."""
+    guide = Path(__file__).parents[2] / "docs" / "adoption.md"
+    _, _, section = guide.read_text().partition(
+        "#### Repairing after the foreign keys were lost\n"
+    )
+    statements = re.findall(r"```sql\n(.*?)```", section.partition("\n#")[0], re.DOTALL)
+    assert len(statements) == 2
+    return cast("list[LiteralString]", statements)
+
+
+async def test_the_advice_deletes_nothing_beside_another_schemas_values(
+    fresh_db: str,
+) -> None:
+    """Our database in ``public`` and upstream's new tables in a schema before it: beside
+    those, every patch looks like one that lost its value."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        await saver.setup()
+        await grow(saver, "t", 5)
+    patches = await fetch(fresh_db, _SIDE_ROWS)
+    assert patches
+    await execute(fresh_db, "CREATE SCHEMA tenant")
+    uri = make_conninfo(fresh_db, options="-c search_path=tenant,public")
+    for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+        await execute(
+            uri,
+            sql.SQL("CREATE TABLE tenant.{0} (LIKE public.{0} INCLUDING ALL)").format(
+                sql.Identifier(table)
+            ),
+        )
+    findings = [
+        f for f in (await _status(uri)).failures if f.code == "foreign_key_missing"
+    ]
+    assert findings
+
+    for finding in findings:
+        with pytest.raises(ForeignKeyViolation):
+            await _repair(uri, finding)
+
+    assert await fetch(fresh_db, _SIDE_ROWS) == patches
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        assert await all_read_back(saver, "t") == 5
+
+
+@pytest.mark.parametrize("schema", ["public", "My App"])
+async def test_the_guide_repairs_a_database_pruned_after_the_keys_were_lost(
+    fresh_db: str, schema: str
+) -> None:
+    """The prune cascades to no side row, so Postgres refuses the key until they are
+    deleted. The guide's statements, run as they stand, delete those and no other."""
+    await execute(
+        fresh_db,
+        sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)),
+    )
+    escaped = schema.replace(" ", "\\ ")
+    uri = make_conninfo(fresh_db, options=f'-c search_path="{escaped}"')
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        await saver.setup()
+        await grow(saver, "pruned", 5)
+        await grow(saver, "kept", 5)
+        await restore_blobs_table(uri)
+        await saver.aprune(["pruned"])
+    ((leftovers,),) = await fetch(uri, LEFTOVER_SIDE_ROWS)
+    assert leftovers > 0
+    with_a_value = await fetch(uri, _ROWS_WITH_A_VALUE)
+    assert with_a_value
+    status = await _status(uri)
+    assert _found(status.failures) == [("foreign_key_missing", "opc_blob_patch")] * 2
+
+    count, delete = _repair_guide()
+    assert await fetch(uri, count) == [(leftovers + len(with_a_value), leftovers)]
+    await execute(uri, delete)
+    for finding in status.failures:
+        await _repair(uri, finding)
+
+    assert (await _status(uri)).ok
+    assert await fetch(uri, _SIDE_ROWS) == with_a_value
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
+        assert not (await averify(saver)).problems
+        assert await all_read_back(saver, "pruned") == 1
+        assert await all_read_back(saver, "kept") == 5
+
+
+async def test_the_advice_does_not_repair_a_patch_whose_base_is_gone(db: str) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 5)
+    await restore_blobs_table(db)
+    await execute(
+        db,
+        """DELETE FROM checkpoint_blobs
+           WHERE version IN (SELECT base_version FROM opc_blob_patch)""",
+    )
+    patches = await fetch(db, _SIDE_ROWS)
+    assert patches
+
+    findings = (await _status(db)).failures
+
+    async def repair_all() -> None:
+        for finding in findings:
+            await _repair(db, finding)
+
+    with pytest.raises(ForeignKeyViolation):
+        await repair_all()
+
+    assert await fetch(db, _SIDE_ROWS) == patches
 
 
 _BASE_KEY = (

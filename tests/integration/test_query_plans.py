@@ -620,6 +620,45 @@ async def test_a_streamed_export_reads_a_never_analysed_thread_once(
     assert rows_read(rows, "checkpoint_blobs") == len(batch)
 
 
+def _most_rows(plan: dict[str, Any]) -> int:
+    """The most rows a node of the plan passed on, over all its loops."""
+    own = plan["Actual Rows"] * plan["Actual Loops"]
+    return max(own, *(_most_rows(p) for p in plan.get("Plans", [])), 0)
+
+
+@pytest.mark.parametrize("analyse", [False, True], ids=["never-analysed", "analysed"])
+async def test_a_streamed_export_reads_the_checkpoints_once_for_all_leftover_patch_rows(
+    db: str, *, analyse: bool
+) -> None:
+    """Whether a checkpoint names a patch row without a value is asked of the set of all
+    named versions. Asked row by row, the work grows with the thread's square."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await _never_analyse(conn)
+        await _long_thread_among_many(conn, analyse=analyse)
+        # below what the planner expects the set to take, as a long thread's is
+        await conn.execute("SET work_mem = '64kB'")
+        query = "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + (
+            ext_sql.STREAM_BLOB_KEYS_SQL
+        )
+        plans: list[dict[str, Any]] = []
+        for _ in range(2):
+            cur = await conn.execute(query, {"thread_id": "t"})
+            row = await cur.fetchone()
+            assert row is not None
+            plans.append(row[0][0]["Plan"])
+            # without the foreign keys' triggers, so the patch rows outlive their values
+            await conn.execute("SET session_replication_role = replica")
+            await conn.execute(
+                "DELETE FROM checkpoint_blobs WHERE thread_id = 't' AND version > '000001'"
+            )
+
+    whole, leftovers = plans
+    assert rows_read(whole, "checkpoints") == 0  # no patch row lacks its value
+    assert rows_read(leftovers, "checkpoints") <= _CHAIN + _SUBGRAPH
+    assert _most_rows(leftovers) <= 3 * _CHAIN
+    assert _join_filter_removed(leftovers) == 0
+
+
 async def _never_analyse(conn: AsyncConnection[Any]) -> None:
     """Keep autovacuum from giving the tables the reads join any planner statistics."""
     for table in (

@@ -21,6 +21,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([ADR-0083](docs/adr/0083-sync-calls-on-the-async-saver.md)).
 - `OpenPostgresCheckpointer(pool)`, the form `PostgresSaver` takes, raises a `TypeError` that names
   `from_conn_string`. It named two missing internal arguments.
+- `ext.aexport_thread_stream`, `opc export` and `opc archive` leave out an `opc_blob_patch` row whose
+  value is gone, as a restore without the foreign keys and a later prune leave it. The export raised
+  `KeyError`, and `opc archive` failed on that thread on every run. A value that a checkpoint still names
+  is refused with a `PatchError` instead: it is lost, not left over. The export error for a pending
+  write that does not decompress now names the thread, checkpoint and task.
+- `opc archive` and `ext.aarchive_expired` keep a thread, in `failed`, when its bundle does not hold every
+  row they would delete. A damaged index, as after a change of the server's collation, could hide
+  checkpoints and pending writes from the export, and the thread was deleted all the same. `opc export`,
+  `ext.aexport_thread_stream` and `ext.athread_digest` raise `PatchError` for a row they find in the
+  thread but not by its key, and for two rows with one key, which such an index can let in.
+- The adoption guide says how to repair a missing foreign key of `opc_blob_patch` that Postgres refuses
+  to add because values are gone, and `opc status` points there.
+- `ext.aarchive_expired` logs why a thread failed, and `opc archive` prints it to stderr.
+- `ext.aarchive_expired` and `opc archive` go on past a thread that an application's `ON DELETE RESTRICT`
+  key holds on Postgres 18, and list it in `failed`. `RestrictViolation` ended the call, and every run
+  left another bundle of a thread that still existed
+  ([ADR-0087](docs/adr/0087-bulk-commands-go-on-past-a-thread.md)).
 - `adelete_for_runs` no longer deletes the state a `checkpointer=True` subgraph goes on from. When no later
   run had called the subgraph, its next call began from nothing, and one already going on from it could lose
   its older `DeltaChannel` values. The subgraph's newest checkpoint now stays while the thread's newest

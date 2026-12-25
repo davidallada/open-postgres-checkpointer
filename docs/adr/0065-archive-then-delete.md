@@ -25,11 +25,12 @@ touches the head row, so it can commit a row between any check and the delete th
    goes through the import's own reader on the way: this saver can store a value an import refuses,
    and then the bundle must not become the only copy. `write` must have come to the bundle's end.
 3. In one transaction, take the sweep's lock and delete the thread with a statement that returns the
-   `xmin` of each row it deleted. Unless those are the ones step 1 read, roll back, keep the thread
-   and call the caller's `discard`.
+   `xmin` of each row it deleted. Unless those are the ones step 1 read, and as many as the bundle has
+   rows, roll back, keep the thread and call the caller's `discard`.
 
-Every row deleted was then there before the export and unchanged since, so the bundle holds it. The
-delete is a statement of its own, `ARCHIVE_DELETE_SQL`, that repeats `SWEEP_DELETE_SQL`'s rule for a
+Every row deleted was then there before the export and unchanged since. The number shows that the bundle
+holds it: a damaged index, as after a change of the server's collation, can hide a row from the export and
+not from the delete. The delete is a statement of its own, `ARCHIVE_DELETE_SQL`, that repeats `SWEEP_DELETE_SQL`'s rule for a
 root checkpoint newer than the head.
 
 After an error that leaves the commit in doubt, a lost connection say, the bundle is not discarded: it

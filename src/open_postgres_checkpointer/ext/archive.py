@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import aclosing, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
-from psycopg.errors import DeadlockDetected, ForeignKeyViolation, SerializationFailure
 from psycopg.rows import DictRow, tuple_row
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import (
+    CONFLICTS,
+    REFERENCED,
     CheckpointerError,
     PatchError,
     timed_out,
@@ -46,6 +48,9 @@ if TYPE_CHECKING:
 
     class _Discard(Protocol):
         async def __call__(self, thread_id: str, /) -> None: ...
+
+
+_log = logging.getLogger(__name__)
 
 
 class _UnimportableError(CheckpointerError):
@@ -85,10 +90,12 @@ class ArchiveReport:
     (the thread was deleted, for example), or a root checkpoint is newer than the head
     (`langgraph-checkpoint-postgres` wrote it)."""
     failed: tuple[str, ...]
-    """Threads left whole because a stored value could not be read (`PatchError`), an import
+    """Threads left whole because a stored value could not be read or the bundle lacks a
+    stored row, as with a damaged index (`PatchError`), an import
     would refuse the bundle (a value of 1 GiB), the delete failed with
-    `ForeignKeyViolation`, `SerializationFailure` or `DeadlockDetected`, or the export or the
-    delete ran into the server's `statement_timeout` or `lock_timeout`."""
+    `ForeignKeyViolation`, `RestrictViolation`, `SerializationFailure` or `DeadlockDetected`,
+    or the export or the delete ran into the server's `statement_timeout` or
+    `lock_timeout`."""
     more: bool
     """Whether idle threads are left that this call did not try."""
 
@@ -210,6 +217,7 @@ async def _archive_expired(
         # 1. The rows as they are before the export: its snapshot is later, so a row
         # written in between is in the bundle but not here, and the thread is kept.
         rows: str | None = ""  # no thread's: only refreshes the head row
+        exported = 0
         try:
             if not candidate["has_newer_root"]:
                 with _thread_timeouts():
@@ -217,23 +225,24 @@ async def _archive_expired(
                         _ext_sql.ARCHIVE_ROWS_SQL, {"thread_id": thread_id}
                     )
             # 2. The bundle.
-            if rows and not await _write_bundle(saver, thread_id, write):
-                rows = None  # deleted since: at most its head row is left
-        except (PatchError, _UnimportableError, _ThreadTimeoutError):
+            if rows:
+                exported = await _write_bundle(saver, thread_id, write)
+                if not exported:
+                    rows = None  # deleted since: at most its head row is left
+        except (PatchError, _UnimportableError, _ThreadTimeoutError) as e:
+            _log_failed(thread_id, e)
             failed.append(thread_id)
             continue
         # 3. The delete. Only these errors say it surely did not commit; after any other
         # the bundle may be the last copy, so it stays.
         try:
             with _thread_timeouts():
-                deleted = await _delete_unchanged(saver, candidate, idle_for, rows)
-        except (
-            ForeignKeyViolation,
-            SerializationFailure,
-            DeadlockDetected,
-            _ThreadTimeoutError,
-        ):
+                deleted = await _delete_unchanged(
+                    saver, candidate, idle_for, rows, exported
+                )
+        except (*CONFLICTS, *REFERENCED, _ThreadTimeoutError, PatchError) as e:
             deleted = False
+            _log_failed(thread_id, e)
             failed.append(thread_id)
         else:
             if not deleted:
@@ -251,12 +260,17 @@ async def _archive_expired(
     )
 
 
+def _log_failed(thread_id: str, error: Exception) -> None:
+    # it can fail on every call, and the report names only the thread
+    _log.warning("thread %r was not archived: %s", thread_id, error)
+
+
 async def _write_bundle(
     saver: AsyncOpenPostgresCheckpointer, thread_id: str, write: _Write
-) -> bool:
-    """Pass the thread's bundle to ``write``; raise unless it read all of it. ``False``, and
-    no call to ``write``, when the thread has no rows."""
-    whole = False
+) -> int:
+    """Pass the thread's bundle to ``write``; raise unless it read all of it. Returns how many
+    rows the bundle holds: 0, and no call to ``write``, when the thread has none."""
+    exported = 0
     source = aexport_thread_stream(saver, thread_id)
 
     async def read() -> bytes | None:
@@ -264,7 +278,7 @@ async def _write_bundle(
             return await anext(source, None)
 
     async def bundle(first: bytes) -> AsyncGenerator[bytes]:
-        nonlocal whole
+        nonlocal exported
         reader = _StreamReader()
         async with aclosing(source):
             chunk: bytes | None = first
@@ -273,17 +287,17 @@ async def _write_bundle(
                 yield chunk
                 chunk = await read()
         await _read_back(reader, None)
-        whole = True
+        exported = reader.row_count
 
     async with aclosing(source):
         first = await read()
         if first is None:
-            return False
+            return 0
         async with aclosing(bundle(first)) as chunks:
             await write(thread_id, chunks)
-    if not whole:
+    if not exported:
         raise _not_whole(thread_id)
-    return True
+    return exported
 
 
 async def _read_back(reader: _StreamReader, chunk: bytes | None) -> None:
@@ -313,8 +327,10 @@ async def _delete_unchanged(
     candidate: DictRow,
     idle_for: timedelta,
     rows: str | None,
+    exported: int,
 ) -> bool:
-    """Delete the thread if its rows are still ``rows``; whether it was deleted."""
+    """Delete the thread if its rows are still ``rows``; whether it was deleted. Raises
+    ``PatchError`` when these are not the ``exported`` rows its bundle holds."""
     params = {
         "thread_id": candidate["thread_id"],
         "seq": candidate["seq"],
@@ -335,8 +351,16 @@ async def _delete_unchanged(
                 return False  # a writer holds the head row, or moved it since the pick
             await cur.execute(_ext_sql.ARCHIVE_DELETE_SQL, params)
             gone, deleted_rows = cast("tuple[bool, str | None]", await cur.fetchone())
-            if gone and deleted_rows != rows:
-                raise psycopg.Rollback
+            if gone:
+                if deleted_rows != rows:
+                    raise psycopg.Rollback
+                stored = deleted_rows.count(",") + 1 if deleted_rows else 0
+                if stored != exported:
+                    msg = (
+                        f"its bundle holds {exported} of {stored} stored rows: an index of a "
+                        + "table is damaged and hides the others. REINDEX the tables"
+                    )
+                    raise PatchError(msg)
             deleted = gone
     if deleted:
         saver._base_cache.drop_threads({candidate["thread_id"]})  # pyright: ignore[reportPrivateUsage]
