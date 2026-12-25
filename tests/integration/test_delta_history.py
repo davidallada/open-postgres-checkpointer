@@ -8,6 +8,9 @@ them: versions carried forward, a ``_DeltaSnapshot`` every few steps, and the up
 since each channel's snapshot in metadata. Every test runs with patches on and in full-copies
 mode.
 
+The history statement against a walk by hand, over random threads with branches, loops and
+missing parents.
+
 Time travel to a ``DeltaChannel`` checkpoint more than one history page behind the head.
 
 A finding against upstream 3.1.2: the delta history read paged the thread newest-first from
@@ -24,6 +27,7 @@ target fails.
 
 from __future__ import annotations
 
+import random
 import uuid
 from typing import TYPE_CHECKING, Any, cast
 
@@ -31,10 +35,12 @@ import pytest
 from langgraph.checkpoint.base import CheckpointMetadata, empty_checkpoint
 from langgraph.checkpoint.base.id import uuid6
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
+from psycopg import AsyncConnection
+from psycopg.types.json import Jsonb
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
 
-from ._lifecycle import config, fetch, long_chain, messages
+from ._lifecycle import config, execute, fetch, long_chain, messages
 from .conftest import _chat_graph, _DeltaChat
 
 if TYPE_CHECKING:
@@ -282,11 +288,141 @@ async def test_time_travel_more_than_a_page_behind_the_head(
 async def test_history_reaches_a_seed_hundreds_of_checkpoints_back(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    """Past 256 hops the walk checks for a loop; a long chain is none, so it goes on."""
+    """Also after a prune, whose walk checks for a loop past 256 hops; a long chain is none,
+    so it goes on."""
     await long_chain(db, "t", 300)
-
-    history = await ours.aget_delta_channel_history(
-        config=config("t"), channels=["log"]
+    await execute(
+        db,
+        """UPDATE checkpoints
+           SET metadata = '{"counters_since_delta_snapshot": {"log": [1, 1]}}'""",
     )
 
-    assert history == {"log": {"writes": [], "seed": "seed"}}
+    for prune in (False, True):
+        if prune:
+            await ours.aprune(["t"])
+        history = await ours.aget_delta_channel_history(
+            config=config("t"), channels=["log"]
+        )
+        assert history == {"log": {"writes": [], "seed": "seed"}}, prune
+
+
+class _RandomThread:
+    """A root thread as raw rows. A parent is mostly the checkpoint before, else any older
+    one (a branch), any at all (a loop, as reused ids leave), or one that is not stored. A
+    channel's value is mostly not stored, else a blob, an ``empty`` blob or inline. Each
+    checkpoint has one pending write per channel, whose task is the checkpoint."""
+
+    def __init__(self, rng: random.Random, name: str, channels: list[str]) -> None:
+        self.name = name
+        self.parents: dict[str, str | None] = {}
+        self.versions: dict[str, dict[str, str]] = {}
+        self.inline: dict[str, dict[str, Any]] = {}
+        self.blobs: dict[tuple[str, str], str] = {}
+        self.channels = channels
+        ids = [f"{i:04}" for i in range(rng.choice([1, 5, 17, 60, 200]))]
+        current = dict.fromkeys(channels, 0)
+        for i, cid in enumerate(ids):
+            parent = ids[i - 1] if i else None
+            if i and (odd := rng.random()) < 0.1:
+                parent = (
+                    ids[rng.randrange(i)]
+                    if odd < 0.06
+                    else rng.choice(ids)
+                    if odd < 0.09
+                    else "0000x"
+                )
+            self.parents[cid] = parent
+            self.versions[cid], self.inline[cid] = {}, {}
+            for ch in channels:
+                current[ch] += rng.random() < 0.4
+                version = f"{current[ch]:04}"
+                if rng.random() < 0.97:
+                    self.versions[cid][ch] = version
+                if rng.random() < 0.02:
+                    self.inline[cid][ch] = rng.choice([i, None])
+                if rng.random() < 0.02:
+                    self.blobs[ch, version] = rng.choice(
+                        ["empty", "msgpack", "msgpack"]
+                    )
+
+    async def insert(self, conn: AsyncConnection[Any]) -> None:
+        async with conn.cursor() as cur:
+            await cur.executemany(
+                """INSERT INTO checkpoints
+                   (thread_id, checkpoint_id, parent_checkpoint_id, checkpoint)
+                   VALUES (%s, %s, %s, %s)""",
+                [
+                    (
+                        self.name,
+                        cid,
+                        parent,
+                        Jsonb(
+                            {
+                                "channel_versions": self.versions[cid],
+                                "channel_values": self.inline[cid],
+                            }
+                        ),
+                    )
+                    for cid, parent in self.parents.items()
+                ],
+            )
+            await cur.executemany(
+                """INSERT INTO checkpoint_blobs (thread_id, channel, version, type, blob)
+                   VALUES (%s, %s, %s, %s, '')""",
+                [(self.name, *key, kind) for key, kind in self.blobs.items()],
+            )
+            await cur.executemany(
+                """INSERT INTO checkpoint_writes
+                   (thread_id, checkpoint_id, task_id, idx, channel, blob)
+                   VALUES (%s, %s, %s, %s, %s, '')""",
+                [
+                    (self.name, cid, cid, i, ch)
+                    for cid in self.parents
+                    for i, ch in enumerate(self.channels)
+                ],
+            )
+
+    def history(self, target: str) -> set[tuple[Any, ...]]:
+        """The statement's rows, as (kind, depth, channel, task), walked one by one. The
+        target's own writes are pending ones, also where a loop comes back to it."""
+        rows: set[tuple[Any, ...]] = set()
+        remaining, seen, cid = set(self.channels), {target}, self.parents[target]
+        while remaining and cid in self.parents and cid <= target and cid not in seen:
+            depth = len(seen)
+            seen.add(cid)
+            for ch in tuple(remaining):
+                rows.add(("w", depth, ch, cid))
+                version = self.versions[cid].get(ch)
+                stored = version and self.blobs.get((ch, version), "empty") != "empty"
+                if stored or self.inline[cid].get(ch) is not None:
+                    remaining.remove(ch)
+                    if version:
+                        rows.add(("s", depth, ch, None))
+            cid = self.parents[cid]
+        return rows
+
+
+async def test_history_of_random_threads_is_a_walk_from_parent_to_parent(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The statement reads a stretch of checkpoints at a time. Wherever a stretch ends (a
+    branch, a loop, a missing parent, a full page), the walk goes on as one from parent to
+    parent does, and no checkpoint's rows come twice."""
+    channels = ["a", "b"]
+    rng = random.Random(7)
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        for n in range(40):
+            thread = _RandomThread(rng, f"t{n}", channels)
+            await thread.insert(conn)
+            ids = list(thread.parents)
+            for target in {ids[-1], *rng.sample(ids, min(len(ids), 25))}:
+                args = {
+                    "thread_id": thread.name,
+                    "checkpoint_ns": "",
+                    "checkpoint_id": target,
+                    "channels": channels,
+                }
+                cur = await conn.execute(_sql.DELTA_HISTORY_BY_ID_SQL, args)
+                rows = [(r[0], r[1], r[2], r[5]) for r in await cur.fetchall()]
+                assert len(rows) == len(set(rows)), (thread.name, target)
+                assert set(rows) == thread.history(target), (thread.name, target)

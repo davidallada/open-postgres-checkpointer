@@ -130,46 +130,6 @@ async def test_patch_lookup_probes_the_key(db: str) -> None:
         assert not scans, "\n\n".join(scans)
 
 
-async def test_delta_history_short_walk_skips_thread_count_initplan(db: str) -> None:
-    """On a normal walk (< 256 hops), the cycle-guard ``SELECT count(*)`` InitPlan must
-    never execute."""
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            """
-            INSERT INTO checkpoints
-                (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint)
-            SELECT 't', '', lpad(i::text, 6, '0'),
-                   CASE WHEN i > 1 THEN lpad((i - 1)::text, 6, '0') END,
-                   jsonb_build_object(
-                       'v', 4,
-                       'channel_values',
-                       CASE WHEN i = 1 THEN '{"m": ["seed"]}'::jsonb ELSE '{}'::jsonb END,
-                       'channel_versions', jsonb_build_object('m', lpad(i::text, 6, '0'))
-                   )
-            FROM generate_series(1, 10) i
-            """
-        )
-        await conn.execute("VACUUM ANALYZE")
-        cur = await conn.execute(
-            "EXPLAIN (ANALYZE, COSTS OFF) " + _sql.DELTA_HISTORY_LATEST_SQL,
-            {"thread_id": "t", "checkpoint_ns": "", "channels": ["m"]},
-        )
-        lines = [str(r[0]) for r in await cur.fetchall()]
-        plan = "\n".join(lines)
-
-    # Locate the specific InitPlan running Aggregate over checkpoints (the cycle-guard
-    # SELECT count(*)) and assert that node itself was never executed.
-    count_initplan_agg = [
-        lines[i + 1]
-        for i, line in enumerate(lines[:-1])
-        if "InitPlan" in line
-        and "Aggregate" in lines[i + 1]
-        and any("checkpoints" in sub for sub in lines[i + 1 : i + 5])
-    ]
-    assert len(count_initplan_agg) == 1, plan
-    assert "never executed" in count_initplan_agg[0], plan
-
-
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
 async def test_delta_walk_seed_probe_is_a_key_probe_per_hop(db: str, mode: str) -> None:
     """The walk's seed check probes one blob per hop. As a hashed subplan it would re-read
@@ -1330,3 +1290,55 @@ async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_check
 
     assert len(rows) == found
     assert rows_read(row[0][0]["Plan"], "checkpoints") <= most_read
+
+
+@pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
+async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanalysed(
+    db: str, mode: str
+) -> None:
+    """A history reads each checkpoint and pending write of its chain once, and looks a
+    channel's stored value up once per stretch, also in a plan cached while the tables held a
+    few rows and were never analysed. One checkpoint at a time, such a plan read the thread's
+    writes by the ``thread_id`` index at every hop."""
+    async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+            await conn.execute(
+                sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
+                    sql.Identifier(table)
+                )
+            )
+        await _threads_with_writes(conn, 3, 0)
+        await conn.execute(
+            "PREPARE history (text, text, text, text[]) AS "
+            + _positional(
+                _sql.DELTA_HISTORY_BY_ID_SQL,
+                ("thread_id", "checkpoint_ns", "checkpoint_id", "channels"),
+            )
+        )
+        await conn.execute(
+            sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
+        )
+        # caches a generic plan
+        await conn.execute("EXECUTE history ('t', '', '000003', ARRAY['m'])")
+        await conn.execute("DELETE FROM checkpoints; DELETE FROM checkpoint_writes")
+        await _threads_with_writes(conn, _CHAIN, _SMALL_THREADS)
+        target = _CHAIN - 50
+        cur = await conn.execute(
+            sql.SQL(
+                """EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+                   EXECUTE history ('t', '', {}, ARRAY['m'])"""
+            ).format(sql.Literal(f"{target:06d}"))
+        )
+        row = await cur.fetchone()
+    assert row is not None
+    plan = row[0][0]["Plan"]
+
+    # nothing seeds `m`, so the walk goes to the root
+    assert plan["Actual Rows"] == (target - 1) * (_WRITES - 1)
+    # a plan's rows are rounded averages per loop
+    assert _rows_compared(plan) == pytest.approx(target, rel=0.02)
+    writes = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
+    assert writes == pytest.approx((target - 1) * _WRITES, rel=0.02)
+    lookups = sum(scan["Actual Loops"] for scan in _scans(plan, "checkpoint_blobs"))
+    # stretches of 16, 32, 64, 128 and the 9 left
+    assert lookups == 5
