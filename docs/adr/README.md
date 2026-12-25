@@ -148,3 +148,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0093](0093-rehydrate-goes-on-past-a-damaged-row.md) | `rehydrate` goes on past a row that does not decode | Proposed |
 | [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Proposed |
 | [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Proposed |
+| [0096](0096-a-long-text-is-a-value-of-its-own.md) | A long text is stored as a value of its own | Proposed |

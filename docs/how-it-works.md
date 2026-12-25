@@ -90,7 +90,9 @@ Upstream's `setup()` creates four tables:
      `"00000000000000000000000000000004.0.7319..."`).
    - `checkpoint -> 'channel_values'` stores **primitive values inline** (`None`, `str`, `int`,
      `float`, `bool`) and a literal `true` marker for `_DeltaSnapshot` blobs. Everything else
-     (lists like `messages`, dicts, custom objects) is moved out to `checkpoint_blobs`.
+     (lists like `messages`, dicts, custom objects) is moved out to `checkpoint_blobs`. This saver
+     moves a `str` of 1,024 characters or more there too
+     ([ADR-0096](adr/0096-a-long-text-is-a-value-of-its-own.md)).
 3. **`checkpoint_blobs`** — versioned binary storage keyed by
    `(thread_id, checkpoint_ns, channel, version) -> (type, blob)`.
    - **Unchanged channels are deduplicated by version:** if channel `config_doc` didn't change at
