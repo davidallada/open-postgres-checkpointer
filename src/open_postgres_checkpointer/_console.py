@@ -60,6 +60,15 @@ class ArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
+def not_a_conninfo(name: str) -> str:
+    """The type of a file argument where other commands take a connection string: the
+    error for a file that does not exist would show it."""
+    if _CONNINFO.search(name):
+        msg = "expected a file, not a connection string"
+        raise argparse.ArgumentTypeError(msg)
+    return name
+
+
 def add_prepare_threshold(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--prepare-threshold",

@@ -1361,7 +1361,10 @@ def _add_bundle_parsers(
         ),
     )
     inspect_parser.add_argument(
-        "file", metavar="FILE", help="bundle to read, or '-' for stdin"
+        "file",
+        type=_console.not_a_conninfo,
+        metavar="FILE",
+        help="bundle to read, or '-' for stdin",
     )
     inspect_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="emit the report as JSON"

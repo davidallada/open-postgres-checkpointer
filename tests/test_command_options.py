@@ -112,3 +112,16 @@ def test_an_argument_error_does_not_quote_a_connection_string(
     assert "db.example" not in err
     assert "<not shown: it can hold a password>" in err
     assert kept in err
+
+
+def test_inspect_refuses_a_connection_string_in_place_of_its_file(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The error for a file that does not exist would name it, password and all."""
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["inspect", _URI])
+
+    err = capsys.readouterr().err
+    assert raised.value.code == 2
+    assert "argument FILE: expected a file, not a connection string" in err
+    assert _SECRET not in err

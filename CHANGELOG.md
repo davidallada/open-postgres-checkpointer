@@ -12,7 +12,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   remedy (`client_encoding=utf8`). It failed with `function set_config(bytea, unknown, boolean) does
   not exist`.
 - A connection string given in the wrong place (`opc <url> status`, or twice) is no longer printed
-  with its password by the argument error. Every command leaves it out.
+  with its password by the argument error. Every command leaves it out, and `opc inspect`, which takes a
+  file, refuses one.
 - `opc rehydrate`, `opc compact` and `opc calibrate` take `--prepare-threshold`, as the other commands
   do. Behind a PgBouncer that keeps no prepared statements they failed with `prepared statement
   "_pg3_0" already exists`, so there was no way to roll back through it.
