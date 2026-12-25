@@ -1363,10 +1363,9 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   stores a text of 1,024 characters or more once, and as a patch when it grows
   ([ADR-0096](adr/0096-a-long-text-is-a-value-of-its-own.md)). SQL of your own that reads such a text from
   `checkpoint -> 'channel_values'` no longer finds it there: use `aget_channel_values`. A script that changes a
-  stored text has to give the channel a new version, as for a list: without one, the save raises
-  `CheckpointerError` if the saver read that checkpoint last with `get_tuple`, and otherwise the change is lost. A
-  thread written before keeps its text in each checkpoint until the text changes. `full_copies_only=True` and
-  `base_cache_bytes=0` store text as upstream does.
+  stored text should give the channel a new version, as for a list: without one, an older version of this saver, and
+  upstream's after `rehydrate`, read the text that was stored first. A thread written before keeps its text in each
+  checkpoint until the text changes. `full_copies_only=True` and `base_cache_bytes=0` store text as upstream does.
 - At 8 concurrent threads on one saver, the plain graph's `put` p50 is 3.6–5.2× its
   single-thread p50, below upstream 3.2.0's at the same concurrency. The time is spent
   waiting for the event loop of the process running the graphs, not in the saver

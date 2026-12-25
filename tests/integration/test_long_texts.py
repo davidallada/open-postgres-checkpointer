@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import random
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from uuid import uuid4
 
 import pytest
+from langgraph.channels import LastValue
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from psycopg.errors import InvalidTextRepresentation
+from typing_extensions import override
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
-    CheckpointerError,
     OpenPostgresCheckpointer,
     PatchConfig,
 )
@@ -98,8 +100,9 @@ async def _read_everywhere(
         assert got is not None
         assert got.checkpoint["channel_values"] == {"x": text}
         assert await aget_channel_values(saver, at, ["x"]) == {"x": text}
-        history = [v.value async for v in aget_channel_history(saver, at, "x")]
-        assert history[0] == text
+        async for entry in aget_channel_history(saver, at, "x"):
+            changed_at = entry.config.get("configurable", {})["checkpoint_id"]
+            assert entry.value == expected[changed_at]
     latest = await aget_latest_tuples(saver, [thread])
     assert latest[thread].checkpoint["channel_values"] == {"x": expected[max(expected)]}
 
@@ -109,11 +112,11 @@ class _State(TypedDict):
     x: str
 
 
-def _app(saver: Any) -> Any:
+def _app(saver: Any, schema: Any = _State) -> Any:
     async def nothing(state: _State) -> dict[str, Any]:
         return {"turn": state["turn"] + 1}
 
-    g: Any = StateGraph(_State)
+    g: Any = StateGraph(schema)
     g.add_node("one", nothing)
     g.add_node("two", nothing)
     g.add_edge(START, "one")
@@ -316,38 +319,85 @@ async def test_a_text_whose_base_left_the_cache_is_kept_in_the_checkpoint(
 # ── a text changed under its old version ──────────────────────────────────────
 
 
-@pytest.mark.parametrize("text", [_OTHER, "short", None], ids=["long", "short", "none"])
+@pytest.mark.parametrize(
+    "text", [_OTHER, "short", None, True], ids=["long", "short", "none", "true"]
+)
 @pytest.mark.parametrize("new", [False, True], ids=["unnamed", "named-as-new"])
-async def test_a_text_changed_in_a_checkpoint_that_was_read_needs_a_new_version(
-    db: str, ours: AsyncOpenPostgresCheckpointer, text: str | None, *, new: bool
+async def test_a_checkpoint_returns_the_text_a_caller_changed_in_it(
+    db: str, ours: AsyncOpenPostgresCheckpointer, text: Any, *, new: bool
 ) -> None:
-    """Readers take the text stored for that version, so the change would be lost."""
+    """As upstream does: a script that takes a name out of stored texts, and leaves the
+    channel's version as it is, must not find the name again."""
     await _put(ours, "01", _LONG, "1", new=True)
+    await _put(ours, "02", _LONG, "1", new=False, parent="01")
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as another:
-        await another.aget_tuple(config("t"))
+        for saver, checkpoint_id in ((ours, "02"), (another, "03"), (another, "04")):
+            await saver.aget_tuple(config("t"))
+            await _put(saver, checkpoint_id, text, "1", new=new, parent="01")
+
         for saver in (ours, another):
-            with pytest.raises(CheckpointerError, match="its version is still '1'"):
-                await _put(saver, "02", text, "1", new=new, parent="01")
-
-        await _put(another, "02", text, "2", new=True, parent="01")
-
-    await _read_everywhere(ours, {"01": _LONG, "02": text})
+            await _read_everywhere(
+                saver, {"01": _LONG} | dict.fromkeys(["02", "03", "04"], text)
+            )
 
 
-async def test_a_change_the_saver_cannot_notice_is_lost_as_in_a_list(
+async def test_a_text_named_as_new_leaves_the_older_checkpoints_theirs(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
-    """Not wanted, but the same for every reader, upstream after ``rehydrate`` included."""
-    await _put(ours, "01", _LONG, "1", new=True)
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as another:
-        await _put(another, "02", _OTHER, "1", new=False, parent="01")
-
-    await _read_everywhere(ours, {"01": _LONG, "02": _LONG})
-    await rehydrate(db)
+    """They hold it themselves, and the row stored now has their version."""
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        got = await upstream.aget_tuple(config("t"))
-    assert got is not None
-    assert got.checkpoint["channel_values"] == {"x": _LONG}
+        await _put(upstream, "01", _LONG, "1", new=True)
+    await ours.aget_tuple(config("t"))
+
+    await _put(ours, "02", _OTHER, "1", new=True, parent="01")
+
+    assert await _stored(db) == ["1"]
+    await _read_everywhere(ours, {"01": _LONG, "02": _OTHER})
+
+
+async def test_a_value_beside_a_stored_list_reads_as_upstream_reads_it(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """Only this saver stores texts, so rows upstream wrote mean what they meant."""
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
+        await _put(upstream, "01", "b", "1", new=True)
+        await _put(upstream, "02", ["a"], "1", new=True, parent="01")
+        listed = [t async for t in upstream.alist(config("t"))]
+    assert [t.checkpoint["channel_values"] for t in listed] == [{"x": ["a"]}] * 2
+
+    await _read_everywhere(ours, {"01": ["a"], "02": ["a"]})
+
+
+class _Stamped(LastValue[str]):
+    """A channel whose stored text is another one each time, as one that is upgraded when it
+    is loaded; its value and its version stay."""
+
+    @override
+    def checkpoint(self) -> Any:
+        text: Any = super().checkpoint()  # not a string while the channel is empty
+        return f"{uuid4()} {text}" if isinstance(text, str) else text
+
+    @override
+    def from_checkpoint(self, checkpoint: Any) -> Any:
+        if isinstance(checkpoint, str):
+            checkpoint = checkpoint.partition(" ")[2]
+        return super().from_checkpoint(checkpoint)
+
+
+async def test_a_channel_that_writes_its_unchanged_value_differently_goes_on(
+    ours: AsyncOpenPostgresCheckpointer,
+) -> None:
+    class State(TypedDict):
+        turn: int
+        x: Annotated[str, _Stamped(str)]
+
+    app = _app(ours, State)
+    await app.ainvoke({"turn": 0, "x": _LONG}, config("t"))
+    for _ in range(2):
+        await app.ainvoke({"turn": 0}, config("t"))
+
+    state = await app.aget_state(config("t"))
+    assert state.values["x"] == _LONG
 
 
 # ── the rest of the library ───────────────────────────────────────────────────
@@ -368,7 +418,7 @@ async def test_upstream_reads_it_after_rehydrate(
     assert texts == [_LONG + "more", _LONG + "more", _LONG]
 
 
-async def test_the_saver_keeps_it_in_the_checkpoint_after_rehydrate(
+async def test_upstream_reads_what_the_saver_writes_after_rehydrate(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
     await _put(ours, "01", _LONG, "1", new=True)
