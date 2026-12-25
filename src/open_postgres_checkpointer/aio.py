@@ -374,8 +374,9 @@ class _ListedPages:
             if done.set_running_or_notify_cancel():
                 done.set_result(self._decoded)
         # The exception's traceback leads to this frame and its callers. If one still had `done`,
-        # that cycle would keep the page and the saver until the garbage collector runs.
-        del done
+        # that cycle would keep the page and the saver until the garbage collector runs. So would
+        # `context` if the application keeps the exception where a variable leads to it.
+        del done, context
         self._pages.popleft()
         self._decoded = []
 

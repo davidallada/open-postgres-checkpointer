@@ -7,7 +7,7 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from threading import Event
 from typing import TYPE_CHECKING, Any
 
@@ -23,7 +23,7 @@ _TIMEOUT = 10  # of a page that would never be done
 
 
 class _Value:
-    pass
+    error: BaseException | None = None
 
 
 @contextmanager
@@ -48,7 +48,9 @@ def no_collector() -> Generator[None]:
 
 
 def _page(values: str) -> Iterator[Any]:
-    yield from values
+    for value in values:
+        time.sleep(0.01)  # longer than a step
+        yield value
 
 
 def _failing_page(value: Any, error: type[BaseException] = ValueError) -> Iterator[Any]:
@@ -78,6 +80,23 @@ def test_a_page_that_fails_to_decode_while_the_saver_closes_is_freed_at_once() -
         close()
         assert isinstance(done.exception(_TIMEOUT), ValueError)
     del value, done
+
+    assert freed() is None
+
+
+@pytest.mark.usefixtures("no_collector")
+def test_a_failed_page_is_freed_when_a_context_variable_leads_to_its_error() -> None:
+    """An application may keep the error on its request, and the request in a variable."""
+
+    def failed_listing() -> weakref.ref[_Value]:
+        value, request = _Value(), _Value()
+        ContextVar[_Value]("request").set(request)
+        done = _ListedPages(executor).decode(_failing_page(value))
+        request.error = done.exception(_TIMEOUT)
+        return weakref.ref(value)
+
+    with ThreadPoolExecutor(1) as executor:
+        freed = copy_context().run(failed_listing)
 
     assert freed() is None
 

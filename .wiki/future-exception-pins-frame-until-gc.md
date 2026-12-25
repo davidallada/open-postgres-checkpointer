@@ -1,25 +1,27 @@
 ---
 type: gotcha
-title: Future exception pins a page on Python 3.12 until gc
-description: An exception stored in a Future in _ListedPages keeps the page alive on Python 3.12 until gc runs; drop the caller's reference to the Future, since editing the traceback does not free it.
+title: An exception in a Future pins its page until gc
+description: An exception stored in a Future keeps a page of _ListedPages in memory until gc runs while a calling frame still has the Future; drop it in every caller. Editing the traceback fails on 3.12.
 tags: [concurrency, testing]
-generated: {by: okf-wiki/unknown, at: 2026-12-25T07:53:40Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T08:04:51Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-25T07:39:49Z, commit: b5ea9ce99778}
   - {by: okf-wiki/unknown, at: 2026-12-25T07:53:40Z, commit: 8a6c2ef1f4f9}
+  - {by: okf-wiki/unknown, at: 2026-12-25T08:03:55Z, commit: 16b54967dd52}
+  - {by: okf-wiki/unknown, at: 2026-12-25T08:04:51Z, commit: 16b54967dd52}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/aio.py, title: _ListedPages runs each page step and stores its exception in a Future}
-  - {id: s2, resource: tests/test_listed_pages.py, title: test_a_page_that_fails_to_decode_is_freed_at_once fails only on the 3.12 CI leg}
+  - {id: s2, resource: tests/test_listed_pages.py, title: the tests that a page is freed at once}
   - {id: s3, resource: CPython 3.12.16, title: "observed runtime; 3.11, 3.13.18 and 3.14 free the page at once"}
 ---
 
-# Future exception pins a page on Python 3.12 until gc
+# An exception in a Future pins its page until gc
 
 ## Symptom
 
-On Python 3.12.16, `test_a_page_that_fails_to_decode_is_freed_at_once`[^s2] fails: the page whose
-decode raised stays in memory after the exception is stored. Only the 3.12 CI leg fails; 3.11,
-3.13.18 and 3.14 free the page at once.
+A `freed_at_once` test[^s2] fails: the page whose decode raised stays in memory after the exception is
+stored. A calling frame that keeps the Future does this on every version. With the frame cut out of
+the traceback instead, only 3.12.16 failed; 3.11, 3.13.18 and 3.14 freed the page at once.
 
 ## What fails
 
