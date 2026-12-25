@@ -199,9 +199,10 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
             start_typ, start_raw, None, "1", config=_patch.DEFAULT_PATCH_CONFIG
         )
 
-        # 16-tuples matching _sql._read_sql:
+        # 17-tuples matching _sql._read_sql:
         # (n, thread_id, ns, cp_id, parent_id, checkpoint, metadata, head_seq,
-        #  versions, pending_writes, pending_sends, channel, version, type, blob, base_version)
+        #  versions, pending_writes, pending_sends, channel, version, type, blob, base_version,
+        #  xid)
         rows: list[tuple[Any, ...]] = [
             (
                 0,
@@ -229,6 +230,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
                 None,
                 None,
                 None,
+                None,
             ),
             (
                 None,
@@ -247,6 +249,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
                 base_enc.typ,
                 base_enc.blob,
                 None,
+                "700",
             ),
             (
                 None,
@@ -265,6 +268,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
                 patch_enc.typ,
                 patch_enc.blob,
                 "1",
+                "700",
             ),
             (
                 None,
@@ -283,6 +287,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
                 cached_enc.typ,
                 cached_enc.blob,
                 None,
+                "700",
             ),
             (
                 None,
@@ -301,6 +306,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
                 uncached_enc.typ,
                 uncached_enc.blob,
                 None,
+                "700",
             ),
             (
                 None,
@@ -319,6 +325,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
                 start_enc.typ,
                 start_enc.blob,
                 None,
+                "700",
             ),
         ]
 
@@ -344,7 +351,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
 
         monkeypatch.setattr(_patch, "Stored", _SpyStored)
 
-        cached_base = _patch.Base.from_raw("1", cached_raw, len(cached_enc.blob))
+        cached_base = _patch.Base.from_raw("1", cached_raw, len(cached_enc.blob), "700")
         tuples, primed = saver._load_page(
             rows,
             prime_bound=1 << 20,
@@ -353,7 +360,10 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
 
         assert len(tuples) == 1
         assert observed_keep == [{("t1", "", "uncached", "1")}]
-        assert {ch for (_, _, ch), _ in primed} == {"patched", "uncached"}
+        assert {(ch, base.xid) for (_, _, ch), base in primed} == {
+            ("patched", "700"),
+            ("uncached", "700"),
+        }
 
 
 def test_socket_needs_check_on_idle_readable_closed_and_select_fallback(

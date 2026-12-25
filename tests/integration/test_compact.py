@@ -740,6 +740,49 @@ async def test_compact_never_fences_a_warm_reader_and_its_put_stays_readable(
         assert resumed.checkpoint["channel_values"]["m"] == step_value(8)
 
 
+@pytest.mark.parametrize("read_again", [False, True])
+async def test_a_run_compaction_overtakes_still_patches_against_its_base(
+    fresh_db: str, read_again: bool
+) -> None:
+    """Compaction rewrites the base row a run holds, with the same value. The run's next put
+    is the patch it would have been, also when the run reads the rewritten row first: a
+    patch may be up to a quarter of the base's stored size, and compaction shrinks that."""
+    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+        await upstream.setup()
+        await _seed_upstream_steps(upstream, "t", 3, with_writes=False)
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
+        await ours.setup()
+        read = await ours.aget_tuple(config("t"))
+        assert read is not None
+        assert (await compact(fresh_db)).threads_compacted == 1
+
+        if read_again:
+            assert await ours.aget_tuple(config("t")) is not None
+        value = step_value(10)
+        last = await put_step(ours, read.config, 4, value)
+        refused = ours.stats().fk_retries
+        await put_step(ours, last, 5, step_value(11))
+        assert ours.stats().fk_retries == refused  # it now knows the rewritten row
+
+    assert await fetch(
+        fresh_db, "SELECT version, base_version FROM opc_blob_patch ORDER BY version"
+    ) == [("04", "03"), ("05", "03")]
+    [(base_size, patch_size)] = await fetch(
+        fresh_db,
+        """
+        SELECT max(octet_length(blob)) FILTER (WHERE version = '03'),
+               max(octet_length(blob)) FILTER (WHERE version = '04')
+        FROM checkpoint_blobs
+        """,
+    )
+    assert patch_size > base_size / 4  # a base first read now would get a full copy
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as cold:
+        got = await cold.aget_tuple(last)
+        assert got is not None
+        assert got.checkpoint["channel_values"]["m"] == value
+
+
 async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
     fresh_db: str,
 ) -> None:

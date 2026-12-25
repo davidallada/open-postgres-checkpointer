@@ -99,6 +99,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `rehydrate` and `compact` no longer read a whole table again for each page of rows when the planner
   statistics say that few rows are left to rewrite, as on a large adopted database.
 - `compact` no longer raises a bare `psycopg.Rollback` when its connection dies as a batch rolls back.
+- A saver no longer stores a value nobody can read when another process deleted its thread and created or
+  copied it again. If the channel versions coincided, the saver patched the next value against the value it
+  still held. The save succeeded, and later reads of the thread raised `PatchError`. This took a subgraph, a
+  save without the fence token, or a run that had read the new thread
+  ([ADR-0080](docs/adr/0080-a-patch-names-the-row-it-was-made-against.md)).
 - A serializer sees the caller's context variables also for stored values, as with
   `langgraph-checkpoint-postgres`. The saver called it on a thread without them. So a cipher that takes
   the tenant's key from a `ContextVar` encrypted values with the variable's default and pending writes

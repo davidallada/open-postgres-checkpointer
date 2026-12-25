@@ -1442,7 +1442,7 @@ CLI, `open_postgres_checkpointer.calibrate` (`calibrate`, `calibrate_sync`, `Cal
 `_migrations`, `_errors`) and any `_`-prefixed attribute is internal and may change in any release.
 That public API includes `stats()` on both savers and the `SaverStats` it returns: in-process
 counters (base-cache hits, misses and evictions, wire-skip hits, patch and full-copy writes,
-`ThreadConflictError` refusals, foreign-key retries) that are never reset, shared with
+`ThreadConflictError` refusals, puts retried because a base was deleted or replaced) that are never reset, shared with
 `with_allowlist` clones, and read without a lock, so a snapshot taken while calls run is not
 atomic.
 Public breaking changes happen only in a major release; deprecations emit `DeprecationWarning` for

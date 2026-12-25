@@ -464,7 +464,12 @@ to application-level hope.
     `ForeignKeyViolation`.
   - If a writer commits a patch against a base that a concurrent prune just deleted, `PUT_SQL`
     fails at commit with `ForeignKeyViolation` (writing nothing — not even moving the head), and
-    `aput` drops that cached base and retries once with compressed full copies.
+    `aput` drops that cached base and writes the values again as compressed full copies.
+- **A base replaced under the same key:** the foreign key cannot tell a thread deleted and created again
+  from the one a warm saver read. So `BaseCache` keeps the `xmin` of each base's row, and `PUT_SQL` names
+  the base only if that very row is still stored; otherwise the `put` fails with `NotNullViolation` and
+  is written again the same way ([ADR-0080](adr/0080-a-patch-names-the-row-it-was-made-against.md)). When
+  only `compact` rewrote the row, with the same value, the same patches are sent again.
 
 #### Problem 4: Running without a saver-wide lock safely
 
@@ -648,7 +653,7 @@ Each saver maintains a byte-bounded LRU `BaseCache` (default **64 MiB**, configu
 `base_cache_bytes`), keyed by `(thread_id, checkpoint_ns, channel)` with a secondary scope index
 `_by_scope[(thread_id, checkpoint_ns)]` for O(1) per-read lookup.
 
-- **Stores `ZstdDict`, not compressors:** Each entry holds a `Base(version, ZstdDict, raw_len, stored_len)`
+- **Stores `ZstdDict`, not compressors:** Each entry holds a `Base(version, ZstdDict, raw_len, stored_len, xid)`
   at ~1× raw size plus about 1 KB, which the bound does not count (never ready-built compressor
   contexts, which bloat RSS). Holding the `ZstdDict`
   directly also avoids copying the base bytes into a new dictionary on every patched `aput`.
@@ -661,7 +666,7 @@ Each saver maintains a byte-bounded LRU `BaseCache` (default **64 MiB**, configu
   `(channel, version)` pairs to Postgres. For any **patch-only base row** matching the cache,
   Postgres returns `NULL::bytea` instead of `bl.blob` — skipping both Postgres TOAST detoasting and
   sending megabytes of base bytes over the network, while still confirming the base row exists and
-  has the right type. If a cached base ever became stale, zstd's content checksum catches it, raises
+  has the right type. A cached base that is not the stored row any more (its `xmin` differs) raises
   an internal `StaleCachedBaseError`, drops the stale cache entries, and transparently re-fetches
   the full blobs from Postgres. Measured on Postgres 16 (485 KiB compressed / 1.1 MiB raw base):
   `2.784 ms` → **`0.916 ms` (−67.1%, 3.04× faster)**, with zero overhead on cold reads (which stay

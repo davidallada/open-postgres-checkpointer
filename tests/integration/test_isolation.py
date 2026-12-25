@@ -215,16 +215,24 @@ async def test_a_put_sent_again_whose_base_is_gone_is_stored_as_a_full_copy(
     await set_default_isolation(db, "repeatable read")
     async with _recorded(db) as (saver, sent):
         last = await grow(saver, "t", 1)
-        await execute(db, "DELETE FROM checkpoint_blobs")  # the base the saver holds
         await _lose(db)
+        await install_barrier(db, "checkpoints", "t")
         sent.clear()
-        await put_step(saver, last, 2, step_value(2))
+        async with barrier(db) as held:
+            put = asyncio.create_task(put_step(saver, last, 2, step_value(2)))
+            await held.reached()  # in the second statement: the first fails before it
+            assert sent == [_AS_EVER, _AGAIN]
+            # the base the saver holds, which that statement has found in its place
+            await execute(db, "DELETE FROM checkpoint_blobs")
+            await held.release()
+            await put
+        put_sent = list(sent)
         retries = saver.stats().fk_retries
         got = await saver.aget_tuple(config("t"))
 
     assert retries == 1
-    # the patch, then the full copy
-    assert sent[:4] == [_AS_EVER, _AGAIN, _AS_EVER, _AGAIN]
+    # the patch, a look for the base, then the full copy
+    assert put_sent == [_AS_EVER, _AGAIN, _AS_EVER, _AS_EVER, _AGAIN]
     assert got is not None
     assert got.checkpoint["channel_values"]["m"] == step_value(2)
 

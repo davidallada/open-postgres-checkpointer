@@ -1309,7 +1309,7 @@ async def test_warm_aget_tuple_recovers_from_stale_wire_skipped_base(db: str) ->
         wrong_raw = b"wrong-base-bytes-" * 400
         saver._base_cache.put(
             ("t-stale", "", "m"),
-            _patch.Base.from_raw("01", wrong_raw, cached.stored_len),
+            _patch.Base.from_raw("01", wrong_raw, cached.stored_len, cached.xid),
         )
 
         loaded = await saver.aget_tuple(c2)
