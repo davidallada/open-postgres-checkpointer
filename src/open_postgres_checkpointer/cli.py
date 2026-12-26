@@ -65,10 +65,12 @@ if TYPE_CHECKING:
         Mapping,
         Sequence,
     )
+    from contextlib import AbstractAsyncContextManager
     from types import FrameType
 
     from langchain_core.runnables import RunnableConfig
 
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import DatabaseStatus
 
     _Subparsers: TypeAlias = argparse._SubParsersAction[argparse.ArgumentParser]  # pyright: ignore[reportPrivateUsage]
@@ -315,14 +317,21 @@ def _filter_from_args(
     return cast("dict[str, Any]", value)
 
 
+def _open_saver(
+    conn_string: str, conn_kwargs: Mapping[str, Any] | None
+) -> AbstractAsyncContextManager[AsyncOpenPostgresCheckpointer]:
+    """The saver of one command, which runs one statement at a time."""
+    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+
+    return AsyncOpenPostgresCheckpointer.from_conn_string(
+        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+    )
+
+
 async def _setup(
     conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
-
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         await saver.setup()
     return {
         "status": "ok",
@@ -334,12 +343,9 @@ async def _setup(
 async def _status(
     conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
 ) -> DatabaseStatus:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import aget_status
 
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         return await aget_status(saver)
 
 
@@ -415,11 +421,7 @@ async def _sweep(
     metadata_filter: dict[str, Any] | None = None,
     conn_kwargs: Mapping[str, Any] | None = None,
 ) -> SweepSummary:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
-
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         # without --max-threads, a dry run previews one batch and a sweep takes them all
         bound = batch_size if dry_run and max_threads is None else max_threads
         total_swept = 0
@@ -470,14 +472,11 @@ async def _thin(
     after_thread: str | None,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> _ThinSummary:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import asweep_thin
 
     thinned = failed = batches = 0
     last_thread_id = None  # a thread id may be empty, so never tested as a boolean
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         while True:
             left = (
                 DEFAULT_SWEEP_BATCH_SIZE
@@ -519,14 +518,11 @@ async def _prune(
     after_thread: str | None,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> _PruneSummary:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import age
 
     threads = deleted = failed = batches = 0
     last_thread_id = after_thread
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         while True:
             if thread_ids is not None:
                 report = await age.sweep_threads(
@@ -578,12 +574,9 @@ async def _delete(
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     from open_postgres_checkpointer import _sql
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
     threads: list[dict[str, Any]] = []
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         for thread_id in dict.fromkeys(thread_ids):
             ((rows,),) = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
                 _sql.COPY_TARGET_ROWS_SQL, {"target": thread_id}
@@ -601,16 +594,13 @@ async def _delete_matching(
     yes: bool,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import adelete_threads_matching
 
     threads: list[dict[str, str]] = []
     failed: list[str] = []
     after: str | None = None
     more = True
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         while more:
             report = await adelete_threads_matching(
                 saver,
@@ -632,12 +622,9 @@ async def _usage(
     top: int | None,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import usage
 
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         if top is not None:
             thread_ids = await usage.top_threads(saver, top)
         threads = await usage.aget_thread_usage(saver, thread_ids or [])
@@ -739,7 +726,6 @@ async def _archive(
     max_threads: int | None,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import archive
 
     path = Path(output_dir)
@@ -752,9 +738,7 @@ async def _archive(
     failed: list[str] = []
     batches = 0
     left_alone: set[str] = set()  # as in _sweep: each thread is tried once
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         while True:
             # one kept or failed stays the longest idle: counted, it would take a place each run
             report = await archive._archive_expired(  # pyright: ignore[reportPrivateUsage]
@@ -792,15 +776,12 @@ async def _threads(
     limit: int,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.listing import alist_threads
 
     cursor: RunnableConfig | None = None
     if before is not None:
         cursor = {"configurable": {"checkpoint_id": before[0], "thread_id": before[1]}}
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         threads = [
             {
                 "thread_id": latest["thread_id"],
@@ -894,15 +875,12 @@ async def _export(
     force: bool,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import portability
 
     written = 0
     with _bundle_output(output, force=force) as out:
         async with (
-            AsyncOpenPostgresCheckpointer.from_conn_string(
-                conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-            ) as saver,
+            _open_saver(conn_string, conn_kwargs) as saver,
             aclosing(portability.aexport_thread_stream(saver, thread_id)) as chunks,
         ):
             async for chunk in chunks:
@@ -925,13 +903,10 @@ async def _import(
     target_thread_id: str | None,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import portability
 
     with _bundle_input(source) as (version, blocks):
-        async with AsyncOpenPostgresCheckpointer.from_conn_string(
-            conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-        ) as saver:
+        async with _open_saver(conn_string, conn_kwargs) as saver:
             if version == 1:
                 thread_id = await portability.aimport_thread(
                     saver,
@@ -1031,14 +1006,11 @@ async def _verify(
     max_threads: int | None,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import integrity
 
     threads = values = writes = 0
     problems: list[dict[str, Any]] = []
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         while True:
             left = _VERIFY_PAGE if max_threads is None else max_threads - threads
             report = await integrity.averify(
@@ -1103,7 +1075,6 @@ async def _digest(
     conn_kwargs: Mapping[str, Any] | None,
 ) -> bool:
     """Print each thread's line as it is known; whether every thread asked for has one."""
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import digest
 
     complete = True
@@ -1113,9 +1084,7 @@ async def _digest(
         complete = False
         sys.stderr.write(f"opc digest: thread {thread_id!r}: {why}\n")
 
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         done = 0
         more = True
         while more and done != max_threads:
@@ -1761,14 +1730,11 @@ async def _seed_heads(
     dry_run: bool,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.ext import aseed_thread_heads
 
     seeded = 0
     more = True
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
-    ) as saver:
+    async with _open_saver(conn_string, conn_kwargs) as saver:
         while more and (max_threads is None or max_threads > 0):
             report = await aseed_thread_heads(
                 saver,
