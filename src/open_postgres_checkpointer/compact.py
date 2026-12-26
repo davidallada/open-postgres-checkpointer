@@ -862,7 +862,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.error(str(e))
 
     _console.escape_stdout()
-    try:
+    with _console.exit_on_error(
+        "compact",
+        interrupted="interrupted; every committed batch stays readable, "
+        + "and running compact again continues where it stopped",
+    ):
         _console.check_conninfo(args.conninfo)
         with _console.warnings_on_stderr("compact", __name__):
             report = compact_sync(
@@ -875,15 +879,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 dry_run=args.dry_run,
                 conn_kwargs=conn_kwargs,
             )
-    except (CheckpointerError, psycopg.Error, ValueError) as e:
-        sys.stderr.write(f"compact: {e}\n")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.stderr.write(
-            "compact: interrupted; every committed batch stays readable, "
-            + "and running compact again continues where it stopped\n"
-        )
-        sys.exit(130)
 
     if args.as_json:
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")

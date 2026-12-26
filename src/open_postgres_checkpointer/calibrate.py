@@ -26,12 +26,10 @@ from dataclasses import asdict, dataclass, field
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, cast
 
-import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _console, _patch, _sql
-from open_postgres_checkpointer._errors import CheckpointerError
 from open_postgres_checkpointer._migrations import check_calibrate_schema
 
 if TYPE_CHECKING:
@@ -1683,7 +1681,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--active-threads must be at least 1")
 
     _console.escape_stdout()
-    try:
+    with _console.exit_on_error("calibrate"):
         _console.check_conninfo(args.conninfo)
         report = calibrate_sync(
             args.conninfo,
@@ -1694,12 +1692,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             thread_query=args.thread_query,
             conn_kwargs=conn_kwargs,
         )
-    except (CheckpointerError, psycopg.Error, ValueError) as e:
-        sys.stderr.write(f"calibrate: {e}\n")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.stderr.write("calibrate: interrupted\n")
-        sys.exit(130)
 
     if args.as_json:
         sys.stdout.write(f"{json.dumps(report.to_dict(), indent=2)}\n")

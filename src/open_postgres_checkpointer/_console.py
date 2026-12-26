@@ -13,8 +13,10 @@ from io import TextIOWrapper
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
-from psycopg import ProgrammingError
+from psycopg import Error, ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
+
+from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -194,6 +196,22 @@ def warnings_on_stderr(command: str, logger: str) -> Generator[None]:
         yield
     finally:
         log.removeHandler(handler)
+
+
+@contextmanager
+def exit_on_error(
+    command: str, *also: type[Exception], interrupted: str = "interrupted"
+) -> Generator[None]:
+    """End ``command`` with one line on stderr: exit code 1 for an error it expects, those of
+    ``also`` among them, and 130 for Ctrl-C."""
+    try:
+        yield
+    except (CheckpointerError, Error, ValueError, *also) as e:
+        sys.stderr.write(f"{command}: {e}\n")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.stderr.write(f"{command}: {interrupted}\n")
+        sys.exit(130)
 
 
 @contextmanager

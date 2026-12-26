@@ -44,7 +44,6 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple, cast
 
-import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
@@ -554,31 +553,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
     if args.batch_bytes < 1:
         parser.error("--batch-bytes must be at least 1")
-    # The package installs a NullHandler, so attach a stderr handler for CLI runs
-    # so wait warnings reach the operator.
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.WARNING)
-    handler.setFormatter(logging.Formatter("rehydrate: %(message)s"))
-    _log.addHandler(handler)
-    try:
+    with _console.exit_on_error(
+        "rehydrate",
+        interrupted="interrupted; every batch already rewritten stays readable, "
+        + "and running rehydrate again continues where it stopped",
+    ):
         _console.check_conninfo(args.conninfo)
-        report = rehydrate_sync(
-            args.conninfo,
-            batch_bytes=args.batch_bytes,
-            dry_run=args.dry_run,
-            conn_kwargs=conn_kwargs,
-        )
-    except (CheckpointerError, psycopg.Error, ValueError) as e:
-        sys.stderr.write(f"rehydrate: {e}\n")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.stderr.write(
-            "rehydrate: interrupted; every batch already rewritten stays readable, "
-            "and running rehydrate again continues where it stopped\n"
-        )
-        sys.exit(130)
-    finally:
-        _log.removeHandler(handler)
+        with _console.warnings_on_stderr("rehydrate", __name__):
+            report = rehydrate_sync(
+                args.conninfo,
+                batch_bytes=args.batch_bytes,
+                dry_run=args.dry_run,
+                conn_kwargs=conn_kwargs,
+            )
     sys.stdout.write(f"{report}\n")
 
 

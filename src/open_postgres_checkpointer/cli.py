@@ -51,7 +51,7 @@ import psycopg
 
 from open_postgres_checkpointer import _connection, _console, _migrations
 from open_postgres_checkpointer.__version__ import __version__
-from open_postgres_checkpointer._errors import CheckpointerError, PatchError
+from open_postgres_checkpointer._errors import PatchError
 
 if TYPE_CHECKING:
     import argparse
@@ -1732,15 +1732,11 @@ def _add_threads_parser(
 
 
 def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
-    try:
-        with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-            return runner.run(coro)
-    except (CheckpointerError, psycopg.Error, ValueError, OSError) as e:
-        sys.stderr.write(f"opc {label}: {e}\n")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.stderr.write(f"opc {label}: interrupted\n")
-        sys.exit(130)
+    with (
+        _console.exit_on_error(f"opc {label}", OSError),
+        asyncio.Runner(loop_factory=_connection.new_event_loop) as runner,
+    ):
+        return runner.run(coro)
 
 
 def _print(text: str, *, failed: bool) -> None:
