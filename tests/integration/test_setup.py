@@ -287,6 +287,36 @@ async def test_setup_warns_when_a_pooler_leaks_the_migration_lock(
     assert "the unlock reached a server connection that does not hold it" in caplog.text
 
 
+def _after_another(uri: str, sent: list[str]) -> type[AsyncCursor[Any]]:
+    """A cursor whose first try for the migration lock comes after another setup() took it
+    and finished. ``sent`` gets every statement."""
+
+    class AfterAnother(AsyncCursor[Any]):
+        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+            if "pg_try_advisory_lock" in str(query):
+                async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as first:
+                    await first.setup()
+            sent.append(str(query))
+            return await super().execute(query, *args, **kwargs)
+
+    return AfterAnother
+
+
+async def test_a_setup_that_waited_for_another_builds_no_index_again(
+    fresh_db: str,
+) -> None:
+    """The other may have run as the tables' owner, and only an owner may build an index,
+    even one that exists."""
+    sent: list[str] = []
+
+    async with await AsyncConnection.connect(
+        fresh_db, autocommit=True, cursor_factory=_after_another(fresh_db, sent)
+    ) as conn:
+        await _migrations.migrate(conn)
+
+    assert [s for s in sent if "INDEX CONCURRENTLY" in s] == []
+
+
 async def test_setup_on_a_current_database_needs_no_create_privilege(db: str) -> None:
     """An app role with only USAGE and DML grants calls setup() at boot, as LangGraph's
     examples do: on a current database that must change nothing, so it needs no DDL."""

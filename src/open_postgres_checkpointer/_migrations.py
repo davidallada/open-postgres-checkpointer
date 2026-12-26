@@ -491,7 +491,6 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     )
     if (upstream_head, opc_head) == (HEAD, OPC_HEAD):
         return
-    head_at_start = -1 if upstream_head is None else upstream_head
     # 2. Take the lock. Polled, not pg_advisory_lock: a session blocked in that statement
     #    holds an open transaction, and CREATE INDEX CONCURRENTLY waits for it, so the
     #    holder and the waiters deadlock.
@@ -538,6 +537,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
         #    INSERT is not idempotent; our CREATE INDEX CONCURRENTLY beside its own can
         #    also deadlock. Retrying until the deadline converges, since upstream's setup()
         #    ends; each pass re-reads the heads before applying.
+        unfinished: set[int] = set()  # index builds started here, not yet seen valid
         while True:
             try:
                 # 3a. Create both ledgers if missing, then read their heads. The schema is
@@ -555,12 +555,13 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                 )
                 _refuse_newer(upstream_head, opc_head)
                 # 3b. Upstream's versions past its head, each recorded after it runs. Also
-                #     the index builds upstream's setup() recorded since this call began: if
-                #     ours died in the race, it kept the invalid index ours left.
-                for version in range(head_at_start + 1, len(MIGRATIONS)):
+                #     an index build of ours that died in an earlier pass: upstream's setup()
+                #     may have kept the invalid index it left, and recorded the version.
+                ahead = range(upstream_head + 1, len(MIGRATIONS))
+                for version in sorted(unfinished.union(ahead)):
                     index = _CONCURRENT_INDEXES.get(version)
-                    if index is None and version <= upstream_head:
-                        continue
+                    if index is not None:
+                        unfinished.add(version)
                     while True:
                         await _apply(
                             conn,
@@ -574,6 +575,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                             conn, index, schema=schema
                         ):
                             break
+                    unfinished.discard(version)
                     if version > upstream_head:
                         await _apply(
                             conn,
