@@ -34,6 +34,8 @@ from open_postgres_checkpointer.sync import (
     _submit,
 )
 
+from .conftest import sync_saver_on_a_loop
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Iterator
 
@@ -86,19 +88,10 @@ def test_a_call_after_gate_closing_raises_without_submitting(
 def _saver_on_a_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[OpenPostgresCheckpointer]:
-    """A sync saver without a database, on a loop running in its own thread, that reads
-    iterators one item at a time."""
+    """``sync_saver_on_a_loop``, reading iterators one item at a time."""
     monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
-    loop = asyncio.new_event_loop()
-    runner = threading.Thread(target=loop.run_forever, daemon=True)
-    runner.start()
-    no_database = cast("AsyncOpenPostgresCheckpointer", SimpleNamespace(serde=None))
-    try:
-        yield OpenPostgresCheckpointer(no_database, loop, _LoopGate())
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        runner.join()
-        loop.close()
+    with sync_saver_on_a_loop() as saver:
+        yield saver
 
 
 async def _rows_slow_to_close(closed: threading.Event) -> AsyncGenerator[int]:

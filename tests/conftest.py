@@ -8,14 +8,20 @@ import os
 import signal
 import sys
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _connection
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+    _connection,
+)
 from open_postgres_checkpointer._connection import new_event_loop
+from open_postgres_checkpointer.sync import _LoopGate
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -130,6 +136,25 @@ def loops_made(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.AbstractEventLoo
 
     monkeypatch.setattr(_connection, "new_event_loop", factory)
     return made
+
+
+@contextmanager
+def sync_saver_on_a_loop() -> Generator[OpenPostgresCheckpointer]:
+    """A sync saver without a database, on a loop running in its own daemon thread. Leaving
+    the block never waits for good: a test may have blocked that thread. A test that passed
+    all the same fails when the thread does not end."""
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)
+    runner.start()
+    no_database = cast("AsyncOpenPostgresCheckpointer", SimpleNamespace(serde=None))
+    try:
+        yield OpenPostgresCheckpointer(no_database, loop, _LoopGate())
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        runner.join(timeout=10)  # a hang guard, not a latency claim
+        if not runner.is_alive():
+            loop.close()
+    assert not runner.is_alive(), "the saver's loop did not end"
 
 
 def _waits_for_a_call(thread_id: int) -> bool:
