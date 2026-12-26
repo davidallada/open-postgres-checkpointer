@@ -16,6 +16,8 @@ import functools
 import logging
 import operator
 import random
+import subprocess
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -911,3 +913,20 @@ async def listing_index_valid(db: str) -> bool | None:
            WHERE i.indexrelid = to_regclass('opc_checkpoints_root_latest')""",
     )
     return rows[0][0] if rows else None
+
+
+def run_opc(
+    *args: str,
+    env: dict[str, str] | None = None,
+    module: str = "open_postgres_checkpointer",
+    timeout: float = 60,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``python -m {module}`` as a real CLI subprocess."""
+    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
+        [sys.executable, "-m", module, *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+    )

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
 import sys
 from typing import TYPE_CHECKING, Any, LiteralString
 
@@ -40,6 +39,7 @@ from ._lifecycle import (
     put_checkpoint,
     root_ids,
     rows_read,
+    run_opc,
     tagged,
     wait_for_lock,
 )
@@ -326,16 +326,6 @@ async def test_a_page_reads_the_checkpoints_table_once_at_most(
 # ── opc delete --filter ─────────────────────────────────────────────────────────────────
 
 
-def _opc_delete(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", "delete", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-
 async def test_opc_delete_by_filter_previews_and_needs_yes(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
@@ -345,28 +335,28 @@ async def test_opc_delete_by_filter_previews_and_needs_yes(
     delete = (db, '--filter={"user_id": "u1"}')
     named = [{"thread_id": "a"}, {"thread_id": "b"}]
 
-    refused = _opc_delete(*delete)
+    refused = run_opc("delete", *delete)
     assert refused.returncode == 2
     assert "pass --yes" in refused.stderr
-    preview = _opc_delete(*delete, "--dry-run")
+    preview = run_opc("delete", *delete, "--dry-run")
     assert preview.returncode == 0, preview.stderr
     assert preview.stdout == refused.stdout
     assert preview.stdout.splitlines() == [
         "Would delete thread 'a'.",
         "Would delete thread 'b'.",
     ]
-    as_json = _opc_delete(*delete, "--dry-run", "--json")
+    as_json = run_opc("delete", *delete, "--dry-run", "--json")
     assert json.loads(as_json.stdout) == {
         "deleted": False,
         "threads": named,
         "failed": [],
     }
-    by_id = _opc_delete(db, "--thread-id=a", "--dry-run")
+    by_id = run_opc("delete", db, "--thread-id=a", "--dry-run")
     assert by_id.returncode == 0, by_id.stderr
     assert by_id.stdout.startswith("Would delete thread 'a': ")
     assert await _threads(db) == ["a", "b", "other"]
 
-    deleted = _opc_delete(*delete, "--yes", "--json")
+    deleted = run_opc("delete", *delete, "--yes", "--json")
     assert deleted.returncode == 0, deleted.stderr
     assert json.loads(deleted.stdout) == {
         "deleted": True,
@@ -374,7 +364,7 @@ async def test_opc_delete_by_filter_previews_and_needs_yes(
         "failed": [],
     }
     assert await _threads(db) == ["other"]
-    again = _opc_delete(*delete, "--yes")
+    again = run_opc("delete", *delete, "--yes")
     assert (again.returncode, again.stdout) == (0, "No thread matches.\n")
 
 
@@ -393,7 +383,7 @@ async def test_opc_delete_by_filter_pages_past_a_failure_and_exits_with_1(
     assert [t["thread_id"] for t in result["threads"]] == ["a", "c", "d", "e"]
     assert result["failed"] == ["b"]
 
-    proc = _opc_delete(db, '--filter={"user_id": "u1"}', "--yes")
+    proc = run_opc("delete", db, '--filter={"user_id": "u1"}', "--yes")
     assert proc.returncode == 1
     assert proc.stderr.startswith("opc delete: not deleted: 'b'. Run it again")
     assert await _threads(db) == ["b"]
@@ -406,7 +396,7 @@ async def test_opc_delete_by_filter_says_why_a_thread_timed_out(
     uri = make_conninfo(db, options="-c lock_timeout=1s")
     async with await AsyncConnection.connect(db) as holder:
         await holder.execute(_HOLD_BAD)
-        proc = _opc_delete(uri, '--filter={"user_id": "u1"}', "--yes")
+        proc = run_opc("delete", uri, '--filter={"user_id": "u1"}', "--yes")
 
     assert proc.stdout.splitlines() == ["Deleted thread 'a'.", "Deleted thread 'c'."]
     assert proc.stderr.startswith("opc delete: thread 'bad' was not deleted: ")

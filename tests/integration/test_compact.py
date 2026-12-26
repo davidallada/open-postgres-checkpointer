@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-import subprocess
 import sys
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
@@ -40,6 +39,7 @@ from ._lifecycle import (
     put_values,
     rows_read,
     rows_scanned,
+    run_opc,
     step_value,
     wait_for_lock,
 )
@@ -483,13 +483,8 @@ async def test_opc_compact_names_a_thread_that_times_out(
     uri = make_conninfo(fresh_db, options="-c lock_timeout=1s")
     async with await AsyncConnection.connect(fresh_db) as holder:
         await holder.execute(_HOLD_BAD)
-        proc = subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-            [sys.executable, "-m", *command, uri, "--json"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        module, *subcommand = command
+        proc = run_opc(*subcommand, uri, "--json", module=module)
 
     assert proc.stderr.startswith("compact: thread 'bad' was not fully compacted: ")
     report = json.loads(proc.stdout)

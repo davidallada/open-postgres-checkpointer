@@ -49,11 +49,11 @@ from ._lifecycle import (
     read_config,
     root_ids,
     rows_read,
+    run_opc,
     run_turns,
     user_message,
 )
 from .conftest import _Chat, _chat_graph, _interrupt_graph, _subgraph_graph
-from .test_cli import _run_opc
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -623,7 +623,7 @@ async def test_opc_seed_heads(ours: AsyncOpenPostgresCheckpointer, db: str) -> N
         await _upstream_puts(db, name, "01")
 
     def run(*arguments: str) -> str:
-        done = _run_opc("seed-heads", db, *arguments)
+        done = run_opc("seed-heads", db, *arguments)
         assert done.returncode == 0, done.stderr
         return done.stdout
 

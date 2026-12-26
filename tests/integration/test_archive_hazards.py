@@ -43,9 +43,9 @@ from ._lifecycle import (
     is_statement,
     put_checkpoint,
     root_ids,
+    run_opc,
 )
 from .conftest import saver_with_cursor
-from .test_cli import _run_opc
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -409,7 +409,7 @@ async def test_opc_seed_heads_names_the_empty_thread_id_as_the_last(
             await upstream.aput(config(thread), id_versioned_checkpoint("01"), META, {})
 
     ran = await asyncio.to_thread(
-        _run_opc, "seed-heads", db, "--max-threads", "1", "--json"
+        run_opc, "seed-heads", db, "--max-threads", "1", "--json"
     )
 
     assert ran.returncode == 0, ran.stderr

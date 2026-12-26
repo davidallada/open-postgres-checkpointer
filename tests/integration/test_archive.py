@@ -7,7 +7,6 @@ import asyncio
 import json
 import os
 import stat
-import subprocess
 import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -54,6 +53,7 @@ from ._lifecycle import (
     read_config,
     restore_blobs_table,
     root_ids,
+    run_opc,
     run_turns,
     tagged,
     wait_for_lock,
@@ -833,16 +833,6 @@ async def test_the_sync_twin_archives_and_discards(
 # ── opc archive ─────────────────────────────────────────────────────────────────────────
 
 
-def _opc(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-
 async def test_opc_archive_writes_importable_files_then_deletes(
     ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
 ) -> None:
@@ -857,7 +847,7 @@ async def test_opc_archive_writes_importable_files_then_deletes(
     out = tmp_path / "out"
     out.mkdir()
 
-    proc = _opc(
+    proc = run_opc(
         *("archive", db, "--older-than=1h", f"--output-dir={out}", "--json"),
         '--filter={"tenant": "a"}',
     )
@@ -874,14 +864,14 @@ async def test_opc_archive_writes_importable_files_then_deletes(
     assert left == [("other",)]
     for thread, name in files.items():
         assert stat.S_IMODE((out / name).stat().st_mode) == 0o600
-        restored = _opc("import", db, f"--input={out / name}")
+        restored = run_opc("import", db, f"--input={out / name}")
         assert restored.returncode == 0, restored.stderr
         assert await read_back(ours, thread) == before[thread]
 
     # the same id archived again gets a file of its own
     await backdate(db, "tenant/a")
     old = {p.name: p.read_bytes() for p in out.iterdir()}
-    again = _opc(
+    again = run_opc(
         "archive", db, "--older-than=1h", f"--output-dir={out}", "--max-threads=9"
     )
     assert again.returncode == 0, again.stderr
@@ -895,7 +885,7 @@ async def test_opc_archive_refuses_a_missing_directory(
 ) -> None:
     await grow(ours, "t", 1)
     await backdate(db, "t")
-    proc = _opc("archive", db, "--older-than=1h", f"--output-dir={tmp_path / 'no'}")
+    proc = run_opc("archive", db, "--older-than=1h", f"--output-dir={tmp_path / 'no'}")
     assert proc.returncode == 1
     assert "not an existing directory" in proc.stderr
     assert await root_ids(db, "t") == ["c01"]
@@ -1143,7 +1133,7 @@ async def test_opc_archive_says_on_stderr_why_a_thread_was_not_archived(
     await fail_checkpoint_deletes(db, "locked", "40P01")
 
     result = await asyncio.to_thread(
-        _opc,
+        run_opc,
         "archive",
         db,
         "--older-than",

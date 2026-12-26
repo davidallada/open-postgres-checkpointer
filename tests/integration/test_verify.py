@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import gc
 import json
 import random
-import subprocess
 import sys
 import tracemalloc
 from typing import TYPE_CHECKING, Any, LiteralString
@@ -55,6 +55,7 @@ from ._lifecycle import (
     put_values,
     read_config,
     rows_read,
+    run_opc,
     run_turns,
     step_value,
     stored_forms,
@@ -644,14 +645,7 @@ async def test_the_sync_saver_verifies(
 # ── opc verify ───────────────────────────────────────────────────────────────
 
 
-def _opc(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", "verify", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+_opc = functools.partial(run_opc, "verify", timeout=120)
 
 
 async def test_opc_verify_reports_and_exits_1_on_a_problem(

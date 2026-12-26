@@ -32,6 +32,7 @@ from ._lifecycle import (
     fetch,
     put_checkpoint,
     root_ids,
+    run_opc,
     tagged,
 )
 
@@ -39,20 +40,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
-
-
-def _run_opc(
-    *args: str, env: dict[str, str] | None = None
-) -> subprocess.CompletedProcess[str]:
-    """Run ``python -m open_postgres_checkpointer`` as a real CLI subprocess."""
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=60,
-    )
 
 
 def _run_unread(
@@ -80,7 +67,7 @@ def _run_unread(
 
 
 async def test_opc_setup_is_idempotent_on_a_fresh_database(fresh_db: str) -> None:
-    first = _run_opc("setup", fresh_db, "--json")
+    first = run_opc("setup", fresh_db, "--json")
     assert first.returncode == 0, first.stderr
     assert json.loads(first.stdout) == {
         "status": "ok",
@@ -89,7 +76,7 @@ async def test_opc_setup_is_idempotent_on_a_fresh_database(fresh_db: str) -> Non
     }
 
     # Re-running on an already-migrated database succeeds cleanly (including with --prepare-threshold none).
-    second = _run_opc("setup", "--prepare-threshold", "none", fresh_db)
+    second = run_opc("setup", "--prepare-threshold", "none", fresh_db)
     assert second.returncode == 0, second.stderr
     assert f"checkpoint_migrations={_migrations.HEAD}" in second.stdout
     assert f"opc_migrations={_migrations.OPC_HEAD}" in second.stdout
@@ -111,7 +98,7 @@ async def test_opc_setup_honors_pg_env_vars(fresh_db: str) -> None:
     env["PGPASSWORD"] = str(params["password"])
     env["PGDATABASE"] = str(params["dbname"])
 
-    proc = _run_opc("setup", "--json", env=env)
+    proc = run_opc("setup", "--json", env=env)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["status"] == "ok"
 
@@ -130,7 +117,7 @@ async def test_opc_sweep_expires_old_threads_preserves_fresh_and_bounds_batches(
         )
 
     # Dry-run previews all 3 expired threads without deleting any.
-    preview = _run_opc("sweep", db, "--older-than", "1d", "--dry-run", "--json")
+    preview = run_opc("sweep", db, "--older-than", "1d", "--dry-run", "--json")
     assert preview.returncode == 0, preview.stderr
     assert json.loads(preview.stdout) == {
         "swept": 3,
@@ -143,7 +130,7 @@ async def test_opc_sweep_expires_old_threads_preserves_fresh_and_bounds_batches(
     assert await root_ids(db, "old-1") == ["01"]
 
     # Bounded CronJob sweep: --max-threads 2 --batch-size 1 deletes 2 in 2 batches and reports more=True.
-    bounded = _run_opc(
+    bounded = run_opc(
         "sweep",
         db,
         "--older-than",
@@ -165,7 +152,7 @@ async def test_opc_sweep_expires_old_threads_preserves_fresh_and_bounds_batches(
     }
 
     # Unbounded drain sweeps the final expired thread and preserves the fresh one.
-    drain = _run_opc(
+    drain = run_opc(
         "sweep",
         db,
         "--older-than",
@@ -195,13 +182,13 @@ async def test_opc_forwards_calibrate_and_rehydrate_subcommands(db: str) -> None
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await put_checkpoint(saver, config("t-cli"), "01")
 
-    cal = _run_opc("calibrate", db, "--json", "--max-threads", "5")
+    cal = run_opc("calibrate", db, "--json", "--max-threads", "5")
     assert cal.returncode == 0, cal.stderr
     cal_data = json.loads(cal.stdout)
     assert cal_data["corpus"]["source_format"] == "opc"
     assert cal_data["corpus"]["threads_sampled"] == 1
 
-    reh = _run_opc("rehydrate", db, "--dry-run")
+    reh = run_opc("rehydrate", db, "--dry-run")
     assert reh.returncode == 0, reh.stderr
     assert "RehydrateReport(" in reh.stdout
 
@@ -275,7 +262,7 @@ async def test_opc_sweep_names_a_thread_whose_delete_times_out(db: str) -> None:
         await holder.execute(
             "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
         )
-        proc = _run_opc("sweep", uri, "--older-than=1h", "--max-threads=2", "--json")
+        proc = run_opc("sweep", uri, "--older-than=1h", "--max-threads=2", "--json")
 
     assert proc.stderr.startswith("opc sweep: thread 'bad' was not swept: ")
     assert proc.stderr.count("'bad'") == 1  # tried once
@@ -336,7 +323,7 @@ async def test_a_bulk_command_ends_when_its_statement_is_cancelled(
     if command[0] == "archive":
         command = (*command, f"--output-dir={tmp_path}")
 
-    proc = _run_opc(*command, db)
+    proc = run_opc(*command, db)
 
     assert proc.returncode == 1, proc.stdout
     assert "canceling statement due to user request" in proc.stderr
@@ -349,12 +336,12 @@ async def test_opc_sweep_filter_deletes_only_the_matching_threads(db: str) -> No
     await _put_idle(db, "a1", "a2", "b1")
     sweep = ("sweep", db, "--older-than", "1h", "--filter", '{"tenant": "a"}', "--json")
 
-    preview = _run_opc(*sweep, "--dry-run")
+    preview = run_opc(*sweep, "--dry-run")
     assert preview.returncode == 0, preview.stderr
     assert json.loads(preview.stdout)["swept"] == 2
     assert await root_ids(db, "a1") == ["01"]
 
-    swept = _run_opc(*sweep)
+    swept = run_opc(*sweep)
     assert swept.returncode == 0, swept.stderr
     assert json.loads(swept.stdout)["swept"] == 2
     assert await fetch(db, "SELECT DISTINCT thread_id FROM checkpoints") == [("b1",)]
@@ -371,8 +358,8 @@ async def test_opc_sweep_dry_run_names_as_many_threads_as_the_sweep_deletes(
     )
     sweep = ("sweep", db, "--older-than", "1h", "--max-threads", "2", "--json")
 
-    preview = _run_opc(*sweep, "--dry-run")
-    swept = _run_opc(*sweep)
+    preview = run_opc(*sweep, "--dry-run")
+    swept = run_opc(*sweep)
 
     assert (preview.returncode, swept.returncode) == (0, 0)
     assert json.loads(swept.stdout) == json.loads(preview.stdout) | {"dry_run": False}
@@ -397,7 +384,7 @@ async def test_opc_sweep_prints_an_error_after_a_delete_without_a_traceback(
            WHEN (OLD.thread_id = 'bad') EXECUTE FUNCTION no()""",
     )
 
-    proc = _run_opc("sweep", db, "--older-than", "1h")
+    proc = run_opc("sweep", db, "--older-than", "1h")
 
     assert proc.returncode == 1
     assert "opc sweep: asweep_expired stopped after it deleted 1 threads" in proc.stderr
@@ -413,7 +400,7 @@ async def test_opc_thin_keeps_the_latest_checkpoints_of_matching_idle_threads(
         for checkpoint_id in ("01", "02", "03"):
             await put_checkpoint(saver, tagged("a-busy", tenant="a"), checkpoint_id)
 
-    proc = _run_opc(
+    proc = run_opc(
         "thin",
         db,
         "--older-than=1h",
@@ -442,7 +429,7 @@ async def test_opc_thin_names_a_thread_whose_prune_times_out(db: str) -> None:
         await holder.execute(
             "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
         )
-        proc = _run_opc("thin", uri, "--older-than=1h", "--keep-last=1", "--json")
+        proc = run_opc("thin", uri, "--older-than=1h", "--keep-last=1", "--json")
 
     assert proc.stderr.startswith("opc thin: thread 'bad' was not thinned: ")
     summary = json.loads(proc.stdout)
@@ -482,7 +469,7 @@ async def test_opc_says_which_key_of_the_application_keeps_a_thread(
     )
     await execute(db, "INSERT INTO app VALUES ('bad', '', '01')")
 
-    proc = _run_opc(command, db, *options, "--json")
+    proc = run_opc(command, db, *options, "--json")
 
     assert proc.stderr.startswith(f"opc {command}: thread 'bad' was not ")
     assert '"app_keeps" on table "app"' in proc.stderr
@@ -498,7 +485,7 @@ async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(
     await _put_idle(db, "-it's 1", "t2", "t3", checkpoints=2)
     thin = ("thin", db, "--older-than", "1h", "--keep-last", "1")
 
-    first = _run_opc(*thin, "--max-threads", "1")
+    first = run_opc(*thin, "--max-threads", "1")
     assert first.returncode == 0, first.stderr
     assert "Thinned 1 thread(s) in 1 batch(es) (failed=0, more=true)" in first.stdout
     assert await root_ids(db, "-it's 1") == ["02"]
@@ -510,11 +497,11 @@ async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(
     ]
     assert hint == "--after-thread=-it's 1"
     # after t2 instead: the cursor, not the first run's work, decides where it starts
-    skipping = _run_opc(*thin, "--after-thread=t2", "--json")
+    skipping = run_opc(*thin, "--after-thread=t2", "--json")
     assert json.loads(skipping.stdout)["last_thread_id"] == "t3"
     assert await root_ids(db, "t2") == ["01", "02"]
 
-    rest = _run_opc(*thin, hint)
+    rest = run_opc(*thin, hint)
     assert rest.returncode == 0, rest.stderr
     assert "Thinned 1 thread(s) in 1 batch(es) (failed=0, more=false)" in rest.stdout
     assert "--after-thread" not in rest.stdout
@@ -525,7 +512,7 @@ async def test_opc_thins_hint_names_a_thread_whose_id_is_empty(db: str) -> None:
     await _put_idle(db, "", "t2", checkpoints=2)
     await fail_checkpoint_deletes(db, "", "40001")
 
-    proc = _run_opc("thin", db, "--older-than=1h", "--keep-last=1", "--max-threads=1")
+    proc = run_opc("thin", db, "--older-than=1h", "--keep-last=1", "--max-threads=1")
 
     assert "(failed=1, more=true)" in proc.stdout
     assert "--after-thread=''" in proc.stdout
@@ -574,7 +561,7 @@ async def test_opc_delete_needs_yes_and_deletes_only_the_named_threads(
     # each checkpoint is one row, and so is the list it stores
     rows = [{"thread_id": "t1", "rows": 4}, {"thread_id": "t2", "rows": 4}]
 
-    refused = _run_opc(*delete, "--thread-id", "typo")
+    refused = run_opc(*delete, "--thread-id", "typo")
     assert refused.returncode == 2
     assert refused.stdout.splitlines() == [
         "Would delete thread 't1': 4 row(s).",
@@ -582,12 +569,12 @@ async def test_opc_delete_needs_yes_and_deletes_only_the_named_threads(
         "Would delete thread 'typo': 0 row(s).",
     ]
     assert "pass --yes" in refused.stderr
-    as_json = _run_opc(*delete, "--json")
+    as_json = run_opc(*delete, "--json")
     assert as_json.returncode == 2
     assert json.loads(as_json.stdout) == {"deleted": False, "threads": rows}
     assert await root_ids(db, "t1") == await root_ids(db, "t2") == ["01", "02"]
 
-    deleted = _run_opc(*delete, "--yes", "--json")
+    deleted = run_opc(*delete, "--yes", "--json")
     assert deleted.returncode == 0, deleted.stderr
     assert json.loads(deleted.stdout) == {"deleted": True, "threads": rows}
     for table in ("checkpoints", "checkpoint_blobs", "opc_thread_head"):
@@ -599,7 +586,7 @@ async def test_opc_delete_that_fails_deletes_none_of_the_threads(db: str) -> Non
     await _put_idle(db, "good", "bad")
     await fail_checkpoint_deletes(db, "bad", "40P01")
 
-    proc = _run_opc("delete", db, "--thread-id=good", "--thread-id=bad", "--yes")
+    proc = run_opc("delete", db, "--thread-id=good", "--thread-id=bad", "--yes")
 
     assert proc.returncode == 1
     assert proc.stderr.startswith("opc delete: injected")
@@ -632,14 +619,14 @@ async def test_opc_threads_pages_through_what_alist_threads_lists(db: str) -> No
     env = {**os.environ, "PGOPTIONS": "-c default_transaction_read_only=on"}
     command = ("threads", db, "--filter", '{"tenant": "a"}')
 
-    whole = _run_opc(*command, "--limit", "4", "--json", env=env)
+    whole = run_opc(*command, "--limit", "4", "--json", env=env)
     assert whole.returncode == 0, whole.stderr
     assert json.loads(whole.stdout) == {"threads": expected, "next_before": None}
 
     listed: list[str] = []
     hint: list[str] = []
     for _ in expected:
-        page = _run_opc(*command, "--limit", "1", *hint, env=env)
+        page = run_opc(*command, "--limit", "1", *hint, env=env)
         assert page.returncode == 0, page.stderr
         line, *more = page.stdout.splitlines()
         listed.append(line)
@@ -659,11 +646,11 @@ async def test_opc_threads_is_bounded_by_default(db: str) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         for i in range(51):
             await put_checkpoint(saver, config(f"t{i}"), f"{i:02}")
-    page = json.loads(_run_opc("threads", db, "--json").stdout)
+    page = json.loads(run_opc("threads", db, "--json").stdout)
     assert [t["thread_id"] for t in page["threads"]] == [
         f"t{i}" for i in range(50, 0, -1)
     ]
-    rest = _run_opc("threads", db, "--json", "--before", page["next_before"])
+    rest = run_opc("threads", db, "--json", "--before", page["next_before"])
     assert [t["thread_id"] for t in json.loads(rest.stdout)["threads"]] == ["t0"]
 
 
