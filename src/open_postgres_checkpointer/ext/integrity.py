@@ -224,6 +224,24 @@ async def _patches_source(conn: AsyncConnection[Any]) -> LiteralString:
         )
 
 
+async def _next_threads(
+    conn: AsyncConnection[Any],
+    sql: LiteralString,
+    after_thread: str | None,
+    limit: int,
+) -> list[str]:
+    """The first ``limit`` threads of ``sql``, a `_THREADS_SQL`, after ``after_thread``."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(
+            sql.replace(
+                "{after}",
+                "TRUE" if after_thread is None else _ext_sql.VERIFY_THREADS_AFTER,
+            ),
+            {"after_thread": after_thread, "limit": limit},
+        )
+        return [thread_id for (thread_id,) in await cur.fetchall()]
+
+
 async def _check_table(
     conn: AsyncConnection[Any], table: _Table, thread_id: str
 ) -> tuple[int, list[VerifyProblem]]:
@@ -321,10 +339,7 @@ async def averify(
     saver._check_open()  # pyright: ignore[reportPrivateUsage]
     # 1. The schema, and the threads. Not saver._connection: it refuses a database our
     #    setup() has not run on.
-    async with (
-        saver.pool.connection() as conn,
-        conn.cursor(row_factory=dict_row) as cur,
-    ):
+    async with saver.pool.connection() as conn:
         _connection.require_autocommit(conn)
         await _migrations.check_calibrate_schema(conn)
         more = False
@@ -333,17 +348,12 @@ async def averify(
         else:
             patches = await _patches_source(conn)
             # one extra tells whether more wait
-            await cur.execute(
-                _ext_sql.VERIFY_THREADS_SQL.replace("{patches}", patches).replace(
-                    "{after}",
-                    "TRUE" if after_thread is None else _ext_sql.VERIFY_THREADS_AFTER,
-                ),
-                {
-                    "after_thread": after_thread,
-                    "limit": _core_sql.one_more(max_threads),
-                },
+            found = await _next_threads(
+                conn,
+                _ext_sql.VERIFY_THREADS_SQL.replace("{patches}", patches),
+                after_thread,
+                _core_sql.one_more(max_threads),
             )
-            found = [row["thread_id"] for row in await cur.fetchall()]
             picked, more = found[:max_threads], len(found) > max_threads
     # 2. Each thread in its own transaction, on a connection given back between two.
     values = writes = 0

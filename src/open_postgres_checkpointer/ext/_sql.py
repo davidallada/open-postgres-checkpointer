@@ -997,21 +997,29 @@ def _threads_walk(name: LiteralString, table: LiteralString) -> LiteralString:
 )"""  # noqa: S608 -- interpolates only the fixed names below
 
 
+def _threads_sql(*walks: tuple[LiteralString, LiteralString]) -> LiteralString:
+    """The first ``%(limit)s`` threads of the ``_threads_walk`` of each name and table."""
+    ctes = ",\n".join(_threads_walk(name, table) for name, table in walks)
+    pages = "\n    UNION ".join(
+        f"(SELECT thread_id FROM {name} LIMIT %(limit)s)"  # noqa: S608 -- the fixed names below
+        for name, _ in walks
+    )
+    return f"""
+WITH RECURSIVE {ctes}
+SELECT thread_id FROM (
+    {pages}
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
+
+
 # The next threads with a stored value, a pending write or a side row: `{after}` is TRUE at
 # first (a thread id may be empty), then `VERIFY_THREADS_AFTER`. `{patches}`, here
 # and in VERIFY_BLOB_KEYS_SQL, is `opc_blob_patch`, or `VERIFY_NO_PATCHES` in a database
 # without that table.
-VERIFY_THREADS_SQL: LiteralString = f"""
-WITH RECURSIVE {_threads_walk("b", "checkpoint_blobs")},
-{_threads_walk("w", "checkpoint_writes")},
-{_threads_walk("p", "{patches}")}
-SELECT thread_id FROM (
-    (SELECT thread_id FROM b LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM p LIMIT %(limit)s)
-) t
-ORDER BY thread_id LIMIT %(limit)s
-"""  # noqa: S608 -- interpolates only the fixed walks above
+VERIFY_THREADS_SQL: LiteralString = _threads_sql(
+    ("b", "checkpoint_blobs"), ("w", "checkpoint_writes"), ("p", "{patches}")
+)
 # Asked of the table, not of our ledger: a restore can lose either one alone.
 VERIFY_HAS_PATCHES_SQL: LiteralString = (
     "SELECT to_regclass('opc_blob_patch') IS NOT NULL"
@@ -1070,17 +1078,9 @@ ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 
 # VERIFY_THREADS_SQL for the tables a digest covers: it leaves out ``checkpoints``, and a
 # thread can have rows there alone, when its values are all kept inside the checkpoint.
-DIGEST_THREADS_SQL: LiteralString = f"""
-WITH RECURSIVE {_threads_walk("c", "checkpoints")},
-{_threads_walk("b", "checkpoint_blobs")},
-{_threads_walk("w", "checkpoint_writes")}
-SELECT thread_id FROM (
-    (SELECT thread_id FROM c LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM b LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
-) t
-ORDER BY thread_id LIMIT %(limit)s
-"""  # noqa: S608 -- interpolates only the fixed walks above
+DIGEST_THREADS_SQL: LiteralString = _threads_sql(
+    ("c", "checkpoints"), ("b", "checkpoint_blobs"), ("w", "checkpoint_writes")
+)
 
 
 # ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────
