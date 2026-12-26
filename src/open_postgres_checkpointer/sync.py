@@ -149,7 +149,6 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         super().__init__(serde=saver.serde)
         self._loop = loop
         self._gate = gate
-        self._pid = os.getpid()
 
     # a property, so that one assigned later reaches the calls too
     @property
@@ -173,13 +172,9 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         if async_clone is self._saver:
             return self
         # typed as the base class, but the base class's clone is a copy.copy of the async saver
-        clone = type(self)(
-            cast("AsyncOpenPostgresCheckpointer", async_clone),
-            self._loop,
-            self._gate,
+        return type(self)(
+            cast("AsyncOpenPostgresCheckpointer", async_clone), self._loop, self._gate
         )
-        clone._pid = self._pid  # a clone made in a forked child must still refuse
-        return clone
 
     @classmethod
     @contextmanager
@@ -211,7 +206,6 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         `SystemExit` raised in `configure`, `reset` or `reconnect_failed`, which run outside any
         call, does not end the program: the pool logs it, as any other error there.
         """
-        creator_pid = os.getpid()
         gate = _LoopGate()
         # A thread waiting on gevent's queue, or a greenlet on Python's, is never woken.
         if gate.greenlets != _from_gevent("queue", "SimpleQueue") or (
@@ -258,12 +252,12 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         finally:
             # A forked child has neither the loop's thread nor the parent's pool to tear
             # down. In an exiting interpreter that thread no longer runs.
-            if os.getpid() == creator_pid and not sys.is_finalizing():
+            if os.getpid() == gate.pid and not sys.is_finalizing():
                 _leave(loop, gate, stack, thread, collected=collected)
 
     def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Run ``coro`` on the saver's loop and wait for its result; refuse in a forked child."""
-        if os.getpid() != self._pid:
+        if os.getpid() != self._gate.pid:
             coro.close()  # else Python warns that it was never awaited
             # the loop's thread did not survive fork, and the pool's sockets are the parent's
             msg = "this OpenPostgresCheckpointer was created before a fork: create it after fork"
@@ -302,7 +296,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             if (
                 not exhausted
                 and isinstance(agen, AsyncGenerator)
-                and os.getpid() == self._pid
+                and os.getpid() == self._gate.pid
                 and not sys.is_finalizing()  # else the loop's thread has stopped
                 and self._loop.is_running()
             ):
@@ -413,7 +407,7 @@ class _LoopGate:
     """Serialises submitting coroutines to the sync saver's loop against stopping it, and
     holds the task of each one still running there."""
 
-    __slots__ = ("calls", "closing", "greenlets", "in_call", "lock")
+    __slots__ = ("calls", "closing", "greenlets", "in_call", "lock", "pid")
 
     def __init__(self) -> None:
         # Reentrant: garbage collection under it can close an abandoned iterator, which
@@ -423,6 +417,7 @@ class _LoopGate:
         self.in_call: set[int] = set()  # threads making a call, by ident
         self.calls: set[asyncio.Task[Any]] = set()  # used on the loop's thread only
         self.greenlets = _threads_are_greenlets()  # and so is the loop's thread
+        self.pid = os.getpid()  # a child forked later does not have that thread
 
 
 def _contain_exits(pool_kwargs: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -469,13 +464,13 @@ def _submit(
     """Start ``coro`` on ``loop``, which runs in another thread."""
     msg = "this OpenPostgresCheckpointer is closed: use it inside its from_conn_string block"
     with gate.lock:
-        if gate.closing or loop.is_closed():
+        if gate.closing:
             coro.close()  # else Python warns that it was never awaited
             raise CheckpointerError(msg)
         call = _tracked(coro, gate.calls)
         try:
             return asyncio.run_coroutine_threadsafe(call, loop)
-        except RuntimeError as e:  # the loop closed after the check above
+        except RuntimeError as e:  # the loop is closed
             call.close()
             coro.close()
             raise CheckpointerError(msg) from e
