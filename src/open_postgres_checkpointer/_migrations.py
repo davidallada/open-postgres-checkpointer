@@ -106,8 +106,8 @@ def _concurrent_indexes(migrations: tuple[LiteralString, ...]) -> dict[int, str]
 
 
 # Upstream's CREATE INDEX CONCURRENTLY versions (6-8) and their index names. An interrupted
-# build leaves an invalid index that IF NOT EXISTS would then keep, so migrate() drops it
-# first (_drop_if_invalid).
+# build leaves an invalid index that IF NOT EXISTS then keeps, so migrate() looks after each
+# build, and drops such an index and builds it again (_drop_if_invalid).
 _CONCURRENT_INDEXES: Final = _concurrent_indexes(MIGRATIONS)
 
 #: Root checkpoints newest first (with thread_id tie-breaker, ADR-0040), which thread
@@ -422,8 +422,8 @@ async def _drop_if_invalid(
     required_def_substr: str | None = None,
 ) -> bool:
     """Drop ``index``, the one in ``schema`` when given, if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
-    if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it.
-    Whether it dropped it.
+    if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it. Return
+    whether it dropped it.
 
     The migration that follows then builds the expected index, instead of keeping an
     invalid or outdated index because of ``IF NOT EXISTS``.
@@ -554,32 +554,32 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     await _recorded_head(conn, "opc_migrations"), "opc_migrations"
                 )
                 _refuse_newer(upstream_head, opc_head)
-                # 3b. Upstream's versions past its head, each recorded after it runs.
-                for version in range(upstream_head + 1, len(MIGRATIONS)):
+                # 3b. Upstream's versions past its head, each recorded after it runs. Also
+                #     the index builds upstream's setup() recorded since this call began: if
+                #     ours died in the race, it kept the invalid index ours left.
+                for version in range(head_at_start + 1, len(MIGRATIONS)):
                     index = _CONCURRENT_INDEXES.get(version)
-                    if index is not None:
-                        await _drop_if_invalid(conn, index, schema=schema)
-                    await _apply(
-                        conn,
-                        MIGRATIONS[version],
-                        schema=schema,
-                        concurrent=index is not None,
-                    )
-                    await _apply(
-                        conn,
-                        "INSERT INTO checkpoint_migrations (v) VALUES (%s)",
-                        (version,),
-                        schema=schema,
-                    )
-                #     A build that dies in the race leaves its index invalid. The other
-                #     side's IF NOT EXISTS then keeps it and records the version, which no
-                #     later pass applies: check each index recorded since this call began.
-                for version, index in _CONCURRENT_INDEXES.items():
-                    while version > head_at_start and await _drop_if_invalid(
-                        conn, index, schema=schema
-                    ):
+                    if index is None and version <= upstream_head:
+                        continue
+                    while True:
                         await _apply(
-                            conn, MIGRATIONS[version], schema=schema, concurrent=True
+                            conn,
+                            MIGRATIONS[version],
+                            schema=schema,
+                            concurrent=index is not None,
+                        )
+                        # After the build, not before: it waits for a build of upstream's,
+                        # and IF NOT EXISTS keeps what that one leaves when it dies.
+                        if index is None or not await _drop_if_invalid(
+                            conn, index, schema=schema
+                        ):
+                            break
+                    if version > upstream_head:
+                        await _apply(
+                            conn,
+                            "INSERT INTO checkpoint_migrations (v) VALUES (%s)",
+                            (version,),
+                            schema=schema,
                         )
                 # 3c. Ours, after upstream's: the side table's keys reference
                 #     checkpoint_blobs.

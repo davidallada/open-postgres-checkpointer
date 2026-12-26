@@ -177,7 +177,8 @@ async def test_a_schema_adopted_beside_ours_in_public_stores_patches(
 def _statements_of_setup(upstream_head: int, opc_head: int) -> Iterator[Any]:
     """Every statement ``setup()`` sends, with its parameters, to a database at these heads
     (-1: not even the ledger) whose tables are all where the path creates them, except the
-    look for them: what it sent before it looked for schemas at all."""
+    look for them: what it sent before it looked for schemas at all. Only the check of
+    upstream's indexes has moved since, from before each build to after it."""
 
     def apply(*statement: Any) -> Iterator[Any]:
         yield ("SET LOCAL lock_timeout = '1s'", None)
@@ -209,13 +210,16 @@ def _statements_of_setup(upstream_head: int, opc_head: int) -> Iterator[Any]:
                 continue
             if "INDEX CONCURRENTLY" in migration:
                 index = migration.split("IF NOT EXISTS")[1].split()[0]
-                yield (
+                check = (
                     """SELECT NOT indisvalid, pg_get_indexdef(indexrelid)
                FROM pg_index
                WHERE indexrelid = to_regclass(%s)""",
                     (index,),
                 )
-                yield (migration, None)
+                build = (migration, None)
+                yield from (
+                    (build, check) if record is record_upstreams else (check, build)
+                )
             else:
                 yield from apply(migration, None)
             yield from apply(record, (v,))
