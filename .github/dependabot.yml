@@ -35,10 +35,6 @@ updates:
       include: "scope"
     labels: []
     ignore:
-      # AGENTS.md "Dependency holds": pytest is held at 9.1.1 (9.2 fails test collection
-      # on Python 3.14). Lift this entry together with that hold.
-      - dependency-name: "pytest"
-        versions: [">=9.2"]
       # Exact pins that move deliberately, on upstream-drift.yml's evidence, never as a
       # side effect of a grouped bump.
       - dependency-name: "langgraph-checkpoint-postgres"
