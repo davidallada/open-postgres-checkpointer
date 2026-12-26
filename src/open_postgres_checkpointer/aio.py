@@ -1349,9 +1349,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     ),
                 },
             )
-            refusal = next(
-                (r["refusal"] for r in rows if r["refusal"] is not None), None
-            )
+            refusal = rows[0]["refusal"] if rows else None
             if refusal != "patching_off":
                 break
             # nothing was written; the retry writes upstream's rows, which hold no tag
