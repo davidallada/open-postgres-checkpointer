@@ -41,6 +41,7 @@ from ._lifecycle import (
     config,
     counts,
     execute,
+    flatten_writes,
     head_row,
     install_barrier,
     messages,
@@ -67,7 +68,7 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import (
@@ -79,10 +80,6 @@ if TYPE_CHECKING:
     from .conftest import UpstreamWrittenDb
 
 pytestmark = pytest.mark.integration
-
-
-def _extend(state: Any, writes: Sequence[Any]) -> Any:
-    return [*state, *(line for write in writes for line in write)]
 
 
 @asynccontextmanager
@@ -214,7 +211,7 @@ async def test_a_deleted_runs_subgraph_call_goes_with_it_in_the_thread_and_its_c
 
 class _Memory(TypedDict):
     plain: Annotated[list[str], operator.add]
-    delta: Annotated[list[str], DeltaChannel(_extend)]
+    delta: Annotated[list[str], DeltaChannel(flatten_writes)]
 
 
 class _Told(TypedDict):

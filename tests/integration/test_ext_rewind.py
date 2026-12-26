@@ -32,7 +32,6 @@ from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
-    _log_reducer,
     all_read_back,
     barrier,
     big_graph,
@@ -42,6 +41,7 @@ from ._lifecycle import (
     counts,
     execute,
     fetch,
+    flatten_writes,
     grow,
     head_row,
     install_barrier,
@@ -1001,7 +1001,7 @@ class _Titled(TypedDict):
 
 
 class _Logged(_Titled):
-    log: Annotated[list[str], DeltaChannel(_log_reducer, snapshot_frequency=5)]
+    log: Annotated[list[str], DeltaChannel(flatten_writes, snapshot_frequency=5)]
 
 
 def _answer(_state: _Titled) -> dict[str, Any]:

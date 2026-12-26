@@ -41,6 +41,7 @@ from ._lifecycle import (
     config,
     execute,
     fetch,
+    flatten_writes,
     messages,
     new_checkpoint,
     rows_read,
@@ -59,7 +60,7 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import BaseCheckpointSaver, ChannelVersions
@@ -627,16 +628,12 @@ class _Boom(Exception):
     """The failing sibling's error."""
 
 
-def _append(state: list[str], writes: Sequence[list[str]]) -> list[str]:
-    return [*state, *(x for w in writes for x in w)]
-
-
 class _FanOut(TypedDict):
     out: Annotated[list[str], operator.add]
 
 
 class _DeltaFanOut(TypedDict):
-    out: Annotated[list[str], DeltaChannel(_append)]
+    out: Annotated[list[str], DeltaChannel(flatten_writes)]
 
 
 def _fan_out(delta: bool, calls: Counter[str], stop: str) -> Any:

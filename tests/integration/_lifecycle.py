@@ -92,7 +92,8 @@ def new_checkpoint(
     return cp
 
 
-def _log_reducer(state: list[str], writes: Sequence[list[str]]) -> list[str]:
+def flatten_writes(state: list[str], writes: Sequence[list[str]]) -> list[str]:
+    """A ``DeltaChannel`` reducer for a list channel: each write's items, appended in order."""
     return [*state, *(line for w in writes for line in w)]
 
 
@@ -100,7 +101,7 @@ class _Big(TypedDict):
     messages: Annotated[
         list[AnyMessage], DeltaChannel(_MESSAGES_DELTA_REDUCER, snapshot_frequency=3)
     ]
-    log: Annotated[list[str], DeltaChannel(_log_reducer, snapshot_frequency=5)]
+    log: Annotated[list[str], DeltaChannel(flatten_writes, snapshot_frequency=5)]
     notes: list[str]
 
 

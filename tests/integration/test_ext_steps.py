@@ -33,7 +33,7 @@ from open_postgres_checkpointer.ext import (
     steps,
 )
 
-from ._lifecycle import config, execute, rows_read
+from ._lifecycle import config, execute, flatten_writes, rows_read
 from .conftest import _subgraph_graph
 from .test_ext_interrupts import _SCENARIOS, _TASK_SCENARIOS, _graph, _Log
 
@@ -46,12 +46,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-def _join(state: list[str], writes: Sequence[list[str]]) -> list[str]:
-    return [*state, *(line for w in writes for line in w)]
-
-
 class _DeltaLog(TypedDict):
-    log: Annotated[list[str], DeltaChannel(_join)]
+    log: Annotated[list[str], DeltaChannel(flatten_writes)]
 
 
 @task

@@ -24,10 +24,10 @@ from open_postgres_checkpointer.ext import (
     alist_steps,
 )
 
-from ._lifecycle import config, put_values
+from ._lifecycle import config, flatten_writes, put_values
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 pytestmark = pytest.mark.integration
 
@@ -46,13 +46,9 @@ class _Keyring:
         return ciphertext
 
 
-def _extend(state: list[str], writes: Sequence[list[str]]) -> list[str]:
-    return [*state, *(item for w in writes for item in w)]
-
-
 class _State(TypedDict):
     items: Annotated[list[str], operator.add]
-    log: Annotated[list[str], DeltaChannel(_extend)]
+    log: Annotated[list[str], DeltaChannel(flatten_writes)]
 
 
 def _ask(_state: _State) -> None:
