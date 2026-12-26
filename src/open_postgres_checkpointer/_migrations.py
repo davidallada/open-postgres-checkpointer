@@ -106,8 +106,8 @@ def _concurrent_indexes(migrations: tuple[LiteralString, ...]) -> dict[int, str]
 
 
 # Upstream's CREATE INDEX CONCURRENTLY versions (6-8) and their index names. An interrupted
-# build leaves an invalid index that IF NOT EXISTS would then keep, so migrate() drops it
-# first (_drop_if_invalid).
+# build leaves an invalid index that IF NOT EXISTS then keeps, so migrate() looks after each
+# build, and drops such an index and builds it again (_drop_if_invalid).
 _CONCURRENT_INDEXES: Final = _concurrent_indexes(MIGRATIONS)
 
 #: Root checkpoints newest first (with thread_id tie-breaker, ADR-0040), which thread
@@ -420,9 +420,10 @@ async def _drop_if_invalid(
     *,
     schema: str | None,
     required_def_substr: str | None = None,
-) -> None:
+) -> bool:
     """Drop ``index``, the one in ``schema`` when given, if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
-    if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it.
+    if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it. Return
+    whether it dropped it.
 
     The migration that follows then builds the expected index, instead of keeping an
     invalid or outdated index because of ``IF NOT EXISTS``.
@@ -439,13 +440,15 @@ async def _drop_if_invalid(
         # no row when the index does not exist
         row = await cur.fetchone()
     if row is None:
-        return
+        return False
     is_invalid, indexdef = bool(row[0]), str(row[1])
     stale_shape = (
         required_def_substr is not None and required_def_substr not in indexdef
     )
     if is_invalid or stale_shape:
         await conn.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(name))
+        return True
+    return False
 
 
 async def migrate(conn: AsyncConnection[Any]) -> None:
@@ -532,9 +535,9 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
         # 3. Apply, in passes retried until the deadline: our lock does not exclude
         #    upstream's setup(), whose IF NOT EXISTS is not race-safe and whose ledger
         #    INSERT is not idempotent; our CREATE INDEX CONCURRENTLY beside its own can
-        #    also deadlock (ours is the victim and leaves no invalid index). Upstream's
-        #    setup() always finishes, so retrying until the deadline converges; each pass
-        #    re-reads the heads before applying.
+        #    also deadlock. Retrying until the deadline converges, since upstream's setup()
+        #    ends; each pass re-reads the heads before applying.
+        unfinished: set[int] = set()  # index builds started here, not yet seen valid
         while True:
             try:
                 # 3a. Create both ledgers if missing, then read their heads. The schema is
@@ -551,23 +554,35 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     await _recorded_head(conn, "opc_migrations"), "opc_migrations"
                 )
                 _refuse_newer(upstream_head, opc_head)
-                # 3b. Upstream's versions past its head, each recorded after it runs.
-                for version in range(upstream_head + 1, len(MIGRATIONS)):
+                # 3b. Upstream's versions past its head, each recorded after it runs. Also
+                #     an index build of ours that died in an earlier pass: upstream's setup()
+                #     may have kept the invalid index it left, and recorded the version.
+                ahead = range(upstream_head + 1, len(MIGRATIONS))
+                for version in sorted(unfinished.union(ahead)):
                     index = _CONCURRENT_INDEXES.get(version)
                     if index is not None:
-                        await _drop_if_invalid(conn, index, schema=schema)
-                    await _apply(
-                        conn,
-                        MIGRATIONS[version],
-                        schema=schema,
-                        concurrent=index is not None,
-                    )
-                    await _apply(
-                        conn,
-                        "INSERT INTO checkpoint_migrations (v) VALUES (%s)",
-                        (version,),
-                        schema=schema,
-                    )
+                        unfinished.add(version)
+                    while True:
+                        await _apply(
+                            conn,
+                            MIGRATIONS[version],
+                            schema=schema,
+                            concurrent=index is not None,
+                        )
+                        # After the build, not before: it waits for a build of upstream's,
+                        # and IF NOT EXISTS keeps what that one leaves when it dies.
+                        if index is None or not await _drop_if_invalid(
+                            conn, index, schema=schema
+                        ):
+                            break
+                    unfinished.discard(version)
+                    if version > upstream_head:
+                        await _apply(
+                            conn,
+                            "INSERT INTO checkpoint_migrations (v) VALUES (%s)",
+                            (version,),
+                            schema=schema,
+                        )
                 # 3c. Ours, after upstream's: the side table's keys reference
                 #     checkpoint_blobs.
                 for version in range(opc_head + 1, len(OPC_MIGRATIONS)):
