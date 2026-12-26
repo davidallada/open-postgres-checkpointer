@@ -1067,18 +1067,23 @@ def serialized(msgs: Sequence[Any]) -> bytes:
     return JsonPlusSerializer().dumps_typed(list(msgs))[1]
 
 
-async def timed_reads(saver: TimedSaver | CoreSaver) -> list[float]:
+async def warm_timed(op: Callable[[], Awaitable[object]]) -> list[float]:
+    """*READ_SAMPLES* timings of the read *op* in ms, after every pool connection is warm."""
     wall: list[float] = []
-    config: Any = {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": ""}}
     # Untimed: the pool hands out its connections in turn, and after an ANALYZE each plans
     # its reads again; this takes every one past its custom plans to a warm, generic plan.
     for _ in range(POOL_SIZE * (CUSTOM_PLANS + 1)):
-        await saver.aget_tuple(config)
+        await op()
     for _ in range(READ_SAMPLES):
         t0 = time.perf_counter()
-        await saver.aget_tuple(config)
+        await op()
         wall.append((time.perf_counter() - t0) * 1e3)
     return wall
+
+
+async def timed_reads(saver: TimedSaver | CoreSaver) -> list[float]:
+    config: Any = {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": ""}}
+    return await warm_timed(lambda: saver.aget_tuple(config))
 
 
 async def run_cell(

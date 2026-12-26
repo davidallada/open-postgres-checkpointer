@@ -412,15 +412,9 @@ async def thread(
                 continue
             disk = await _disk(uri, name, wl, n, empty)
             get_ms = await gf.timed_reads(saver)
-            # Untimed, as in timed_reads: a DeltaChannel state read also plans its history
-            # read, on every pool connection, so take each one past its custom plans first.
-            for _ in range(gf.POOL_SIZE * (gf.CUSTOM_PLANS + 1)):
-                await graph.aget_state(CONFIG)
-            state_ms: list[float] = []
-            for _ in range(gf.READ_SAMPLES):
-                t1 = time.perf_counter()
-                await graph.aget_state(CONFIG)
-                state_ms.append((time.perf_counter() - t1) * 1e3)
+            # Warmed as in timed_reads: a DeltaChannel state read also plans its history
+            # read, on every pool connection.
+            state_ms = await gf.warm_timed(lambda: graph.aget_state(CONFIG))
             kinds = {}
             if arm.core:
                 async with await AsyncConnection.connect(uri, autocommit=True) as conn:
