@@ -1,6 +1,6 @@
 # ADR-0054 — A fork without history keeps what `aprune` keeps
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-21
 - **Supersedes:** _none_
 - **Authors:** project maintainers

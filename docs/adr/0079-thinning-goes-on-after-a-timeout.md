@@ -1,6 +1,6 @@
 # ADR-0079 — Thinning, archiving and expiry go on after a thread times out
 
-- **Status:** Proposed (extended to the other bulk commands by
+- **Status:** Accepted (extended to the other bulk commands by
   [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md); one point later amended: a thread the archive
   keeps does not count towards `max_threads` either, by [ADR-0092](0092-kept-threads-do-not-count.md))
 - **Date:** 2026-12-24

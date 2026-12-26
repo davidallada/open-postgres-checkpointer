@@ -1,6 +1,6 @@
 # ADR-0091 — A read leaves out every full copy the saver holds
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_
 - **Authors:** project maintainers

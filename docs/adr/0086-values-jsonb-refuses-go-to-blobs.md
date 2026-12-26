@@ -1,6 +1,6 @@
 # ADR-0086 — Text with a NUL and floats that are not finite are stored as blobs
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-24
 - **Supersedes:** _none_
 - **Authors:** project maintainers

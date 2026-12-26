@@ -1,6 +1,6 @@
 # ADR-0094 — The sync saver refuses to run where it would hang under gevent
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_
 - **Authors:** project maintainers

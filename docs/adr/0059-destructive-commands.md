@@ -1,6 +1,6 @@
 # ADR-0059 — How the commands that delete are confirmed
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_ (extends [ADR-0051](0051-retention-by-metadata-and-thinning.md))
 - **Authors:** project maintainers

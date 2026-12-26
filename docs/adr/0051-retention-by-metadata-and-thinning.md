@@ -1,6 +1,6 @@
 # ADR-0051 — Retention by metadata filter, and thinning idle threads
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-21
 - **Supersedes:** _none_ (extends [ADR-0019](0019-expiry-model.md))
 - **Authors:** project maintainers

@@ -1,6 +1,6 @@
 # ADR-0068 — Deleting checkpoints by age
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

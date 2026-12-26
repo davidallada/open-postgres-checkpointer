@@ -1,6 +1,6 @@
 # ADR-0087 — Bulk commands go on past a thread they cannot finish
 
-- **Status:** Proposed (extended to `rehydrate` by
+- **Status:** Accepted (extended to `rehydrate` by
   [ADR-0093](0093-rehydrate-goes-on-past-a-damaged-row.md))
 - **Date:** 2026-12-24
 - **Supersedes:** _none_ (extends [ADR-0079](0079-thinning-goes-on-after-a-timeout.md) to the commands it

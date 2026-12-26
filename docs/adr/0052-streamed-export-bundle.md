@@ -1,6 +1,6 @@
 # ADR-0052 — A streamed export bundle (format version 2)
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-21
 - **Supersedes:** _none_
 - **Authors:** project maintainers

@@ -1,6 +1,6 @@
 # ADR-0085 — A statement that loses to another transaction is sent once more at READ COMMITTED
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-24
 - **Supersedes:** _none_
 - **Authors:** project maintainers

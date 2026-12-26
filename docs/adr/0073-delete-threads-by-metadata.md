@@ -1,6 +1,6 @@
 # ADR-0073 — Delete every thread with a checkpoint whose metadata matches
 
-- **Status:** Proposed (one point later amended: a timeout no longer ends the call, by
+- **Status:** Accepted (one point later amended: a timeout no longer ends the call, by
   [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md))
 - **Date:** 2026-12-23
 - **Supersedes:** _none_ (extends [ADR-0059](0059-destructive-commands.md))

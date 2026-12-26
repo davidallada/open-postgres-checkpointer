@@ -1,6 +1,6 @@
 # ADR-0096 — A long text is stored as a value of its own
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_ (narrows an alternative [ADR-0086](0086-values-jsonb-refuses-go-to-blobs.md) rejected)
 - **Authors:** project maintainers

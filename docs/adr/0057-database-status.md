@@ -1,6 +1,6 @@
 # ADR-0057 — A read-only database status, and what makes it fail
 
-- **Status:** Proposed (one point later amended: missing privileges are a failure, by
+- **Status:** Accepted (one point later amended: missing privileges are a failure, by
   [ADR-0088](0088-status-checks-what-a-save-needs.md))
 - **Date:** 2026-12-23
 - **Supersedes:** _none_

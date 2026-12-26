@@ -38,7 +38,7 @@ docs/adr/NNNN-short-kebab-slug.md
 ## Status lifecycle
 
 - **Proposed** — drafted in a PR, not yet merged. The PR is the discussion.
-- **Accepted** — merged. The decision is in effect.
+- **Accepted** — merged. The decision is in effect. The PR that adds the ADR sets this before it merges.
 - **Superseded by ADR-NNNN** — replaced by a later ADR; the new one explains what changed and why. The old one stays in the repo unchanged.
 - **Deprecated** — no longer in effect, and not directly superseded (e.g., the constraint that motivated the decision no longer exists).
 
@@ -105,48 +105,48 @@ record three earlier decisions that had no number. The design and its current st
 | [0047](0047-fence-aput-writes.md) | Fence `aput_writes` with a per-read claim | Accepted (amended by [ADR-0074](0074-fence-by-what-the-run-saw.md)) |
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
-| [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Proposed (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
-| [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Proposed |
-| [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Proposed |
+| [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Accepted (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
+| [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Accepted |
+| [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Accepted |
 | [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
-| [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Proposed |
-| [0055](0055-migration-inherited-timeouts.md) | Migrations clear every inherited timeout, and bound the ledger statements too | Proposed |
-| [0056](0056-verify-stored-values.md) | A read-only check of every stored value (`opc verify`) | Proposed |
-| [0057](0057-database-status.md) | A read-only database status, and what makes it fail | Proposed |
-| [0058](0058-thread-usage.md) | Rows and stored bytes per thread and channel | Proposed |
-| [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Proposed |
-| [0060](0060-interrupt-inbox.md) | Interrupted threads and thread statuses follow LangGraph's task rule | Proposed |
-| [0061](0061-checkpoint-timeline.md) | Listing a thread's checkpoints without their values | Proposed |
-| [0062](0062-rewind-thread.md) | Rewind a thread in place by deleting what came after | Proposed |
-| [0063](0063-namespaces-and-branches.md) | Reads for a thread's namespaces and branches | Proposed (amended by [ADR-0069](0069-branch-configs-carry-the-token.md)) |
-| [0064](0064-checkpoint-at-a-time.md) | The checkpoint a thread had at a time is found by `ts`, not by id | Proposed |
-| [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Proposed (amended by [ADR-0092](0092-kept-threads-do-not-count.md)) |
-| [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Proposed |
-| [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Proposed |
-| [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Proposed |
-| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Proposed (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md)) |
-| [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Proposed |
-| [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Proposed |
-| [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Proposed (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
+| [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Accepted |
+| [0055](0055-migration-inherited-timeouts.md) | Migrations clear every inherited timeout, and bound the ledger statements too | Accepted |
+| [0056](0056-verify-stored-values.md) | A read-only check of every stored value (`opc verify`) | Accepted |
+| [0057](0057-database-status.md) | A read-only database status, and what makes it fail | Accepted |
+| [0058](0058-thread-usage.md) | Rows and stored bytes per thread and channel | Accepted |
+| [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Accepted |
+| [0060](0060-interrupt-inbox.md) | Interrupted threads and thread statuses follow LangGraph's task rule | Accepted |
+| [0061](0061-checkpoint-timeline.md) | Listing a thread's checkpoints without their values | Accepted |
+| [0062](0062-rewind-thread.md) | Rewind a thread in place by deleting what came after | Accepted |
+| [0063](0063-namespaces-and-branches.md) | Reads for a thread's namespaces and branches | Accepted (amended by [ADR-0069](0069-branch-configs-carry-the-token.md)) |
+| [0064](0064-checkpoint-at-a-time.md) | The checkpoint a thread had at a time is found by `ts`, not by id | Accepted |
+| [0065](0065-archive-then-delete.md) | Archive idle threads, then delete what the archive holds | Accepted (amended by [ADR-0092](0092-kept-threads-do-not-count.md)) |
+| [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Accepted |
+| [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Accepted |
+| [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Accepted |
+| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Accepted (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md)) |
+| [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Accepted |
+| [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Accepted |
+| [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Accepted (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
 | [0074](0074-fence-by-what-the-run-saw.md) | The fence admits a run only on what it has seen | Accepted (amended by [ADR-0076](0076-deleting-the-newest-run-moves-the-fence.md)) |
 | [0075](0075-delta-history-client-cpu.md) | A delta history's small writes decompress on the event loop | Accepted |
 | [0076](0076-deleting-the-newest-run-moves-the-fence.md) | Deleting a thread's newest run moves the fence | Accepted |
 | [0077](0077-a-subgraphs-own-history-outlives-its-run.md) | A subgraph's own history outlives the run that stored it | Accepted |
 | [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |
-| [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Proposed (extended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md), amended by [ADR-0092](0092-kept-threads-do-not-count.md)) |
+| [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Accepted (extended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md), amended by [ADR-0092](0092-kept-threads-do-not-count.md)) |
 | [0080](0080-a-patch-names-the-row-it-was-made-against.md) | A patch is stored only on the row it was made against | Accepted |
-| [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Proposed |
+| [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Accepted |
 | [0083](0083-sync-calls-on-the-async-saver.md) | The async saver answers synchronous calls from other threads | Accepted |
 | [0084](0084-tcp-user-timeout-default.md) | `tcp_user_timeout` bounds a host that vanishes before a statement is sent | Accepted |
-| [0085](0085-resend-once-at-read-committed.md) | A statement that loses to another transaction is sent once more at READ COMMITTED | Proposed |
-| [0086](0086-values-jsonb-refuses-go-to-blobs.md) | Text with a NUL and floats that are not finite are stored as blobs | Proposed |
-| [0087](0087-bulk-commands-go-on-past-a-thread.md) | Bulk commands go on past a thread they cannot finish | Proposed (extended by [ADR-0093](0093-rehydrate-goes-on-past-a-damaged-row.md)) |
+| [0085](0085-resend-once-at-read-committed.md) | A statement that loses to another transaction is sent once more at READ COMMITTED | Accepted |
+| [0086](0086-values-jsonb-refuses-go-to-blobs.md) | Text with a NUL and floats that are not finite are stored as blobs | Accepted |
+| [0087](0087-bulk-commands-go-on-past-a-thread.md) | Bulk commands go on past a thread they cannot finish | Accepted (extended by [ADR-0093](0093-rehydrate-goes-on-past-a-damaged-row.md)) |
 | [0088](0088-status-checks-what-a-save-needs.md) | The database status checks the privileges a save needs | Accepted |
-| [0089](0089-delta-history-reads-stretches.md) | Delta history is read a stretch of checkpoints at a time | Proposed |
-| [0090](0090-a-new-base-once-its-patches-repeat-its-size.md) | A new full copy is written once the patches repeat as many bytes as it takes | Proposed |
-| [0091](0091-a-read-leaves-out-what-the-saver-holds.md) | A read leaves out every full copy the saver holds | Proposed |
-| [0092](0092-kept-threads-do-not-count.md) | A thread the archive keeps does not count towards `max_threads` | Proposed |
-| [0093](0093-rehydrate-goes-on-past-a-damaged-row.md) | `rehydrate` goes on past a row that does not decode | Proposed |
-| [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Proposed |
-| [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Proposed |
-| [0096](0096-a-long-text-is-a-value-of-its-own.md) | A long text is stored as a value of its own | Proposed |
+| [0089](0089-delta-history-reads-stretches.md) | Delta history is read a stretch of checkpoints at a time | Accepted |
+| [0090](0090-a-new-base-once-its-patches-repeat-its-size.md) | A new full copy is written once the patches repeat as many bytes as it takes | Accepted |
+| [0091](0091-a-read-leaves-out-what-the-saver-holds.md) | A read leaves out every full copy the saver holds | Accepted |
+| [0092](0092-kept-threads-do-not-count.md) | A thread the archive keeps does not count towards `max_threads` | Accepted |
+| [0093](0093-rehydrate-goes-on-past-a-damaged-row.md) | `rehydrate` goes on past a row that does not decode | Accepted |
+| [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Accepted |
+| [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Accepted |
+| [0096](0096-a-long-text-is-a-value-of-its-own.md) | A long text is stored as a value of its own | Accepted |

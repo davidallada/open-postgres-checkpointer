@@ -1,6 +1,6 @@
 # ADR-0066 — A command seeds head rows for threads upstream created after `setup()`
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

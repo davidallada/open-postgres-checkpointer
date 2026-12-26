@@ -1,6 +1,6 @@
 # ADR-0061 — Listing a thread's checkpoints without their values
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

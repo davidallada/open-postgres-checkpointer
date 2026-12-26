@@ -1,6 +1,6 @@
 # ADR-0069 — The configs of `aget_branches` carry the fence token
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** the point of [ADR-0063](0063-namespaces-and-branches.md) that the configs of
   both reads carry no fence token

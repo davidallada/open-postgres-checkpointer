@@ -1,6 +1,6 @@
 # ADR-0092 — A thread the archive keeps does not count towards `max_threads`
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_ (amends one point each of [ADR-0065](0065-archive-then-delete.md) and
   [ADR-0079](0079-thinning-goes-on-after-a-timeout.md))

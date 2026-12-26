@@ -1,6 +1,6 @@
 # ADR-0095 — After Python has ended its threads, the event loop does the codec's work
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_
 - **Authors:** project maintainers

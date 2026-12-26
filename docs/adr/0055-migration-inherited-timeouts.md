@@ -1,6 +1,6 @@
 # ADR-0055 — Migrations clear every inherited timeout, and bound the ledger statements too
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-21
 - **Supersedes:** _none_
 - **Authors:** project maintainers

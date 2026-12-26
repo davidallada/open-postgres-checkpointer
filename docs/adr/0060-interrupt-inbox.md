@@ -1,6 +1,6 @@
 # ADR-0060 — Interrupted threads and thread statuses follow LangGraph's task rule
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_ (extends [ADR-0044](0044-ext-module.md))
 - **Authors:** project maintainers
