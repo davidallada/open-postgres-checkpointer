@@ -1,6 +1,6 @@
 # ADR-0089 — Delta history is read a stretch of checkpoints at a time
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_
 - **Authors:** project maintainers

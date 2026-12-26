@@ -1,6 +1,6 @@
 # ADR-0056 — A read-only check of every stored value (`opc verify`)
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

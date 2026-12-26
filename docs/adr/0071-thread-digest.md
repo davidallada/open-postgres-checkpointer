@@ -1,6 +1,6 @@
 # ADR-0071 — A digest of a thread's content (`opc digest`)
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

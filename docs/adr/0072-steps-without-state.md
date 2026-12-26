@@ -1,6 +1,6 @@
 # ADR-0072 — What each node wrote, step by step, without the state
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

@@ -1,6 +1,6 @@
 # ADR-0082 — A command whose output nobody reads exits with 141
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-24
 - **Supersedes:** _none_
 - **Authors:** project maintainers

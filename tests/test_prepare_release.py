@@ -18,14 +18,18 @@ VERSION_FILE = Path("src/open_postgres_checkpointer/__version__.py")
 
 
 def prepare(
-    tmp_path: Path, unreleased: str, *, heading: str = "## [Unreleased]"
+    tmp_path: Path,
+    unreleased: str,
+    *,
+    heading: str = "## [Unreleased]",
+    footer: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     """Prepare version 9.9.9 with these [Unreleased] lines; the result and the changelog."""
     for file in (Path("scripts/prepare-release.sh"), VERSION_FILE):
         (tmp_path / file).parent.mkdir(parents=True)
         shutil.copy(ROOT / file, tmp_path / file)
     changelog = tmp_path / "CHANGELOG.md"
-    changelog.write_text(f"{heading}\n{unreleased}\n## [1.0.0]\n\n- Old.\n")
+    changelog.write_text(f"{heading}\n{unreleased}\n## [1.0.0]\n\n- Old.\n{footer}")
     done = subprocess.run(  # noqa: S603
         ["bash", str(tmp_path / "scripts/prepare-release.sh"), "9.9.9"],  # noqa: S607
         capture_output=True,
@@ -52,6 +56,21 @@ def test_an_unreleased_heading_with_a_trailing_space_is_accepted(
 
     assert (done.returncode, done.stdout) == (0, "9.9.9\n"), done.stderr
     assert changelog.startswith("## [Unreleased] \n\n## [9.9.9] - ")
+
+
+def test_the_new_version_gets_its_compare_link(tmp_path: Path) -> None:
+    url = "https://example.com/compare"
+    entries = "\n- An entry.\n"
+    footer = f"\n[Unreleased]: {url}/v1.0.0...HEAD\n[1.0.0]: {url}/v1.0.0rc1...v1.0.0\n"
+
+    done, changelog = prepare(tmp_path, entries, footer=footer)
+
+    assert done.returncode == 0, done.stderr
+    assert changelog.endswith(
+        f"- Old.\n\n[Unreleased]: {url}/v9.9.9...HEAD\n"
+        f"[9.9.9]: {url}/v1.0.0...v9.9.9\n"
+        f"[1.0.0]: {url}/v1.0.0rc1...v1.0.0\n"
+    )
 
 
 @pytest.mark.parametrize("unreleased", ["", "\n  \n\t\n"])

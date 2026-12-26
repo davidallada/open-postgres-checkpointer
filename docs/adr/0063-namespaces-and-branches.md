@@ -1,6 +1,6 @@
 # ADR-0063 — Reads for a thread's namespaces and branches
 
-- **Status:** Proposed (one point later amended: the configs of a root checkpoint carry the fence token,
+- **Status:** Accepted (one point later amended: the configs of a root checkpoint carry the fence token,
   by ADR-0069)
 - **Date:** 2026-12-23
 - **Supersedes:** _none_

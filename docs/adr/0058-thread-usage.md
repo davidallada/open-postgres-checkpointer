@@ -1,6 +1,6 @@
 # ADR-0058 — Rows and stored bytes per thread and channel
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

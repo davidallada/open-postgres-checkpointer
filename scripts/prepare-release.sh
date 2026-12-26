@@ -7,6 +7,7 @@
 # 1.2.3, or 1.2.3a1 / 1.2.3b1 / 1.2.3rc1. Without it, the patch number of the current final version goes up by one.
 # It sets __version__ and heads the [Unreleased] entries of CHANGELOG.md with
 # "## [VERSION] - <today, UTC>", which leaves [Unreleased] empty.
+# The compare links at the end of CHANGELOG.md get one for VERSION.
 # The prepare-release workflow runs it; run it locally to see the same edits.
 # Exits 2, changing nothing, when the version or CHANGELOG.md is not fit for a release.
 
@@ -50,8 +51,18 @@ grep -qx "__version__ = \"$version\"" "$version_file" || refuse "could not set _
 heading="## [$version] - $(date -u +%F)"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-awk -v head="$heading" '{ print } index($0, "## [Unreleased]") == 1 { print ""; print head }' \
-  "$changelog" > "$tmp"
+awk -v head="$heading" -v v="$version" '
+  index($0, "[Unreleased]: ") == 1 {
+    link = $0
+    sub(/^\[Unreleased\]/, "[" v "]", link)
+    sub(/HEAD$/, "v" v, link)
+    sub(/compare\/.*\.\.\.HEAD$/, "compare/v" v "...HEAD")
+    print
+    print link
+    next
+  }
+  { print }
+  index($0, "## [Unreleased]") == 1 { print ""; print head }' "$changelog" > "$tmp"
 cat "$tmp" > "$changelog"
 grep -qxF "$heading" "$changelog" || refuse "could not add $heading to $changelog"
 

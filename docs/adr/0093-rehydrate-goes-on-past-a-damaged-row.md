@@ -1,6 +1,6 @@
 # ADR-0093 — `rehydrate` goes on past a row that does not decode
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_ (extends [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)'s rule to
   `rehydrate`)

@@ -1,6 +1,6 @@
 # ADR-0064 — The checkpoint a thread had at a time is found by `ts`, not by id
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Supersedes:** _none_
 - **Authors:** project maintainers

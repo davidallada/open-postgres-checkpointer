@@ -1,6 +1,6 @@
 # ADR-0090 — A new full copy is written once the patches repeat as many bytes as it takes
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-25
 - **Supersedes:** _none_ (adds a limit beside the `patch_fraction` of
   [ADR-0053](0053-full-copy-compression-level.md))

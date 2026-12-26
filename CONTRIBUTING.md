@@ -104,7 +104,8 @@ from the Actions tab with two buttons (below). To cut a release by tag:
    for a pre-release.
 2. Add a `CHANGELOG.md` section headed `## [1.2.3]` (the version exactly; a date may
    follow, the day of the tag) and move every entry under `## [Unreleased]` into it, leaving that heading
-   empty. The section becomes the GitHub Release's notes.
+   empty. The section becomes the GitHub Release's notes. Add the version's compare link at the end of the
+   file and let the `[Unreleased]` link start at it.
 3. Check what PyPI will keep for good, the metadata a version is uploaded with: the
    project URLs in `pyproject.toml` (and the links in `README.md`, which becomes the project
    page) must resolve, so the repository must be public at the owner they name before the
