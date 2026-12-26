@@ -76,13 +76,6 @@ _LIST_PAGE_ATTR = "open_postgres_checkpointer.aio._LIST_PAGE_SIZE"
 
 
 @pytest.fixture
-async def upstream(db: str) -> AsyncIterator[AsyncPostgresSaver]:
-    """Upstream's saver reading the same database as ``ours_full``."""
-    async with AsyncPostgresSaver.from_conn_string(db) as saver:
-        yield saver
-
-
-@pytest.fixture
 async def counted(
     db: str,
 ) -> AsyncIterator[tuple[AsyncOpenPostgresCheckpointer, Statements]]:

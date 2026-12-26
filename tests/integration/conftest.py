@@ -393,6 +393,13 @@ async def ours_full(db: str) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
         yield saver
 
 
+@pytest.fixture
+async def upstream(db: str) -> AsyncIterator[AsyncPostgresSaver]:
+    """Upstream's saver on ``db``, as ``from_conn_string`` builds it."""
+    async with AsyncPostgresSaver.from_conn_string(db) as saver:
+        yield saver
+
+
 class Racing(AsyncOpenPostgresCheckpointer):
     """Once ``go`` is set to a fresh event and ``reads`` to an empty set, holds each run's
     fenced writes (``aput`` and ``aput_writes``) until those of two reads are held: a run
