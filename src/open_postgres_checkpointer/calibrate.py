@@ -1579,28 +1579,18 @@ def calibrate_sync(
     built with the selector loop factory psycopg requires on Windows. Call from synchronous
     code with no running event loop; inside an async context, await ``calibrate`` directly.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        msg = (
-            "calibrate_sync() cannot be called from a running event loop; "
-            + "await calibrate() instead"
-        )
-        raise RuntimeError(msg)
-    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-        return runner.run(
-            calibrate(
-                conn_string,
-                max_threads=max_threads,
-                max_bytes=max_bytes,
-                active_threads=active_threads,
-                thread_ids=thread_ids,
-                thread_query=thread_query,
-                conn_kwargs=conn_kwargs,
-            )
-        )
+    return _connection.run_sync(
+        "calibrate",
+        lambda: calibrate(
+            conn_string,
+            max_threads=max_threads,
+            max_bytes=max_bytes,
+            active_threads=active_threads,
+            thread_ids=thread_ids,
+            thread_query=thread_query,
+            conn_kwargs=conn_kwargs,
+        ),
+    )
 
 
 @_console.quiet_on_closed_pipe()

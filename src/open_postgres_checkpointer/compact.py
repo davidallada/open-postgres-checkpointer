@@ -751,29 +751,19 @@ def compact_sync(
     built with the selector loop factory psycopg requires on Windows. Call from synchronous
     code with no running event loop; inside an async context, await ``compact`` directly.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        msg = (
-            "compact_sync() cannot be called from a running event loop; "
-            + "await compact() instead"
-        )
-        raise RuntimeError(msg)
-    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-        return runner.run(
-            compact(
-                conn_string,
-                patch_config=patch_config,
-                batch_bytes=batch_bytes,
-                max_threads=max_threads,
-                after_thread=after_thread,
-                thread_ids=thread_ids,
-                dry_run=dry_run,
-                conn_kwargs=conn_kwargs,
-            )
-        )
+    return _connection.run_sync(
+        "compact",
+        lambda: compact(
+            conn_string,
+            patch_config=patch_config,
+            batch_bytes=batch_bytes,
+            max_threads=max_threads,
+            after_thread=after_thread,
+            thread_ids=thread_ids,
+            dry_run=dry_run,
+            conn_kwargs=conn_kwargs,
+        ),
+    )
 
 
 @_console.quiet_on_closed_pipe()

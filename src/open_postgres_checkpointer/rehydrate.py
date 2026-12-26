@@ -505,25 +505,15 @@ def rehydrate_sync(
     built with the selector loop factory psycopg requires on Windows. Call from synchronous
     code with no running event loop; inside an async context, await `rehydrate` directly.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        msg = (
-            "rehydrate_sync() cannot be called from a running event loop; "
-            + "await rehydrate() instead"
-        )
-        raise RuntimeError(msg)
-    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-        return runner.run(
-            rehydrate(
-                conn_string,
-                batch_bytes=batch_bytes,
-                dry_run=dry_run,
-                conn_kwargs=conn_kwargs,
-            )
-        )
+    return _connection.run_sync(
+        "rehydrate",
+        lambda: rehydrate(
+            conn_string,
+            batch_bytes=batch_bytes,
+            dry_run=dry_run,
+            conn_kwargs=conn_kwargs,
+        ),
+    )
 
 
 @_console.quiet_on_closed_pipe()
