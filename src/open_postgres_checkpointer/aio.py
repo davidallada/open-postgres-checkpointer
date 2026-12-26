@@ -2459,6 +2459,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 checkpoint_rows.append(r)
         # A value several checkpoints name is decoded once and kept for the page, which
         # holds one loaded object per name anyway. A single-row read has no duplicates.
+        keep: set[_patch.Key] = set()
         if len(checkpoint_rows) > 1:
             checkpoint_rows.sort(key=lambda r: r[0])
             times_named = Counter(
@@ -2466,45 +2467,35 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 for r in checkpoint_rows
                 for channel, version in r[8] or ()
             )
-            keep: set[_patch.Key] = {
-                key for key, count in times_named.items() if count > 1
-            }
-        else:
-            keep = set()
+            keep.update(key for key, count in times_named.items() if count > 1)
         # Only retain decoded bytes for values read more than once or uncached full copies
         # that as_base() below will prime (patches prime from their base's ZstdDict).
         stored_cached_bases: dict[_patch.Key, _patch.Base] = {}
-        if checkpoint_rows and (prime_bound is not None or cached_bases):
+        if prime_bound is not None and checkpoint_rows:
             row0 = checkpoint_rows[0]
             t0: str = row0[1]
             ns0: str = row0[2]
-            held0 = cached_bases or {}
-            if held0:
-                for channel, base in held0.items():
-                    key = (t0, ns0, channel, base.version)
-                    if xids.get(key, base.xid) != base.xid:
-                        raise _patch.StaleCachedBaseError(key)
-                    stored_cached_bases[key] = base
-            if prime_bound is not None:
-                for channel, version in row0[8] or ():
-                    if not _is_cacheable_channel(channel):
-                        continue
-                    held_base = held0.get(channel)
-                    if held_base is not None and held_base.version == version:
-                        continue
-                    key = (t0, ns0, channel, version)
-                    vrow = value_rows.get(key)
-                    if (
-                        vrow is not None
-                        and vrow.typ != "empty"
-                        and not vrow.typ.startswith(_patch.PATCH_PREFIX)
-                    ):
-                        keep.add(key)
+            for channel, base in (cached_bases or {}).items():
+                key = (t0, ns0, channel, base.version)
+                if xids.get(key, base.xid) != base.xid:
+                    raise _patch.StaleCachedBaseError(key)
+                stored_cached_bases[key] = base
+            for channel, version in row0[8] or ():
+                key = (t0, ns0, channel, version)
+                if not _is_cacheable_channel(channel) or key in stored_cached_bases:
+                    continue
+                vrow = value_rows.get(key)
+                if (
+                    vrow is not None
+                    and vrow.typ != "empty"
+                    and not vrow.typ.startswith(_patch.PATCH_PREFIX)
+                ):
+                    keep.add(key)
         stored = _patch.Stored(
             value_rows,
             keep=keep,
-            cached_bases=stored_cached_bases or None,
-            skipped_bases=skipped_bases or None,
+            cached_bases=stored_cached_bases,
+            skipped_bases=skipped_bases,
         )
         return checkpoint_rows, stored, xids, len(skipped_bases)
 
