@@ -50,6 +50,7 @@ from ._lifecycle import (
     messages,
     new_checkpoint,
     opc_ledger,
+    put_on_empty,
     run_turns,
     wait_for_lock,
 )
@@ -710,65 +711,35 @@ async def test_hot_write_statements_prepare_once_per_connection(db: str) -> None
     )
     async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
         # 1. Tokenless put with empty blobs (no changed blob values).
-        cp0 = empty_checkpoint()
-        cp0["id"] = "0001"
-        c0 = await saver.aput(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}, cp0, {}, {}
-        )
+        c0 = await put_on_empty(saver, T_CONFIG, "0001")
         # 2. Tokenless put with non-empty blobs.
-        cp1 = empty_checkpoint()
-        cp1["id"] = "0002"
-        cp1["channel_values"] = {"m": ["a" * 2000]}
-        cp1["channel_versions"] = {"m": "01"}
-        await saver.aput(c0, cp1, {}, {"m": "01"})
+        await put_on_empty(saver, c0, "0002", {"m": ["a" * 2000]}, "01")
 
         # 3. Fenced put (small seq < 32768) with patch blob.
-        read = await saver.aget_tuple(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        )
+        read = await saver.aget_tuple(T_CONFIG)
         assert read is not None
-        cp2 = empty_checkpoint()
-        cp2["id"] = "0003"
-        cp2["channel_values"] = {"m": ["a" * 2000, "b"]}
-        cp2["channel_versions"] = {"m": "02"}
-        await saver.aput(read.config, cp2, {}, {"m": "02"})
+        await put_on_empty(saver, read.config, "0003", {"m": ["a" * 2000, "b"]}, "02")
 
         # 4. Move the sequence past 2^31, write a checkpoint to store seq > 2^31 in
         # opc_thread_head, then read that token and put again with it (exercising int8).
         async with pool.connection() as conn:
             await conn.execute("SELECT setval('opc_head_seq', 5000000000)")
-        read2 = await saver.aget_tuple(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        )
+        read2 = await saver.aget_tuple(T_CONFIG)
         assert read2 is not None
-        cp3 = empty_checkpoint()
-        cp3["id"] = "0004"
-        await saver.aput(read2.config, cp3, {}, {})
-        read_high = await saver.aget_tuple(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        )
+        await put_on_empty(saver, read2.config, "0004")
+        read_high = await saver.aget_tuple(T_CONFIG)
         assert read_high is not None
         token_raw = read_high.config.get("configurable", {})["__opc_head"]
         assert '"t"' in token_raw
         assert "5000000001" in token_raw
-        cp3b = empty_checkpoint()
-        cp3b["id"] = "0004b"
-        c3 = await saver.aput(read_high.config, cp3b, {}, {})
+        c3 = await put_on_empty(saver, read_high.config, "0004b")
 
         # 5. Cold BASES_SQL lookups at two different value sizes (int2 vs int4 limit range).
         saver._base_cache.clear()
-        cp4 = empty_checkpoint()
-        cp4["id"] = "0005"
-        cp4["channel_values"] = {"m": ["a" * 2000, "c" * 10]}
-        cp4["channel_versions"] = {"m": "03"}
-        c4 = await saver.aput(c3, cp4, {}, {"m": "03"})
+        c4 = await put_on_empty(saver, c3, "0005", {"m": ["a" * 2000, "c" * 10]}, "03")
 
         saver._base_cache.clear()
-        cp5 = empty_checkpoint()
-        cp5["id"] = "0006"
-        cp5["channel_values"] = {"m": ["a" * 2000, "d" * 15000]}
-        cp5["channel_versions"] = {"m": "04"}
-        await saver.aput(c4, cp5, {}, {"m": "04"})
+        await put_on_empty(saver, c4, "0006", {"m": ["a" * 2000, "d" * 15000]}, "04")
 
         # 6. Pending writes (insert and upsert).
         await saver.aput_writes(c4, [("m", ["w1"])], "task1")

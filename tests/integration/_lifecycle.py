@@ -955,6 +955,24 @@ async def put_checkpoint(
     return await saver.aput(conf, cp, META, dict(cp["channel_versions"]))
 
 
+async def put_on_empty(
+    saver: AsyncOpenPostgresCheckpointer,
+    parent: RunnableConfig,
+    checkpoint_id: str,
+    values: dict[str, Any] | None = None,
+    version: str = "",
+) -> RunnableConfig:
+    """Checkpoint ``checkpoint_id`` holding ``values``, every channel at ``version``, in
+    the format version ``empty_checkpoint()`` gives (:func:`new_checkpoint` sets its own)
+    and with empty metadata."""
+    versions: ChannelVersions = dict.fromkeys(values or {}, version)
+    cp = empty_checkpoint()
+    cp["id"] = checkpoint_id
+    cp["channel_values"] = values or {}
+    cp["channel_versions"] = versions
+    return await saver.aput(parent, cp, {}, versions)
+
+
 async def put_threads(saver: AsyncOpenPostgresCheckpointer, *threads: str) -> None:
     """One checkpoint, ``01``, in each of ``threads``."""
     for thread in threads:

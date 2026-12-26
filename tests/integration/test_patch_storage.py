@@ -21,7 +21,6 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 import pytest
-from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
@@ -52,6 +51,7 @@ from ._lifecycle import (
     grow,
     messages,
     new_checkpoint,
+    put_on_empty,
     put_step,
     step_value,
     stored_forms,
@@ -131,12 +131,15 @@ async def test_full_copies_only_reads_a_thread_written_with_patches(
 # ── pending writes ────────────────────────────────────────────────────────────
 
 
-async def _write_types(uri: str, thread: str) -> list[str]:
-    """The stored type of each pending write of ``thread``, in index order."""
+async def _write_types(uri: str, thread: str, channel: str | None = None) -> list[str]:
+    """The stored type of each pending write of ``thread``, of ``channel`` only if given,
+    in task and index order."""
     rows = await fetch(
         uri,
-        "SELECT type FROM checkpoint_writes WHERE thread_id = %s ORDER BY task_id, idx",
-        (thread,),
+        """SELECT type FROM checkpoint_writes
+           WHERE thread_id = %s AND channel = coalesce(%s, channel)
+           ORDER BY task_id, idx""",
+        (thread, channel),
     )
     return [t for (t,) in rows]
 
@@ -704,19 +707,13 @@ async def test_internal_dunder_channel_is_never_fetched_cached_or_patched(
     """Even when a parent checkpoint holds a non-empty blob for a ``__*`` channel, a put
     must never fetch it in BASES_SQL, never cache it in _base_cache, and never patch it."""
     async with counted_saver(db) as (saver, statements):
-        cp1 = empty_checkpoint()
-        cp1["id"] = "c01"
-        cp1["channel_values"] = {"__custom__": step_value(1)}
-        cp1["channel_versions"] = {"__custom__": "01"}
-        c1 = await saver.aput(config("dunder"), cp1, {}, {"__custom__": "01"})
+        c1 = await put_on_empty(
+            saver, config("dunder"), "c01", {"__custom__": step_value(1)}, "01"
+        )
         assert saver._base_cache.get(("dunder", "", "__custom__")) is None
 
         statements.rowcounts.clear()
-        cp2 = empty_checkpoint()
-        cp2["id"] = "c02"
-        cp2["channel_values"] = {"__custom__": step_value(2)}
-        cp2["channel_versions"] = {"__custom__": "02"}
-        await saver.aput(c1, cp2, {}, {"__custom__": "02"})
+        await put_on_empty(saver, c1, "c02", {"__custom__": step_value(2)}, "02")
         # 1 SQL statement (PUT_SQL only — no BASES_SQL fetch), never cached, never patched.
         assert len(statements.rowcounts) == 1
         assert saver._base_cache.get(("dunder", "", "__custom__")) is None
@@ -1236,7 +1233,7 @@ async def test_a_send_fanout_written_by_us_reads_back_everywhere(
     ):
         assert await _graph_history(fresh, "t") == want
         assert await _graph_history(plain, "t") == want
-    assert set(await _channel_write_types(db, "t", TASKS)) == {FULL_TYPE}
+    assert set(await _write_types(db, "t", TASKS)) == {FULL_TYPE}
     await rehydrate(db)
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         assert await _graph_history(upstream, "t") == want
@@ -1244,15 +1241,6 @@ async def test_a_send_fanout_written_by_us_reads_back_everywhere(
     assert sorted(want[0][0]["results"]) == sorted(
         f"{i[:8]}:{'yes' if i.startswith('ask') else 'auto'}" for i in items
     )
-
-
-async def _channel_write_types(uri: str, thread: str, channel: str) -> list[str]:
-    rows = await fetch(
-        uri,
-        "SELECT type FROM checkpoint_writes WHERE thread_id = %s AND channel = %s",
-        (thread, channel),
-    )
-    return [t for (t,) in rows]
 
 
 class _StubCipher:
@@ -1391,22 +1379,9 @@ async def test_warm_aget_tuple_recovers_from_stale_wire_skipped_base(db: str) ->
     the exact stored value."""
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(250)]
-        cp1 = empty_checkpoint()
-        cp1["id"] = "0001"
-        cp1["channel_values"] = {"m": items}
-        cp1["channel_versions"] = {"m": "01"}
-        c1 = await saver.aput(
-            {"configurable": {"thread_id": "t-stale", "checkpoint_ns": ""}},
-            cp1,
-            {},
-            {"m": "01"},
-        )
+        c1 = await put_on_empty(saver, config("t-stale"), "0001", {"m": items}, "01")
         items2 = [*items, "turn-0250-appended"]
-        cp2 = empty_checkpoint()
-        cp2["id"] = "0002"
-        cp2["channel_values"] = {"m": items2}
-        cp2["channel_versions"] = {"m": "02"}
-        c2 = await saver.aput(c1, cp2, {}, {"m": "02"})
+        c2 = await put_on_empty(saver, c1, "0002", {"m": items2}, "02")
 
         # Poison BaseCache with wrong bytes under the real base version "01".
         cached = saver._base_cache.get(("t-stale", "", "m"))
