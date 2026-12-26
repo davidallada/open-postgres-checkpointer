@@ -283,7 +283,7 @@ async def concurrent(
                     timed_puts = list(saver.puts)
                     puts = saver.put_ms
                     locks = [c.lock_ms for c in timed_puts]
-                await gf.drop_db(base_uri, gf.bench_db_name(db))
+                await gf.drop_bench_db(base_uri, db)
                 turns = k * (steps - warm)
                 wl = f"{workload}-concurrent"
                 if lag_run:
@@ -462,7 +462,7 @@ async def sync_savers(
     async def run(name: str, db: str, turns: int, k: int) -> Any:
         uri = await gf.new_db(base_uri, db)
         out = await asyncio.to_thread(_sync_run, uri, name, turns, k)
-        await gf.drop_db(base_uri, gf.bench_db_name(db))
+        await gf.drop_bench_db(base_uri, db)
         return out
 
     for n in ns:

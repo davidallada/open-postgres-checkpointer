@@ -213,9 +213,7 @@ async def concurrent(base_uri: str, k: int, steps: int, reps: int) -> None:
                     )
                     wall = time.perf_counter() - t0
                     puts = list(saver.put_ms)
-                await gf.drop_db(
-                    base_uri, gf.bench_db_name(f"s6_conc_{workload}_{name}_{k}_{rep}")
-                )
+                await gf.drop_bench_db(base_uri, f"s6_conc_{workload}_{name}_{k}_{rep}")
                 wl = f"{workload}-concurrent"
                 gf.emit(
                     f"CONC {workload:<8} K={k:<3} rep={rep} {name:<24} "
@@ -270,9 +268,7 @@ async def fanout(base_uri: str, tasks: int, steps: int, reps: int) -> None:
                        FROM checkpoints"""
                 )
                 row = await cur.fetchone()
-            await gf.drop_db(
-                base_uri, gf.bench_db_name(f"s6_fanout_{name}_{tasks}_{rep}")
-            )
+            await gf.drop_bench_db(base_uri, f"s6_fanout_{name}_{tasks}_{rep}")
             assert row is not None  # noqa: S101 -- an aggregate always returns one row
             roots, subs, entries = row
             if ARMS[name].root_index and entries != roots:
@@ -411,7 +407,7 @@ async def listing(base_uri: str, threads: int, per: int, hot: int) -> None:
                 sys.stdout.flush()
                 _cell(arm, workload, threads, "list_buffers", buffers, "buffers")
                 _lat(arm, workload, threads, "list_ms", ms)
-    await gf.drop_db(base_uri, gf.bench_db_name(f"s6_list_{threads}"))
+    await gf.drop_bench_db(base_uri, f"s6_list_{threads}")
 
 
 async def run(args: Any) -> None:

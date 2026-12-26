@@ -217,7 +217,7 @@ async def grow(
             raise AssertionError(msg)
         get_ms = await gf.timed_reads(saver)
     m = await gf.measure(uri)
-    await gf.drop_db(base_uri, gf.bench_db_name(f"s1_large_{wl}_{name}"))
+    await gf.drop_bench_db(base_uri, f"s1_large_{wl}_{name}")
     gf.emit(
         f"LARGE {wl:<20} {name:<9} runs={len(starts)} total={m.total_bytes:>14,} "
         f"above-empty={m.total_bytes - empty.total_bytes:>14,} "
@@ -283,7 +283,7 @@ async def memory_bound(
                     msg = f"{wl}/{arm.name}: thread t{t} did not round-trip"
                     raise AssertionError(msg)
             puts = saver.put_ms
-        await gf.drop_db(base_uri, gf.bench_db_name(f"s1_mem_{k}_{arm.name}"))
+        await gf.drop_bench_db(base_uri, f"s1_mem_{k}_{arm.name}")
         gf.emit(
             f"MEM {arm.name:<12} K={k} rss growth={peak_kb / 1024:.1f}MB "
             f"aput p50/p95={_p(puts)} roundtrip=ok({k} threads)"

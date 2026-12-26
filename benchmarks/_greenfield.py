@@ -2,7 +2,7 @@
 
 Shared machinery: the synthetic conversation (:func:`build_conversation`), the byte
 measurement after ``VACUUM`` (:func:`measure`), ledger cells (:func:`cell`,
-:func:`latency`), one database per cell (:func:`new_db`, :func:`drop_db`), the savers
+:func:`latency`), one database per cell (:func:`new_db`, :func:`drop_bench_db`), the savers
 (:func:`open_saver`, on a pool of :data:`POOL_SIZE`), and the workloads below.
 
 The benchmark rule's arms (:data:`ARMS`, :data:`FOUR_ARMS`) are timed savers:
@@ -519,6 +519,11 @@ async def new_db(base_uri: str, name: str) -> str:
     return db_uri(base_uri, slug)
 
 
+async def drop_bench_db(admin_uri: str, name: str) -> None:
+    """Drop the database :func:`new_db` made for *name*."""
+    await drop_db(admin_uri, bench_db_name(name))
+
+
 async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
     """Every table and index *arm* creates, after its setup and VACUUM, before a write.
 
@@ -529,7 +534,7 @@ async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
     async with open_saver(uri, arm):
         pass
     m = await measure(uri)
-    await drop_db(base_uri, bench_db_name(f"empty_{arm.name}"))
+    await drop_bench_db(base_uri, f"empty_{arm.name}")
     return m
 
 

@@ -366,6 +366,11 @@ def _edit(text: str, t: int, rng: random.Random) -> str:
     return f"{text[:p]}{t:07d}{text[p + 7 :]}"
 
 
+def _db(wl: str, name: str) -> str:
+    """The database of one arm's cell of workload *wl*."""
+    return f"core_{wl}_{name}"
+
+
 async def thread(
     base_uri: str,
     wl: str,
@@ -386,7 +391,7 @@ async def thread(
     ``KIND_NAMES`` per value, in version order) at the last point, and the database's URI.
     """
     arm = dataclasses.replace(gf.ARMS[name], encrypted=encrypted)
-    uri = await gf.new_db(base_uri, f"core_{wl}_{name}")
+    uri = await gf.new_db(base_uri, _db(wl, name))
     turn_put: list[float] = []
     cpu: list[float] = []
     seg_put: list[float] = []
@@ -515,7 +520,7 @@ async def big_appends(
                     {steps},
                     empty[name],
                 )
-                await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
+                await gf.drop_bench_db(base_uri, _db(wl, name))
                 gf.emit(
                     "    aput ms per step: " + " ".join(f"{x:.0f}" for x in turn_put)
                 )
@@ -553,9 +558,7 @@ async def change_modes(
                     empty[name],
                     encrypted=mode == "encrypted",
                 )
-                await gf.drop_db(
-                    base_uri, gf.bench_db_name(f"core_b2-{kind}-{mode}_{name}")
-                )
+                await gf.drop_bench_db(base_uri, _db(f"b2-{kind}-{mode}", name))
 
 
 async def long_thread(
@@ -586,7 +589,7 @@ async def long_thread(
                 empty[name],
                 history=True,
             )
-            await gf.drop_db(base_uri, gf.bench_db_name(f"core_b3-{kind}_{name}"))
+            await gf.drop_bench_db(base_uri, _db(f"b3-{kind}", name))
 
 
 async def deep_history(
@@ -701,7 +704,7 @@ async def deep_history(
                 )
                 _cell(name, wl, d, "fork_ainvoke_ms", fork_ms, "ms")
                 _lat(name, wl, d, "aget_state_ms:fork_head", state_ms)
-            await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
+            await gf.drop_bench_db(base_uri, _db(wl, name))
 
 
 async def fleet(
@@ -737,7 +740,7 @@ async def fleet(
             for name in _arms(kind):
                 wl = f"b5-{kind}-{variant}"
                 arm = gf.ARMS[name]
-                uri = await gf.new_db(base_uri, f"core_{wl}_{name}")
+                uri = await gf.new_db(base_uri, _db(wl, name))
                 fetched = [0]
                 round_fetches: list[int] = []
                 round_misses: list[int] = []
@@ -856,7 +859,7 @@ async def fleet(
                 if counts:
                     _cell(name, wl, n, "base_fetches", sum(round_fetches), "count")
                     _cell(name, wl, n, "base_cache_misses", sum(round_misses), "count")
-                await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
+                await gf.drop_bench_db(base_uri, _db(wl, name))
 
 
 async def elephant_and_mice(
@@ -899,7 +902,7 @@ async def elephant_and_mice(
             for name in _arms(kind):
                 wl = f"b6-{kind}-{variant}"
                 arm = gf.ARMS[name]
-                uri = await gf.new_db(base_uri, f"core_{wl}_{name}")
+                uri = await gf.new_db(base_uri, _db(wl, name))
                 spans: list[tuple[float, float]] = []  # each mouse step's ainvoke
                 big_spans: list[tuple[float, float]] = []
                 rss0 = gf.reset_peak_rss()
@@ -974,7 +977,7 @@ async def elephant_and_mice(
                 _cell(name, wl, n, "wall_ms", wall_ms, "ms")
                 _cell(name, wl, n, "client_cpu_ms", cpu_ms, "ms")
                 _cell(name, wl, n, "peak_rss_growth_kb", peak_kb, "KB")
-                await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
+                await gf.drop_bench_db(base_uri, _db(wl, name))
 
 
 async def supervisor(
@@ -1033,7 +1036,7 @@ async def supervisor(
                 empty[name],
             )
             if name != "ours" or kind != "plain":
-                await gf.drop_db(base_uri, gf.bench_db_name(f"core_b7-{kind}_{name}"))
+                await gf.drop_bench_db(base_uri, _db(f"b7-{kind}", name))
                 continue  # a DeltaChannel root stores no messages copy to patch against
             # What the subgraph's full copies would take as patches against
             # the root's copy; a patch is kept by encode's patch_fraction (repeats: not counted).
@@ -1071,7 +1074,7 @@ async def supervisor(
             _cell(name, wl, steps, "xns_full_bytes", full, "bytes")
             _cell(name, wl, steps, "xns_would_patch", patched, "count")
             _cell(name, wl, steps, "xns_estimate_bytes", estimate, "bytes")
-            await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
+            await gf.drop_bench_db(base_uri, _db(wl, name))
 
 
 async def retention(
@@ -1089,7 +1092,7 @@ async def retention(
                         f"{wl:<24} {name:<8} SKIPPED: upstream's aprune has no keep_last"
                     )
                     continue
-                uri = await gf.new_db(base_uri, f"core_{wl}_{name}")
+                uri = await gf.new_db(base_uri, _db(wl, name))
                 prune_ms: list[float] = []
                 refused: list[str] = []
                 retried: Counter[str] = Counter()
@@ -1173,7 +1176,7 @@ async def retention(
                 for err, c in retried.items():
                     _cell(name, wl, steps, f"aprune_retryable:{err}", c, "count")
                 _cell(name, wl, steps, "aprune_refused", len(refused), "count")
-                await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
+                await gf.drop_bench_db(base_uri, _db(wl, name))
 
 
 def small_updates(variant: str, steps: int) -> tuple[str, list[Any]]:
@@ -1233,7 +1236,7 @@ async def small_floor(
                     {steps},
                     empty[name],
                 )
-                await gf.drop_db(base_uri, gf.bench_db_name(f"core_{wl}_{name}"))
+                await gf.drop_bench_db(base_uri, _db(wl, name))
 
 
 # ──────────────────────────────────────────────────────────────── driver

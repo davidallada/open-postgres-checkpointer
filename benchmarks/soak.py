@@ -418,7 +418,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 f"  {table:<7} {where:<8} {channel:<28} {rows:>9,} rows {size:>15,}"
             )
     calibrate(uri, args.threads)
-    await gf.drop_db(base_uri, gf.bench_db_name("soak"))
+    await gf.drop_bench_db(base_uri, "soak")
 
 
 def main() -> None:
