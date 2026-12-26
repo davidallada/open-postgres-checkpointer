@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, LiteralString
 
-from open_postgres_checkpointer import aio
+from open_postgres_checkpointer.ext.timeline import alist_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
@@ -122,21 +122,6 @@ ORDER BY n.checkpoint_id DESC
 """
 
 
-def _config(thread_id: str, checkpoint_ns: str, row: DictRow) -> RunnableConfig:
-    """The config `alist` returns for the checkpoint in ``row``."""
-    checkpoint_id: str = row["checkpoint_id"]
-    found = {
-        "thread_id": thread_id,
-        "checkpoint_ns": checkpoint_ns,
-        "checkpoint_id": checkpoint_id,
-    }
-    if checkpoint_ns == "":  # as alist: only root checkpoints are fenced
-        found[aio.HEAD_TOKEN_KEY] = aio._mint_head_token(  # pyright: ignore[reportPrivateUsage]
-            thread_id, row["head_seq"] or 0, checkpoint_id
-        )
-    return {"configurable": found}
-
-
 @dataclass(frozen=True, slots=True)
 class NamespaceInfo:
     """One checkpoint namespace of a thread, by its latest checkpoint."""
@@ -226,7 +211,12 @@ async def alist_namespaces(
     async def load(rows: list[DictRow]) -> list[NamespaceInfo]:
         return [
             NamespaceInfo(
-                config=_config(thread_id, row["checkpoint_ns"], row),
+                config=alist_config(
+                    thread_id,
+                    row["checkpoint_ns"],
+                    row["checkpoint_id"],
+                    row["head_seq"],
+                ),
                 metadata=row["metadata"],
                 created_at=row["created_at"],
             )
@@ -290,10 +280,14 @@ def _branches(
             above = by_id.get(above["parent_id"])
         branches.append(
             Branch(
-                config=_config(thread_id, checkpoint_ns, tip),
+                config=alist_config(
+                    thread_id, checkpoint_ns, tip["checkpoint_id"], tip["head_seq"]
+                ),
                 forked_from=None
                 if above is None
-                else _config(thread_id, checkpoint_ns, above),
+                else alist_config(
+                    thread_id, checkpoint_ns, above["checkpoint_id"], above["head_seq"]
+                ),
                 length=length,
                 metadata=tip["metadata"],
                 created_at=tip["created_at"],

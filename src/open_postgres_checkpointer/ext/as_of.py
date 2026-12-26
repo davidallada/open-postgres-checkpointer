@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from open_postgres_checkpointer import aio
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext.timeline import alist_config
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -60,17 +60,8 @@ async def aget_checkpoint_at(
     )
     if not rows:
         return None
-    checkpoint_id: str = rows[0]["checkpoint_id"]
-    found = {
-        "thread_id": thread_id,
-        "checkpoint_ns": checkpoint_ns,
-        "checkpoint_id": checkpoint_id,
-    }
-    if checkpoint_ns == "":  # as alist: only root checkpoints are fenced
-        found[aio.HEAD_TOKEN_KEY] = aio._mint_head_token(  # pyright: ignore[reportPrivateUsage]
-            thread_id, rows[0]["head_seq"] or 0, checkpoint_id
-        )
-    return {"configurable": found}
+    row = rows[0]
+    return alist_config(thread_id, checkpoint_ns, row["checkpoint_id"], row["head_seq"])
 
 
 def get_checkpoint_at(

@@ -38,26 +38,32 @@ class CheckpointInfo:
     """This checkpoint's `ts`."""
 
 
+def alist_config(
+    thread_id: str, checkpoint_ns: str, checkpoint_id: str, head_seq: int | None
+) -> RunnableConfig:
+    """The config `alist` returns for a checkpoint. ``head_seq`` is the generation of the
+    thread's head row, None when it has no such row."""
+    found = {
+        "thread_id": thread_id,
+        "checkpoint_ns": checkpoint_ns,
+        "checkpoint_id": checkpoint_id,
+    }
+    if checkpoint_ns == "":  # as alist: only root checkpoints are fenced
+        found[aio.HEAD_TOKEN_KEY] = aio._mint_head_token(  # pyright: ignore[reportPrivateUsage]
+            thread_id, head_seq or 0, checkpoint_id
+        )
+    return {"configurable": found}
+
+
 def _entry(row: DictRow) -> CheckpointInfo:
-    thread_id: str = row["thread_id"]
-    checkpoint_ns: str = row["checkpoint_ns"]
-
-    def config(checkpoint_id: str) -> RunnableConfig:
-        configurable = {
-            "thread_id": thread_id,
-            "checkpoint_ns": checkpoint_ns,
-            "checkpoint_id": checkpoint_id,
-        }
-        if checkpoint_ns == "":  # as alist: only root checkpoints are fenced
-            configurable[aio.HEAD_TOKEN_KEY] = aio._mint_head_token(  # pyright: ignore[reportPrivateUsage]
-                thread_id, row["head_seq"] or 0, checkpoint_id
-            )
-        return {"configurable": configurable}
-
+    thread_id, checkpoint_ns = row["thread_id"], row["checkpoint_ns"]
+    head_seq = row["head_seq"]
     parent_id: str | None = row["parent_checkpoint_id"]
     return CheckpointInfo(
-        config=config(row["checkpoint_id"]),
-        parent_config=config(parent_id) if parent_id else None,
+        config=alist_config(thread_id, checkpoint_ns, row["checkpoint_id"], head_seq),
+        parent_config=alist_config(thread_id, checkpoint_ns, parent_id, head_seq)
+        if parent_id
+        else None,
         metadata=row["metadata"],
         created_at=row["created_at"],
     )
