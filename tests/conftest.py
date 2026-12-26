@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import gc
 import os
 import signal
@@ -196,6 +197,16 @@ def press_ctrl_c() -> Generator[Callable[[], None]]:
     previous = signal.signal(signal.SIGINT, interrupt_once)
     yield press
     signal.signal(signal.SIGINT, previous)
+
+
+@dataclasses.dataclass
+class Item:
+    """A type of the tests' own, for a serializer's msgpack allowlist."""
+
+    value: int
+
+
+ITEM_ALLOWLIST = {(Item.__module__, Item.__qualname__)}
 
 
 class OpenPool:
