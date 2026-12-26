@@ -509,6 +509,7 @@ def test_a_call_on_the_thread_of_a_newer_loop_names_the_method_to_await(
     asyncio.run(call())
 
 
+@pytest.mark.usefixtures("no_collector")
 async def test_a_list_collected_on_the_loops_thread_is_closed_without_waiting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -524,13 +525,9 @@ async def test_a_list_collected_on_the_loops_thread_is_closed_without_waiting(
             cycle.append(cycle)  # only a collection can free it now
             return weakref.ref(items)
 
-        gc.disable()
-        try:
-            abandoned = await asyncio.to_thread(abandon)
-            assert abandoned() is not None
-            gc.collect()
-        finally:
-            gc.enable()
+        abandoned = await asyncio.to_thread(abandon)
+        assert abandoned() is not None
+        gc.collect()
         assert abandoned() is None
         async with asyncio.timeout(10):
             while not closed.is_set():

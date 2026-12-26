@@ -682,6 +682,7 @@ async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None
     gc.collect()
 
 
+@pytest.mark.usefixtures("no_collector")
 @pytest.mark.parametrize("depth", [1, 2], ids=["clone", "clone-of-a-clone"])
 async def test_a_clone_keeps_its_owner_until_both_are_gone(depth: int) -> None:
     import gc
@@ -707,12 +708,6 @@ async def test_a_clone_keeps_its_owner_until_both_are_gone(depth: int) -> None:
         assert await clone._on_codec_thread(lambda: "ran") == "ran"
 
     # no reference cycle: the owner goes with the last clone, without the collector
-    gc.disable()
-    try:
-        with pytest.warns(
-            ResourceWarning, match="unclosed AsyncOpenPostgresCheckpointer"
-        ):
-            del clone
-        assert owner() is None
-    finally:
-        gc.enable()
+    with pytest.warns(ResourceWarning, match="unclosed AsyncOpenPostgresCheckpointer"):
+        del clone
+    assert owner() is None

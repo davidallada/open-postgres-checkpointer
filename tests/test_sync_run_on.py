@@ -164,6 +164,7 @@ def test_an_iterator_hands_out_what_it_read_before_an_error(
             next(iterator)
 
 
+@pytest.mark.usefixtures("no_collector")
 def test_an_iterator_collected_during_a_call_does_not_wait_for_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -202,18 +203,14 @@ def test_an_iterator_collected_during_a_call_does_not_wait_for_the_loop(
         monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", collect_and_submit)
         saver._run(call())
 
-    gc.disable()
-    try:
-        with _saver_on_a_loop(monkeypatch) as saver:
-            caller = threading.Thread(
-                target=abandon_an_iterator_and_call, args=(saver,), daemon=True
-            )
-            caller.start()
-            caller.join(timeout=10)  # a deadlock must fail the test, not hang it
-            assert not caller.is_alive()
-            assert closed.wait(timeout=10)
-    finally:
-        gc.enable()
+    with _saver_on_a_loop(monkeypatch) as saver:
+        caller = threading.Thread(
+            target=abandon_an_iterator_and_call, args=(saver,), daemon=True
+        )
+        caller.start()
+        caller.join(timeout=10)  # a deadlock must fail the test, not hang it
+        assert not caller.is_alive()
+        assert closed.wait(timeout=10)
 
 
 @pytest.mark.skipif(
