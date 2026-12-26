@@ -17,7 +17,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, Send
+from langgraph.types import Command, Send, interrupt
 from psycopg import AsyncCursor
 
 from open_postgres_checkpointer import (
@@ -60,7 +60,7 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from psycopg.abc import Query
@@ -68,21 +68,38 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-async def _barrier_race(
-    db: str, saver: AsyncOpenPostgresCheckpointer, read: RunnableConfig, thread: str
-) -> None:
-    """Two runs' first puts from one read: the first is held inside its statement (head
-    row moved, not committed) until the second waits on it; the first must win."""
-    await install_barrier(db, "checkpoints", thread)
+async def _held_in_order(
+    db: str,
+    first: Callable[[], Coroutine[Any, Any, Any]],
+    second: Callable[[], Coroutine[Any, Any, Any]],
+    *,
+    table: str = "checkpoints",
+) -> asyncio.Task[Any]:
+    """Start ``first``, a write to thread ``t``, and hold it inside its statement on
+    ``table`` (head row written, not committed); only then start ``second``, and let go once
+    it waits on that row. ``first`` must be admitted; ``second`` is the caller's to judge."""
+    await install_barrier(db, table, "t")
     async with barrier(db) as held:
-        first = asyncio.create_task(put_checkpoint(saver, read, "a1"))
+        winner = asyncio.create_task(first())
         await held.reached()
-        second = asyncio.create_task(put_checkpoint(saver, read, "b1"))
+        waiting = asyncio.create_task(second())
         await held.reached(2)  # the second waits on the first's head row
         await held.release()
-        await first
-        with pytest.raises(ThreadConflictError):
-            await second
+        await winner
+    return waiting
+
+
+async def _barrier_race(
+    db: str, saver: AsyncOpenPostgresCheckpointer, read: RunnableConfig
+) -> None:
+    """Two runs' first puts from one read, held in order: the first must win."""
+    second = await _held_in_order(
+        db,
+        lambda: put_checkpoint(saver, read, "a1"),
+        lambda: put_checkpoint(saver, read, "b1"),
+    )
+    with pytest.raises(ThreadConflictError):
+        await second
 
 
 # ── the fence, saver level (E2.1-E2.6) ──────────────────────────────────────────────────
@@ -94,7 +111,7 @@ async def test_e2_1_two_first_puts_from_one_read_the_second_waits_then_is_refuse
     await put_checkpoint(racing, config("t"), "01")
     read = await read_config(racing, "t")
 
-    await _barrier_race(db, racing, read, "t")
+    await _barrier_race(db, racing, read)
 
     assert await root_ids(db, "t") == ["01", "a1"]
 
@@ -123,7 +140,7 @@ async def test_e2_3_the_same_race_on_an_adopted_thread_with_no_head_row(
     assert await head_row(db, "t") is None
     read = await read_config(racing, "t")
 
-    await _barrier_race(db, racing, read, "t")
+    await _barrier_race(db, racing, read)
 
     assert await root_ids(db, "t") == ["01", "a1"]
     assert (await head_row(db, "t") or (None,))[0] == "a1"
@@ -139,16 +156,14 @@ async def test_two_resumes_writing_at_once_to_a_thread_with_no_head_row_admit_on
     read_a = await read_config(racing, "t")
     read_b = await read_config(racing, "t")
 
-    await install_barrier(db, "checkpoint_writes", "t")
-    async with barrier(db) as held:
-        first = asyncio.create_task(racing.aput_writes(read_a, [("m", "a")], "task"))
-        await held.reached()
-        second = asyncio.create_task(racing.aput_writes(read_b, [("m", "b")], "task"))
-        await held.reached(2)  # the second waits on the first's head row
-        await held.release()
-        await first
-        with pytest.raises(ThreadConflictError):
-            await second
+    second = await _held_in_order(
+        db,
+        lambda: racing.aput_writes(read_a, [("m", "a")], "task"),
+        lambda: racing.aput_writes(read_b, [("m", "b")], "task"),
+        table="checkpoint_writes",
+    )
+    with pytest.raises(ThreadConflictError):
+        await second
 
     got = await racing.aget_tuple(config("t"))
     assert got is not None
@@ -308,15 +323,12 @@ async def test_two_first_puts_without_a_token_on_a_new_thread_are_both_admitted(
 ) -> None:
     """Their reads found nothing, so neither carries a token (spec §2.4 item 1): the
     second's head row insert meets the first's and, having no token, is admitted."""
-    await install_barrier(db, "checkpoints", "t")
-    async with barrier(db) as held:
-        first = asyncio.create_task(put_checkpoint(racing, config("t"), "a1"))
-        await held.reached()
-        second = asyncio.create_task(put_checkpoint(racing, config("t"), "b1"))
-        await held.reached(2)  # the second waits on the first's head row insert
-        await held.release()
-        await first
-        await second
+    second = await _held_in_order(
+        db,
+        lambda: put_checkpoint(racing, config("t"), "a1"),
+        lambda: put_checkpoint(racing, config("t"), "b1"),
+    )
+    await second
 
     assert await root_ids(db, "t") == ["a1", "b1"]
 
@@ -343,15 +355,12 @@ async def test_a_retry_overlapping_its_first_attempt_on_a_thread_with_no_head_ro
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t"), id_versioned_checkpoint("01"), META, {})
     read = await read_config(racing, "t")
-    await install_barrier(db, "checkpoints", "t")
-    async with barrier(db) as held:
-        first = asyncio.create_task(put_checkpoint(racing, read, "a1"))
-        await held.reached()
-        retry = asyncio.create_task(put_checkpoint(racing, read, "a1"))
-        await held.reached(2)  # the retry waits on the first's head row
-        await held.release()
-        await first
-        await retry
+    retry = await _held_in_order(
+        db,
+        lambda: put_checkpoint(racing, read, "a1"),
+        lambda: put_checkpoint(racing, read, "a1"),
+    )
+    await retry
 
     (drawn,) = (await fetch(db, "SELECT last_value FROM opc_head_seq"))[0]
     assert await head_row(db, "t") == (
@@ -734,34 +743,30 @@ async def test_a_full_copies_saver_fences_a_racing_put(
             await read_config(first, "t"),
             await read_config(second, "t"),
         )
-        await install_barrier(db, "checkpoints", "t")
-        async with barrier(db) as held:
-            winner = asyncio.create_task(
-                put_checkpoint(first, first_read, "a1", messages(31))
-            )
-            await held.reached()
-            loser = asyncio.create_task(
-                put_checkpoint(second, second_read, "b1", messages(32))
-            )
-            await held.reached(2)  # the second waits on the first's head row
-            await held.release()
-            await winner
-            with pytest.raises(ThreadConflictError):
-                await loser
+        loser = await _held_in_order(
+            db,
+            lambda: put_checkpoint(first, first_read, "a1", messages(31)),
+            lambda: put_checkpoint(second, second_read, "b1", messages(32)),
+        )
+        with pytest.raises(ThreadConflictError):
+            await loser
 
     assert await root_ids(db, "t") == ["01", "a1"]
     assert (await head_row(db, "t") or (None,))[0] == "a1"
 
 
-async def _race(saver: Racing, first: Awaitable[Any], second: Awaitable[Any]) -> None:
+async def _race(
+    saver: Racing, first: Awaitable[Any], second: Awaitable[Any]
+) -> Sequence[Any]:
     """Run both with their first fenced writes held until both have read; exactly one may
-    win."""
+    win. What each returned or raised."""
     saver.go, saver.reads = asyncio.Event(), set()
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
         results = await asyncio.gather(first, second, return_exceptions=True)
     losers = [r for r in results if isinstance(r, BaseException)]
     assert len(losers) == 1, results
     assert isinstance(losers[0], ThreadConflictError), results
+    return results
 
 
 async def _parents(db: str, thread: str) -> dict[str, str | None]:
@@ -997,9 +1002,6 @@ async def test_a_run_whose_writes_give_an_upstream_thread_its_head_row_first_is_
 
 
 def _two_interrupt_graph() -> Any:
-    from langgraph.graph import END, START, StateGraph
-    from langgraph.types import interrupt
-
     def ask_twice(state: Any) -> Any:
         first = interrupt("first?")
         second = interrupt(f"second after {first}?")
@@ -1017,8 +1019,6 @@ class _FanState(TypedDict):
 
 
 def _parallel_send_graph() -> Any:
-    from langgraph.graph import END, START, StateGraph
-
     def fan_out(_state: _FanState) -> list[Send]:
         return [Send("worker", {"item": f"w{i}"}) for i in range(4)]
 
@@ -1057,14 +1057,9 @@ async def test_two_concurrent_resumes_stopping_at_second_interrupt_one_wins(
         else Command(resume={interrupt_id: "B"})
     )
 
-    first: Awaitable[Any] = app.ainvoke(cmd_a, config("t"))
-    second: Awaitable[Any] = app.ainvoke(cmd_b, config("t"))
-    racing.go, racing.reads = asyncio.Event(), set()
-    async with asyncio.timeout(60):
-        results = await asyncio.gather(first, second, return_exceptions=True)
-    losers = [r for r in results if isinstance(r, BaseException)]
-    assert len(losers) == 1, results
-    assert isinstance(losers[0], ThreadConflictError), results
+    results = await _race(
+        racing, app.ainvoke(cmd_a, config("t")), app.ainvoke(cmd_b, config("t"))
+    )
     winner = "B" if isinstance(results[0], BaseException) else "A"
 
     # Winner's second interrupt is intact and uncorrupted.
