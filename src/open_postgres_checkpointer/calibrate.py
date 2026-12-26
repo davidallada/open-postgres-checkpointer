@@ -317,13 +317,21 @@ class CalibrationReport:
         """Render a human-readable calibration summary for terminal display."""
         c = self.corpus
         cfg = self.recommended_config
-        rec = self.recommended_estimate
-        dfl = self.default_estimate
 
-        def _ratio(est_bytes: int) -> str:
-            if self.upstream_bytes == 0 or est_bytes == 0:
-                return "n/a"
-            return f"{self.upstream_bytes / est_bytes:.2f}x smaller"
+        def _estimate_line(label: str, est: StorageEstimate) -> str:
+            ratio = (
+                "n/a"
+                if self.upstream_bytes == 0 or est.total_bytes == 0
+                else f"{self.upstream_bytes / est.total_bytes:.2f}x smaller"
+            )
+            return (
+                f"  {label:<18}{_format_bytes(est.total_bytes)} ({ratio}) "
+                + f"[blobs={_format_bytes(est.blob_bytes)}, "
+                + f"side_rows={_format_bytes(est.side_row_bytes)}, "
+                + f"writes={_format_bytes(est.write_bytes)}; "
+                + f"patched={est.patched_blobs}, full={est.compressed_blobs}, "
+                + f"plain={est.plain_blobs}]"
+            )
 
         more_suffix = "+" if c.has_more_threads else ""
         cut: list[str] = []
@@ -352,24 +360,6 @@ class CalibrationReport:
             + f"p95={_format_bytes(c.p95_blob_bytes)}, "
             + f"max={_format_bytes(c.max_blob_bytes)}"
         )
-        dfl_line = (
-            f"  OPC defaults:     {_format_bytes(dfl.total_bytes)} "
-            + f"({_ratio(dfl.total_bytes)}) "
-            + f"[blobs={_format_bytes(dfl.blob_bytes)}, "
-            + f"side_rows={_format_bytes(dfl.side_row_bytes)}, "
-            + f"writes={_format_bytes(dfl.write_bytes)}; "
-            + f"patched={dfl.patched_blobs}, full={dfl.compressed_blobs}, "
-            + f"plain={dfl.plain_blobs}]"
-        )
-        rec_line = (
-            f"  OPC recommended:  {_format_bytes(rec.total_bytes)} "
-            + f"({_ratio(rec.total_bytes)}) "
-            + f"[blobs={_format_bytes(rec.blob_bytes)}, "
-            + f"side_rows={_format_bytes(rec.side_row_bytes)}, "
-            + f"writes={_format_bytes(rec.write_bytes)}; "
-            + f"patched={rec.patched_blobs}, full={rec.compressed_blobs}, "
-            + f"plain={rec.plain_blobs}]"
-        )
         cache_line = (
             f"  base_cache_bytes = {self.recommended_base_cache_bytes}  "
             + f"# {_format_bytes(self.recommended_base_cache_bytes)}"
@@ -385,8 +375,8 @@ class CalibrationReport:
             "",
             "Projected storage (sampled corpus):",
             f"  Upstream (plain): {_format_bytes(self.upstream_bytes)}",
-            dfl_line,
-            rec_line,
+            _estimate_line("OPC defaults:", self.default_estimate),
+            _estimate_line("OPC recommended:", self.recommended_estimate),
             "",
             "Recommended configuration:",
             "  from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, PatchConfig",
@@ -649,15 +639,11 @@ def _select_base_cache_bytes(
     if target == 0:
         recommended = _patch.DEFAULT_BASE_CACHE_BYTES
     else:
-        recommended = 0
-        for tier_mib in _CACHE_TIERS_MIB:
-            tier_bytes = tier_mib * _MIB
-            if tier_bytes >= target:
-                recommended = tier_bytes
-                break
-        if recommended == 0:
-            step = 128 * _MIB
-            recommended = ((target + step - 1) // step) * step
+        step = 128 * _MIB
+        recommended = next(
+            (tier * _MIB for tier in _CACHE_TIERS_MIB if tier * _MIB >= target),
+            -(-target // step) * step,
+        )
 
     if recommended > _patch.DEFAULT_BASE_CACHE_BYTES:
         notes.append(
