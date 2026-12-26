@@ -494,7 +494,7 @@ def test_summary_tables_the_sync_savers_against_upstream_sync(tmp_path: Path) ->
 _STAMP = """
 import json, os, sys, time
 start = time.monotonic()
-time.sleep(0.5)
+time.sleep(float(os.environ.get("STAMP_SLEEP", "0")))
 out = os.path.join(os.environ["STAMP_DIR"], os.path.basename(__file__))
 with open(out + ".stamp", "w", encoding="utf-8") as f:
     json.dump({"start": start, "end": time.monotonic(),
@@ -515,6 +515,7 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
         harnesses.append(h)
     monkeypatch.setattr(run_all, "discover", lambda: harnesses)
     monkeypatch.setenv("STAMP_DIR", str(tmp_path))
+    monkeypatch.setenv("STAMP_SLEEP", "2")
     # main() sets this for two jobs when unset, and it would outlive the test
     monkeypatch.setenv("OPC_POSTGRES_MAX_CONNECTIONS", "200")
 
@@ -537,8 +538,8 @@ def test_jobs_run_harnesses_at_once_each_with_its_own_database_tag(
         assert record["checkpoints"] is None
     env = json.loads((run_dir / "_env.json").read_text(encoding="utf-8"))
     assert env["jobs"] == 2
-    # elapsed, not the sum of durations: at least half a sleep under it, however slow
-    # the interpreters were to start
+    # elapsed, not the sum of durations: the overlapping sleeps outweigh what main() does
+    # outside the harnesses, half a second on a slow runner
     assert env["wall_clock_s"] < sum(durations) - 0.25
 
 

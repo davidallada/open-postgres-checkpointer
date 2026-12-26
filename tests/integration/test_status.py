@@ -435,8 +435,8 @@ async def test_statistics_sizes_and_dead_rows(db: str) -> None:
 
     for finding in before.notes:
         await execute(db, finding.message.rpartition("run ")[2])  # pyright: ignore[reportArgumentType]
-    await execute(db, "DELETE FROM opc_blob_patch")
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
+        await conn.execute("DELETE FROM opc_blob_patch")
         # the counts reach the view when the session that changed them flushes them
         await conn.execute("SELECT pg_stat_force_next_flush()")
     after = await _status(db)
