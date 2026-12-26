@@ -6,7 +6,6 @@ import asyncio
 import logging
 from contextlib import aclosing, closing, contextmanager, suppress
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
@@ -24,6 +23,7 @@ from open_postgres_checkpointer._errors import (
     without_stop_iteration,
 )
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext._arguments import at_least_one, non_negative
 from open_postgres_checkpointer.ext.portability import (
     _StreamReader,  # pyright: ignore[reportPrivateUsage]
     aexport_thread_stream,
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         Generator,
         Iterator,
     )
+    from datetime import timedelta
     from typing import Protocol
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
@@ -200,12 +201,8 @@ async def _archive_expired(
     it adds those it keeps or fails on, as the saver's ``_sweep_expired`` does. It tries at
     most ``max_threads``; each is then gone or left out of the next pass, so a caller that
     goes on while ``more`` is true ends."""
-    if idle_for < timedelta(0):
-        msg = f"idle_for must be non-negative; got {idle_for!r}"
-        raise ValueError(msg)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
+    non_negative("idle_for", idle_for)
+    at_least_one("max_threads", max_threads)
     candidates = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
         _core_sql.SWEEP_CANDIDATES_MATCHING_SQL
         if filter

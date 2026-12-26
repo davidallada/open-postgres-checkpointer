@@ -14,6 +14,7 @@ from langgraph.checkpoint.serde.types import (
 from open_postgres_checkpointer import PatchError, _patch
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext._arguments import distinct
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -88,14 +89,6 @@ def stored_values(
     return stored
 
 
-def _unique(names: Sequence[str], argument: str, items: str) -> list[str]:
-    """``names`` once each, in order; a bare string is refused."""
-    if isinstance(names, str):
-        msg = f"{argument} must be a sequence of {items}, not a str"
-        raise TypeError(msg)
-    return list(dict.fromkeys(map(str, names)))
-
-
 async def aget_latest_tuples(
     saver: AsyncOpenPostgresCheckpointer,
     thread_ids: Sequence[str],
@@ -117,7 +110,7 @@ async def aget_latest_tuples(
     Raises:
         TypeError: `thread_ids` is a bare string.
     """
-    unique = _unique(thread_ids, "thread_ids", "thread IDs")
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
     if not unique:
         return {}
     rows = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
@@ -265,7 +258,7 @@ async def aget_channel_values(
         ValueError: A requested channel is a `DeltaChannel`, whose state requires
             replaying pending writes through its reducer.
     """
-    unique = _unique(channels, "channels", "channel names")
+    unique = distinct(channels, "channels", "channel names")
     if not unique:
         return {}
     configurable = config.get("configurable", {})
@@ -328,8 +321,8 @@ async def aget_latest_channel_values(
         ValueError: A requested channel is a `DeltaChannel` in one of the threads, whose
             state requires replaying pending writes through its reducer.
     """
-    unique_threads = _unique(thread_ids, "thread_ids", "thread IDs")
-    unique_channels = _unique(channels, "channels", "channel names")
+    unique_threads = distinct(thread_ids, "thread_ids", "thread IDs")
+    unique_channels = distinct(channels, "channels", "channel names")
     if not unique_threads or not unique_channels:
         return {}
     by_thread = await _read_channel_values(

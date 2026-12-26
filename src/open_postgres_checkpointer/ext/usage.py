@@ -5,9 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Final, LiteralString
 
-from open_postgres_checkpointer.ext.reads import (
-    _unique,  # pyright: ignore[reportPrivateUsage]
-)
+from open_postgres_checkpointer.ext._arguments import distinct
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -174,7 +172,7 @@ async def aget_thread_usage(
     Raises:
         TypeError: `thread_ids` is a bare string.
     """
-    unique = _unique(thread_ids, "thread_ids", "thread IDs")
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
     if not unique:
         return []
     by_thread: dict[str, list[DictRow]] = {thread_id: [] for thread_id in unique}

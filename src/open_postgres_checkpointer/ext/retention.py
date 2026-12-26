@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from psycopg import DataError, Error
@@ -13,9 +12,11 @@ from psycopg.types.json import Jsonb
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import CONFLICTS, REFERENCED, timed_out
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext._arguments import at_least_one, non_negative
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from datetime import timedelta
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
@@ -126,13 +127,9 @@ async def asweep_thin(
     Raises:
         ValueError: `idle_for` is negative, or `keep_last` or `max_threads` is below 1.
     """
-    if idle_for < timedelta(0):
-        msg = f"idle_for must be non-negative; got {idle_for!r}"
-        raise ValueError(msg)
-    for name, value in (("keep_last", keep_last), ("max_threads", max_threads)):
-        if value < 1:
-            msg = f"{name} must be at least 1; got {value!r}"
-            raise ValueError(msg)
+    non_negative("idle_for", idle_for)
+    at_least_one("keep_last", keep_last)
+    at_least_one("max_threads", max_threads)
     # 1. Pick the threads. One extra tells whether more wait.
     rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
         _ext_sql.THIN_CANDIDATES_FIRST_SQL

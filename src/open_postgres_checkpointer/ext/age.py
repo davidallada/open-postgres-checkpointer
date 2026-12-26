@@ -6,7 +6,6 @@ from __future__ import annotations
 import logging
 from bisect import bisect_left
 from dataclasses import dataclass, replace
-from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -14,10 +13,16 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext._arguments import (
+    at_least_one,
+    distinct,
+    non_negative,
+)
 from open_postgres_checkpointer.ext.retention import prune_each
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import timedelta
 
     from psycopg.rows import DictRow
 
@@ -48,15 +53,6 @@ class AgeSweepReport:
     last_thread_id: str | None
     """The last thread this call reached, pruned or failed; pass it as `after_thread` to go
     on while `more` is true. `None` when it found none."""
-
-
-def _check(age: timedelta, keep_last: int) -> None:
-    if age < timedelta(0):
-        msg = f"age must be non-negative; got {age!r}"
-        raise ValueError(msg)
-    if keep_last < 1:
-        msg = f"keep_last must be at least 1; got {keep_last!r}"
-        raise ValueError(msg)
 
 
 def _keep(
@@ -144,12 +140,11 @@ async def aprune_older_than(
         TypeError: `thread_ids` is a single string.
         ValueError: `age` is negative, or `keep_last` is below 1.
     """
-    if isinstance(thread_ids, str):
-        msg = "thread_ids must be a sequence of thread IDs, not a str"
-        raise TypeError(msg)
-    _check(age, keep_last)
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
+    non_negative("age", age)
+    at_least_one("keep_last", keep_last)
     deleted = 0
-    for thread_id in dict.fromkeys(str(t) for t in thread_ids):
+    for thread_id in unique:
         rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
             _ext_sql.OLD_CHECKPOINTS_SQL, {"thread_id": thread_id, "age": age}
         )
@@ -259,10 +254,9 @@ async def asweep_older_than(
     Raises:
         ValueError: `age` is negative, or `keep_last` or `max_threads` is below 1.
     """
-    _check(age, keep_last)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
+    non_negative("age", age)
+    at_least_one("keep_last", keep_last)
+    at_least_one("max_threads", max_threads)
     # One extra tells whether more wait.
     rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
         _ext_sql.AGE_SWEEP_THREADS_SQL,

@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext._arguments import at_least_one
 from open_postgres_checkpointer.ext.retention import prune_each
 
 if TYPE_CHECKING:
@@ -115,9 +116,7 @@ async def adelete_threads_matching(
     if not filter:
         msg = "filter must not be empty: every thread would match it"
         raise ValueError(msg)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
+    at_least_one("max_threads", max_threads)
     # 1. Pick the threads. One extra tells whether more wait.
     try:
         rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]

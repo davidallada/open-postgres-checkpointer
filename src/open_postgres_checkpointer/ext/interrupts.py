@@ -13,9 +13,7 @@ from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.reads import (
-    _unique,  # pyright: ignore[reportPrivateUsage]
-)
+from open_postgres_checkpointer.ext._arguments import distinct
 from open_postgres_checkpointer.listing import ThreadInfo
 
 if TYPE_CHECKING:
@@ -216,7 +214,7 @@ async def aget_thread_statuses(
     Raises:
         TypeError: `thread_ids` is a bare string.
     """
-    unique = _unique(thread_ids, "thread_ids", "thread IDs")
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
     if not unique:
         return {}
     rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]

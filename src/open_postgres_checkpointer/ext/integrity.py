@@ -16,6 +16,7 @@ from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import PatchError
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext import portability
+from open_postgres_checkpointer.ext._arguments import at_least_one, distinct
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -310,15 +311,13 @@ async def averify(
         ValueError: `max_threads` is below 1, or `after_thread` is given with `thread_ids`.
         MigrationError: there are no checkpoint tables, or a newer version made them.
     """
-    if isinstance(thread_ids, str):
-        msg = "thread_ids must be a sequence of thread IDs, not a str"
-        raise TypeError(msg)
-    if after_thread is not None and thread_ids is not None:
+    named = (
+        None if thread_ids is None else distinct(thread_ids, "thread_ids", "thread IDs")
+    )
+    if after_thread is not None and named is not None:
         msg = "after_thread cannot be combined with thread_ids"
         raise ValueError(msg)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
+    at_least_one("max_threads", max_threads)
     saver._check_open()  # pyright: ignore[reportPrivateUsage]
     # 1. The schema, and the threads. Not saver._connection: it refuses a database our
     #    setup() has not run on.
@@ -329,8 +328,8 @@ async def averify(
         _connection.require_autocommit(conn)
         await _migrations.check_calibrate_schema(conn)
         more = False
-        if thread_ids is not None:
-            picked = list(dict.fromkeys(str(t) for t in thread_ids))
+        if named is not None:
+            picked = named
         else:
             patches = await _patches_source(conn)
             # one extra tells whether more wait
@@ -372,7 +371,7 @@ async def averify(
         writes=writes,
         problems=tuple(problems),
         more=more,
-        last_thread_id=picked[-1] if picked and thread_ids is None else None,
+        last_thread_id=picked[-1] if picked and named is None else None,
     )
 
 

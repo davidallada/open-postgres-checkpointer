@@ -6,6 +6,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, LiteralString
 
+from open_postgres_checkpointer.ext._arguments import at_least_one
+
 if TYPE_CHECKING:
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
@@ -126,9 +128,7 @@ async def aseed_thread_heads(
     Raises:
         ValueError: `max_threads` is below 1.
     """
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
+    at_least_one("max_threads", max_threads)
     # 1. Find the threads. One extra tells whether more wait.
     rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
         MISSING_HEADS_FIRST_SQL if after_thread is None else MISSING_HEADS_AFTER_SQL,
