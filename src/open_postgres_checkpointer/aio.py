@@ -2574,46 +2574,27 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
         # 3. Pending writes, in the order live execution applied them. Each is the
         #    SQL's array of task_id, channel, type, blob, task_path, idx, all bytes.
-        writes: list[list[bytes]] = row_pending_writes or []
-        if not writes:
-            pending_writes: list[PendingWrite] = []
-        elif len(writes) == 1:
-            task_id, channel, typ, blob, _task_path, _idx = writes[0]
-            pending_writes = [
-                (
-                    task_id.decode(),
-                    channel.decode(),
-                    self.serde.loads_typed(
-                        _patch.decode(typ.decode(), blob, None, "pending write")
-                    ),
+        writes: list[tuple[str, list[bytes]]] = [
+            (w[0].decode(), w) for w in row_pending_writes or ()
+        ]
+        if len(writes) > 1:
+            writes.sort(
+                key=lambda item: writes_sort_key(
+                    task_path=item[1][4].decode(),
+                    task_id=item[0],
+                    idx=int(item[1][5]),
                 )
-            ]
-        else:
-            decoded_writes = [
-                (
-                    writes_sort_key(
-                        task_path=w[4].decode(),
-                        task_id=(tid := w[0].decode()),
-                        idx=int(w[5]),
-                    ),
-                    tid,
-                    w[1],
-                    w[2],
-                    w[3],
-                )
-                for w in writes
-            ]
-            decoded_writes.sort(key=lambda item: item[0])
-            pending_writes = [
-                (
-                    tid,
-                    channel.decode(),
-                    self.serde.loads_typed(
-                        _patch.decode(typ.decode(), blob, None, "pending write")
-                    ),
-                )
-                for _, tid, channel, typ, blob in decoded_writes
-            ]
+            )
+        pending_writes: list[PendingWrite] = [
+            (
+                task_id,
+                w[1].decode(),
+                self.serde.loads_typed(
+                    _patch.decode(w[2].decode(), w[3], None, "pending write")
+                ),
+            )
+            for task_id, w in writes
+        ]
 
         # 4. Configs. A root-namespace one carries the fence's token (subgraph
         #    namespaces are not fenced); so does its parent's, because
