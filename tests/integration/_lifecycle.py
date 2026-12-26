@@ -686,6 +686,22 @@ async def wait_for_lock(
             await asyncio.sleep(0.02)
 
 
+#: Locks thread ``bad``'s checkpoints, so a statement that deletes them waits.
+HOLD_BAD: LiteralString = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+
+
+async def cancel_the_blocked_statement(uri: str, marker: str) -> None:
+    """``pg_cancel_backend`` the one session that waits for a lock, once it does so in a
+    statement containing ``marker``."""
+    await wait_for_lock(uri, marker=marker)
+    cancelled = await fetch(
+        uri,
+        """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+           WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+    )
+    assert cancelled == [(True,)]
+
+
 #: The head checkpoint of the corpus thread :func:`pre_v4_head` cuts.
 PRE_V4_HEAD = "1f1dcb4c-5c8d-6066-8001-dfb133006967"
 

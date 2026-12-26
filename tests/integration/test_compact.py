@@ -29,6 +29,7 @@ from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
     META,
+    cancel_the_blocked_statement,
     config,
     execute,
     fetch,
@@ -499,13 +500,7 @@ async def test_a_compaction_that_is_cancelled_on_the_server_ends(fresh_db: str) 
     async with await AsyncConnection.connect(fresh_db) as holder:
         await holder.execute(_HOLD_BAD)
         running = asyncio.create_task(compact(fresh_db))
-        await wait_for_lock(fresh_db, marker="checkpoint_blobs")
-        cancelled = await fetch(
-            fresh_db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(fresh_db, "checkpoint_blobs")
         with pytest.raises(QueryCanceled, match="user request"):
             await running
 

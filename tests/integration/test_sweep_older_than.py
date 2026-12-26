@@ -29,20 +29,20 @@ from open_postgres_checkpointer.ext import (
 )
 
 from ._lifecycle import (
+    HOLD_BAD,
     META,
     all_read_back,
     assert_named,
+    cancel_the_blocked_statement,
     config,
     execute,
     fail_checkpoint_deletes,
-    fetch,
     grow,
     id_versioned_checkpoint,
     put_checkpoint,
     root_ids,
     run_opc,
     tagged,
-    wait_for_lock,
 )
 from .test_ext_age import _age
 
@@ -189,9 +189,7 @@ async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
         AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
         await AsyncConnection.connect(db) as holder,
     ):
-        await holder.execute(
-            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-        )
+        await holder.execute(HOLD_BAD)
         with caplog.at_level(logging.WARNING, "open_postgres_checkpointer.ext.age"):
             report = await asweep_older_than(saver, _MONTH)
         assert report == AgeSweepReport(
@@ -218,19 +216,11 @@ async def test_a_prune_that_is_cancelled_on_the_server_ends_the_pass(
     job to stop: it exits with 1 and prunes no other thread."""
     await _daily(ours, db, "a", "bad", "c")
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(
-            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-        )
+        await holder.execute(HOLD_BAD)
         run = asyncio.create_task(
             asyncio.to_thread(run_opc, "prune", db, "--older-than=30d", "--json")
         )
-        await wait_for_lock(db, marker="checkpoints")
-        cancelled = await fetch(
-            db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(db, "checkpoints")
         proc = await run
         await holder.rollback()
 

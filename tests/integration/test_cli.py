@@ -24,6 +24,7 @@ from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.cli import _sweep
 
 from ._lifecycle import (
+    HOLD_BAD,
     backdate,
     cancel_a_delete_once,
     config,
@@ -259,9 +260,7 @@ async def test_opc_sweep_names_a_thread_whose_delete_times_out(db: str) -> None:
     await _put_idle(db, "bad", "b", "c")  # the longest idle first
     uri = make_conninfo(db, options="-c lock_timeout=1s")
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(
-            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-        )
+        await holder.execute(HOLD_BAD)
         proc = run_opc("sweep", uri, "--older-than=1h", "--max-threads=2", "--json")
 
     assert proc.stderr.startswith("opc sweep: thread 'bad' was not swept: ")
@@ -426,9 +425,7 @@ async def test_opc_thin_names_a_thread_whose_prune_times_out(db: str) -> None:
     await _put_idle(db, "a", "bad", "c", checkpoints=2)
     uri = make_conninfo(db, options="-c lock_timeout=1s")
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(
-            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-        )
+        await holder.execute(HOLD_BAD)
         proc = run_opc("thin", uri, "--older-than=1h", "--keep-last=1", "--json")
 
     assert proc.stderr.startswith("opc thin: thread 'bad' was not thinned: ")

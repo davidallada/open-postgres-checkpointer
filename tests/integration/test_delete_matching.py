@@ -31,7 +31,9 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
+    HOLD_BAD,
     assert_named,
+    cancel_the_blocked_statement,
     config,
     counts,
     fail_checkpoint_deletes,
@@ -42,7 +44,6 @@ from ._lifecycle import (
     rows_read,
     run_opc,
     tagged,
-    wait_for_lock,
 )
 
 if TYPE_CHECKING:
@@ -181,9 +182,6 @@ async def test_a_thread_whose_delete_fails_is_named_and_the_pass_goes_on(
     assert_named(caplog, "bad", sqlstate)
 
 
-_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-
-
 @pytest.mark.parametrize("setting", ["statement_timeout", "lock_timeout"])
 async def test_a_thread_whose_delete_times_out_is_named_and_the_pass_goes_on(
     ours: AsyncOpenPostgresCheckpointer,
@@ -199,7 +197,7 @@ async def test_a_thread_whose_delete_times_out_is_named_and_the_pass_goes_on(
         AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
         await AsyncConnection.connect(db) as holder,
     ):
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         report = await adelete_threads_matching(saver, U1)
 
     assert report == DeleteReport(
@@ -217,15 +215,9 @@ async def test_a_delete_that_is_cancelled_on_the_server_ends_the_pass(
     """``pg_cancel_backend`` has the SQLSTATE of a statement timeout."""
     await _put(ours, "a", "bad", "c")
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         deleting = asyncio.create_task(adelete_threads_matching(ours, U1))
-        await wait_for_lock(db, marker="checkpoints")
-        cancelled = await fetch(
-            db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(db, "checkpoints")
         with pytest.raises(QueryCanceled, match="user request"):
             await deleting
 
@@ -394,7 +386,7 @@ async def test_opc_delete_by_filter_says_why_a_thread_timed_out(
     await _put(ours, "a", "bad", "c")
     uri = make_conninfo(db, options="-c lock_timeout=1s")
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         proc = run_opc("delete", uri, '--filter={"user_id": "u1"}', "--yes")
 
     assert proc.stdout.splitlines() == ["Deleted thread 'a'.", "Deleted thread 'c'."]

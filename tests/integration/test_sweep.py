@@ -51,6 +51,7 @@ from open_postgres_checkpointer.ext import (
 
 from ._lifecycle import (
     _BARRIER_KEY,
+    HOLD_BAD,
     META,
     TABLES,
     Barrier,
@@ -59,6 +60,7 @@ from ._lifecycle import (
     barrier,
     big_graph,
     cancel_a_delete_once,
+    cancel_the_blocked_statement,
     clocks_moved,
     config,
     continuing_config,
@@ -1457,9 +1459,7 @@ async def test_a_thread_whose_delete_deadlocks_is_counted_and_the_pass_goes_on(
         await put_checkpoint(saver, config("good"), "01")
         async with await AsyncConnection.connect(db) as other:
             await other.execute("SET deadlock_timeout = '10min'")
-            await other.execute(
-                "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-            )
+            await other.execute(HOLD_BAD)
             sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
             # the sweep holds the head row and waits for the checkpoint row
             await wait_for_lock(db, marker="checkpoints")
@@ -1537,9 +1537,6 @@ async def test_whatever_deletes_a_threads_rows_locks_its_tables_in_one_order(
     assert free == _LOCK_ORDER[_LOCK_ORDER.index(held) + 1 :]
 
 
-_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-
-
 @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
 @pytest.mark.parametrize("setting", ["statement_timeout", "lock_timeout"])
 async def test_a_thread_whose_delete_times_out_is_counted_and_the_pass_goes_on(
@@ -1559,7 +1556,7 @@ async def test_a_thread_whose_delete_times_out_is_counted_and_the_pass_goes_on(
             return saver.sweep_expired(timedelta(0))
 
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         if sync:
             report = await asyncio.to_thread(sweep_sync)
         else:
@@ -1595,7 +1592,7 @@ async def test_the_documented_loop_over_threads_that_time_out_ends(
 
     # leaving the block releases the thread, so a loop that hangs ends once the test failed
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         looping = asyncio.to_thread(loop_sync) if sync else loop()
         with pytest.raises(LockNotAvailable):
             await asyncio.wait_for(looping, 15)  # a hang guard, not a latency claim
@@ -1671,7 +1668,7 @@ async def test_passes_that_share_what_they_left_alone_go_on_past_a_timeout(
         AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
         await AsyncConnection.connect(db) as holder,
     ):
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         while not reports or reports[-1].more:
             reports.append(
                 await saver._sweep_expired(
@@ -1698,15 +1695,9 @@ async def test_a_delete_that_is_cancelled_on_the_server_ends_the_sweep(
     for thread in ("bad", "b"):
         await put_checkpoint(ours, config(thread), "01")
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         sweep = asyncio.create_task(ours.asweep_expired(timedelta(0)))
-        await wait_for_lock(db, marker="checkpoints")
-        cancelled = await fetch(
-            db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(db, "checkpoints")
         with pytest.raises(QueryCanceled, match="user request"):
             await sweep
 

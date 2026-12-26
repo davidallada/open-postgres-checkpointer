@@ -36,10 +36,12 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
+    HOLD_BAD,
     LEFTOVER_SIDE_ROWS,
     META,
     backdate,
     big_graph,
+    cancel_the_blocked_statement,
     config,
     counts,
     duplicate_a_row,
@@ -550,9 +552,6 @@ async def _bad_is_longest_idle(saver: AsyncOpenPostgresCheckpointer, uri: str) -
         await backdate(uri, thread)
 
 
-_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-
-
 @pytest.mark.parametrize("where", ["statement_timeout", "lock_timeout", "commit"])
 async def test_a_thread_whose_delete_times_out_fails_alone_and_loses_its_bundle(
     ours: AsyncOpenPostgresCheckpointer, db: str, where: str
@@ -560,7 +559,7 @@ async def test_a_thread_whose_delete_times_out_fails_alone_and_loses_its_bundle(
     """It stays the longest idle, so a call that ended here would end here every time, and
     leave one more bundle of a thread that still exists."""
     await _bad_is_longest_idle(ours, db)
-    setting, hold = where, _HOLD_BAD
+    setting, hold = where, HOLD_BAD
     if where == "commit":  # statement_timeout does not run during a commit
         setting, hold = "lock_timeout", "LOCK TABLE test_gate"
         await execute(db, "CREATE TABLE test_gate ()")
@@ -656,17 +655,11 @@ async def test_a_delete_that_is_cancelled_on_the_server_ends_the_call(
     await _bad_is_longest_idle(ours, db)
     store = Store()
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         archive = asyncio.create_task(
             aarchive_expired(ours, HOUR, store.write, discard=store.discard)
         )
-        await wait_for_lock(db, marker="checkpoints")
-        cancelled = await fetch(
-            db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(db, "checkpoints")
         with pytest.raises(QueryCanceled, match="user request"):
             await archive
 
