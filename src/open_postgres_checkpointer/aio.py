@@ -2184,7 +2184,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     rows,
                     prime_bound=prime_bound,
                     cached_bases=cached_bases,
-                    mint_claim=True,
                 )
             )
         except _patch.StaleCachedBaseError:
@@ -2202,9 +2201,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             def reload() -> tuple[
                 list[CheckpointTuple], list[tuple[_patch.ChannelKey, _patch.Base]]
             ]:
-                tuples, primed = self._load_page(
-                    rows, prime_bound=prime_bound, mint_claim=True
-                )
+                tuples, primed = self._load_page(rows, prime_bound=prime_bound)
                 for i, (key, base) in enumerate(primed):
                     held = cached_bases.get(key[2])
                     if held is not None and held.version == base.version:
@@ -2367,7 +2364,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         *,
         prime_bound: int | None = None,
         cached_bases: Mapping[str, _patch.Base] | None = None,
-        mint_claim: bool = False,
     ) -> tuple[list[CheckpointTuple], list[tuple[_patch.ChannelKey, _patch.Base]]]:
         """Checkpoint tuples from one `_sql.select_sql` result, in the statement's order, and
         (when ``prime_bound`` is set for ``aget_tuple``) the bases to prime the cache with.
@@ -2385,7 +2381,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         )
         texts: dict[str, str] = {}
         tuples = [
-            self._load_tuple(row, stored, mint_claim=mint_claim, texts=texts)
+            self._load_tuple(row, stored, mint_claim=True, texts=texts)
             for row in checkpoint_rows
         ]
         primed: list[tuple[_patch.ChannelKey, _patch.Base]] = []
