@@ -567,11 +567,7 @@ async def test_the_command_line_reports_rows_it_left_without_a_traceback(
     db: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # a patch-tagged value with no side row: no pass selects it, so it is left
-    await execute(
-        db,
-        """INSERT INTO checkpoint_blobs VALUES ('t', '', 'm', '01', 'opc:zstd-patch:msgpack', 'x')
-           RETURNING 1""",
-    )
+    await _add_orphan(db)
     # nor a pending write under such a tag
     await execute(
         db,
@@ -724,14 +720,19 @@ async def test_rehydrate_skips_a_value_deleted_between_its_scan_and_its_fetch(
         assert await upstream.aget_tuple(config("t")) is not None
 
 
+def _guide_block(language: str) -> str:
+    """The first ``language`` code block of docs/rollback.md."""
+    guide = (Path(__file__).parents[2] / "docs" / "rollback.md").read_text(
+        encoding="utf-8"
+    )
+    return guide.split(f"```{language}\n", 1)[1].split("```", 1)[0]
+
+
 async def test_the_rollback_guides_python_call_rehydrates_as_written(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
     await grow(ours, "t", 3)
-    guide = (Path(__file__).parents[2] / "docs" / "rollback.md").read_text(
-        encoding="utf-8"
-    )
-    snippet = textwrap.dedent(guide.split("```python\n", 1)[1].split("```", 1)[0])
+    snippet = textwrap.dedent(_guide_block("python"))
     scope: dict[str, Any] = {"DB_URI": db}
 
     await eval(  # noqa: S307 -- the guide's own snippet
@@ -847,10 +848,7 @@ async def test_rehydrate_cli_reports_patch_error_cleanly(
 
 async def _drop_as_the_rollback_guide_says(uri: str) -> None:
     """docs/rollback.md's SQL, run as written."""
-    guide = (Path(__file__).parents[2] / "docs" / "rollback.md").read_text(
-        encoding="utf-8"
-    )
-    sql = guide.split("```sql\n", 1)[1].split("```", 1)[0]
+    sql = _guide_block("sql")
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         for statement in filter(str.strip, sql.split(";")):
             await conn.execute(cast("LiteralString", statement))

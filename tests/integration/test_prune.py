@@ -327,10 +327,7 @@ async def test_thinning_a_delta_thread_keeps_each_kept_checkpoints_history(
 async def test_thinning_without_run_ids_keeps_only_the_last_n(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    t = HandBuiltThread(saver, "t")
-    parent = None
-    for turn in range(10):
-        parent = await t.put(20 + turn, parent=parent, checkpoint_id=f"{turn:02}")
+    t = await _chain(saver, "t", 10)
     stored, bases = await blobs(db, "t")
     kept = {("", f"{turn:02}") for turn in (7, 8, 9)}
 
