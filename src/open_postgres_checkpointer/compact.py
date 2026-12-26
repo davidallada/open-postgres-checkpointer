@@ -68,19 +68,6 @@ _PATCHING_OFF_MSG: Final = (
 )
 
 
-def _format_bytes(n: int) -> str:
-    """Compact human-readable byte formatting."""
-    if n < 1024:
-        return f"{n} B"
-    value = float(n)
-    for unit in ("KiB", "MiB"):
-        value /= 1024.0
-        if value < 1024.0:
-            return f"{value:.2f} {unit}" if value < 10.0 else f"{value:.1f} {unit}"
-    value /= 1024.0
-    return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
-
-
 @dataclass(frozen=True, slots=True)
 class CompactReport:
     """Summary of one ``compact`` run.
@@ -141,7 +128,9 @@ class CompactReport:
                 if self.bytes_after > 0
                 else "n/a"
             )
-            savings = f"saved {_format_bytes(self.bytes_saved)} ({pct:.1f}%, {ratio})"
+            savings = (
+                f"saved {_console.format_bytes(self.bytes_saved)} ({pct:.1f}%, {ratio})"
+            )
         else:
             savings = "saved 0 B"
         lines = [
@@ -156,8 +145,8 @@ class CompactReport:
             + f"unchanged={self.blobs_unchanged}",
             f"Writes:   compressed={self.writes_compressed}, "
             + f"unchanged={self.writes_unchanged}",
-            f"Payload:  {_format_bytes(self.bytes_before)} -> "
-            + f"{_format_bytes(self.bytes_after)} ({savings})",
+            f"Payload:  {_console.format_bytes(self.bytes_before)} -> "
+            + f"{_console.format_bytes(self.bytes_after)} ({savings})",
         ]
         if self.has_more:
             if self.last_thread_id is not None:
@@ -805,8 +794,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         type=int,
         default=DEFAULT_BATCH_BYTES,
         help="maximum payload bytes fetched per batch (default: %(default)s, "
-        + f"{_format_bytes(DEFAULT_BATCH_BYTES)}; at most "
-        + f"{_format_bytes(_sql.MAX_BATCH_BYTES)})",
+        + f"{_console.format_bytes(DEFAULT_BATCH_BYTES)}; at most "
+        + f"{_console.format_bytes(_sql.MAX_BATCH_BYTES)})",
     )
     parser.add_argument(
         "--max-threads",

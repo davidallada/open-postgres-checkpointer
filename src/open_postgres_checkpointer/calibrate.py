@@ -30,6 +30,7 @@ from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _console, _patch, _sql
+from open_postgres_checkpointer._console import format_bytes as _format_bytes
 from open_postgres_checkpointer._migrations import check_calibrate_schema
 
 if TYPE_CHECKING:
@@ -131,19 +132,6 @@ def _percentile(values: Sequence[int], pct: float) -> int:
     ordered = sorted(values)
     rank = max(1, math.ceil((pct / 100.0) * len(ordered)))
     return ordered[min(rank, len(ordered)) - 1]
-
-
-def _format_bytes(n: int) -> str:
-    """Compact human-readable byte formatting."""
-    if n < 1024:
-        return f"{n} B"
-    value = float(n)
-    for unit in ("KiB", "MiB"):
-        value /= 1024.0
-        if value < 1024.0:
-            return f"{value:.2f} {unit}" if value < 10.0 else f"{value:.1f} {unit}"
-    value /= 1024.0
-    return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
 
 
 def _breakdown_lines(groups: Sequence[ChannelBytes]) -> list[str]:

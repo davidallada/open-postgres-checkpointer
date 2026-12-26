@@ -164,6 +164,19 @@ def check_conninfo(conninfo: str) -> None:
         raise ProgrammingError(msg)
 
 
+def format_bytes(n: int) -> str:
+    """Compact human-readable byte formatting."""
+    if n < 1024:
+        return f"{n} B"
+    value = float(n)
+    for unit in ("KiB", "MiB"):
+        value /= 1024.0
+        if value < 1024.0:
+            return f"{value:.2f} {unit}" if value < 10.0 else f"{value:.1f} {unit}"
+    value /= 1024.0
+    return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
+
+
 def escape_stdout() -> None:
     """Print a character stdout's encoding lacks as an escape. The error would otherwise
     come after the command's work is committed, and exit as if it had failed."""
