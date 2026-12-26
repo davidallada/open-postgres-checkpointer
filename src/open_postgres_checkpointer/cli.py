@@ -45,7 +45,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Final, TypeVar, cast
+from typing import IO, TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 
 import psycopg
 
@@ -70,6 +70,10 @@ if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
 
     from open_postgres_checkpointer.ext import DatabaseStatus
+
+    _Subparsers: TypeAlias = argparse._SubParsersAction[argparse.ArgumentParser]  # pyright: ignore[reportPrivateUsage]
+    #: A parser, or a group of one.
+    _Options: TypeAlias = argparse._ActionsContainer  # pyright: ignore[reportPrivateUsage]
 
 _T = TypeVar("_T")
 
@@ -1164,6 +1168,40 @@ def _add_common_args(parser: argparse.ArgumentParser, *, json_help: str) -> None
     parser.add_argument("--json", action="store_true", dest="as_json", help=json_help)
 
 
+def _add_page_args(
+    parser: argparse.ArgumentParser,
+    *,
+    max_threads: str = "maximum threads to process in this invocation (default: unlimited)",
+    after_thread: str = "start after this thread ID (pass the prior last_thread_id)",
+) -> None:
+    """``--max-threads`` and ``--after-thread``, each with its help text."""
+    parser.add_argument(
+        "--max-threads", type=int, default=None, metavar="N", help=max_threads
+    )
+    parser.add_argument("--after-thread", default=None, metavar="ID", help=after_thread)
+
+
+def _add_thread_ids(parser: _Options, help_text: str) -> None:
+    parser.add_argument(
+        "--thread-id",
+        action="append",
+        dest="thread_ids",
+        metavar="ID",
+        help=help_text,
+    )
+
+
+def _add_older_than(parser: argparse.ArgumentParser, help_text: str) -> None:
+    parser.add_argument(
+        "--older-than", required=True, metavar="DURATION", help=help_text
+    )
+
+
+def _add_filter(parser: _Options, help_text: str) -> None:
+    """``--filter``, a list so that ``_filter_from_args`` can refuse a second one."""
+    parser.add_argument("--filter", action="append", metavar="JSON", help=help_text)
+
+
 def _build_parser() -> tuple[
     argparse.ArgumentParser, argparse.ArgumentParser, argparse.ArgumentParser
 ]:
@@ -1183,7 +1221,7 @@ def _build_parser() -> tuple[
     )
     # typed as argparse's own parser, which the ``_add_*_parser`` functions take
     subparsers = cast(
-        "argparse._SubParsersAction[argparse.ArgumentParser]",  # pyright: ignore[reportPrivateUsage]
+        "_Subparsers",
         parser.add_subparsers(dest="command", required=True, title="commands"),
     )
 
@@ -1206,14 +1244,10 @@ def _build_parser() -> tuple[
         ),
     )
     _add_common_args(sweep_parser, json_help="emit the sweep summary as JSON")
-    sweep_parser.add_argument(
-        "--older-than",
-        required=True,
-        metavar="DURATION",
-        help=(
-            "minimum idle duration before a thread expires, e.g. '30d', '12h', "
-            + "'45m' (minutes), '90s', '1d12h', or positive integer seconds"
-        ),
+    _add_older_than(
+        sweep_parser,
+        "minimum idle duration before a thread expires, e.g. '30d', '12h', "
+        + "'45m' (minutes), '90s', '1d12h', or positive integer seconds",
     )
     sweep_parser.add_argument(
         "--batch-size",
@@ -1241,9 +1275,7 @@ def _build_parser() -> tuple[
             + "deleting anything; more=true means additional idle threads remain beyond those"
         ),
     )
-    sweep_parser.add_argument(
-        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
-    )
+    _add_filter(sweep_parser, _FILTER_HELP)
 
     # Listed in top-level --help; actual invocation is forwarded verbatim before parse_args.
     subparsers.add_parser(
@@ -1275,9 +1307,7 @@ def _build_parser() -> tuple[
     return parser, setup_parser, sweep_parser
 
 
-def _add_usage_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_usage_parser(subparsers: _Subparsers) -> None:
     usage_parser = subparsers.add_parser(
         "usage",
         help="report the rows and stored bytes of threads, per channel",
@@ -1290,12 +1320,8 @@ def _add_usage_parser(
     )
     _add_common_args(usage_parser, json_help="emit the report as JSON")
     which = usage_parser.add_mutually_exclusive_group(required=True)
-    which.add_argument(
-        "--thread-id",
-        action="append",
-        dest="thread_ids",
-        metavar="ID",
-        help="a thread to report (repeatable); one that does not exist reports 0 rows",
+    _add_thread_ids(
+        which, "a thread to report (repeatable); one that does not exist reports 0 rows"
     )
     which.add_argument(
         "--top",
@@ -1309,9 +1335,7 @@ def _add_usage_parser(
     usage_parser.set_defaults(run=_run_usage, parser=usage_parser)
 
 
-def _add_bundle_parsers(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_bundle_parsers(subparsers: _Subparsers) -> None:
     """``export``, ``import`` and ``inspect``; each one's ``run`` is its handler."""
     export_parser = subparsers.add_parser(
         "export",
@@ -1386,9 +1410,7 @@ def _add_bundle_parsers(
     inspect_parser.set_defaults(run=_run_inspect)
 
 
-def _add_verify_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_verify_parser(subparsers: _Subparsers) -> None:
     parser = subparsers.add_parser(
         "verify",
         help="check that every value this saver stored still decodes",
@@ -1401,32 +1423,16 @@ def _add_verify_parser(
         ),
     )
     _add_common_args(parser, json_help="emit the report as JSON")
-    parser.add_argument(
-        "--thread-id",
-        action="append",
-        dest="thread_ids",
-        metavar="ID",
-        help="check this thread instead of every thread (repeatable)",
-    )
-    parser.add_argument(
-        "--max-threads",
-        type=int,
-        default=None,
-        metavar="N",
-        help="most threads to check in this run (default: all)",
-    )
-    parser.add_argument(
-        "--after-thread",
-        default=None,
-        metavar="ID",
-        help="start after this thread (pass a prior run's last_thread_id)",
+    _add_thread_ids(parser, "check this thread instead of every thread (repeatable)")
+    _add_page_args(
+        parser,
+        max_threads="most threads to check in this run (default: all)",
+        after_thread="start after this thread (pass a prior run's last_thread_id)",
     )
     parser.set_defaults(run=_run_verify, parser=parser)
 
 
-def _add_digest_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_digest_parser(subparsers: _Subparsers) -> None:
     parser = subparsers.add_parser(
         "digest",
         help="print a hash of each thread's content, to compare two databases",
@@ -1441,32 +1447,16 @@ def _add_digest_parser(
         ),
     )
     _console.add_connection_args(parser)
-    parser.add_argument(
-        "--thread-id",
-        action="append",
-        dest="thread_ids",
-        metavar="ID",
-        help="digest this thread instead of every thread (repeatable)",
-    )
-    parser.add_argument(
-        "--max-threads",
-        type=int,
-        default=None,
-        metavar="N",
-        help="most threads to digest in this run (default: all)",
-    )
-    parser.add_argument(
-        "--after-thread",
-        default=None,
-        metavar="ID",
-        help="start after this thread (a prior run prints it on stderr)",
+    _add_thread_ids(parser, "digest this thread instead of every thread (repeatable)")
+    _add_page_args(
+        parser,
+        max_threads="most threads to digest in this run (default: all)",
+        after_thread="start after this thread (a prior run prints it on stderr)",
     )
     parser.set_defaults(run=_run_digest, parser=parser)
 
 
-def _add_archive_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_archive_parser(subparsers: _Subparsers) -> None:
     archive_parser = subparsers.add_parser(
         "archive",
         help="write each idle thread to a bundle file, then delete it",
@@ -1478,11 +1468,9 @@ def _add_archive_parser(
         ),
     )
     _add_common_args(archive_parser, json_help="emit the archive summary as JSON")
-    archive_parser.add_argument(
-        "--older-than",
-        required=True,
-        metavar="DURATION",
-        help="minimum idle duration before a thread is archived, as for 'opc sweep'",
+    _add_older_than(
+        archive_parser,
+        "minimum idle duration before a thread is archived, as for 'opc sweep'",
     )
     archive_parser.add_argument(
         "--output-dir",
@@ -1493,9 +1481,7 @@ def _add_archive_parser(
             + "created, so an unmounted volume is an error"
         ),
     )
-    archive_parser.add_argument(
-        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
-    )
+    _add_filter(archive_parser, _FILTER_HELP)
     archive_parser.add_argument(
         "--max-threads",
         type=int,
@@ -1509,9 +1495,7 @@ def _add_archive_parser(
     archive_parser.set_defaults(run=_run_archive, parser=archive_parser)
 
 
-def _add_thin_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_thin_parser(subparsers: _Subparsers) -> None:
     thin_parser = subparsers.add_parser(
         "thin",
         help="prune idle threads down to their latest checkpoints",
@@ -1523,11 +1507,9 @@ def _add_thin_parser(
         ),
     )
     _add_common_args(thin_parser, json_help="emit the thinning summary as JSON")
-    thin_parser.add_argument(
-        "--older-than",
-        required=True,
-        metavar="DURATION",
-        help="minimum idle duration before a thread is thinned, as for 'opc sweep'",
+    _add_older_than(
+        thin_parser,
+        "minimum idle duration before a thread is thinned, as for 'opc sweep'",
     )
     thin_parser.add_argument(
         "--keep-last",
@@ -1536,32 +1518,12 @@ def _add_thin_parser(
         metavar="N",
         help="checkpoints to keep per namespace, at least 1",
     )
-    thin_parser.add_argument(
-        "--filter", action="append", metavar="JSON", help=_FILTER_HELP
-    )
+    _add_filter(thin_parser, _FILTER_HELP)
     _add_page_args(thin_parser)
     thin_parser.set_defaults(run=_run_thin, parser=thin_parser)
 
 
-def _add_page_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--max-threads",
-        type=int,
-        default=None,
-        metavar="N",
-        help="maximum threads to process in this invocation (default: unlimited)",
-    )
-    parser.add_argument(
-        "--after-thread",
-        default=None,
-        metavar="ID",
-        help="start after this thread ID (pass the prior last_thread_id)",
-    )
-
-
-def _add_prune_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_prune_parser(subparsers: _Subparsers) -> None:
     prune_parser = subparsers.add_parser(
         "prune",
         help="delete checkpoints older than an age, also of threads in use",
@@ -1574,11 +1536,9 @@ def _add_prune_parser(
         ),
     )
     _add_common_args(prune_parser, json_help="emit the pruning summary as JSON")
-    prune_parser.add_argument(
-        "--older-than",
-        required=True,
-        metavar="DURATION",
-        help="minimum age of a checkpoint before it is deleted, with its unit (e.g. 30d, 12h)",
+    _add_older_than(
+        prune_parser,
+        "minimum age of a checkpoint before it is deleted, with its unit (e.g. 30d, 12h)",
     )
     prune_parser.add_argument(
         "--keep-last",
@@ -1590,23 +1550,16 @@ def _add_prune_parser(
         + "(default: %(default)s)",
     )
     which = prune_parser.add_mutually_exclusive_group()
-    which.add_argument(
-        "--filter", action="append", metavar="JSON", help=_ANY_THREAD_FILTER_HELP
-    )
-    which.add_argument(
-        "--thread-id",
-        action="append",
-        dest="thread_ids",
-        metavar="ID",
-        help="prune only this thread (repeatable; not with --max-threads or --after-thread)",
+    _add_filter(which, _ANY_THREAD_FILTER_HELP)
+    _add_thread_ids(
+        which,
+        "prune only this thread (repeatable; not with --max-threads or --after-thread)",
     )
     _add_page_args(prune_parser)
     prune_parser.set_defaults(run=_run_prune, parser=prune_parser)
 
 
-def _add_delete_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_delete_parser(subparsers: _Subparsers) -> None:
     delete_parser = subparsers.add_parser(
         "delete",
         help="delete the named threads, or those with matching metadata",
@@ -1619,22 +1572,12 @@ def _add_delete_parser(
     )
     _add_common_args(delete_parser, json_help="emit the threads and row counts as JSON")
     which = delete_parser.add_mutually_exclusive_group(required=True)
-    which.add_argument(
-        "--thread-id",
-        action="append",
-        dest="thread_ids",
-        metavar="ID",
-        help="thread to delete (repeatable)",
-    )
-    which.add_argument(
-        "--filter",
-        action="append",
-        metavar="JSON",
-        help=(
-            "every thread of which any checkpoint's metadata contains this non-empty "
-            + """JSON object, e.g. '{"user_id": "u1"}'; a copy of a thread keeps its """
-            + "metadata and matches too; reads the whole checkpoints table"
-        ),
+    _add_thread_ids(which, "thread to delete (repeatable)")
+    _add_filter(
+        which,
+        "every thread of which any checkpoint's metadata contains this non-empty "
+        + """JSON object, e.g. '{"user_id": "u1"}'; a copy of a thread keeps its """
+        + "metadata and matches too; reads the whole checkpoints table",
     )
     confirm = delete_parser.add_mutually_exclusive_group()
     confirm.add_argument("--yes", action="store_true", help="delete the threads")
@@ -1644,9 +1587,7 @@ def _add_delete_parser(
     delete_parser.set_defaults(run=_run_delete, parser=delete_parser)
 
 
-def _add_status_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_status_parser(subparsers: _Subparsers) -> None:
     status_parser = subparsers.add_parser(
         "status",
         help="say whether the database is ready for this version, without changing it",
@@ -1661,9 +1602,7 @@ def _add_status_parser(
     status_parser.set_defaults(run=_run_status, parser=status_parser)
 
 
-def _add_seed_heads_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_seed_heads_parser(subparsers: _Subparsers) -> None:
     parser = subparsers.add_parser(
         "seed-heads",
         help="let sweeps find threads upstream's saver created after setup",
@@ -1674,18 +1613,10 @@ def _add_seed_heads_parser(
         ),
     )
     _add_common_args(parser, json_help="emit the summary as JSON")
-    parser.add_argument(
-        "--max-threads",
-        type=int,
-        default=None,
-        metavar="N",
-        help="maximum threads to seed in this invocation (default: unlimited)",
-    )
-    parser.add_argument(
-        "--after-thread",
-        default=None,
-        metavar="ID",
-        help="start after this thread ID, as printed by an earlier run",
+    _add_page_args(
+        parser,
+        max_threads="maximum threads to seed in this invocation (default: unlimited)",
+        after_thread="start after this thread ID, as printed by an earlier run",
     )
     parser.add_argument(
         "--dry-run",
@@ -1717,9 +1648,7 @@ def _interrupt_blocking_io() -> Generator[None]:
         signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
-def _add_threads_parser(
-    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],  # pyright: ignore[reportPrivateUsage]
-) -> None:
+def _add_threads_parser(subparsers: _Subparsers) -> None:
     threads_parser = subparsers.add_parser(
         "threads",
         help="list threads, newest first",
@@ -1729,12 +1658,7 @@ def _add_threads_parser(
         ),
     )
     _add_common_args(threads_parser, json_help="emit the threads as JSON")
-    threads_parser.add_argument(
-        "--filter",
-        action="append",
-        metavar="JSON",
-        help=_ANY_THREAD_FILTER_HELP,
-    )
+    _add_filter(threads_parser, _ANY_THREAD_FILTER_HELP)
     threads_parser.add_argument(
         "--limit",
         type=int,
