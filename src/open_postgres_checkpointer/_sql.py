@@ -1155,17 +1155,9 @@ WHERE thread_id = %(thread_id)s AND seq = %(seq)s AND touched_at = %(touched_at)
 FOR UPDATE SKIP LOCKED
 """
 
-# The locked candidate, deleted whole unless a root checkpoint newer than its head
-# exists. Its snapshot, taken after the lock, holds every write of ours that committed
-# before it: one that committed after the lock statement's snapshot left no lock to skip
-# and no row version to re-check, and a delete in that snapshot would miss its rows and
-# leave them with no head row, where no sweep finds them. A newer root checkpoint is
-# upstream's (its delete_thread leaves our row; it re-created the thread, or wrote it
-# during a rolling deploy) or a put of ours that moved the head back (tokenless puts
-# committing out of id order, a run on a lagging clock). Patch side rows cascade.
-# Returns whether it was deleted.
-SWEEP_DELETE_SQL: LiteralString = """
-WITH candidate AS (
+# What the sweep does with the thread it locked, which the archive does too: ``gone`` is the
+# thread, or it is ``refreshed`` when a root checkpoint newer than its head exists.
+SWEEP_DECISION: LiteralString = """candidate AS (
     SELECT h.thread_id,
            (SELECT max(k.checkpoint_id) FROM checkpoints k
             WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
@@ -1186,7 +1178,19 @@ gone AS (
     DELETE FROM opc_thread_head h USING candidate c
     WHERE h.thread_id = c.thread_id AND c.newer_root IS NULL
     RETURNING h.thread_id
-),
+)"""
+
+# The locked candidate, deleted whole unless a root checkpoint newer than its head
+# exists. Its snapshot, taken after the lock, holds every write of ours that committed
+# before it: one that committed after the lock statement's snapshot left no lock to skip
+# and no row version to re-check, and a delete in that snapshot would miss its rows and
+# leave them with no head row, where no sweep finds them. A newer root checkpoint is
+# upstream's (its delete_thread leaves our row; it re-created the thread, or wrote it
+# during a rolling deploy) or a put of ours that moved the head back (tokenless puts
+# committing out of id order, a run on a lagging clock). Patch side rows cascade.
+# Returns whether it was deleted.
+SWEEP_DELETE_SQL: LiteralString = f"""
+WITH {SWEEP_DECISION},
 -- the last one runs first: DELETE_THREADS_SQL's lock order
 del_writes AS (
     DELETE FROM checkpoint_writes WHERE thread_id IN (SELECT thread_id FROM gone)
@@ -1198,7 +1202,7 @@ del_checkpoints AS (
     DELETE FROM checkpoints WHERE thread_id IN (SELECT thread_id FROM gone)
 )
 SELECT EXISTS (SELECT 1 FROM gone) AS swept
-"""
+"""  # noqa: S608 -- interpolates only the fixed CTEs above
 
 # ── prune, thinning, delete_for_runs (aio.py `_retain`) ─────────────────────────────────
 # Each runs per thread in one REPEATABLE READ transaction, so every statement reads the
