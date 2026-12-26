@@ -93,7 +93,11 @@ def _exits(*argv: str) -> int | str | None:
 # ── opc inspect ─────────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(("version", "data"), [(1, _v1()), (2, _v2())])
+# ids: the default one holds the bundle's bytes, which hold the time they were made, and
+# pytest-xdist refuses to run when its workers collect different ids
+@pytest.mark.parametrize(
+    ("version", "data"), [(1, _v1()), (2, _v2())], ids=["v1", "v2"]
+)
 def test_inspect_reports_what_a_bundle_of_either_version_holds(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], version: int, data: bytes
 ) -> None:
