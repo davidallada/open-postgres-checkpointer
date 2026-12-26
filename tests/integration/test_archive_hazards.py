@@ -267,11 +267,7 @@ async def test_a_thread_deleted_before_its_export_is_not_passed_to_write(
     ):
         await _idle(other, db, "gone", ["v"])
         await _idle(other, db, "next", ["v"])
-        await execute(
-            db,
-            """UPDATE opc_thread_head SET touched_at = touched_at - interval '1 hour'
-               WHERE thread_id = 'gone'""",
-        )
+        await backdate(db, "gone", timedelta(hours=3))
 
         async def write(thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
             await aimport_thread_stream(
@@ -297,11 +293,7 @@ async def test_an_unreadable_thread_does_not_hold_up_the_others(
            WHERE thread_id = 'damaged'""",
     )
     await _idle(ours, db, "good", ["v"])
-    await execute(
-        db,
-        """UPDATE opc_thread_head SET touched_at = touched_at - interval '1 hour'
-           WHERE thread_id = 'damaged'""",
-    )
+    await backdate(db, "damaged", timedelta(hours=3))
 
     archived: list[str] = []
     more = True
@@ -324,12 +316,7 @@ async def test_failed_threads_are_reported_once_and_leave_max_threads_to_the_oth
 ) -> None:
     for i, thread in enumerate(("bad1", "bad2", "a", "bad3", "b", "c")):
         await _idle(ours, db, thread, ["v" * 5000])
-        await execute(
-            db,
-            """UPDATE opc_thread_head SET touched_at = touched_at - make_interval(hours => %s)
-               WHERE thread_id = %s""",
-            (9 - i, thread),
-        )
+        await backdate(db, thread, timedelta(hours=11 - i))
     await execute(
         db,
         """UPDATE checkpoint_blobs SET blob = substr(blob, 1, 9)

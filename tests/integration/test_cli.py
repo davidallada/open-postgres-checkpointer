@@ -111,11 +111,7 @@ async def test_opc_sweep_expires_old_threads_preserves_fresh_and_bounds_batches(
         for tid in ("old-1", "old-2", "old-3", "fresh-1"):
             await put_checkpoint(saver, config(tid), "01")
     for tid in ("old-1", "old-2", "old-3"):
-        await execute(
-            db,
-            "UPDATE opc_thread_head SET touched_at = now() - interval '48 hours' WHERE thread_id = %s",
-            (tid,),
-        )
+        await backdate(db, tid, timedelta(hours=48))
 
     # Dry-run previews all 3 expired threads without deleting any.
     preview = run_opc("sweep", db, "--older-than", "1d", "--dry-run", "--json")

@@ -461,13 +461,14 @@ async def partition(uri: str, table: LiteralString) -> None:
         )
 
 
-async def backdate(uri: str, thread: str) -> None:
-    """The database clock, faked: the thread was last written two hours ago."""
+async def backdate(uri: str, thread: str, ago: timedelta = timedelta(hours=2)) -> None:
+    """The database clock, faked: the thread was last written ``ago``."""
     await execute(
         uri,
-        """UPDATE opc_thread_head SET touched_at = now() - interval '2 hours'
+        # seconds, not a timedelta: psycopg sends one over 24 h with a day part
+        """UPDATE opc_thread_head SET touched_at = now() - make_interval(secs => %s)
            WHERE thread_id = %s""",
-        (thread,),
+        (ago.total_seconds(), thread),
     )
 
 

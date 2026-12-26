@@ -1749,13 +1749,7 @@ async def test_dry_run_sweep_reports_eligible_and_skipped_without_mutating(
     or refreshing a skipped thread's head row."""
     for idx, thread in enumerate(("t1", "t2", "t3")):
         await put_checkpoint(ours, config(thread), "01")
-        await execute(
-            db,
-            """UPDATE opc_thread_head
-               SET touched_at = now() - make_interval(hours => %s)
-               WHERE thread_id = %s""",
-            (4 - idx, thread),
-        )
+        await backdate(db, thread, timedelta(hours=4 - idx))
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(config("t2", "01"), id_versioned_checkpoint("02"), META, {})
     head_before = await head_row(db, "t2")
@@ -1851,12 +1845,7 @@ async def test_a_sweep_limited_by_max_threads_takes_the_longest_idle_threads_fir
     table holds them are the wrong ones."""
     for thread, days in (("newer", 2), ("older", 3), ("oldest", 30)):
         await put_checkpoint(ours, config(thread), "01")
-        await execute(
-            db,
-            """UPDATE opc_thread_head SET touched_at = now() - make_interval(days => %s)
-               WHERE thread_id = %s""",
-            (days, thread),
-        )
+        await backdate(db, thread, timedelta(days=days))
 
     first = await ours.asweep_expired(timedelta(days=1), max_threads=1)
     second = await ours.asweep_expired(timedelta(days=1), max_threads=1)
@@ -1871,12 +1860,7 @@ async def test_a_sweep_names_the_threads_it_deleted_and_not_the_ones_it_left(
     skipped thread is not named, by the sweep or by its dry run."""
     for hours, thread in ((3, "old"), (2, "upstream-wrote"), (1, "newer")):
         await put_checkpoint(ours, config(thread), "01")
-        await execute(
-            db,
-            """UPDATE opc_thread_head SET touched_at = now() - make_interval(hours => %s)
-               WHERE thread_id = %s""",
-            (hours, thread),
-        )
+        await backdate(db, thread, timedelta(hours=hours))
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         await upstream.aput(
             config("upstream-wrote", "01"), id_versioned_checkpoint("02"), META, {}

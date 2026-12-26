@@ -768,11 +768,7 @@ async def test_a_connection_lost_while_a_changed_thread_is_put_back_keeps_it_and
     for thread in ("next", "changed"):
         await grow(ours, thread, 1)
         await backdate(db, thread)
-    await execute(
-        db,
-        """UPDATE opc_thread_head SET touched_at = touched_at - interval '1 hour'
-           WHERE thread_id = 'changed'""",
-    )
+    await backdate(db, "changed", timedelta(hours=3))
 
     async def change() -> None:
         if not killed:
