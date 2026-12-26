@@ -398,7 +398,6 @@ class CalibrationReport:
 class _BandStats:
     """Compression statistics for raw values inside one size band ``[lo, hi)``."""
 
-    count: int = 0
     raw_bytes: int = 0
     net_saved_bytes: int = 0
 
@@ -506,8 +505,7 @@ def _select_min_compress_bytes(
     for idx in range(default_idx - 1, 0, -1):
         band = bands[idx]
         if (
-            band.count > 0
-            and band.raw_bytes > 0
+            band.raw_bytes > 0
             and band.net_saved_bytes / band.raw_bytes >= 0.10
             and band.net_saved_bytes / total_raw >= 0.005
         ):
@@ -519,12 +517,7 @@ def _select_min_compress_bytes(
     if chosen_idx == default_idx:
         for idx in range(default_idx, len(_BAND_BOUNDS) - 1):
             band = bands[idx]
-            if band.count == 0:
-                break
-            if (
-                band.net_saved_bytes <= 0
-                or band.net_saved_bytes / band.raw_bytes < 0.03
-            ):
+            if band.raw_bytes > 0 and band.net_saved_bytes / band.raw_bytes < 0.03:
                 chosen_idx = idx + 1
             else:
                 break
@@ -533,24 +526,20 @@ def _select_min_compress_bytes(
 
     # Do not raise min_compress_bytes past a threshold that forfeits > 1% of total savings
     # (for example, individually incompressible values that patch well across checkpoints).
-    if chosen > _patch.MIN_COMPRESS_BYTES and estimates:
-        best_by_mc: dict[int, int] = {}
-        for est in estimates:
-            mc = est.config.min_compress_bytes
-            if mc <= chosen:
-                prev = best_by_mc.get(mc)
-                if prev is None or est.total_bytes < prev:
-                    best_by_mc[mc] = est.total_bytes
-        best_overall = min(best_by_mc.values())
-        if best_overall > 0 and best_by_mc[chosen] > best_overall * 1.01:
-            chosen = max(
-                mc for mc, total in best_by_mc.items() if total <= best_overall * 1.01
+    if chosen > _patch.MIN_COMPRESS_BYTES:
+        best_by_mc = {
+            mc: min(
+                e.total_bytes for e in estimates if e.config.min_compress_bytes == mc
             )
+            for mc in MIN_COMPRESS_CANDIDATES
+            if mc <= chosen
+        }
+        limit = min(best_by_mc.values()) * 1.01
+        chosen = max(mc for mc, total in best_by_mc.items() if total <= limit)
 
     top_band = bands[-1]
     if (
-        top_band.count > 0
-        and top_band.raw_bytes > 0
+        top_band.raw_bytes > 0
         and top_band.net_saved_bytes / top_band.raw_bytes < 0.01
         and chosen == MIN_COMPRESS_CANDIDATES[-1]
     ):
@@ -698,7 +687,6 @@ class _Calibrator:
 
     def _record_band(self, raw_len: int, comp_len: int) -> None:
         band = self._bands[_band_index(raw_len)]
-        band.count += 1
         band.raw_bytes += raw_len
         if comp_len < raw_len:
             band.net_saved_bytes += raw_len - (comp_len + len(_patch.FULL_PREFIX))
