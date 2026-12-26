@@ -198,4 +198,4 @@ patch = ["subprocess"]
 [tool.coverage.report]
 show_missing = true
 sort = "-Cover"
-fail_under = 80
+fail_under = 95
