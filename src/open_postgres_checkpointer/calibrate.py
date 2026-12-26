@@ -20,11 +20,20 @@ import asyncio
 import json
 import math
 import sys
-from collections import Counter, deque
+from bisect import bisect_right
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    LiteralString,
+    NamedTuple,
+    cast,
+)
 
 import psycopg
 from psycopg import AsyncConnection
@@ -430,6 +439,15 @@ class _WriteAcc:
     group_bytes: Counter[_GroupKey] = field(default_factory=Counter[_GroupKey])
 
 
+class _Step(NamedTuple):
+    """One value of a channel's history."""
+
+    version: str
+    raw: bytes
+    stored_len: int
+    """The bytes of its full copy, compressed when that is smaller."""
+
+
 def _namespace_kind(checkpoint_ns: str) -> Literal["root", "subgraph"]:
     return "root" if checkpoint_ns == "" else "subgraph"
 
@@ -466,17 +484,6 @@ def _peak_base_bytes(
             changes += [(span[0], False, size), (span[1], True, -size)]
     running = accumulate(change for _, _, change in sorted(changes))
     return always + max(running, default=0)
-
-
-def _band_index(raw_len: int) -> int:
-    """Index into ``_BAND_BOUNDS`` such that ``_BAND_BOUNDS[i] <= raw_len < _BAND_BOUNDS[i+1]``."""
-    idx = 0
-    for i, bound in enumerate(_BAND_BOUNDS):
-        if raw_len >= bound:
-            idx = i
-        else:
-            break
-    return idx
 
 
 def _select_min_compress_bytes(
@@ -672,24 +679,26 @@ class _Calibrator:
         }
         self.threads_sampled = 0
         self.checkpoints_sampled = 0
-        self.blobs_sampled = 0
         self.writes_sampled = 0
         self.raw_blob_bytes = 0
         self.raw_write_bytes = 0
-        self.oversized_blobs = 0
         self._blob_sizes: list[int] = []
         self._group_rows: Counter[_GroupKey] = Counter()
         self._group_raw_bytes: Counter[_GroupKey] = Counter()
 
-    def _record_group(self, key: _GroupKey, raw_len: int) -> None:
-        self._group_rows[key] += 1
-        self._group_raw_bytes[key] += raw_len
-
-    def _record_band(self, raw_len: int, comp_len: int) -> None:
-        band = self._bands[_band_index(raw_len)]
+    def _record(self, group: _GroupKey, raw: bytes) -> int:
+        """Count one value in its group and size band; returns its full copy's bytes,
+        compressed when that is smaller."""
+        raw_len = stored_len = len(raw)
+        if raw_len >= MIN_COMPRESS_CANDIDATES[0]:
+            stored_len = min(len(_patch.compress(raw)), raw_len)
+        band = self._bands[bisect_right(_BAND_BOUNDS, raw_len) - 1]
         band.raw_bytes += raw_len
-        if comp_len < raw_len:
-            band.net_saved_bytes += raw_len - (comp_len + len(_patch.FULL_PREFIX))
+        if stored_len < raw_len:
+            band.net_saved_bytes += raw_len - (stored_len + len(_patch.FULL_PREFIX))
+        self._group_rows[group] += 1
+        self._group_raw_bytes[group] += raw_len
+        return stored_len
 
     def process_thread(
         self,
@@ -718,21 +727,15 @@ class _Calibrator:
             thread_raw_bytes += raw_len
             self.writes_sampled += 1
             self.raw_write_bytes += raw_len
-            comp_len = (
-                len(_patch.compress(raw))
-                if raw_len >= MIN_COMPRESS_CANDIDATES[0]
-                else raw_len
-            )
-            self._record_band(raw_len, comp_len)
             write_group: _GroupKey = (
                 "writes",
                 _namespace_kind(r["checkpoint_ns"]),
                 str(r["channel"]),
             )
-            self._record_group(write_group, raw_len)
+            stored_len = self._record(write_group, raw)
             for mc, wacc in self._write_acc.items():
-                if raw_len >= mc and comp_len < raw_len:
-                    write_len = comp_len + len(_patch.FULL_PREFIX)
+                if raw_len >= mc and stored_len < raw_len:
+                    write_len = stored_len + len(_patch.FULL_PREFIX)
                     wacc.compressed_writes += 1
                 else:
                     write_len = raw_len
@@ -748,49 +751,32 @@ class _Calibrator:
             for r in blob_rows
         }
         stored = _patch.Stored(stored_rows)
-        decoded_blobs: dict[tuple[str, str, str], tuple[bytes, int]] = {}
+        unplaced: dict[tuple[str, str, str], _Step] = {}
         for key in stored_rows:
             _, raw = stored.raw(key)
             raw_len = len(raw)
             thread_raw_bytes += raw_len
-            self.blobs_sampled += 1
             self.raw_blob_bytes += raw_len
             self._blob_sizes.append(raw_len)
-            if raw_len > _MAX_PATCHABLE_BASE_BYTES:
-                self.oversized_blobs += 1
-            comp_len = (
-                len(_patch.compress(raw))
-                if raw_len >= MIN_COMPRESS_CANDIDATES[0]
-                else raw_len
-            )
-            self._record_band(raw_len, comp_len)
-            self._record_group(("blobs", _namespace_kind(key[1]), key[2]), raw_len)
-            decoded_blobs[(key[1], key[2], key[3])] = (raw, comp_len)
+            _, ns, channel, ver = key
+            stored_len = self._record(("blobs", _namespace_kind(ns), channel), raw)
+            unplaced[ns, channel, ver] = _Step(ver, raw, stored_len)
 
         # 3. Reconstruct per-(checkpoint_ns, channel) write histories in checkpoint order.
-        histories: dict[tuple[str, str], list[tuple[str, bytes, int]]] = {}
-        emitted: set[tuple[str, str, str]] = set()
+        histories: defaultdict[tuple[str, str], list[_Step]] = defaultdict(list)
         for cp in checkpoint_rows:
             ns = str(cp["checkpoint_ns"])
             cv = cp["channel_versions"]
             if not isinstance(cv, Mapping):
                 continue
-            for channel, version_obj in cast("Mapping[Any, Any]", cv).items():
-                ver = str(version_obj)
-                triple = (ns, str(channel), ver)
-                if triple in emitted:
-                    continue
-                entry = decoded_blobs.get(triple)
-                if entry is None:
-                    continue
-                emitted.add(triple)
-                histories.setdefault((ns, str(channel)), []).append(
-                    (ver, entry[0], entry[1])
-                )
+            for name, version in cast("Mapping[Any, Any]", cv).items():
+                channel = str(name)
+                step = unplaced.pop((ns, channel, str(version)), None)
+                if step is not None:
+                    histories[ns, channel].append(step)
         # Include any blobs not referenced by a checkpoint (e.g. pruned/orphaned rows).
-        for (ns, channel, ver), (raw, comp_len) in decoded_blobs.items():
-            if (ns, channel, ver) not in emitted:
-                histories.setdefault((ns, channel), []).append((ver, raw, comp_len))
+        for (ns, channel, _), step in unplaced.items():
+            histories[ns, channel].append(step)
 
         # 4. Replay every channel history across the candidate grid, caching zstd patches.
         thread_active_bases: dict[_patch.PatchConfig, Counter[str]] = {
@@ -798,21 +784,18 @@ class _Calibrator:
         }
         for (ns, channel), steps in histories.items():
             cacheable = not channel.startswith("__")
-            prefix_cache: dict[int, _patch.Base] = {}
-            patch_cache: dict[tuple[int, int], int | None] = {}
-            side_cache: dict[tuple[str, str], int] = {}
+            bases: dict[int, _patch.Base] = {}
+            # the patch and side-row bytes of a step on a base, by their indexes in steps
+            costs: dict[tuple[int, int], tuple[int, int] | None] = {}
             group: _GroupKey = ("blobs", _namespace_kind(ns), channel)
 
             for cfg in _GRID:
                 acc = self._cfg_acc[cfg]
                 stored_before = acc.blob_bytes + acc.side_row_bytes
                 base_idx: int | None = None
-                base_ver = ""
-                base_raw_len = 0
-                base_stored_len = 0
                 repeats = _patch.Repeats()
 
-                for idx, (ver, raw, comp_len) in enumerate(steps):
+                for idx, (ver, raw, stored_len) in enumerate(steps):
                     raw_len = len(raw)
                     if raw_len < cfg.min_compress_bytes:
                         acc.blob_bytes += raw_len
@@ -820,77 +803,56 @@ class _Calibrator:
                         base_idx = None
                         continue
 
-                    patched = False
                     if (
-                        cacheable
-                        and base_idx is not None
+                        base_idx is not None
                         and raw_len >= cfg.min_patch_bytes
-                        and base_ver != ver
-                        and base_raw_len
+                        and len((base := steps[base_idx]).raw)
                         <= _patch.max_base_len(raw_len, cfg.patch_fraction)
                     ):
                         pair = (base_idx, idx)
-                        if pair not in patch_cache:
-                            base_obj = prefix_cache.get(base_idx)
-                            if base_obj is None:
-                                b_ver, b_raw, _ = steps[base_idx]
-                                base_obj = _patch.Base.from_raw(
-                                    b_ver, b_raw, base_stored_len
-                                )
-                                prefix_cache[base_idx] = base_obj
-                            patch_bytes = _patch.make_patch(base_obj, raw)
-                            patch_cache[pair] = (
-                                None if patch_bytes is None else len(patch_bytes)
+                        if pair not in costs:
+                            if base_idx not in bases:
+                                bases[base_idx] = _patch.Base.from_raw(*base)
+                            patch = _patch.make_patch(bases[base_idx], raw)
+                            side_row = _estimate_side_row_bytes(
+                                thread_id, ns, channel, ver, base.version
                             )
-                        patch_len = patch_cache[pair]
+                            costs[pair] = (
+                                None if patch is None else (len(patch), side_row)
+                            )
+                        cost = costs[pair]
                         if (
-                            patch_len is not None
-                            and patch_len <= cfg.patch_fraction * base_stored_len
-                            and (more := repeats.plus(patch_len)).total
-                            <= base_stored_len
+                            cost is not None
+                            and cost[0] <= cfg.patch_fraction * base.stored_len
+                            and (more := repeats.plus(cost[0])).total <= base.stored_len
                         ):
                             repeats = more
-                            side_key = (ver, base_ver)
-                            if side_key not in side_cache:
-                                side_cache[side_key] = _estimate_side_row_bytes(
-                                    thread_id, ns, channel, ver, base_ver
-                                )
-                            acc.blob_bytes += patch_len + len(_patch.PATCH_PREFIX)
-                            acc.side_row_bytes += side_cache[side_key]
+                            acc.blob_bytes += cost[0] + len(_patch.PATCH_PREFIX)
+                            acc.side_row_bytes += cost[1]
                             acc.patched_blobs += 1
-                            patched = True
+                            continue
 
-                    if patched:
-                        continue
-
-                    if comp_len < raw_len:
-                        stored_len = comp_len
-                        acc.blob_bytes += comp_len + len(_patch.FULL_PREFIX)
+                    if stored_len < raw_len:
+                        acc.blob_bytes += stored_len + len(_patch.FULL_PREFIX)
                         acc.compressed_blobs += 1
                     else:
-                        stored_len = raw_len
                         acc.blob_bytes += raw_len
                         acc.plain_blobs += 1
 
+                    base_idx = None
                     if (
                         cacheable
                         and cfg.min_base_bytes <= raw_len <= _MAX_PATCHABLE_BASE_BYTES
                     ):
-                        base_idx = idx
-                        base_ver = ver
-                        base_raw_len = raw_len
-                        base_stored_len = stored_len
-                        repeats = _patch.Repeats()
+                        base_idx, repeats = idx, _patch.Repeats()
                         if raw_len > acc.max_single_base_bytes:
                             acc.max_single_base_bytes = raw_len
-                    else:
-                        base_idx = None
 
                 acc.group_bytes[group] += (
                     acc.blob_bytes + acc.side_row_bytes - stored_before
                 )
                 if base_idx is not None:
-                    thread_active_bases[cfg][ns] += base_raw_len
+                    thread_active_bases[cfg][ns] += len(steps[base_idx].raw)
 
         spans = _namespace_spans(checkpoint_rows)
         for cfg, held in thread_active_bases.items():
@@ -925,8 +887,10 @@ class _Calibrator:
             )
 
         upstream_bytes = self.raw_blob_bytes + self.raw_write_bytes
+        blobs_sampled = len(self._blob_sizes)
+        oversized_blobs = sum(n > _MAX_PATCHABLE_BASE_BYTES for n in self._blob_sizes)
         notes: list[str] = []
-        if self.blobs_sampled == 0 and self.writes_sampled == 0:
+        if blobs_sampled == 0 and self.writes_sampled == 0:
             chosen_est = estimates[_patch.DEFAULT_PATCH_CONFIG]
             notes.append(
                 "No stored blobs or pending writes were found in the sampled threads; "
@@ -947,11 +911,11 @@ class _Calibrator:
             p95_thread_base_bytes=p95_thread_base,
             max_single_base_bytes=max_single_base,
             active_threads=self._active_threads,
-            oversized_blobs=self.oversized_blobs,
+            oversized_blobs=oversized_blobs,
         )
         notes.extend(cache_notes)
 
-        if self.blobs_sampled > 0 and chosen_est.patched_blobs == 0:
+        if blobs_sampled > 0 and chosen_est.patched_blobs == 0:
             notes.append(
                 "No blobs were patched in the sample (threads may have single-step "
                 + "histories, small values, or high per-step churn)."
@@ -1002,7 +966,7 @@ class _Calibrator:
             threads_sampled=self.threads_sampled,
             has_more_threads=has_more_threads,
             checkpoints_sampled=self.checkpoints_sampled,
-            blobs_sampled=self.blobs_sampled,
+            blobs_sampled=blobs_sampled,
             writes_sampled=self.writes_sampled,
             raw_blob_bytes=self.raw_blob_bytes,
             raw_write_bytes=self.raw_write_bytes,
@@ -1012,7 +976,7 @@ class _Calibrator:
             max_blob_bytes=max(self._blob_sizes, default=0),
             p95_thread_base_bytes=p95_thread_base,
             max_single_base_bytes=max_single_base,
-            oversized_blobs=self.oversized_blobs,
+            oversized_blobs=oversized_blobs,
             blobs_truncated_by_bytes=blobs_truncated_by_bytes,
             writes_truncated_by_bytes=writes_truncated_by_bytes,
             threads_skipped_by_bytes=threads_skipped_by_bytes,
