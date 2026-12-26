@@ -40,10 +40,12 @@ from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
     big_graph,
+    drop_foreign_keys,
     execute,
     fetch,
     grow,
     messages,
+    ours_in,
     put_step,
     put_values,
     run_opc,
@@ -74,16 +76,6 @@ async def _digests(
     return found
 
 
-async def _ours(uri: str) -> int:
-    """How many values and pending writes are stored in our own encoding."""
-    ((count,),) = await fetch(
-        uri,
-        """SELECT (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%')
-                + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%')""",
-    )
-    return count
-
-
 # ── what does not change a digest ────────────────────────────────────────────
 
 
@@ -103,11 +95,11 @@ async def test_setup_compact_and_rehydrate_change_no_digest(
         assert await _digests(saver, uri) == written
 
         await compact(uri)
-        assert await _ours(uri) > 0
+        assert sum(await ours_in(uri)) > 0
         assert await _digests(saver, uri) == written
 
         await rehydrate(uri)
-        assert await _ours(uri) == 0
+        assert sum(await ours_in(uri)) == 0
         assert await _digests(saver, uri) == written
 
 
@@ -126,7 +118,7 @@ async def test_a_thread_of_ours_keeps_its_digest_when_copied_moved_or_rehydrated
     )
     before = await _digests(ours, db)
     assert len(set(before.values())) == 3
-    assert await _ours(db) > 0
+    assert sum(await ours_in(db)) > 0
     assert await fetch(db, "SELECT count(*) > 0 FROM opc_blob_patch") == [(True,)]
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as other:
@@ -147,7 +139,7 @@ async def test_a_thread_of_ours_keeps_its_digest_when_copied_moved_or_rehydrated
             assert await athread_digest(other, f"{thread} v1") == digest
 
     await rehydrate(db)
-    assert await _ours(db) == 0
+    assert sum(await ours_in(db)) == 0
     after = await _digests(ours, db)
     assert {t: after[t] for t in before} == before
 
@@ -296,17 +288,7 @@ async def test_a_side_row_that_outlived_its_value_does_not_count(
 ) -> None:
     """As a restore without the foreign keys leaves it. The value itself is missed."""
     await grow(ours, "t", 3)
-    for (name,) in await fetch(
-        db,
-        """SELECT conname FROM pg_constraint
-           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'""",
-    ):
-        await execute(
-            db,
-            sql.SQL("ALTER TABLE opc_blob_patch DROP CONSTRAINT {}").format(
-                sql.Identifier(name)
-            ),
-        )
+    await drop_foreign_keys(db)
     await execute(db, "DELETE FROM checkpoint_blobs WHERE version = '03'")
     lost = await athread_digest(ours, "t")
     await execute(db, "DELETE FROM opc_blob_patch WHERE version = '03'")

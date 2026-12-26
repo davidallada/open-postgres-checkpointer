@@ -14,7 +14,7 @@ import tracemalloc
 from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
-from psycopg import AsyncConnection, sql
+from psycopg import AsyncConnection
 from psycopg.errors import ForeignKeyViolation, SerializationFailure
 
 from open_postgres_checkpointer import (
@@ -45,12 +45,14 @@ from ._lifecycle import (
     all_read_back,
     big_graph,
     config,
+    drop_foreign_keys,
     duplicate_a_row,
     execute,
     fetch,
     grow,
     messages,
     new_checkpoint,
+    ours_in,
     plan_of,
     put_step,
     put_values,
@@ -69,42 +71,18 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-async def _ours_in(uri: str) -> tuple[int, int]:
-    """The stored values and the pending writes in our encoding, counted by the server."""
-    ((values, writes),) = await fetch(
-        uri,
-        """SELECT (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%'),
-                  (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%')""",
-    )
-    return values, writes
-
-
 async def _assert_clean(saver: AsyncOpenPostgresCheckpointer, uri: str) -> VerifyReport:
     """No problem anywhere, and every row of ours was looked at."""
     report = await averify(saver, max_threads=10_000)
     assert report.problems == ()
     assert not report.more
-    assert (report.values, report.writes) == await _ours_in(uri)
+    assert (report.values, report.writes) == await ours_in(uri)
     return report
 
 
 # ── what is damaged is found ─────────────────────────────────────────────────
 
 _FLIP = "blob = set_byte(blob, length(blob) / 2, get_byte(blob, length(blob) / 2) # 1)"
-
-
-async def _drop_foreign_keys(uri: str) -> None:
-    for (name,) in await fetch(
-        uri,
-        """SELECT conname FROM pg_constraint
-           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'""",
-    ):
-        await execute(
-            uri,
-            sql.SQL("ALTER TABLE opc_blob_patch DROP CONSTRAINT {}").format(
-                sql.Identifier(name)
-            ),
-        )
 
 
 def _value(kind: Any, version: str) -> VerifyProblem:
@@ -182,7 +160,7 @@ async def test_each_damage_is_named_and_reads_agree(
     await grow(ours, "t", 4)
     assert [t for _, t, _ in await stored_forms(db, "t")][1:] == [PATCH_TYPE] * 3
     await put_values(ours, "other", "o", {"m": messages(3)}, versions={"m": "01"})
-    await _drop_foreign_keys(db)
+    await drop_foreign_keys(db)
     await _assert_clean(ours, db)
     statement, expected = _DAMAGE[damage]
 
@@ -190,7 +168,7 @@ async def test_each_damage_is_named_and_reads_agree(
     report = await averify(ours)
 
     assert list(report.problems) == expected
-    assert (report.values, report.writes) == await _ours_in(db)
+    assert (report.values, report.writes) == await ours_in(db)
     # the oracle: exactly the checkpoints whose value is named fail to read. ValueError: zstd
     # takes no base under 8 bytes. A side row left by its value names what is not there.
     unreadable = {p.version for p in expected if p.kind != "side-row-no-value"}
@@ -270,7 +248,7 @@ async def test_a_value_that_a_damaged_index_misses_is_named(
         _value("not-found-by-key", "B"),
         _value("missing-base", "c"),
     }
-    assert (report.values, report.writes) == await _ours_in(db)
+    assert (report.values, report.writes) == await ours_in(db)
     await execute(db, "REINDEX TABLE checkpoint_blobs")
     await _assert_clean(fresh_reader, db)
 
@@ -294,7 +272,7 @@ async def test_a_pending_write_that_a_damaged_index_misses_is_named(
         )
         for task in "aB"
     }
-    assert (report.values, report.writes) == await _ours_in(db)
+    assert (report.values, report.writes) == await ours_in(db)
     await execute(db, "REINDEX TABLE checkpoint_writes")
     await _assert_clean(fresh_reader, db)
 
@@ -329,7 +307,7 @@ async def test_a_side_row_whose_whole_thread_is_gone_is_found(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     await grow(ours, "t", 2)
-    await _drop_foreign_keys(db)
+    await drop_foreign_keys(db)
     await ours.adelete_thread("t")
 
     report = await averify(ours)

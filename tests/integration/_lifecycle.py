@@ -404,6 +404,21 @@ async def execute(
         await conn.execute(query, params)
 
 
+async def drop_foreign_keys(uri: str) -> None:
+    """Drop the foreign keys of ``opc_blob_patch``."""
+    for (name,) in await fetch(
+        uri,
+        """SELECT conname FROM pg_constraint
+           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'""",
+    ):
+        await execute(
+            uri,
+            sql.SQL("ALTER TABLE opc_blob_patch DROP CONSTRAINT {}").format(
+                sql.Identifier(name)
+            ),
+        )
+
+
 async def restore_blobs_table(uri: str) -> None:
     """``checkpoint_blobs`` dropped with ``CASCADE`` and restored from a copy, as
     docs/adoption.md warns about: our foreign keys do not come back."""
@@ -541,6 +556,16 @@ async def fetch(
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         cur = await conn.execute(query, params)
         return await cur.fetchall()
+
+
+async def ours_in(uri: str) -> tuple[int, int]:
+    """The stored values and the pending writes in our encoding, counted by the server."""
+    ((values, writes),) = await fetch(
+        uri,
+        """SELECT (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%'),
+                  (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%')""",
+    )
+    return values, writes
 
 
 async def plan_of(cur: AsyncCursor[Any]) -> dict[str, Any]:
