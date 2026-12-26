@@ -503,6 +503,29 @@ async def test_a_writer_without_the_base_fetches_it_from_the_parent_checkpoint(
     assert (await stored_forms(db, "t"))[-1] == ("04", PATCH_TYPE, "01")
 
 
+async def test_a_put_fetches_no_base_once_patching_was_turned_off_while_it_encoded(
+    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another call of the saver met `rehydrate`'s switch during this put's codec hop."""
+    last = await grow(ours, "t", 3)
+    async with counted_saver(db) as (saver, statements):
+        real = saver._on_codec_thread
+
+        async def turned_off_meanwhile(fn: Any) -> Any:
+            result = await real(fn)
+            saver._turn_patching_off()
+            return result
+
+        monkeypatch.setattr(saver, "_on_codec_thread", turned_off_meanwhile)
+        await put_step(saver, last, 4, step_value(4))
+
+    assert len(statements.rowcounts) == 1  # the put
+    assert (await stored_forms(db, "t"))[-1] == ("04", "msgpack", None)
+    read = await ours.aget_tuple(config("t"))
+    assert read is not None
+    assert read.checkpoint["channel_values"] == {"m": step_value(4)}
+
+
 async def test_a_put_with_no_stored_value_to_write_never_waits_for_the_codec_thread(
     ours: AsyncOpenPostgresCheckpointer,
     codec_hops: Callable[[AsyncOpenPostgresCheckpointer], list[Any]],
