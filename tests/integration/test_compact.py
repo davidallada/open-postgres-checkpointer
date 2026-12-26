@@ -7,6 +7,7 @@ import asyncio
 import json
 import random
 import sys
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
@@ -56,9 +57,22 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from langchain_core.runnables import RunnableConfig
 
 pytestmark = pytest.mark.integration
+
+
+@asynccontextmanager
+async def _adopted(uri: str) -> AsyncGenerator[AsyncPostgresSaver]:
+    """What the block writes is upstream's saver's, on the tables its setup() made; our
+    setup() runs after the block."""
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        await upstream.setup()
+        yield upstream
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as ours:
+        await ours.setup()
 
 
 async def _seed_upstream_chat(
@@ -128,9 +142,9 @@ async def _seed_upstream_steps(
 async def test_compact_upstream_history_reads_identically_and_rehydrates_cleanly(
     fresh_db: str,
 ) -> None:
-    # 1. Seed a database written purely by upstream AsyncPostgresSaver.
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    # 1 and 2. Seed a database written purely by upstream AsyncPostgresSaver, then adopt
+    # it in place via setup().
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_chat(upstream, "chat-1", turns=6)
         await _seed_upstream_chat(upstream, "sub-1", turns=3, subgraph=True)
         await _seed_upstream_steps(
@@ -140,10 +154,6 @@ async def test_compact_upstream_history_reads_identically_and_rehydrates_cleanly
         upstream_by_cfg = [await upstream.aget_tuple(t.config) for t in upstream_listed]
         chat_history = await state_history(upstream, _chat_graph(_Chat), "chat-1")
         sub_history = await state_history(upstream, _subgraph_graph(), "sub-1")
-
-    # 2. Adopt in place via setup().
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     assert await fetch(
         fresh_db,
@@ -216,11 +226,8 @@ async def test_compact_upstream_history_reads_identically_and_rehydrates_cleanly
 
 
 async def test_compact_is_idempotent_on_rerun(fresh_db: str) -> None:
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-idem", 8, with_writes=True)
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     first = await compact(fresh_db)
     assert first.blobs_compressed > 0
@@ -245,12 +252,9 @@ async def test_compact_is_idempotent_on_rerun(fresh_db: str) -> None:
 async def test_compact_dry_run_reports_exact_savings_and_leaves_db_byte_identical(
     fresh_db: str,
 ) -> None:
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-dry", 8, with_writes=True)
         expected = [t async for t in upstream.alist(None)]
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     blob_hash_sql = (
         "SELECT md5(string_agg(row_to_json(b)::text, ',' ORDER BY thread_id, checkpoint_ns, channel, version)) "
@@ -298,11 +302,8 @@ async def test_compact_dry_run_reports_exact_savings_and_leaves_db_byte_identica
 
 
 async def test_compact_refuses_when_opc_patching_off_is_set(fresh_db: str) -> None:
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-off", 6, with_writes=True)
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     await rehydrate(fresh_db)
     assert await fetch(fresh_db, "SELECT count(*) FROM opc_patching_off") == [(1,)]
@@ -314,12 +315,9 @@ async def test_compact_refuses_when_opc_patching_off_is_set(fresh_db: str) -> No
 
 
 async def test_compact_skips_locked_thread_and_compacts_others(fresh_db: str) -> None:
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-locked", 6, with_writes=True)
         await _seed_upstream_steps(upstream, "t-open", 6, with_writes=True)
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     async with (
         await AsyncConnection.connect(fresh_db, autocommit=True) as holder,
@@ -355,13 +353,10 @@ async def test_compact_skips_locked_thread_and_compacts_others(fresh_db: str) ->
 
 async def _plain_threads(db: str, *threads: str) -> dict[tuple[str, str, str], Any]:
     """Each thread as upstream's saver wrote it, five values long; returns what it read."""
-    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        await upstream.setup()
+    async with _adopted(db) as upstream:
         for thread in threads:
             await _seed_upstream_steps(upstream, thread, 5)
         read = {checkpoint_key(t): t async for t in upstream.alist(None)}
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as ours:
-        await ours.setup()
     return read
 
 
@@ -474,13 +469,10 @@ async def test_a_compaction_that_is_cancelled_on_the_server_ends(fresh_db: str) 
 async def test_compact_max_threads_and_small_batch_bytes_resume_until_done(
     fresh_db: str,
 ) -> None:
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         for idx in range(4):
             await _seed_upstream_steps(upstream, f"t-{idx:02d}", 8, with_writes=True)
         upstream_by_key = {checkpoint_key(t): t async for t in upstream.alist(None)}
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     passes: list[Any] = []
     while True:
@@ -567,12 +559,10 @@ async def test_compact_keeps_a_live_patch_and_its_base_readable(
 ) -> None:
     """A plain upstream blob a live write after adoption already patched against is
     compressed as a full copy, and the live patch row is left as it was."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-base", 6, with_writes=False)
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
         # Live OPC reads c06 (plain version "06") and writes c07 as a patch against "06".
         latest = await ours.aget_tuple(config("t-base"))
         assert latest is not None
@@ -615,16 +605,11 @@ async def test_compact_keeps_a_live_patch_and_its_base_readable(
 async def test_compact_respects_custom_patch_config_and_requires_setup(
     fresh_db: str,
 ) -> None:
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-cfg", 4, with_writes=False)
-
-    # Before OPC setup(), compact refuses with MigrationError.
-    with pytest.raises(MigrationError):
-        await compact(fresh_db)
-
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
+        # Before OPC setup(), compact refuses with MigrationError.
+        with pytest.raises(MigrationError):
+            await compact(fresh_db)
 
     # With a very high min_compress_bytes, all rows stay unchanged.
     high = await compact(
@@ -649,13 +634,8 @@ async def test_compact_aborts_if_opc_patching_off_set_mid_run(
 ) -> None:
     """If rehydrate sets opc_patching_off while compact is running, the in-flight write
     CTE refuses without modifying rows and raises CheckpointerError."""
-    from open_postgres_checkpointer import compact as compact_module
-
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-mid", 6, with_writes=False)
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     real_apply = compact_module._apply_updates
 
@@ -686,12 +666,10 @@ async def test_compact_never_fences_a_warm_reader_and_its_put_stays_readable(
     """A warm saver that read an older checkpoint before compaction (its base cache holds
     that plain version) resumes from it afterwards: the put is admitted, and what it wrote
     reads back, because compaction changed no seq and left every row a full copy."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-tt", 7, with_writes=False)
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
         old_read = await ours.aget_tuple(config("t-tt", "c03"))
         assert old_read is not None
 
@@ -713,12 +691,10 @@ async def test_a_run_compaction_overtakes_still_patches_against_its_base(
     """Compaction rewrites the base row a run holds, with the same value. The run's next put
     is the patch it would have been, also when the run reads the rewritten row first: a
     patch may be up to a quarter of the base's stored size, and compaction shrinks that."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t", 3, with_writes=False)
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
         read = await ours.aget_tuple(config("t"))
         assert read is not None
         assert (await compact(fresh_db)).threads_compacted == 1
@@ -759,8 +735,7 @@ async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
     # candidate row in checkpoint_blobs after compaction.
     incompressible = rng.randbytes(4096)
 
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await upstream.aput(
             config("t-00"),
             {
@@ -777,8 +752,6 @@ async def test_compact_after_thread_cursor_advances_past_incompressible_threads(
         )
         await _seed_upstream_steps(upstream, "t-01", 4, with_writes=False)
         await _seed_upstream_steps(upstream, "t-02", 4, with_writes=False)
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     cursor: str | None = None
     seen_last: list[str | None] = []
@@ -826,14 +799,11 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
     """The combined loose-index-scan candidate query walks primary-key
     indexes to the next thread instead of reading every row, and orders in PostgreSQL's
     collation."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         for tid in ("a", "B", "c", "D"):
             last = await _seed_upstream_steps(upstream, tid, 30, with_writes=True)
             for task in range(2, 11):
                 await upstream.aput_writes(last, [("m", messages(12))], f"task-{task}")
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
 
     async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
         await conn.execute("ANALYZE checkpoint_blobs, checkpoint_writes")
@@ -907,12 +877,10 @@ async def test_compact_reads_a_mostly_compacted_table_once(
 async def test_compact_never_fences_a_live_run(fresh_db: str) -> None:
     """A run that read the head before compaction writes its first root pending writes
     and its next checkpoint afterwards: compaction changes no seq on the head row."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-run", 6, with_writes=False)
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
         run_read = await ours.aget_tuple(config("t-run"))
         assert run_read is not None
 
@@ -928,13 +896,11 @@ async def test_compact_never_fences_a_live_run(fresh_db: str) -> None:
 async def test_compact_leaves_a_parked_claim_as_it_was(fresh_db: str) -> None:
     """A thread parked on a pre-aput write claim keeps its head row unchanged, and the
     parked run goes on to write and commit after compaction."""
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
+    async with _adopted(fresh_db) as upstream:
         await _seed_upstream_steps(upstream, "t-park", 6, with_writes=False)
 
     head_sql = "SELECT head_id, seq, claim_id, claim_seq FROM opc_thread_head WHERE thread_id = 't-park'"
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
-        await ours.setup()
         park_read = await ours.aget_tuple(config("t-park"))
         assert park_read is not None
         await ours.aput_writes(
