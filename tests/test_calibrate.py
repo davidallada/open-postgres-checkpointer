@@ -32,6 +32,8 @@ from open_postgres_checkpointer.calibrate import (
     calibrate,
 )
 
+from .conftest import exit_code
+
 
 def _make_thread(
     thread_id: str,
@@ -945,9 +947,10 @@ def test_cli_text_and_json_output_and_arg_forwarding(
     assert calls[-1]["thread_query"] == query
 
     # --thread-id and --thread-query are mutually exclusive
-    with pytest.raises(SystemExit) as raised:
-        calibrate_module.main(["--thread-id", "t1", "--thread-query", query])
-    assert raised.value.code == 2
+    assert (
+        exit_code(calibrate_module.main, ["--thread-id", "t1", "--thread-query", query])
+        == 2
+    )
 
 
 def test_cli_uses_psycopg_event_loop_factory(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1023,18 +1026,14 @@ def test_cli_errors_and_interrupt(
         raise psycopg.OperationalError("connection refused")
 
     monkeypatch.setattr(calibrate_module, "calibrate", fail_db)
-    with pytest.raises(SystemExit) as raised:
-        calibrate_module.main(["dbname=x"])
-    assert raised.value.code == 1
+    assert exit_code(calibrate_module.main, ["dbname=x"]) == 1
     assert capsys.readouterr().err.startswith("calibrate: connection refused")
 
     async def fail_interrupt(*_a: object, **_kw: object) -> CalibrationReport:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(calibrate_module, "calibrate", fail_interrupt)
-    with pytest.raises(SystemExit) as raised:
-        calibrate_module.main(["dbname=x"])
-    assert raised.value.code == 130
+    assert exit_code(calibrate_module.main, ["dbname=x"]) == 130
     assert "interrupted" in capsys.readouterr().err
 
     for bad_args in (
@@ -1042,6 +1041,4 @@ def test_cli_errors_and_interrupt(
         ["--max-bytes", "0"],
         ["--active-threads", "0"],
     ):
-        with pytest.raises(SystemExit) as raised:
-            calibrate_module.main(bad_args)
-        assert raised.value.code == 2
+        assert exit_code(calibrate_module.main, bad_args) == 2

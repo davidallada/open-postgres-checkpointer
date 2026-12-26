@@ -6,6 +6,8 @@ import pytest
 
 from open_postgres_checkpointer import cli
 
+from .conftest import exit_code
+
 
 @pytest.mark.parametrize(
     ("argv", "message"),
@@ -19,14 +21,10 @@ from open_postgres_checkpointer import cli
 def test_bad_arguments_are_refused_before_connecting(
     argv: tuple[str, ...], message: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with pytest.raises(SystemExit) as exited:
-        cli.main(["verify", *argv])
-    assert exited.value.code == 2
+    assert exit_code(cli.main, ["verify", *argv]) == 2
     assert message in capsys.readouterr().err
 
 
 def test_a_failed_connection_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as exited:
-        cli.main(["verify", "not a conninfo"])
-    assert exited.value.code == 1
+    assert exit_code(cli.main, ["verify", "not a conninfo"]) == 1
     assert capsys.readouterr().err.startswith("opc verify: ")

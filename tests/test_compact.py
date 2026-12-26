@@ -21,6 +21,8 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer import compact as compact_module
 
+from .conftest import exit_code
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
@@ -145,9 +147,7 @@ def test_cli_rejects_invalid_flags() -> None:
         ["--min-patch-bytes", "1024"],
         ["--patch-fraction", "0.3"],
     ):
-        with pytest.raises(SystemExit) as exited:
-            compact_module.main(argv)
-        assert exited.value.code == 2
+        assert exit_code(compact_module.main, argv) == 2
 
 
 def test_cli_forwards_arguments_and_supports_json(
@@ -228,9 +228,7 @@ def test_cli_reports_errors_without_traceback(
         CheckpointerError("opc_patching_off is set"),
     ):
         monkeypatch.setattr(compact_module, "compact", _fails_with(err))
-        with pytest.raises(SystemExit) as raised:
-            compact_module.main(["dbname=x"])
-        assert raised.value.code == 1
+        assert exit_code(compact_module.main, ["dbname=x"]) == 1
         assert capsys.readouterr().err.startswith(f"compact: {err}")
 
 
@@ -239,10 +237,7 @@ def test_cli_interrupted_exits_130_with_resume_note(
 ) -> None:
     monkeypatch.setattr(compact_module, "compact", _fails_with(KeyboardInterrupt()))
 
-    with pytest.raises(SystemExit) as raised:
-        compact_module.main(["dbname=x"])
-
-    assert raised.value.code == 130
+    assert exit_code(compact_module.main, ["dbname=x"]) == 130
     assert "running compact again" in capsys.readouterr().err
 
 

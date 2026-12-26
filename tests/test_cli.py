@@ -34,7 +34,7 @@ from open_postgres_checkpointer import compact as compact_module
 from open_postgres_checkpointer import rehydrate as rehydrate_module
 from open_postgres_checkpointer.ext import SeedReport
 
-from .conftest import opens
+from .conftest import exit_code, opens
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -119,21 +119,15 @@ def test_cli_import_does_not_eagerly_load_langgraph_checkpoint_base() -> None:
 
 
 def test_cli_help_and_version(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(["--help"])
-    assert exited.value.code == 0
+    assert exit_code(cli_module.main, ["--help"]) == 0
     out = capsys.readouterr().out
     for cmd in ("setup", "sweep", "calibrate", "rehydrate", "compact"):
         assert cmd in out
 
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(["--version"])
-    assert exited.value.code == 0
+    assert exit_code(cli_module.main, ["--version"]) == 0
     assert __version__ in capsys.readouterr().out
 
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main([])
-    assert exited.value.code == 2
+    assert exit_code(cli_module.main, []) == 2
 
 
 # ── opc setup ───────────────────────────────────────────────────────────────────────────
@@ -179,9 +173,7 @@ def test_cli_setup_defaults_json_and_prepare_threshold(
 
 def test_cli_setup_rejects_bad_prepare_threshold() -> None:
     for bad in ("-1", "abc", ""):
-        with pytest.raises(SystemExit) as exited:
-            cli_module.main(["setup", "--prepare-threshold", bad])
-        assert exited.value.code == 2
+        assert exit_code(cli_module.main, ["setup", "--prepare-threshold", bad]) == 2
 
 
 def test_cli_setup_errors_warnings_and_interrupt(
@@ -201,9 +193,7 @@ def test_cli_setup_errors_warnings_and_interrupt(
         (KeyboardInterrupt(), 130),
     ):
         opens(monkeypatch, error=exc)
-        with pytest.raises(SystemExit) as exited:
-            cli_module.main(["setup", "dbname=x"])
-        assert exited.value.code == expected_rc
+        assert exit_code(cli_module.main, ["setup", "dbname=x"]) == expected_rc
         err = capsys.readouterr().err
         assert err.startswith("opc setup:")
 
@@ -373,9 +363,7 @@ def test_cli_sweep_validates_arguments() -> None:
         ["sweep", "--older-than", "1d", "--max-threads", "0"],
         ["sweep", "--older-than", "1d", "--prepare-threshold", "bogus"],
     ):
-        with pytest.raises(SystemExit) as exited:
-            cli_module.main(bad_args)
-        assert exited.value.code == 2
+        assert exit_code(cli_module.main, bad_args) == 2
 
 
 # ── opc sweep --filter, opc thin, opc delete ────────────────────────────────────────────
@@ -396,9 +384,10 @@ def test_cli_sweep_validates_arguments() -> None:
 def test_cli_refuses_a_filter_that_is_not_a_non_empty_object(
     command: list[str], bad: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main([*command, "--older-than", "1d", "--filter", bad])
-    assert exited.value.code == 2
+    assert (
+        exit_code(cli_module.main, [*command, "--older-than", "1d", "--filter", bad])
+        == 2
+    )
     assert "--filter" in capsys.readouterr().err.splitlines()[-1]
 
 
@@ -447,9 +436,7 @@ def test_cli_refuses_a_filter_postgres_cannot_hold(
 ) -> None:
     """Python's JSON parser takes NaN and Infinity, which are not JSON; the mistake is the
     operator's, so it exits with 2 before connecting (ADR-0059), and with no traceback."""
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main([*command, "--filter", bad])
-    assert exited.value.code == 2
+    assert exit_code(cli_module.main, [*command, "--filter", bad]) == 2
     assert "--filter" in capsys.readouterr().err.splitlines()[-1]
 
 
@@ -476,9 +463,7 @@ def test_cli_refuses_a_second_filter(
 ) -> None:
     """The last one alone would match threads the first one leaves out."""
     filters = ["--filter", '{"tenant": "a"}', "--filter", '{"plan": "free"}']
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main([*command, "--older-than", "1d", *filters])
-    assert exited.value.code == 2
+    assert exit_code(cli_module.main, [*command, "--older-than", "1d", *filters]) == 2
     assert "--filter can be given only once" in capsys.readouterr().err
 
 
@@ -522,9 +507,7 @@ def test_cli_refuses_a_second_filter(
 def test_cli_thin_prune_delete_and_threads_validate_arguments(
     bad_args: list[str],
 ) -> None:
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(bad_args)
-    assert exited.value.code == 2
+    assert exit_code(cli_module.main, bad_args) == 2
 
 
 @pytest.mark.usefixtures("no_connection")
@@ -532,9 +515,7 @@ def test_cli_prune_says_to_give_the_age_a_unit(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """``30`` is seconds to the other commands, and here nearly all of the history."""
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(["prune", "--older-than", "30"])
-    assert exited.value.code == 2
+    assert exit_code(cli_module.main, ["prune", "--older-than", "30"]) == 2
     assert "write 30d for 30 days" in capsys.readouterr().err.splitlines()[-1]
 
 
@@ -565,9 +546,9 @@ def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
         (KeyboardInterrupt(), 130, "opc sweep: interrupted"),
     ):
         opens(monkeypatch, error=exc)
-        with pytest.raises(SystemExit) as exited:
-            cli_module.main(["sweep", "--older-than", "1h"])
-        assert exited.value.code == expected_rc
+        assert (
+            exit_code(cli_module.main, ["sweep", "--older-than", "1h"]) == expected_rc
+        )
         assert capsys.readouterr().err.startswith(prefix)
 
 
@@ -620,16 +601,12 @@ def test_cli_forwards_calibrate_and_rehydrate_verbatim(
 
     # Verify real --help forwarding works end-to-end without interception and sets subcommand prog
     monkeypatch.undo()
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(["calibrate", "--help"])
-    assert exited.value.code == 0
+    assert exit_code(cli_module.main, ["calibrate", "--help"]) == 0
     cal_help = capsys.readouterr().out
     assert "calibrate" in cal_help.splitlines()[0]
     assert "--max-threads" in cal_help
 
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(["rehydrate", "--help"])
-    assert exited.value.code == 0
+    assert exit_code(cli_module.main, ["rehydrate", "--help"]) == 0
     reh_help = capsys.readouterr().out
     assert "rehydrate" in reh_help.splitlines()[0]
     assert "--batch-bytes" in reh_help
@@ -688,9 +665,7 @@ def test_cli_seed_heads_goes_on_from_the_last_thread_up_to_max_threads(
 
 @pytest.mark.parametrize("arguments", [["--max-threads", "0"], ["--max-threads=-1"]])
 def test_cli_seed_heads_refuses_max_threads_below_one(arguments: list[str]) -> None:
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(["seed-heads", *arguments])
-    assert exited.value.code == 2
+    assert exit_code(cli_module.main, ["seed-heads", *arguments]) == 2
 
 
 #: Every command that takes a connection string, with the arguments it needs beside one.
@@ -730,9 +705,10 @@ def test_a_malformed_conninfo_is_refused_without_its_password(
     capsys: pytest.CaptureFixture[str], command: str, conninfo: str
 ) -> None:
     """libpq quotes the text it could not parse, and a job's log keeps stderr."""
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main([command, conninfo, *_DATABASE_COMMANDS[command]])
-    assert exited.value.code == 1
+    assert (
+        exit_code(cli_module.main, [command, conninfo, *_DATABASE_COMMANDS[command]])
+        == 1
+    )
     err = capsys.readouterr().err
     assert "the connection string is malformed" in err
     leaked = "not-a-real-pw" in err
@@ -786,10 +762,13 @@ def test_a_conninfo_libpq_reads_as_meant_is_taken(
 def test_an_argument_that_is_not_utf8_is_an_error_not_a_traceback(
     capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
-    with pytest.raises(SystemExit) as exited:
-        # how Python passes on a byte 0xff
-        cli_module.main([command, "dbname=\udcff", *_DATABASE_COMMANDS[command]])
-    assert exited.value.code == 1
+    # how Python passes on a byte 0xff
+    assert (
+        exit_code(
+            cli_module.main, [command, "dbname=\udcff", *_DATABASE_COMMANDS[command]]
+        )
+        == 1
+    )
     assert "surrogates not allowed" in capsys.readouterr().err
 
 
@@ -859,9 +838,9 @@ def test_a_result_nobody_reads_is_no_success_and_hides_no_failure(
         return {"threads": rows, "failed": ["kept"] if failed else []}
 
     monkeypatch.setattr(cli_module, "_delete", delete)
-    with _unread_stdout(), pytest.raises(SystemExit) as exited:
-        cli_module.main(["delete", "--thread-id=t", *arguments])
-    assert (exited.value.code, capsys.readouterr().err) == (code, said)
+    with _unread_stdout():
+        exited = exit_code(cli_module.main, ["delete", "--thread-id=t", *arguments])
+    assert (exited, capsys.readouterr().err) == (code, said)
 
 
 @pytest.mark.parametrize(("error", "code"), [(KeyboardInterrupt, 130), (ValueError, 1)])
@@ -876,9 +855,8 @@ def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
     monkeypatch.setattr(cli_module, "_threads", threads)
     with _unread_stdout() as pipe, redirect_stderr(pipe):
         pipe.reconfigure(line_buffering=True)  # as stderr is
-        with pytest.raises(SystemExit) as exited:
-            cli_module.main(["threads"])
-    assert exited.value.code == code
+        exited = exit_code(cli_module.main, ["threads"])
+    assert exited == code
 
 
 @pytest.mark.parametrize("command", ["status", "verify"])
@@ -895,6 +873,6 @@ def test_a_failed_check_nobody_reads_still_exits_with_1(
 
     monkeypatch.setattr(cli_module, "_status", status)
     monkeypatch.setattr(cli_module, "_verify", verify)
-    with _unread_stdout(), pytest.raises(SystemExit) as exited:
-        cli_module.main([command, "--json"])
-    assert exited.value.code == 1
+    with _unread_stdout():
+        exited = exit_code(cli_module.main, [command, "--json"])
+    assert exited == 1

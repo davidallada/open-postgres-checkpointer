@@ -25,7 +25,7 @@ from open_postgres_checkpointer.ext import (
     ThreadExport,
 )
 
-from .conftest import opens
+from .conftest import exit_code, opens
 from .test_ext_bundle_stream import (
     BLOB_FIELDS,
     CHECKPOINT,
@@ -82,12 +82,6 @@ def _v1() -> bytes:
         ),
         writes=(ExportedWrite("", "01", "task", "", 0, "messages", "msgpack", b"zz"),),
     ).to_bytes()
-
-
-def _exits(*argv: str) -> int | str | None:
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(list(argv))
-    return exited.value.code
 
 
 # ── opc inspect ─────────────────────────────────────────────────────────────────────────
@@ -179,7 +173,7 @@ def test_inspect_refuses_a_damaged_bundle(
 ) -> None:
     bundle = tmp_path / "t.bundle"
     bundle.write_bytes(data)
-    assert _exits("inspect", str(bundle)) == 1
+    assert exit_code(cli_module.main, ["inspect", str(bundle)]) == 1
     captured = capsys.readouterr()
     assert captured.err.startswith("opc inspect: ")
     assert message in captured.err
@@ -205,7 +199,7 @@ def test_a_missing_input_file_is_an_error_not_a_traceback(
 ) -> None:
     gone = str(tmp_path / "gone")
     for argv in (("inspect", gone), ("import", "--input", gone, "dbname=x")):
-        assert _exits(*argv) == 1
+        assert exit_code(cli_module.main, argv) == 1
         assert "No such file" in capsys.readouterr().err
 
 
@@ -303,7 +297,10 @@ def test_export_replaces_a_file_only_when_told_to(
     assert exported
     out = tmp_path / "t.bundle"
     out.write_bytes(b"precious")
-    assert _exits("export", "--thread-id", "t", "--output", str(out)) == 1
+    assert (
+        exit_code(cli_module.main, ["export", "--thread-id", "t", "--output", str(out)])
+        == 1
+    )
     assert "already exists; pass --force" in capsys.readouterr().err
     assert out.read_bytes() == b"precious"
 
@@ -319,7 +316,12 @@ def test_export_writes_through_a_symlink(tmp_path: Path, exported: list[Any]) ->
     out.write_bytes(b"precious")
     link = tmp_path / "link"
     link.symlink_to(out)
-    assert _exits("export", "--thread-id", "t", "--output", str(link)) == 1
+    assert (
+        exit_code(
+            cli_module.main, ["export", "--thread-id", "t", "--output", str(link)]
+        )
+        == 1
+    )
     assert out.read_bytes() == b"precious"
 
     cli_module.main(["export", "--thread-id", "t", "--output", str(link), "--force"])
@@ -333,7 +335,10 @@ def test_export_does_not_replace_a_file_that_appeared_while_it_ran(
 ) -> None:
     out = tmp_path / "t.bundle"
     exported.append(lambda: out.write_bytes(b"precious"))
-    assert _exits("export", "--thread-id", "t", "--output", str(out)) == 1
+    assert (
+        exit_code(cli_module.main, ["export", "--thread-id", "t", "--output", str(out)])
+        == 1
+    )
     assert "already exists" in capsys.readouterr().err
     assert out.read_bytes() == b"precious"
     assert _names(tmp_path) == ["t.bundle"]
@@ -344,7 +349,7 @@ def test_export_refuses_to_replace_what_is_not_a_file(
 ) -> None:
     assert exported
     argv = ("export", "--thread-id", "t", "--output", str(tmp_path), "--force")
-    assert _exits(*argv) == 1
+    assert exit_code(cli_module.main, argv) == 1
     assert "is not a regular file" in capsys.readouterr().err
 
 
@@ -373,7 +378,7 @@ def test_a_failed_export_leaves_the_directory_as_it_was(
         out.write_bytes(before)
 
     argv = ("export", "--thread-id", "t", "--output", str(out), "--force")
-    assert _exits(*argv) == code
+    assert exit_code(cli_module.main, argv) == code
 
     assert capsys.readouterr().err.startswith("opc export: ")
     assert _names(tmp_path) == ([] if before is None else ["t.bundle"])
@@ -396,18 +401,18 @@ def test_a_failed_export_leaves_the_directory_as_it_was(
     ],
 )
 def test_bundle_commands_reject_bad_usage(argv: tuple[str, ...]) -> None:
-    assert _exits(*argv) == 2
+    assert exit_code(cli_module.main, argv) == 2
 
 
 def test_help_lists_the_commands_and_import_warns_about_trust(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert _exits("--help") == 0
+    assert exit_code(cli_module.main, ["--help"]) == 0
     out = capsys.readouterr().out
     for command in ("export", "import", "inspect"):
         assert command in out
 
-    assert _exits("import", "--help") == 0
+    assert exit_code(cli_module.main, ["import", "--help"]) == 0
     assert "only from a trusted source" in " ".join(capsys.readouterr().out.split())
 
 
@@ -427,6 +432,7 @@ def test_help_lists_the_commands_and_import_warns_about_trust(
 def test_archive_refuses_bad_arguments_before_connecting(
     bad: list[str], tmp_path: Path
 ) -> None:
-    with pytest.raises(SystemExit) as exited:
-        cli_module.main(["archive", "--output-dir", str(tmp_path), *bad])
-    assert exited.value.code == 2
+    assert (
+        exit_code(cli_module.main, ["archive", "--output-dir", str(tmp_path), *bad])
+        == 2
+    )

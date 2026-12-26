@@ -12,6 +12,8 @@ import pytest
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import rehydrate as rehydrate_module
 
+from .conftest import exit_code
+
 
 def _fails_with(error: BaseException) -> object:
     async def rehydrate(*_args: object, **_kwargs: object) -> None:
@@ -27,10 +29,7 @@ def test_cli_reports_a_database_error_without_a_traceback(
         rehydrate_module, "rehydrate", _fails_with(psycopg.OperationalError("boom"))
     )
 
-    with pytest.raises(SystemExit) as raised:
-        rehydrate_module.main(["dbname=x"])
-
-    assert raised.value.code == 1
+    assert exit_code(rehydrate_module.main, ["dbname=x"]) == 1
     assert capsys.readouterr().err.startswith("rehydrate: boom")
 
 
@@ -62,10 +61,7 @@ def test_cli_interrupted_exits_130_with_a_resume_note(
 ) -> None:
     monkeypatch.setattr(rehydrate_module, "rehydrate", _fails_with(KeyboardInterrupt()))
 
-    with pytest.raises(SystemExit) as raised:
-        rehydrate_module.main(["dbname=x"])
-
-    assert raised.value.code == 130
+    assert exit_code(rehydrate_module.main, ["dbname=x"]) == 130
     assert "running rehydrate again" in capsys.readouterr().err
 
 
@@ -275,6 +271,4 @@ async def test_rehydrate_refuses_non_positive_batch_bytes() -> None:
     for bad in (0, -1):
         with pytest.raises(ValueError, match="batch_bytes"):
             await rehydrate_module.rehydrate("dbname=x", batch_bytes=bad)
-    with pytest.raises(SystemExit) as exited:
-        rehydrate_module.main(["dbname=x", "--batch-bytes", "0"])
-    assert exited.value.code == 2
+    assert exit_code(rehydrate_module.main, ["dbname=x", "--batch-bytes", "0"]) == 2

@@ -18,7 +18,7 @@ from open_postgres_checkpointer._connection import new_event_loop
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import AsyncGenerator, Callable, Generator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping
 
 if sys.platform == "win32":
 
@@ -91,6 +91,15 @@ def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.fail("the CLI opened a connection")
 
     monkeypatch.setattr(_FROM_CONN_STRING, refuse)
+
+
+def exit_code(
+    main: Callable[[list[str]], object], argv: Iterable[str]
+) -> int | str | None:
+    """The exit code of a command line that must end with ``SystemExit``."""
+    with pytest.raises(SystemExit) as exited:
+        main(list(argv))
+    return exited.value.code
 
 
 def _waits_for_a_call(thread_id: int) -> bool:
