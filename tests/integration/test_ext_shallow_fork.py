@@ -23,6 +23,7 @@ from ._lifecycle import (
     counts,
     execute,
     grow,
+    head_id,
     head_row,
     namespaces,
     pre_v4_head,
@@ -54,12 +55,6 @@ def _own_history_graph(schema: type[Any] = _Chat) -> Any:
     return with_child(_chat_graph(schema), checkpointer=True)
 
 
-async def _head_id(saver: AsyncOpenPostgresCheckpointer, thread: str) -> str:
-    head = await saver.aget_tuple(config(thread))
-    assert head is not None
-    return head.checkpoint["id"]
-
-
 async def _contents(app: Any, thread: str, ns: str = "") -> list[str]:
     state = await app.aget_state(config(thread, checkpoint_ns=ns))
     return [m.content for m in state.values["messages"]]
@@ -80,7 +75,7 @@ async def test_a_shallow_fork_is_a_full_fork_pruned_to_its_latest(
 ) -> None:
     app = build().compile(checkpointer=saver)
     await run_turns(app, "src", 8)  # past a snapshot of every DeltaChannel
-    at = await _head_id(saver, "src")
+    at = await head_id(saver, "src")
     await run_turns(app, "src", 2)
 
     await afork_thread(saver, "src", "shallow", checkpoint_id=at, include_history=False)
@@ -99,7 +94,7 @@ async def test_a_run_goes_on_from_a_shallow_fork_as_from_a_full_one(
 ) -> None:
     app = _own_history_graph(_DeltaChat if delta else _Chat).compile(checkpointer=saver)
     await run_turns(app, "src", 3)
-    at = await _head_id(saver, "src")
+    at = await head_id(saver, "src")
     await afork_thread(saver, "src", "full", checkpoint_id=at)
     await afork_thread(saver, "src", "shallow", checkpoint_id=at, include_history=False)
 
@@ -118,7 +113,7 @@ async def test_a_shallow_fork_at_an_interrupted_subgraph_resumes_inside_it(
     app = with_child(_interrupt_graph()).compile(checkpointer=saver)
     for step in (user_message("first"), Command(resume="yes"), user_message("second")):
         await app.ainvoke(step, config("src"), durability=durability)
-    at = await _head_id(saver, "src")
+    at = await head_id(saver, "src")
     paused = await app.aget_state(config("src"), subgraphs=True)
 
     await afork_thread(saver, "src", "dst", checkpoint_id=at, include_history=False)
@@ -144,7 +139,7 @@ async def test_a_shallow_fork_without_subgraphs_copies_the_root_only(
         saver,
         "src",
         "dst",
-        checkpoint_id=await _head_id(saver, "src"),
+        checkpoint_id=await head_id(saver, "src"),
         include_subgraphs=False,
         include_history=False,
     )
@@ -241,7 +236,7 @@ async def test_a_shallow_fork_is_pruned_and_swept_as_any_thread(
 ) -> None:
     app = big_graph().compile(checkpointer=ours)
     await run_turns(app, "src", 3)
-    at = await _head_id(ours, "src")
+    at = await head_id(ours, "src")
     await afork_thread(ours, "src", "dst", checkpoint_id=at, include_history=False)
     await run_turns(app, "dst", 6)
     state = (await app.aget_state(config("dst"))).values

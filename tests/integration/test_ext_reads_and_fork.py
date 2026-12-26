@@ -40,6 +40,7 @@ from ._lifecycle import (
     config,
     counts,
     execute,
+    head_id,
     install_barrier,
     long_chain,
     namespaces,
@@ -403,9 +404,7 @@ async def test_afork_thread_copies_only_lineage_and_can_continue(
     assert await read_back(saver, "src") == src_before
 
     # Target head is the forked checkpoint; newer steps and the sibling branch are gone.
-    forked_head = await saver.aget_tuple(config("forked"))
-    assert forked_head is not None
-    assert forked_head.config.get("configurable", {})["checkpoint_id"] == fork_cp
+    assert await head_id(saver, "forked") == fork_cp
     forked_ids = [
         t.config.get("configurable", {})["checkpoint_id"]
         async for t in saver.alist(config("forked"))
@@ -444,9 +443,7 @@ async def test_afork_thread_subgraph_inclusion_and_exclusion(
     app = _subgraph_graph().compile(checkpointer=saver)
     await run_turns(app, "src", 2)
     nss_at_fork = await _namespaces(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
-    mid_cp = head.config.get("configurable", {})["checkpoint_id"]
+    mid_cp = await head_id(saver, "src")
     # turn 3's subgraph call comes after the fork point, so it is excluded
     await run_turns(app, "src", 1)
 
@@ -478,15 +475,14 @@ async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
     app = own_history_graph(_Chat).compile(checkpointer=saver)
     await run_turns(app, "src", 2)
     at_fork = await read_back(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
+    at = await head_id(saver, "src")
     await run_turns(app, "src", 2)
 
     await afork_thread(
         saver,
         "src",
         "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+        checkpoint_id=at,
     )
 
     assert {ns for ns, _ in at_fork} == {"", "child"}
@@ -499,15 +495,14 @@ async def test_afork_thread_copies_own_history_subgraph_written_at_exit(
     app = own_history_graph(_Chat).compile(checkpointer=saver)
     await _run_exit_turns(app, "src", 2)
     at_fork = await read_back(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
+    at = await head_id(saver, "src")
     await _run_exit_turns(app, "src", 2)
 
     await afork_thread(
         saver,
         "src",
         "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+        checkpoint_id=at,
     )
 
     assert {ns for ns, _ in at_fork} == {"", "child"}
@@ -520,8 +515,7 @@ async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
     app = own_history_graph(_DeltaChat).compile(checkpointer=saver)
     await _run_exit_turns(app, "src", 2)
     at_fork = await read_back(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
+    at = await head_id(saver, "src")
     # Default durability: an exit-mode run would store its delta writes on the fork point.
     await run_turns(app, "src", 2)
 
@@ -529,7 +523,7 @@ async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
         saver,
         "src",
         "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+        checkpoint_id=at,
     )
 
     assert {ns for ns, _ in at_fork} == {"", "child"}
@@ -541,24 +535,22 @@ async def test_afork_thread_copies_subgraph_ancestors_outside_the_root_lineage(
 ) -> None:
     app = own_history_graph(_DeltaChat).compile(checkpointer=saver)
     await run_turns(app, "src", 1)
-    first_turn_end = await saver.aget_tuple(config("src"))
-    assert first_turn_end is not None
+    first_turn_end = await head_id(saver, "src")
     await run_turns(app, "src", 1)
     # A new input at an earlier root checkpoint: the subgraph still continues from its
     # latest checkpoint, so its parent chain leaves the new root branch.
     await app.ainvoke(
         {"messages": [{"role": "user", "content": "branch"}]},
-        config("src", first_turn_end.config.get("configurable", {})["checkpoint_id"]),
+        config("src", first_turn_end),
     )
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
+    at = await head_id(saver, "src")
     want = (await app.aget_state(config("src", checkpoint_ns="child"))).values
 
     await afork_thread(
         saver,
         "src",
         "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+        checkpoint_id=at,
     )
 
     assert len(want["messages"]) == 6
@@ -651,9 +643,7 @@ async def test_two_forks_racing_onto_one_target_admit_exactly_one(
 
     assert sorted(type(r).__name__ for r in results) == ["NoneType", "ValueError"]
     won = "01" if results[0] is None else "02"
-    head = await saver.aget_tuple(config("dst"))
-    assert head is not None
-    assert head.checkpoint["id"] == won
+    assert await head_id(saver, "dst") == won
 
 
 async def test_a_put_committed_onto_the_fork_target_mid_fork_refuses_the_fork(

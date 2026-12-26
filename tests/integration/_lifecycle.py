@@ -886,6 +886,13 @@ async def head_row(uri: str, thread: str) -> tuple[str | None, int] | None:
     return (rows[0][0], rows[0][1]) if rows else None
 
 
+async def head_id(saver: AsyncOpenPostgresCheckpointer, thread: str) -> str:
+    """The id of ``thread``'s latest checkpoint, as ``saver`` reads it."""
+    head = await saver.aget_tuple(config(thread))
+    assert head is not None
+    return head.checkpoint["id"]
+
+
 async def root_ids(uri: str, thread: str) -> list[str]:
     rows = await fetch(
         uri,
