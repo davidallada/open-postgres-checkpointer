@@ -169,15 +169,7 @@ async def sequential(
                 gf.report_cell(r)
                 sys.stdout.flush()
                 by_arm.setdefault(name, []).append(r)
-                _lat(name, workload, n, f"aput_ms:rep{rep}", r.put_ms[-gf.PUT_WINDOW :])
-                _lat(name, workload, n, f"aget_tuple_ms:rep{rep}", r.get_ms)
-                _lat(
-                    name, workload, n, f"client_cpu_ms_per_turn:rep{rep}", r.step_cpu_ms
-                )
-                if rep == 0:
-                    gf.emit_disk_cells(
-                        HARNESS, name, workload, n, r.m, empty[name], r.peak_rss_kb
-                    )
+                gf.emit_run_cells(HARNESS, r, rep, empty[name])
         for name in _BASE[workload]:
             rs, ix = by_arm[name], by_arm[f"{name}{IDX}"]
             puts = [x for r in rs for x in r.put_ms[-gf.PUT_WINDOW :]]

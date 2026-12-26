@@ -179,16 +179,7 @@ async def sequential(
                 )
                 sys.stdout.flush()
                 by_arm.setdefault(name, []).append(r)
-                window = r.put_ms[-gf.PUT_WINDOW :]
-                _lat(name, workload, n, f"aput_ms:rep{rep}", window)
-                _lat(name, workload, n, f"aget_tuple_ms:rep{rep}", r.get_ms)
-                _lat(
-                    name, workload, n, f"client_cpu_ms_per_turn:rep{rep}", r.step_cpu_ms
-                )
-                if rep == 0:
-                    gf.emit_disk_cells(
-                        HARNESS, name, workload, n, r.m, empty[name], r.peak_rss_kb
-                    )
+                gf.emit_run_cells(HARNESS, r, rep, empty[name])
         ref = by_arm.get("upstream")  # absent when --arms leaves it out
         ref_puts = [x for r in ref or () for x in r.put_ms[-gf.PUT_WINDOW :]]
         for name, rs in by_arm.items():

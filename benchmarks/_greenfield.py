@@ -421,6 +421,24 @@ def emit_disk_cells(
         cell(harness, arm, workload, n, "peak_rss_growth_kb", peak_rss_kb, "KB")
 
 
+def emit_run_cells(harness: str, r: Result, rep: int, empty: Measurement) -> None:
+    """The cells of one sequential repeat, the disk ones from the first repeat only;
+    *empty* is the arm's empty schema."""
+    window = r.put_ms[-PUT_WINDOW:]
+    latency(harness, r.arm, r.workload, r.n, f"aput_ms:rep{rep}", window)
+    latency(harness, r.arm, r.workload, r.n, f"aget_tuple_ms:rep{rep}", r.get_ms)
+    latency(
+        harness,
+        r.arm,
+        r.workload,
+        r.n,
+        f"client_cpu_ms_per_turn:rep{rep}",
+        r.step_cpu_ms,
+    )
+    if rep == 0:
+        emit_disk_cells(harness, r.arm, r.workload, r.n, r.m, empty, r.peak_rss_kb)
+
+
 def p50_p95(xs: Sequence[float]) -> str:
     if not xs:
         return "n/a"
