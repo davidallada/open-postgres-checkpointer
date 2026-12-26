@@ -939,7 +939,13 @@ Found by review before the first release; no published version had them.
   transaction that locks the thread's head row first and deletes in a snapshot taken after the
   lock, at one more round trip per thread.
 
-[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.3...v1.6.0
+[1.5.3]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.2...v1.5.3
+[1.5.2]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.1...v1.5.2
+[1.5.1]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.0...v1.5.1
+[1.5.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.2.0...v1.2.1
