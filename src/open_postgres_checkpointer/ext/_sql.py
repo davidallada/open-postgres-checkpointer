@@ -33,6 +33,19 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
 # ── aget_channel_values / aget_latest_channel_values ────────────────────────────────────
 
 
+def _channel_columns(ch: LiteralString) -> LiteralString:
+    """What checkpoint ``c`` says of the channel ``ch``: its version, a value kept inside the
+    checkpoint, and whether LangGraph replays it as a ``DeltaChannel``."""
+    return f"""c.checkpoint -> 'channel_versions' ->> {ch} AS version,
+           c.checkpoint -> 'channel_values' -> {ch} AS inline,
+           coalesce((c.checkpoint -> 'channel_values') ? {ch}, FALSE) AS has_inline,
+           coalesce(
+               jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
+               AND (c.metadata -> 'counters_since_delta_snapshot') ? {ch},
+               FALSE
+           ) AS is_delta"""
+
+
 def _channel_values_sql(page: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
     (plus any patch bases) for the checkpoints ``page`` selects, at most one per thread.
@@ -50,14 +63,7 @@ wanted_ch AS (
 ),
 vers AS MATERIALIZED (
     SELECT c.thread_id, c.checkpoint_ns, w.ch AS channel,
-           c.checkpoint -> 'channel_versions' ->> w.ch AS version,
-           c.checkpoint -> 'channel_values' -> w.ch AS inline,
-           coalesce((c.checkpoint -> 'channel_values') ? w.ch, FALSE) AS has_inline,
-           coalesce(
-               jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
-               AND (c.metadata -> 'counters_since_delta_snapshot') ? w.ch,
-               FALSE
-           ) AS is_delta
+           {_channel_columns("w.ch")}
     FROM cp c
     CROSS JOIN wanted_ch w
 ),
@@ -595,14 +601,7 @@ hop AS MATERIALIZED (
 ),
 chain AS MATERIALIZED (
     SELECT h.depth, c.checkpoint_id, c.parent_checkpoint_id,
-           c.checkpoint -> 'channel_versions' ->> %(channel)s AS version,
-           c.checkpoint -> 'channel_values' -> %(channel)s AS inline,
-           coalesce((c.checkpoint -> 'channel_values') ? %(channel)s, FALSE) AS has_inline,
-           coalesce(
-               jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
-               AND (c.metadata -> 'counters_since_delta_snapshot') ? %(channel)s,
-               FALSE
-           ) AS is_delta,
+           {_channel_columns("%(channel)s")},
            c.metadata,
            coalesce(c.checkpoint ->> 'ts', '') AS created_at
     FROM hop h
