@@ -31,6 +31,7 @@ from ._lifecycle import (
     fetch,
     grow,
     listing_index_valid,
+    login_role,
     opc_ledger,
     schema_of,
     wait_for_lock,
@@ -320,37 +321,30 @@ async def test_a_setup_that_waited_for_another_builds_no_index_again(
 async def test_setup_on_a_current_database_needs_no_create_privilege(db: str) -> None:
     """An app role with only USAGE and DML grants calls setup() at boot, as LangGraph's
     examples do: on a current database that must change nothing, so it needs no DDL."""
-    role = f"app_{uuid.uuid4().hex[:12]}"
-    async with await AsyncConnection.connect(db, autocommit=True) as owner:
-        await owner.execute(
-            sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(sql.Identifier(role))
+    async with (
+        login_role(db, "app") as role,
+        await AsyncConnection.connect(db, autocommit=True) as owner,
+    ):
+        # PG 15+ withholds it from PUBLIC already; revoked so the test holds on any server
+        await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        for grant in (
+            "GRANT USAGE ON SCHEMA public TO {}",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}",
+            "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
+        ):
+            await owner.execute(sql.SQL(grant).format(sql.Identifier(role)))
+        cur = await owner.execute(
+            "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (role,)
         )
-        try:
-            # PG 15+ withholds it from PUBLIC already; revoked so the test holds on any server
-            await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-            for grant in (
-                "GRANT USAGE ON SCHEMA public TO {}",
-                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}",
-                "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
-            ):
-                await owner.execute(sql.SQL(grant).format(sql.Identifier(role)))
-            cur = await owner.execute(
-                "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (role,)
-            )
-            assert await cur.fetchone() == (False,)
-            before = await schema_of(db)
+        assert await cur.fetchone() == (False,)
+        before = await schema_of(db)
 
-            app_uri = make_conninfo(db, user=role, password="pw")
-            async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
-                await saver.setup()
-                await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+        app_uri = make_conninfo(db, user=role, password="pw")
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
+            await saver.setup()
+            await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
 
-            assert await schema_of(db) == before
-        finally:
-            await owner.execute(
-                sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role))
-            )
-            await owner.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+        assert await schema_of(db) == before
 
 
 # Two rows of one thread in each of upstream's tables, so a unique index on thread_id fails.

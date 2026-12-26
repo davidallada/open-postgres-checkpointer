@@ -447,6 +447,20 @@ async def drop_foreign_keys(uri: str) -> None:
         )
 
 
+@asynccontextmanager
+async def login_role(uri: str, prefix: str) -> AsyncGenerator[str]:
+    """A new role that may log in with password ``pw`` and holds no grant of its own; yields
+    its name. On exit it is dropped, with what it owns and holds in ``uri``'s database."""
+    name = f"{prefix}_{uuid.uuid4().hex[:12]}"
+    role = sql.Identifier(name)
+    await execute(uri, sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(role))
+    try:
+        yield name
+    finally:
+        await execute(uri, sql.SQL("DROP OWNED BY {}").format(role))
+        await execute(uri, sql.SQL("DROP ROLE {}").format(role))
+
+
 async def restore_blobs_table(uri: str) -> None:
     """``checkpoint_blobs`` dropped with ``CASCADE`` and restored from a copy, as
     docs/adoption.md warns about: our foreign keys do not come back."""

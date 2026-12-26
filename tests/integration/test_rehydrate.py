@@ -14,7 +14,6 @@ import random
 import re
 import textwrap
 import threading
-import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
@@ -45,6 +44,7 @@ from ._lifecycle import (
     fetch,
     grow,
     listing_index_valid,
+    login_role,
     messages,
     ours_left,
     partition,
@@ -409,35 +409,20 @@ async def test_rehydrate_run_by_another_role_waits_for_the_apps_transaction(
 ) -> None:
     """The operator's role need not see the application's sessions in full
     (``pg_read_all_stats``): rehydrate still waits for their transactions."""
-    suffix = uuid.uuid4().hex[:8]
-    app, ops = f"app_{suffix}", f"ops_{suffix}"
-    async with await AsyncConnection.connect(db, autocommit=True) as admin:
-        for role in (app, ops):
-            await admin.execute(
-                sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(
-                    sql.Identifier(role)
-                )
-            )
-        await admin.execute(
+    async with login_role(db, "app") as app, login_role(db, "ops") as ops:
+        await execute(
+            db,
             sql.SQL("GRANT ALL ON ALL TABLES IN SCHEMA public TO {}").format(
                 sql.Identifier(ops)
-            )
+            ),
         )
-        try:
-            async with await AsyncConnection.connect(
-                make_conninfo(db, user=app, password="pw")
-            ) as app_txn:
-                await app_txn.execute("SELECT 1")  # a transaction, holding its vxid
-                waited = await _rehydrate_around(
-                    app_txn, make_conninfo(db, user=ops, password="pw"), monkeypatch
-                )
-        finally:
-            for role in (app, ops):
-                await admin.execute(
-                    sql.SQL("DROP OWNED BY {}; DROP ROLE {}").format(
-                        sql.Identifier(role), sql.Identifier(role)
-                    )
-                )
+        async with await AsyncConnection.connect(
+            make_conninfo(db, user=app, password="pw")
+        ) as app_txn:
+            await app_txn.execute("SELECT 1")  # a transaction, holding its vxid
+            waited = await _rehydrate_around(
+                app_txn, make_conninfo(db, user=ops, password="pw"), monkeypatch
+            )
 
     assert waited
 
