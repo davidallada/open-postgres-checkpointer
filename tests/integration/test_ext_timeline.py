@@ -35,6 +35,7 @@ from ._lifecycle import (
     big_graph,
     config,
     execute,
+    plan_of,
     put_values,
     root_ids,
     rows_read,
@@ -368,9 +369,7 @@ async def test_a_page_reads_the_primary_key_backwards_and_no_more_than_the_page(
                     sql.Identifier(name), sql.Literal(thread), sql.Literal("00003000")
                 )
             )
-            row = await cur.fetchone()
-            assert row is not None
-            plan = row[0][0]["Plan"]
+            plan = await plan_of(cur)
             nodes = _nodes(plan)
             (scan,) = [n for n in nodes if n.get("Relation Name") == "checkpoints"]
             assert scan["Index Name"] == "checkpoints_pkey", (name, plan)

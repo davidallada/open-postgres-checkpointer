@@ -51,6 +51,7 @@ from ._lifecycle import (
     grow,
     messages,
     new_checkpoint,
+    plan_of,
     put_step,
     put_values,
     read_config,
@@ -585,8 +586,7 @@ async def test_the_threads_are_found_by_one_probe_each(db: str) -> None:
                 + query.replace("{after}", _ext_sql.VERIFY_THREADS_AFTER),
                 {"after_thread": "t19", "limit": 5},
             )
-            ((plans,),) = await cur.fetchall()
-            assert 5 <= rows_read(plans[0]["Plan"], "checkpoint_blobs") <= 6
+            assert 5 <= rows_read(await plan_of(cur), "checkpoint_blobs") <= 6
 
 
 async def test_memory_stays_near_one_batch_and_large_values_go_alone(

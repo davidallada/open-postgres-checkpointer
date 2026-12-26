@@ -35,6 +35,7 @@ from ._lifecycle import (
     head_row,
     id_versioned_checkpoint,
     messages,
+    plan_of,
     put_step,
     put_values,
     rows_read,
@@ -885,12 +886,11 @@ async def test_compact_candidate_thread_queries_use_index_scans(fresh_db: str) -
                 + _sql.COMPACT_CANDIDATE_THREADS_SQL.format(after="TRUE"),
                 {"min_compress_bytes": 256, "limit": 50},
             )
-            explained = await cur.fetchone()
-        assert explained is not None
+            plan = await plan_of(cur)
         for table in ("checkpoint_blobs", "checkpoint_writes"):
             count = sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))
             (total,) = (await fetch(fresh_db, count))[0]
-            read = rows_read(explained[0][0]["Plan"], table)
+            read = rows_read(plan, table)
             # one probe per thread, plus the short values it steps over
             assert 0 < read <= total // 4, (table, read, total)
 

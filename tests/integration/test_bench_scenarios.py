@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import PatchConfig, _patch, _sql
 
-from ._lifecycle import fetch
+from ._lifecycle import fetch, plan_of
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
 gf = importlib.import_module("_greenfield")
@@ -100,9 +100,7 @@ async def test_s6_list_buffers_describe_the_generic_plan_a_pooled_connection_run
                     "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}"
                 ).format(execute)
             )
-            row = await cur.fetchone()
-            assert row is not None
-            plan: dict[str, Any] = row[0][0]["Plan"]
+            plan = await plan_of(cur)
             generic[fname] = int(plan.get("Shared Hit Blocks", 0)) + int(
                 plan.get("Shared Read Blocks", 0)
             )

@@ -45,6 +45,7 @@ from ._lifecycle import (
     id_versioned_checkpoint,
     install_barrier,
     newest_root_id,
+    plan_of,
     put_checkpoint,
     read_config,
     root_ids,
@@ -594,9 +595,7 @@ async def test_a_pass_probes_an_index_per_thread(
             explain: LiteralString = (
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE " + call
             )
-            row = await (await conn.execute(explain)).fetchone()
-            assert row is not None
-            plan = row[0][0]["Plan"]
+            plan = await plan_of(await conn.execute(explain))
             assert rows_read(plan, "checkpoints") <= most, (name, plan)
             assert rows_read(plan, "opc_thread_head") <= threads, (name, plan)
 

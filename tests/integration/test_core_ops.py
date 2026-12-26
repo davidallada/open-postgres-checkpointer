@@ -44,6 +44,7 @@ from ._lifecycle import (
     flatten_writes,
     messages,
     new_checkpoint,
+    plan_of,
     rows_read,
     run_turns,
     stored_forms,
@@ -388,9 +389,7 @@ async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times
             for query, params in sent:
                 async with AsyncClientCursor(plain) as cur:
                     await cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + query, params)
-                    explained = await cur.fetchone()
-                assert explained is not None
-                read += rows_read(explained[0][0]["Plan"], "checkpoints")
+                    read += rows_read(await plan_of(cur), "checkpoints")
             # one pass for the keys and one probe per row listed; paging with the
             # cursor reads about rows * rows / (2 * page): 32,680 for the thread.
             # The pass may read the whole table: another session's snapshot keeps VACUUM from

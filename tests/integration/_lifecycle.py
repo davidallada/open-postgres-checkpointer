@@ -542,6 +542,13 @@ async def fetch(
         return await cur.fetchall()
 
 
+async def plan_of(cur: AsyncCursor[Any]) -> dict[str, Any]:
+    """The root node of the plan ``cur`` holds after an ``EXPLAIN (..., FORMAT JSON)``."""
+    row = await cur.fetchone()
+    assert row is not None
+    return row[0][0]["Plan"]
+
+
 async def rows_scanned(uri: str, table: str) -> int:
     """Rows every closed session's scans of ``table`` have read. A session reports them as
     it ends, before it leaves ``pg_stat_activity``, so wait for this package's to be gone."""

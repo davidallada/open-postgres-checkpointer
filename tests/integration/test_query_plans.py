@@ -25,7 +25,7 @@ from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _s
 from open_postgres_checkpointer.aio import _LIST_PAGE_SIZE
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
-from ._lifecycle import rows_read
+from ._lifecycle import plan_of, rows_read
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -259,9 +259,7 @@ async def test_list_threads_never_compares_checkpoints_pairwise_without_statisti
                         sql.SQL(call)  # pyright: ignore[reportArgumentType] -- built above
                     )
                 )
-                row = await cur.fetchone()
-                assert row is not None
-                compared[call] = _rows_compared(row[0][0]["Plan"])
+                compared[call] = _rows_compared(await plan_of(cur))
     # at worst each root checkpoint is read once and its thread probed once
     assert max(compared.values()) <= 2 * threads * each, compared
 
@@ -516,9 +514,7 @@ async def test_per_row_lookups_probe_the_key_on_a_long_thread_among_many(
                     "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE probe ({})"
                 ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
             )
-            row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+            plan = await plan_of(cur)
     read = rows_read(plan, relation) + _join_filter_removed(plan)
 
     # linear in the thread: a fork also reads the whole thread to select and count it
@@ -568,9 +564,7 @@ async def test_a_streamed_export_reads_a_never_analysed_thread_once(
                     call
                 )
             )
-            row = await cur.fetchone()
-            assert row is not None
-            plans.append(row[0][0]["Plan"])
+            plans.append(await plan_of(cur))
 
     keys, rows = plans
     assert rows_read(keys, "opc_blob_patch") == _CHAIN - 1
@@ -603,9 +597,7 @@ async def test_a_streamed_export_reads_the_checkpoints_once_for_all_leftover_pat
         plans: list[dict[str, Any]] = []
         for _ in range(2):
             cur = await conn.execute(query, {"thread_id": "t"})
-            row = await cur.fetchone()
-            assert row is not None
-            plans.append(row[0][0]["Plan"])
+            plans.append(await plan_of(cur))
             # without the foreign keys' triggers, so the patch rows outlive their values
             await conn.execute("SET session_replication_role = replica")
             await conn.execute(
@@ -857,9 +849,7 @@ async def test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row(
                         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE probe ({})"
                     ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
                 )
-                row = await cur.fetchone()
-                assert row is not None
-                plan = row[0][0]["Plan"]
+                plan = await plan_of(cur)
                 scans = _scans(plan, "opc_blob_patch")
                 loops = sum(s["Actual Loops"] for s in scans)
                 rows = rows_read(plan, "opc_blob_patch")
@@ -1058,9 +1048,7 @@ async def test_writes_subplans_probe_the_key_after_the_tables_grow_unanalysed(
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE read_page ('t', '', {})"
             ).format(sql.Literal(limit))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
     read = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
 
     # each checkpoint's own writes and its parent's
@@ -1387,11 +1375,10 @@ async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_check
         cur = await conn.execute(
             sql.SQL("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) {}").format(execute)
         )
-        row = await cur.fetchone()
-    assert row is not None
+        plan = await plan_of(cur)
 
     assert len(rows) == found
-    assert rows_read(row[0][0]["Plan"], "checkpoints") <= most_read
+    assert rows_read(plan, "checkpoints") <= most_read
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
@@ -1437,9 +1424,7 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
                    EXECUTE history ('t', '', {}, ARRAY['m'])"""
             ).format(sql.Literal(f"{target:06d}"))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
 
     # nothing seeds `m`, so the walk goes to the root
     assert plan["Actual Rows"] == (target - 1) * (_WRITES - 1)
@@ -1511,9 +1496,7 @@ async def test_a_delta_history_keeps_no_inline_value_while_it_walks(db: str) -> 
                 "channels": ["m"],
             },
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
 
     assert plan["Actual Rows"] == 255 * (_WRITES - 1)
     assert plan["Temp Written Blocks"] == 0

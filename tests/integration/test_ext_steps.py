@@ -33,7 +33,7 @@ from open_postgres_checkpointer.ext import (
     steps,
 )
 
-from ._lifecycle import config, execute, flatten_writes, rows_read
+from ._lifecycle import config, execute, flatten_writes, plan_of, rows_read
 from .conftest import _subgraph_graph
 from .test_ext_interrupts import _SCENARIOS, _TASK_SCENARIOS, _graph, _Log
 
@@ -476,8 +476,6 @@ async def test_a_page_reads_only_its_own_writes(
                        string_to_array({}, ','))"""
             ).format(sql.Literal(ids))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
     assert plan["Actual Rows"] == 300
     assert rows_read(plan, "checkpoint_writes") == 300, plan

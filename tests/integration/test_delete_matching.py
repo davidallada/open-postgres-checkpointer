@@ -36,6 +36,7 @@ from ._lifecycle import (
     counts,
     fail_checkpoint_deletes,
     fetch,
+    plan_of,
     put_checkpoint,
     root_ids,
     rows_read,
@@ -315,9 +316,7 @@ async def test_a_page_reads_the_checkpoints_table_once_at_most(
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE page ({}, {}, 11)"
             ).format(sql.Literal(json.dumps({"k": key})), sql.Literal(after))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
 
     assert _scans(plan) == 1
     assert rows_read(plan, "checkpoints") <= threads * history
