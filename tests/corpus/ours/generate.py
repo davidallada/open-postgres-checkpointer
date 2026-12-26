@@ -26,7 +26,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from testcontainers.community.postgres import PostgresContainer
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, __version__
@@ -37,19 +36,20 @@ from ...integration.conftest import (
     _DeltaChat,
     _subgraph_graph,
 )
+from .._rows import SERDE
 from ..generate import (
     _LEDGERS,
     _TABLES,
     _dump,
     _jsonline,
     _server_version,
+    write_provenance,
 )
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
 
 _THIS_DIR = Path(__file__).resolve().parent
-_SERDE = JsonPlusSerializer()
 
 # scenario file -> its one thread and description, and (graph builder, turns to run)
 _SCENARIOS: list[tuple[str, list[tuple[str, str]], Any]] = [
@@ -83,7 +83,7 @@ async def _reads(saver: AsyncOpenPostgresCheckpointer, thread: str) -> list[str]
     tuples = [t async for t in saver.alist(config)]
     lines: list[str] = []
     for n, t in enumerate(tuples):
-        typ, raw = _SERDE.dumps_typed(list(t))
+        typ, raw = SERDE.dumps_typed(list(t))
         lines.append(
             _jsonline("read", {"thread_id": thread, "n": n, "type": typ, "value": raw})
         )
@@ -91,7 +91,7 @@ async def _reads(saver: AsyncOpenPostgresCheckpointer, thread: str) -> list[str]
         history = await saver.aget_delta_channel_history(
             config=t.config, channels=["messages"]
         )
-        typ, raw = _SERDE.dumps_typed(history)
+        typ, raw = SERDE.dumps_typed(history)
         lines.append(
             _jsonline(
                 "delta_history",
@@ -145,9 +145,7 @@ async def main() -> None:
             scenarios[scenario] = [
                 {"thread": t, "desc": d, **versions} for t, d in threads
             ]
-        with path.open("w", encoding="utf-8") as fh:
-            json.dump(provenance, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+        write_provenance(path, provenance)
         print(f"wrote {path}", flush=True)  # noqa: T201 — CLI progress
         for scenario, content in files.items():
             target = _THIS_DIR / f"{scenario}.jsonl"
