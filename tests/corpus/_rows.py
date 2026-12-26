@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
@@ -34,3 +34,8 @@ def read_rows(path: Path) -> list[dict[str, Any]]:
 def decode_blob(row: dict[str, Any]) -> bytes:
     """A row's ``bytea`` body, as stored."""
     return base64.b64decode(row["blob_b64"])
+
+
+def decoded(row: dict[str, Any]) -> Any:
+    """A row's body, deserialized by the serializer that wrote it."""
+    return SERDE.loads_typed((cast("str", row["type"]), decode_blob(row)))
