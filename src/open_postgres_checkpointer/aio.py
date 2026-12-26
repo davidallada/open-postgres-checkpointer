@@ -2045,30 +2045,29 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         # a held connection outlives neither the saver nor its pool
                         self._check_open(check_pool=True)
                         candidate = remaining.popleft()
+                        thread_id = candidate["thread_id"]
                         try:
                             deleted = await self._sweep_thread(
                                 conn, candidate, idle_for
                             )
-                        except CONFLICTS:
-                            failed += 1
-                            left_alone.add(candidate["thread_id"])
                         except Error as e:
-                            # By a table of the application's, not by a new patch: a put
-                            # needs the head row, which the sweep holds.
-                            if not (isinstance(e, REFERENCED) or timed_out(e)):
-                                raise
-                            first_error = first_error or e
+                            if not isinstance(e, CONFLICTS):
+                                # By a table of the application's, not by a new patch: a put
+                                # needs the head row, which the sweep holds.
+                                if not (isinstance(e, REFERENCED) or timed_out(e)):
+                                    raise
+                                first_error = first_error or e
+                                _log.warning(  # it can fail on every sweep
+                                    "thread %r was not swept: %s", thread_id, e
+                                )
                             failed += 1
-                            left_alone.add(candidate["thread_id"])
-                            _log.warning(  # it can fail on every sweep
-                                "thread %r was not swept: %s", candidate["thread_id"], e
-                            )
+                            left_alone.add(thread_id)
                         else:
                             if deleted:
-                                swept.append(candidate["thread_id"])
+                                swept.append(thread_id)
                             else:
                                 skipped += 1
-                                left_alone.add(candidate["thread_id"])
+                                left_alone.add(thread_id)
                         # returned now, the pool gives it to whoever has waited longest
                         if self.pool.get_stats()["requests_waiting"]:
                             break
