@@ -11,14 +11,13 @@ from typing import TYPE_CHECKING, Any
 
 from psycopg.types.json import Jsonb
 
-from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import (
     at_least_one,
     distinct,
     non_negative,
 )
-from open_postgres_checkpointer.ext.retention import prune_each
+from open_postgres_checkpointer.ext.retention import pick_threads, prune_each
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -256,19 +255,17 @@ async def asweep_older_than(
     """
     non_negative("age", age)
     at_least_one("keep_last", keep_last)
-    at_least_one("max_threads", max_threads)
-    # One extra tells whether more wait.
-    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+    picked, more = await pick_threads(
+        saver,
         _ext_sql.AGE_SWEEP_THREADS_SQL,
         {
             "after_thread": after_thread,
             "filter": Jsonb(filter or {}),  # every metadata object contains {}
-            "limit": _core_sql.one_more(max_threads),
         },
+        max_threads,
     )
-    picked = [row["thread_id"] for row in rows[:max_threads]]
     report = await sweep_threads(saver, picked, age, keep_last=keep_last)
-    return replace(report, more=len(rows) > max_threads)
+    return replace(report, more=more)
 
 
 def sweep_older_than(

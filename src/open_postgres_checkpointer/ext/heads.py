@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, LiteralString
 
-from open_postgres_checkpointer.ext._arguments import at_least_one
+from open_postgres_checkpointer.ext.retention import pick_threads
 
 if TYPE_CHECKING:
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
@@ -128,25 +128,25 @@ async def aseed_thread_heads(
     Raises:
         ValueError: `max_threads` is below 1.
     """
-    at_least_one("max_threads", max_threads)
-    # 1. Find the threads. One extra tells whether more wait.
-    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+    # 1. Find the threads.
+    found, more = await pick_threads(
+        saver,
         MISSING_HEADS_FIRST_SQL if after_thread is None else MISSING_HEADS_AFTER_SQL,
-        {"after_thread": after_thread, "limit": max_threads + 1},
+        {"after_thread": after_thread},
+        max_threads,
     )
-    found = [row["thread_id"] for row in rows[:max_threads]]
     # 2. Seed one per statement: a seed that waits for a put then holds no other thread's
     # row, which a put on that thread would have to wait for.
-    seeded = found if dry_run else []
+    seeded = found
     if not dry_run:
-        for thread_id in found:
-            if await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-                SEED_HEAD_SQL, {"thread_id": thread_id}
-            ):
-                seeded.append(thread_id)
+        seeded = [
+            thread_id
+            for thread_id in found
+            if await saver._fetch(SEED_HEAD_SQL, {"thread_id": thread_id})  # pyright: ignore[reportPrivateUsage]
+        ]
     return SeedReport(
         thread_ids=tuple(seeded),
-        more=len(rows) > max_threads,
+        more=more,
         last_thread_id=found[-1] if found else None,
     )
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, LiteralString
 
 from psycopg import DataError, Error
 from psycopg.types.json import Jsonb
@@ -22,6 +22,20 @@ if TYPE_CHECKING:
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
 _log = logging.getLogger(__name__)
+
+
+async def pick_threads(
+    saver: AsyncOpenPostgresCheckpointer,
+    sql: LiteralString,
+    params: dict[str, Any],
+    max_threads: int,
+) -> tuple[list[str], bool]:
+    """The first ``max_threads`` threads that ``sql`` finds, and whether it finds more."""
+    at_least_one("max_threads", max_threads)
+    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+        sql, {**params, "limit": _core_sql.one_more(max_threads)}
+    )
+    return [row["thread_id"] for row in rows[:max_threads]], len(rows) > max_threads
 
 
 async def prune_each(
@@ -129,9 +143,9 @@ async def asweep_thin(
     """
     non_negative("idle_for", idle_for)
     at_least_one("keep_last", keep_last)
-    at_least_one("max_threads", max_threads)
-    # 1. Pick the threads. One extra tells whether more wait.
-    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+    # 1. Pick the threads.
+    picked, more = await pick_threads(
+        saver,
         _ext_sql.THIN_CANDIDATES_FIRST_SQL
         if after_thread is None
         else _ext_sql.THIN_CANDIDATES_SQL,
@@ -140,10 +154,9 @@ async def asweep_thin(
             "keep_last": keep_last,
             "filter": Jsonb(filter or {}),  # every metadata object contains {}
             "after_thread": after_thread,
-            "limit": _core_sql.one_more(max_threads),
         },
+        max_threads,
     )
-    picked = [row["thread_id"] for row in rows[:max_threads]]
     # 2. Prune them.
     pruned = await prune_each(
         picked,
@@ -155,7 +168,7 @@ async def asweep_thin(
     return ThinReport(
         thread_ids=tuple(pruned),
         failed=len(picked) - len(pruned),
-        more=len(rows) > max_threads,
+        more=more,
         last_thread_id=picked[-1] if picked else None,
     )
 
