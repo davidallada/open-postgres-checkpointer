@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import itertools
 import logging
 import operator
 import random
@@ -904,16 +905,17 @@ def is_statement(query: Query, statement: str) -> bool:
 
 @asynccontextmanager
 async def paused_before(
-    uri: str, statement: str, *, pool_size: int = 4
+    uri: str, statement: str, *, nth: int = 1, pool_size: int = 4
 ) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
-    """A saver that, about to send ``statement``, sets the first event and waits for the
-    second: a seam between two statements of one transaction, which a trigger cannot
-    reach."""
+    """A saver that, about to send ``statement`` for the ``nth`` time or later, sets the
+    first event and waits for the second: a seam between two statements of one transaction,
+    which a trigger cannot reach."""
     arrived, go = asyncio.Event(), asyncio.Event()
+    sends = itertools.count(1)
 
     class Pausing(AsyncCursor[Any]):
         async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-            if is_statement(query, statement):
+            if is_statement(query, statement) and next(sends) >= nth:
                 # in a pipeline the statements before it may still be on their way, and with
                 # them the locks a test counts on; SHOW, unlike SELECT, takes no snapshot
                 sent = await self.connection.execute("SHOW server_version")

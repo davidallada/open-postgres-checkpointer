@@ -521,9 +521,7 @@ async def test_writes_racing_the_sweep_of_their_thread_still_expire(
     await put_checkpoint(ours, config("t"), "01")
     await install_barrier(db, "checkpoint_writes", "t")
     async with barrier(db) as held:
-        writes = asyncio.create_task(
-            ours.aput_writes(config("t", "01"), [("m", "v")], "task-1")
-        )
+        writes = asyncio.create_task(_writes(ours, "t"))
         await held.reached()
         # a hang guard, not a latency claim: a sweep that waited would wait on the barrier
         async with asyncio.timeout(30):
@@ -682,29 +680,11 @@ _DELETES = pytest.mark.parametrize(
 )
 
 
-@_DELETES
-async def test_a_put_racing_the_delete_of_its_thread_is_deleted_too(
-    ours: AsyncOpenPostgresCheckpointer,
-    db: str,
-    delete: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
-) -> None:
-    """The put has moved the head and written its checkpoint, uncommitted, when the delete
-    starts: the delete waits for it and must then delete what it wrote, or those rows are
-    left with no head row, where no sweep finds them."""
-    await put_checkpoint(ours, config("t"), "01")
-    read = await read_config(ours, "t")
-    await install_barrier(db, "checkpoints", "t")
-    async with barrier(db) as held:
-        put = asyncio.create_task(put_checkpoint(ours, read, "02", ["v"]))
-        await held.reached()
-        deleting = asyncio.create_task(delete(ours, "t"))
-        await held.reached(2)  # the delete waits on the put's head row
-        await held.release()
-        await put
-        await deleting
-
-    assert await counts(db, "t") == dict.fromkeys(TABLES, 0)
-    assert await head_row(db, "t") is None
+async def _read_our_thread(
+    saver: AsyncOpenPostgresCheckpointer, _db: str
+) -> RunnableConfig:
+    await put_checkpoint(saver, config("t"), "01")
+    return await read_config(saver, "t")
 
 
 async def _read_upstreams_thread(
@@ -718,19 +698,30 @@ async def _read_upstreams_thread(
 
 
 @_DELETES
-async def test_our_first_put_to_upstreams_thread_is_deleted_by_a_delete_racing_it(
+@pytest.mark.parametrize(
+    "read_thread", [_read_our_thread, _read_upstreams_thread], ids=["ours", "upstreams"]
+)
+async def test_a_put_racing_the_delete_of_its_thread_is_deleted_too(
     ours: AsyncOpenPostgresCheckpointer,
     db: str,
     delete: Callable[[AsyncOpenPostgresCheckpointer, str], Coroutine[Any, Any, None]],
+    read_thread: Callable[
+        [AsyncOpenPostgresCheckpointer, str], Awaitable[RunnableConfig]
+    ],
 ) -> None:
-    """The delete finds no head row to wait on while the put is uncommitted."""
-    read = await _read_upstreams_thread(ours, db)
+    """The put has moved the head and written its checkpoint, uncommitted, when the delete
+    starts: the delete waits for it and must then delete what it wrote, or those rows are
+    left with no head row, where no sweep finds them. A thread only upstream wrote has no
+    head row for the delete to wait on while the put is uncommitted."""
+    read = await read_thread(ours, db)
     await install_barrier(db, "checkpoints", "t")
     async with barrier(db) as held:
         put = asyncio.create_task(put_checkpoint(ours, read, "02", ["v"]))
         await held.reached()
         deleting = asyncio.create_task(delete(ours, "t"))
-        await held.reached(2)  # the delete waits on the checkpoint the put goes on from
+        # the delete waits on the put's head row or, in upstream's thread, on the
+        # checkpoint the put goes on from
+        await held.reached(2)
         await held.release()
         await put
         await deleting
@@ -939,9 +930,7 @@ async def test_writes_racing_the_delete_of_their_thread_are_deleted_too(
     await put_checkpoint(ours, config("t"), "01")
     await install_barrier(db, "checkpoint_writes", "t")
     async with barrier(db) as held:
-        writes = asyncio.create_task(
-            ours.aput_writes(config("t", "01"), [("m", "v")], "task-1")
-        )
+        writes = asyncio.create_task(_writes(ours, "t"))
         await held.reached()
         deleting = asyncio.create_task(delete(ours, "t"))
         await held.reached(2)  # the delete waits on the head row the writes hold
@@ -1103,9 +1092,7 @@ async def test_writes_that_waited_on_the_sweep_still_expire(
         await sweep.execute(
             "SELECT 1 FROM opc_thread_head WHERE thread_id = 't' FOR UPDATE"
         )
-        writes = asyncio.create_task(
-            ours.aput_writes(config("t", "01"), [("m", "v")], "task-1")
-        )
+        writes = asyncio.create_task(_writes(ours, "t"))
         # `checkpoint_writes` is only in a write's statement
         await wait_for_lock(db, marker="checkpoint_writes")
         await sweep.execute("DELETE FROM opc_thread_head WHERE thread_id = 't'")
@@ -1248,7 +1235,8 @@ async def test_a_sweep_that_loses_its_connection_names_what_it_deleted_or_raises
     name, and the error must not look like a pass that found no work."""
     for i in range(3):
         await put_checkpoint(ours, config(f"t{i}"), "01")
-    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, nth) as (saver, arrived, go):
+    pausing = paused_before(db, _sql.SWEEP_DELETE_SQL, nth=nth)
+    async with pausing as (saver, arrived, go):
         sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
         await until_paused(sweep, arrived)
         await execute(
@@ -1367,29 +1355,6 @@ async def test_two_sweeps_at_once_sweep_each_thread_exactly_once(
     assert await fetch(db, "SELECT 1 FROM opc_thread_head") == []
 
 
-@asynccontextmanager
-async def _paused_at(
-    uri: str, statement: str, nth: int
-) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
-    """A saver that, about to send ``statement`` for the ``nth`` time, sets the first event
-    and waits for the second."""
-    arrived, go = asyncio.Event(), asyncio.Event()
-    sent = 0
-
-    class Pausing(AsyncCursor[Any]):
-        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-            nonlocal sent
-            if query is statement:
-                sent += 1
-                if sent == nth:
-                    arrived.set()
-                    await go.wait()
-            return await super().execute(query, *args, **kwargs)
-
-    async with saver_with_cursor(uri, Pausing) as saver:
-        yield saver, arrived, go
-
-
 async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_or_gone(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
@@ -1397,7 +1362,7 @@ async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_o
     thread is gone with its head row, the others are whole with theirs, and the lock is
     gone with the cancelled transaction."""
     await put_threads(ours, "t0", "t1", "t2")
-    async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived, _go):
+    async with paused_before(db, _sql.SWEEP_DELETE_SQL, nth=2) as (sweeper, arrived, _):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
         await until_paused(sweep, arrived)
         sweep.cancel()
