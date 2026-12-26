@@ -312,13 +312,7 @@ def change_updates(mode: str, steps: int, k: int) -> list[list[Any]]:
 
 async def _disk(uri: str, name: str, wl: str, n: int, empty: gf.Measurement) -> str:
     """Bytes per table and index after ``VACUUM``, as cells; returns the report's disk part."""
-    m = await gf.measure(
-        uri,
-        name,
-        n,
-        gf.PAYLOAD_SQL_UPSTREAM,
-        gf.COMPRESSION_SQL_UPSTREAM,
-    )
+    m = await gf.measure(uri)
     gf.emit_disk_cells(HARNESS, name, wl, n, m, empty)
     for table, free in m.free_per_table:
         _cell(name, wl, n, f"table_free_bytes:{table}", free, "bytes")

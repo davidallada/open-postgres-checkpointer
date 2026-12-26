@@ -216,13 +216,7 @@ async def grow(
             msg = f"{wl}/{name}: latest value did not round-trip"
             raise AssertionError(msg)
         get_ms = await gf.timed_reads(saver)
-    m = await gf.measure(
-        uri,
-        name,
-        len(starts),
-        gf.PAYLOAD_SQL_UPSTREAM,
-        gf.COMPRESSION_SQL_UPSTREAM,
-    )
+    m = await gf.measure(uri)
     await gf.drop_db(base_uri, gf.bench_db_name(f"s1_large_{wl}_{name}"))
     gf.emit(
         f"LARGE {wl:<20} {name:<9} runs={len(starts)} total={m.total_bytes:>14,} "

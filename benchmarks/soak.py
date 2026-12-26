@@ -404,9 +404,7 @@ async def main_async(args: argparse.Namespace) -> None:
         _lat(ARM, "soak", 0, f"{name}_ms", xs)
     if run.export_bytes:
         gf.emit(f"  export bundle bytes: max {max(run.export_bytes):,}")
-    m = await gf.measure(
-        uri, ARM, run.turns, gf.PAYLOAD_SQL_UPSTREAM, gf.COMPRESSION_SQL_UPSTREAM
-    )
+    m = await gf.measure(uri)
     gf.emit(f"\n## bytes after VACUUM: total {m.total_bytes:,}, used {m.used_bytes:,}")
     for table, size in m.per_table:
         gf.emit(f"  {table:<28} {size:>15,}")

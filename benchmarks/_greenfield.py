@@ -211,38 +211,24 @@ def build_conversation(n_turns: int, workers: int = 0) -> list[BaseMessage]:
 SIZE_SQL = """
 SELECT c.relname                                        AS table_name,
        pg_total_relation_size(c.oid)                    AS total_bytes,
-       pg_relation_size(c.oid, 'main')                  AS heap_main,
-       COALESCE(pg_relation_size(c.reltoastrelid, 'main'), 0) AS toast_main,
        pg_indexes_size(c.oid)                           AS index_bytes,
-       COALESCE(s.n_live_tup, 0)                        AS live_tuples,
        COALESCE((SELECT sum(avail) FROM pg_freespace(c.oid)), 0)
      + CASE WHEN c.reltoastrelid <> 0
             THEN COALESCE((SELECT sum(avail) FROM pg_freespace(c.reltoastrelid)), 0)
             ELSE 0 END                                  AS free_bytes
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
-  LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
  WHERE n.nspname = 'public' AND c.relkind = 'r'
    AND (c.relname = ANY(%s) OR c.relname LIKE 'opc\\_%%')
 """
 
 # Sum of the stored (post-TOAST, post-compression) size of every payload column, which
 # is immune to 8 kB page granularity and to dead-tuple bloat.
-#
-# ``blob_raw`` / ``blob_stored`` isolate the serialized channel payload alone, before
-# and after TOAST compression, so the ratio between them is the compression the schema
-# actually achieved on the serialized channel payload.
 PAYLOAD_SQL_UPSTREAM = """
 SELECT (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_blobs)
      + (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_writes)
      + (SELECT COALESCE(sum(pg_column_size(checkpoint) + pg_column_size(metadata)), 0)
-          FROM checkpoints)                                     AS payload_bytes,
-       (SELECT COALESCE(sum(octet_length(blob)), 0) FROM checkpoint_blobs)
-     + (SELECT COALESCE(sum(octet_length(blob)), 0) FROM checkpoint_writes)
-                                                                AS blob_raw,
-       (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_blobs)
-     + (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_writes)
-                                                                AS blob_stored
+          FROM checkpoints)                                     AS payload_bytes
 """
 
 
@@ -250,14 +236,9 @@ SELECT (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_blobs)
 class Measurement:
     """On-disk figures for one seeded configuration."""
 
-    label: str
-    n_turns: int
     total_bytes: int
-    data_bytes: int
     index_bytes: int
     payload_bytes: int
-    blob_raw: int
-    blob_stored: int
     compression: str
     per_table: tuple[tuple[str, int], ...]
     #: Heap and TOAST free space per table (pg_freespacemap, after VACUUM). A table's bytes
@@ -277,13 +258,7 @@ class Measurement:
         return self.total_bytes - self.free_bytes
 
 
-async def measure(
-    uri: str,
-    label: str,
-    n_turns: int,
-    payload_sql: str,
-    compression_sql: str,
-) -> Measurement:
+async def measure(uri: str) -> Measurement:
     """Upstream's tables and every ``opc_*`` table, after ``VACUUM (ANALYZE)``.
 
     A table counts with its indexes, so ``checkpoints`` includes our listing index on it.
@@ -301,30 +276,21 @@ async def measure(
         await conn.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS pg_freespacemap"))
         cur = await conn.execute(SIZE_SQL, (list(UPSTREAM_TABLES),))
         rows = await cur.fetchall()
-        cur = await conn.execute(payload_sql)
+        cur = await conn.execute(PAYLOAD_SQL_UPSTREAM)
         payload = await cur.fetchone()
-        cur = await conn.execute(compression_sql)
+        cur = await conn.execute(COMPRESSION_SQL_UPSTREAM)
         compression = await cur.fetchall()
 
     total = sum(int(cast("int", r["total_bytes"])) for r in rows)
-    data = sum(
-        int(cast("int", r["heap_main"])) + int(cast("int", r["toast_main"]))
-        for r in rows
-    )
     indexes = sum(int(cast("int", r["index_bytes"])) for r in rows)
     methods = sorted(
         {str(r["method"]) for r in compression if r["method"] is not None}
     ) or ["(none: stored inline, uncompressed)"]
-    row = payload or {"payload_bytes": 0, "blob_raw": 0, "blob_stored": 0}
+    row = payload or {"payload_bytes": 0}
     return Measurement(
-        label=label,
-        n_turns=n_turns,
         total_bytes=total,
-        data_bytes=data,
         index_bytes=indexes,
         payload_bytes=int(cast("int", row["payload_bytes"])),
-        blob_raw=int(cast("int", row["blob_raw"])),
-        blob_stored=int(cast("int", row["blob_stored"])),
         compression=", ".join(methods),
         per_table=tuple(
             (str(r["table_name"]), int(cast("int", r["total_bytes"]))) for r in rows
@@ -562,7 +528,7 @@ async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
     uri = await new_db(base_uri, f"empty_{arm.name}")
     async with open_saver(uri, arm):
         pass
-    m = await measure(uri, arm.name, 0, PAYLOAD_SQL_UPSTREAM, COMPRESSION_SQL_UPSTREAM)
+    m = await measure(uri)
     await drop_db(base_uri, bench_db_name(f"empty_{arm.name}"))
     return m
 
@@ -1152,7 +1118,7 @@ async def run_cell(
             blob_types = {str(r["t"]): int(r["c"]) for r in await cur.fetchall()}
         put_ms = saver.put_ms
 
-    m = await measure(uri, arm.name, n, PAYLOAD_SQL_UPSTREAM, COMPRESSION_SQL_UPSTREAM)
+    m = await measure(uri)
     # Dropped, not left for the next arm's timed run to flush its dirty pages.
     await drop_db(base_uri, slug)
     return Result(

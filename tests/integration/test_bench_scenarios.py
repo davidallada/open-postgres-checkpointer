@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 #: An empty-schema baseline of nothing, for a test that reads no disk figure.
-_NO_SCHEMA = gf.Measurement("empty", 0, 0, 0, 0, 0, 0, 0, "", (), ())
+_NO_SCHEMA = gf.Measurement(0, 0, 0, "", (), ())
 
 
 def _recorder(into: list[tuple[Any, ...]]) -> Callable[..., None]:
@@ -255,9 +255,7 @@ async def test_measure_counts_every_opc_side_table(fresh_db: str) -> None:
     async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
         await conn.execute("CREATE TABLE opc_later_side_table (v text)")
         await conn.execute("INSERT INTO opc_later_side_table SELECT repeat('x', 100)")
-    m = await gf.measure(
-        fresh_db, "l", 0, gf.PAYLOAD_SQL_UPSTREAM, gf.COMPRESSION_SQL_UPSTREAM
-    )
+    m = await gf.measure(fresh_db)
     assert dict(m.per_table).get("opc_later_side_table", 0) > 0
 
 
@@ -286,9 +284,9 @@ async def _run_cell_seen_before_measure(
     seen: list[tuple[Any, ...]] = []
     measure = gf.measure
 
-    async def spy(uri: str, *args: Any) -> Any:
+    async def spy(uri: str) -> Any:
         seen.extend(await fetch(uri, query))
-        return await measure(uri, *args)
+        return await measure(uri)
 
     monkeypatch.setattr(gf, "measure", spy)
     r = await gf.run_cell(postgres_uri, workload, gf.ARMS["ours"], 8, 0)
