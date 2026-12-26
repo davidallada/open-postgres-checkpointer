@@ -86,10 +86,6 @@ _UNIT_SECONDS: Final[dict[str, int]] = {
     "s": 1,
 }
 
-_CONNINFO_HELP: Final = (
-    "a libpq connection string or URI; omit to use PG* environment variables "
-    + "or .pgpass (avoids putting credentials in process arguments)"
-)
 _FILTER_HELP: Final = (
     "only threads whose latest root checkpoint's metadata contains this non-empty JSON "
     + """object, e.g. '{"tenant": "a"}' (default: every idle thread)"""
@@ -1144,8 +1140,7 @@ def _prog_name() -> str | None:
 
 
 def _add_common_args(parser: argparse.ArgumentParser, *, json_help: str) -> None:
-    parser.add_argument("conninfo", nargs="?", default="", help=_CONNINFO_HELP)
-    _console.add_prepare_threshold(parser)
+    _console.add_connection_args(parser)
     parser.add_argument("--json", action="store_true", dest="as_json", help=json_help)
 
 
@@ -1425,8 +1420,7 @@ def _add_digest_parser(
             + "printed. Any other error stops the run."
         ),
     )
-    parser.add_argument("conninfo", nargs="?", default="", help=_CONNINFO_HELP)
-    _console.add_prepare_threshold(parser)
+    _console.add_connection_args(parser)
     parser.add_argument(
         "--thread-id",
         action="append",

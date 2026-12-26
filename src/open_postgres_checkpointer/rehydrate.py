@@ -530,28 +530,11 @@ def rehydrate_sync(
 @_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-rehydrate`` or ``python -m open_postgres_checkpointer.rehydrate``."""
-    prog = (
-        "python -m open_postgres_checkpointer.rehydrate"
-        if sys.argv[0].endswith("rehydrate.py")
-        else None
+    parser = _console.module_parser(
+        "rehydrate",
+        "Rewrite every patch, compressed copy and compressed pending write as a row "
+        + "upstream's saver reads.",
     )
-    parser = _console.ArgumentParser(
-        prog=prog,
-        description=(
-            "Rewrite every patch, compressed copy and compressed pending write as a row "
-            "upstream's saver reads."
-        ),
-    )
-    parser.add_argument(
-        "conninfo",
-        nargs="?",
-        default="",
-        help=(
-            "a libpq connection string or URI; omit to use PG* environment variables "
-            "or .pgpass (avoids putting credentials in process arguments)"
-        ),
-    )
-    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--dry-run",
         action="store_true",

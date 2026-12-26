@@ -1620,28 +1620,11 @@ def calibrate_sync(
 @_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-calibrate`` or ``python -m open_postgres_checkpointer.calibrate``."""
-    prog = (
-        "python -m open_postgres_checkpointer.calibrate"
-        if sys.argv[0].endswith("calibrate.py")
-        else None
+    parser = _console.module_parser(
+        "calibrate",
+        "Analyze an existing Postgres LangGraph checkpoint corpus and recommend "
+        + "PatchConfig and base_cache_bytes settings.",
     )
-    parser = _console.ArgumentParser(
-        prog=prog,
-        description=(
-            "Analyze an existing Postgres LangGraph checkpoint corpus and recommend "
-            "PatchConfig and base_cache_bytes settings."
-        ),
-    )
-    parser.add_argument(
-        "conninfo",
-        nargs="?",
-        default="",
-        help=(
-            "a libpq connection string or URI; omit to use PG* environment variables "
-            "or .pgpass (avoids putting credentials in process arguments)"
-        ),
-    )
-    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--max-threads",
         type=int,

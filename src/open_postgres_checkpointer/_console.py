@@ -69,7 +69,17 @@ def not_a_conninfo(name: str) -> str:
     return name
 
 
-def add_prepare_threshold(parser: argparse.ArgumentParser) -> None:
+def add_connection_args(parser: argparse.ArgumentParser) -> None:
+    """The arguments that say how to connect, first in every command that does."""
+    parser.add_argument(
+        "conninfo",
+        nargs="?",
+        default="",
+        help=(
+            "a libpq connection string or URI; omit to use PG* environment variables "
+            "or .pgpass (avoids putting credentials in process arguments)"
+        ),
+    )
     parser.add_argument(
         "--prepare-threshold",
         default=None,
@@ -80,6 +90,21 @@ def add_prepare_threshold(parser: argparse.ArgumentParser) -> None:
             "transaction mode; default: psycopg/saver default 0)"
         ),
     )
+
+
+def module_parser(module: str, description: str) -> ArgumentParser:
+    """The parser of a command that also runs as a module of its own, with the connection
+    arguments."""
+    parser = ArgumentParser(
+        prog=(
+            f"python -m open_postgres_checkpointer.{module}"
+            if sys.argv[0].endswith(f"{module}.py")
+            else None
+        ),
+        description=description,
+    )
+    add_connection_args(parser)
+    return parser
 
 
 def _parse_prepare_threshold(raw: str) -> int | None:
