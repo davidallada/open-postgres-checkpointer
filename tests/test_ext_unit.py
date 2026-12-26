@@ -7,7 +7,7 @@ import hashlib
 import subprocess
 import sys
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -37,6 +37,9 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from .conftest import stub_saver
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 
 def test_importing_ext_loads_none_of_its_modules() -> None:
@@ -149,25 +152,18 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         _ = ext.nonexistent_helper
 
 
-async def test_aget_latest_tuples_validates_and_short_circuits_empty() -> None:
+@pytest.mark.parametrize(
+    ("operation", "empty"),
+    [(aget_latest_tuples, {}), (aget_thread_usage, []), (aget_thread_statuses, {})],
+    ids=["latest_tuples", "thread_usage", "thread_statuses"],
+)
+async def test_an_operation_on_thread_ids_validates_and_short_circuits_empty(
+    operation: Callable[..., Awaitable[object]], empty: object
+) -> None:
     async with stub_saver() as saver:
         with pytest.raises(TypeError, match="not a str"):
-            await aget_latest_tuples(saver, "thread-1")
-        assert await aget_latest_tuples(saver, []) == {}
-
-
-async def test_aget_thread_usage_validates_and_short_circuits_empty() -> None:
-    async with stub_saver() as saver:
-        with pytest.raises(TypeError, match="not a str"):
-            await aget_thread_usage(saver, "thread-1")
-        assert await aget_thread_usage(saver, []) == []
-
-
-async def test_aget_thread_statuses_validates_and_short_circuits_empty() -> None:
-    async with stub_saver() as saver:
-        with pytest.raises(TypeError, match="not a str"):
-            await aget_thread_statuses(saver, "thread-1")
-        assert await aget_thread_statuses(saver, []) == {}
+            await operation(saver, "thread-1")
+        assert await operation(saver, []) == empty
 
 
 @pytest.mark.parametrize(
@@ -331,7 +327,6 @@ def test_thread_export_bytes_round_trip_and_validation() -> None:
     with pytest.raises(ValueError, match="invalid ThreadExport bundle"):
         ThreadExport.from_bytes(b"not-gzip")
 
-    import gzip
     import json
 
     bad_version = gzip.compress(
@@ -373,20 +368,26 @@ def test_thread_export_from_bytes_damaged_bundle_raises_value_error(
         ThreadExport.from_bytes(data)
 
 
-async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
-    bad_blob = ThreadExport(
+def _bundle(
+    *,
+    checkpoints: tuple[ExportedCheckpoint, ...] = (),
+    blobs: tuple[ExportedBlob, ...] = (),
+    writes: tuple[ExportedWrite, ...] = (),
+) -> ThreadExport:
+    """A bundle of thread ``t`` holding only the rows given."""
+    return ThreadExport(
         format_version=EXPORT_FORMAT_VERSION,
         thread_id="t",
-        checkpoints=(),
-        blobs=(ExportedBlob("", "ch", "1", "opc:zstd:msgpack", b"x"),),
-        writes=(),
+        checkpoints=checkpoints,
+        blobs=blobs,
+        writes=writes,
     )
-    bad_write = ThreadExport(
-        format_version=EXPORT_FORMAT_VERSION,
-        thread_id="t",
-        checkpoints=(),
-        blobs=(),
-        writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "opc:zstd:msgpack", b"x"),),
+
+
+async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
+    bad_blob = _bundle(blobs=(ExportedBlob("", "ch", "1", "opc:zstd:msgpack", b"x"),))
+    bad_write = _bundle(
+        writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "opc:zstd:msgpack", b"x"),)
     )
     async with stub_saver() as saver:
         with pytest.raises(ValueError, match="non-portable encoding"):
@@ -399,22 +400,14 @@ async def test_aimport_thread_names_a_value_too_large_for_a_statement_before_db(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(portability, "_VALUE_LIMIT", 2)
-    big_blob = ThreadExport(
-        format_version=EXPORT_FORMAT_VERSION,
-        thread_id="t",
-        checkpoints=(),
+    big_blob = _bundle(
         blobs=(
             ExportedBlob("", "ch", "1", "bytes", b"xx"),
             ExportedBlob("", "ch", "2", "bytes", b"xxx"),
-        ),
-        writes=(),
+        )
     )
-    big_write = ThreadExport(
-        format_version=EXPORT_FORMAT_VERSION,
-        thread_id="t",
-        checkpoints=(),
-        blobs=(),
-        writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "bytes", b"xxx"),),
+    big_write = _bundle(
+        writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "bytes", b"xxx"),)
     )
     async with stub_saver() as saver:
         with pytest.raises(ValueError, match=r"'ch', '2'\) .* 3 bytes; .* 1 GiB"):
@@ -425,12 +418,8 @@ async def test_aimport_thread_names_a_value_too_large_for_a_statement_before_db(
 
 async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None:
     for body in ({"id": "02", "v": 4}, {"v": 4}):
-        bundle = ThreadExport(
-            format_version=EXPORT_FORMAT_VERSION,
-            thread_id="t",
-            checkpoints=(ExportedCheckpoint("", "01", None, None, body, {}),),
-            blobs=(),
-            writes=(),
+        bundle = _bundle(
+            checkpoints=(ExportedCheckpoint("", "01", None, None, body, {}),)
         )
         async with stub_saver() as saver:
             with pytest.raises(ValueError, match="holds a checkpoint with id"):
