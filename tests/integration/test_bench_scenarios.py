@@ -265,12 +265,7 @@ async def test_run_cell_drops_its_database_once_measured(postgres_uri: str) -> N
     r = await gf.run_cell(postgres_uri, "W-graph", gf.ARMS["upstream"], 2, 0)
     assert r.m.total_bytes > 0
     slug = gf.bench_db_name("gf_W-graph_upstream_2_0")
-    assert (
-        await fetch(
-            postgres_uri, "SELECT 1 FROM pg_database WHERE datname = %s", (slug,)
-        )
-        == []
-    )
+    assert not await _database_exists(postgres_uri, slug)
 
 
 async def _run_cell_seen_before_measure(

@@ -931,14 +931,14 @@ _TABLES = (*TABLES, "opc_thread_head")
 
 
 async def _rows_per_thread(uri: str) -> dict[tuple[str, str], int]:
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        counts: dict[tuple[str, str], int] = {}
-        for table in _TABLES:
-            cur = await conn.execute(
-                f"SELECT thread_id, count(*) FROM {table} GROUP BY thread_id"  # noqa: S608
-            )
-            counts.update({(table, t): n for t, n in await cur.fetchall()})
-        return counts
+    counts: dict[tuple[str, str], int] = {}
+    for table in _TABLES:
+        rows = await fetch(
+            uri,
+            f"SELECT thread_id, count(*) FROM {table} GROUP BY thread_id",  # noqa: S608
+        )
+        counts.update({(table, t): n for t, n in rows})
+    return counts
 
 
 async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_else(
