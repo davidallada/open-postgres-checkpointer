@@ -10,10 +10,11 @@ on:
 permissions: {}
 
 concurrency:
-  # github.workflow is the caller's name under workflow_call, so release.yml's run on main
-  # does not queue behind (or get cancelled by) main's own CI.
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # One run for each pull request, the newest. Any other run has a group of its own: in a
+  # shared one, main's runs would queue and a third push would cancel the one that waits,
+  # leaving its commit without a result.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
@@ -277,15 +278,9 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Check all required jobs succeeded
-        if: >-
-          needs.test.result != 'success' ||
-          needs.test-lowest.result != 'success' ||
-          needs.test-windows.result != 'success' ||
-          needs.build.result != 'success' ||
-          needs.verify-dist.result != 'success'
-        run: |
-          echo "::error::one or more required CI jobs did not succeed"
-          exit 1
-      - name: All required jobs passed
-        run: echo "All required CI jobs passed."
+      - name: Check every job in `needs` succeeded
+        # Not failed, cancelled or skipped. Read from `needs`, so a job added there counts.
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: >-
+          jq -e 'map_values(.result) | ., all(.[]; . == "success")' <<< "$NEEDS"
