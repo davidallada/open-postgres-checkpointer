@@ -89,7 +89,11 @@ def postgres_container() -> Iterator[PostgresContainer]:
     from testcontainers.community.postgres import PostgresContainer
 
     version = os.environ.get("OPC_POSTGRES_VERSION", "16")
-    with PostgresContainer(f"postgres:{version}") as pg:
+    # fsync=off: each test drops its database, which makes the server write everything to disk,
+    # and nothing here outlives a crash. Not synchronous_commit=off, which changes plans.
+    with PostgresContainer(f"postgres:{version}").with_command(
+        ["-c", "fsync=off"]
+    ) as pg:
         yield pg
 
 
