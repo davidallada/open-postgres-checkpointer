@@ -36,12 +36,14 @@ from ._lifecycle import (
     head_row,
     id_versioned_checkpoint,
     messages,
+    ours_left,
     plan_of,
     put_step,
     put_values,
     rows_read,
     rows_scanned,
     run_opc,
+    state_history,
     step_value,
     wait_for_lock,
 )
@@ -136,18 +138,8 @@ async def test_compact_upstream_history_reads_identically_and_rehydrates_cleanly
         )
         upstream_listed = [t async for t in upstream.alist(None)]
         upstream_by_cfg = [await upstream.aget_tuple(t.config) for t in upstream_listed]
-        chat_history = [
-            s.values
-            async for s in _chat_graph(_Chat)
-            .compile(checkpointer=upstream)
-            .aget_state_history({"configurable": {"thread_id": "chat-1"}})
-        ]
-        sub_history = [
-            s.values
-            async for s in _subgraph_graph()
-            .compile(checkpointer=upstream)
-            .aget_state_history({"configurable": {"thread_id": "sub-1"}})
-        ]
+        chat_history = await state_history(upstream, _chat_graph(_Chat), "chat-1")
+        sub_history = await state_history(upstream, _subgraph_graph(), "sub-1")
 
     # 2. Adopt in place via setup().
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as ours:
@@ -202,48 +194,25 @@ async def test_compact_upstream_history_reads_identically_and_rehydrates_cleanly
             for t in [await ours.aget_tuple(orig.config) for orig in upstream_listed]
         ]
         assert ours_by_cfg == upstream_by_cfg
-        assert [
-            s.values
-            async for s in _chat_graph(_Chat)
-            .compile(checkpointer=ours)
-            .aget_state_history({"configurable": {"thread_id": "chat-1"}})
-        ] == chat_history
-        assert [
-            s.values
-            async for s in _subgraph_graph()
-            .compile(checkpointer=ours)
-            .aget_state_history({"configurable": {"thread_id": "sub-1"}})
-        ] == sub_history
+        assert await state_history(ours, _chat_graph(_Chat), "chat-1") == chat_history
+        assert await state_history(ours, _subgraph_graph(), "sub-1") == sub_history
 
     # 5. Full round-trip rollback via rehydrate(): upstream reads byte-identical state.
     rehyd = await rehydrate(fresh_db)
     assert rehyd.patches == 0
     assert rehyd.full_copies == report.blobs_compressed
     assert rehyd.writes == report.writes_compressed
-    assert await fetch(fresh_db, "SELECT count(*) FROM opc_blob_patch") == [(0,)]
-    assert await fetch(
-        fresh_db,
-        """SELECT (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')
-                + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%%')""",
-    ) == [(0,)]
+    assert await ours_left(fresh_db) == (0, 0)
 
     async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
         assert [t async for t in upstream.alist(None)] == upstream_listed
         assert [
             await upstream.aget_tuple(t.config) for t in upstream_listed
         ] == upstream_by_cfg
-        assert [
-            s.values
-            async for s in _chat_graph(_Chat)
-            .compile(checkpointer=upstream)
-            .aget_state_history({"configurable": {"thread_id": "chat-1"}})
-        ] == chat_history
-        assert [
-            s.values
-            async for s in _subgraph_graph()
-            .compile(checkpointer=upstream)
-            .aget_state_history({"configurable": {"thread_id": "sub-1"}})
-        ] == sub_history
+        assert (
+            await state_history(upstream, _chat_graph(_Chat), "chat-1") == chat_history
+        )
+        assert await state_history(upstream, _subgraph_graph(), "sub-1") == sub_history
 
 
 async def test_compact_is_idempotent_on_rerun(fresh_db: str) -> None:
@@ -341,12 +310,7 @@ async def test_compact_refuses_when_opc_patching_off_is_set(fresh_db: str) -> No
     with pytest.raises(CheckpointerError, match="opc_patching_off"):
         await compact(fresh_db)
 
-    assert await fetch(fresh_db, "SELECT count(*) FROM opc_blob_patch") == [(0,)]
-    assert await fetch(
-        fresh_db,
-        """SELECT (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')
-                + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%%')""",
-    ) == [(0,)]
+    assert await ours_left(fresh_db) == (0, 0)
 
 
 async def test_compact_skips_locked_thread_and_compacts_others(fresh_db: str) -> None:

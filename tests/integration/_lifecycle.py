@@ -369,6 +369,15 @@ async def collect(items: AsyncIterable[_Item]) -> list[_Item]:
     return [item async for item in items]
 
 
+async def state_history(
+    saver: BaseCheckpointSaver[Any], builder: Any, thread: str
+) -> list[Any]:
+    """The values of each state of ``thread``, as graph ``builder`` on ``saver`` reads them."""
+    app = builder.compile(checkpointer=saver)
+    conf = {"configurable": {"thread_id": thread}}
+    return [s.values async for s in app.aget_state_history(conf)]
+
+
 async def read_back(
     saver: BaseCheckpointSaver[Any], thread: str
 ) -> dict[tuple[str, str], Any]:
@@ -585,6 +594,17 @@ async def ours_in(uri: str) -> tuple[int, int]:
                   (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%')""",
     )
     return values, writes
+
+
+async def ours_left(uri: str) -> tuple[int, int]:
+    """Side rows, and stored values and pending writes under a tag of ours."""
+    ((patches, tagged),) = await fetch(
+        uri,
+        """SELECT (SELECT count(*) FROM opc_blob_patch),
+                  (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')
+                  + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%%')""",
+    )
+    return patches, tagged
 
 
 async def plan_of(cur: AsyncCursor[Any]) -> dict[str, Any]:
