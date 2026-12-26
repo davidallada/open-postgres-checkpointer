@@ -25,9 +25,10 @@ from open_postgres_checkpointer import (
     _migrations,
     _patch,
 )
-from open_postgres_checkpointer.calibrate import calibrate, main
+from open_postgres_checkpointer.calibrate import CalibrationReport, calibrate, main
 
-from ._lifecycle import META, config, execute, fetch, messages, new_checkpoint
+from ._lifecycle import config, execute, fetch, messages, put_values, user_message
+from .test_setup import _migrate_to
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -54,6 +55,25 @@ def _long_reply_graph() -> Any:
     g.add_edge(START, "model")
     g.add_edge("model", END)
     return g
+
+
+async def _converse(saver: BaseCheckpointSaver[Any], thread: str, turns: int) -> None:
+    """``turns`` turns of the long-reply chat on ``thread``."""
+    app = _long_reply_graph().compile(checkpointer=saver)
+    cfg = {"configurable": {"thread_id": thread}}
+    for turn in range(turns):
+        await app.ainvoke(user_message(f"turn-{turn} hello"), cfg)
+
+
+async def _pending_on_head(saver: BaseCheckpointSaver[Any], thread: str) -> None:
+    """Three ~1 KB pending writes on ``thread``'s latest checkpoint."""
+    latest = await saver.aget_tuple({"configurable": {"thread_id": thread}})
+    assert latest is not None
+    await saver.aput_writes(
+        latest.config,
+        [(f"c{i}", "pending write text. " * 50) for i in range(3)],
+        "t",
+    )
 
 
 async def test_calibrate_on_upstream_written_database_is_read_only(
@@ -83,14 +103,8 @@ async def test_calibrate_on_opc_database_and_apply_recommended_config(
     using the recommended PatchConfig and base_cache_bytes."""
     app_builder = _long_reply_graph()
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        app = app_builder.compile(checkpointer=saver)
         for t in range(3):
-            cfg = {"configurable": {"thread_id": f"opc-chat-{t}"}}
-            for turn in range(6):
-                await app.ainvoke(
-                    {"messages": [{"role": "user", "content": f"turn-{turn} hello"}]},
-                    cfg,
-                )
+            await _converse(saver, f"opc-chat-{t}", 6)
 
     report = await calibrate(db)
     assert report.corpus.source_format == "opc"
@@ -142,12 +156,7 @@ async def test_calibrate_max_bytes_cuts_a_single_large_thread(db: str) -> None:
     whole."""
     tid = "opc-big"
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        app = _long_reply_graph().compile(checkpointer=saver)
-        cfg = {"configurable": {"thread_id": tid}}
-        for turn in range(30):
-            await app.ainvoke(
-                {"messages": [{"role": "user", "content": f"turn-{turn} hello"}]}, cfg
-            )
+        await _converse(saver, tid, 30)
     whole = await calibrate(db, thread_ids=[tid])
     budget = whole.corpus.raw_blob_bytes // 4
 
@@ -255,20 +264,9 @@ async def test_calibrate_writes_past_an_exactly_spent_budget_are_truncated(
 ) -> None:
     """Blobs that use the whole budget without a cut still leave the writes cut."""
     tid = "opc-exact"
-    cfg: RunnableConfig = {"configurable": {"thread_id": tid}}
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        app = _long_reply_graph().compile(checkpointer=saver)
-        for turn in range(3):
-            await app.ainvoke(
-                {"messages": [{"role": "user", "content": f"turn-{turn} hello"}]}, cfg
-            )
-        latest = await saver.aget_tuple(cfg)
-        assert latest is not None
-        await saver.aput_writes(
-            latest.config,
-            [(f"c{i}", "pending write text. " * 50) for i in range(3)],
-            "t",
-        )
+        await _converse(saver, tid, 3)
+        await _pending_on_head(saver, tid)
     whole = await calibrate(db, thread_ids=[tid])
 
     capped = await calibrate(
@@ -281,20 +279,9 @@ async def test_calibrate_writes_past_an_exactly_spent_budget_are_truncated(
 async def test_calibrate_capped_sample_still_counts_pending_writes(db: str) -> None:
     """A thread whose blobs alone exceed ``max_bytes`` still has writes in the sample."""
     tid = "opc-blob-heavy"
-    cfg: RunnableConfig = {"configurable": {"thread_id": tid}}
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        app = _long_reply_graph().compile(checkpointer=saver)
-        for turn in range(20):
-            await app.ainvoke(
-                {"messages": [{"role": "user", "content": f"turn-{turn} hello"}]}, cfg
-            )
-        latest = await saver.aget_tuple(cfg)
-        assert latest is not None
-        await saver.aput_writes(
-            latest.config,
-            [(f"c{i}", "pending write text. " * 50) for i in range(3)],
-            "t",
-        )
+        await _converse(saver, tid, 20)
+        await _pending_on_head(saver, tid)
     whole = await calibrate(db, thread_ids=[tid])
 
     capped = await calibrate(
@@ -361,6 +348,18 @@ async def test_calibrate_max_bytes_spreads_across_multiple_large_threads(
     assert capped.corpus.blobs_truncated_by_bytes is True
 
 
+def _assert_read_whole(
+    report: CalibrationReport, whole: CalibrationReport, tids: list[str]
+) -> None:
+    """``report`` sampled every thread of ``tids`` uncut, as ``whole`` did."""
+    assert report.corpus.threads_sampled == len(tids)
+    assert report.corpus.truncated_by_bytes is False
+    assert report.corpus.blobs_truncated_by_bytes is False
+    assert report.corpus.writes_truncated_by_bytes is False
+    assert report.corpus.threads_skipped_by_bytes == 0
+    assert report.upstream_bytes == whole.upstream_bytes
+
+
 async def test_calibrate_max_bytes_carries_unused_budget_to_later_threads(
     db: str,
 ) -> None:
@@ -381,12 +380,7 @@ async def test_calibrate_max_bytes_carries_unused_budget_to_later_threads(
 
     report = await calibrate(db, thread_ids=tids, max_bytes=max_bytes)
 
-    assert report.corpus.threads_sampled == len(tids)
-    assert report.corpus.truncated_by_bytes is False
-    assert report.corpus.blobs_truncated_by_bytes is False
-    assert report.corpus.writes_truncated_by_bytes is False
-    assert report.corpus.threads_skipped_by_bytes == 0
-    assert report.upstream_bytes == whole.upstream_bytes
+    _assert_read_whole(report, whole, tids)
 
 
 async def test_calibrate_max_bytes_reads_large_thread_first_corpus_whole(
@@ -407,12 +401,7 @@ async def test_calibrate_max_bytes_reads_large_thread_first_corpus_whole(
 
     report = await calibrate(db, thread_ids=tids, max_bytes=max_bytes)
 
-    assert report.corpus.threads_sampled == len(tids)
-    assert report.corpus.truncated_by_bytes is False
-    assert report.corpus.blobs_truncated_by_bytes is False
-    assert report.corpus.writes_truncated_by_bytes is False
-    assert report.corpus.threads_skipped_by_bytes == 0
-    assert report.upstream_bytes == whole.upstream_bytes
+    _assert_read_whole(report, whole, tids)
 
 
 async def test_calibrate_max_bytes_balances_large_threads_around_small_threads(
@@ -422,13 +411,7 @@ async def test_calibrate_max_bytes_balances_large_threads_around_small_threads(
     cannot grab the budget reserved for earlier deferred threads and overshoot ``max_bytes``."""
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await _chain(saver, "b0", range(25))
-        for tid in ("s1", "s2"):
-            await saver.aput(
-                config(tid, None),
-                new_checkpoint("000", {"m": [f"tiny-{tid}"]}, {"m": "0001"}),
-                META,
-                {"m": "0001"},
-            )
+        await _tiny_threads(saver, "s1", "s2")
         await _chain(saver, "b3", range(25))
     tids = ["b0", "s1", "s2", "b3"]
     big_only = await calibrate(db, thread_ids=["b0"])
@@ -454,13 +437,7 @@ async def test_calibrate_max_bytes_waterfills_multiple_large_threads_fitting_und
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await _chain(saver, "b1", range(16))
         await _chain(saver, "b2", range(9))
-        for tid in ("s1", "s2"):
-            await saver.aput(
-                config(tid, None),
-                new_checkpoint("000", {"m": [f"tiny-{tid}"]}, {"m": "0001"}),
-                META,
-                {"m": "0001"},
-            )
+        await _tiny_threads(saver, "s1", "s2")
     tids = ["b1", "b2", "s1", "s2"]
     whole = await calibrate(db, thread_ids=tids)
     b1_only = await calibrate(db, thread_ids=["b1"])
@@ -474,12 +451,7 @@ async def test_calibrate_max_bytes_waterfills_multiple_large_threads_fitting_und
 
     report = await calibrate(db, thread_ids=tids, max_bytes=max_bytes)
 
-    assert report.corpus.threads_sampled == len(tids)
-    assert report.corpus.truncated_by_bytes is False
-    assert report.corpus.blobs_truncated_by_bytes is False
-    assert report.corpus.writes_truncated_by_bytes is False
-    assert report.corpus.threads_skipped_by_bytes == 0
-    assert report.upstream_bytes == whole.upstream_bytes
+    _assert_read_whole(report, whole, tids)
 
 
 async def test_calibrate_cut_aligns_writes_and_blobs_to_common_checkpoint_prefix(
@@ -497,12 +469,13 @@ async def test_calibrate_cut_aligns_writes_and_blobs_to_common_checkpoint_prefix
         # Write-heavy thread: 20 checkpoints, each with a small blob (list so LangGraph
         # stores it in checkpoint_blobs instead of inline) and one large write (~6 KB).
         for i in range(20):
-            ver = f"{i + 1:04}"
-            await saver.aput(
-                config("wh", f"{i - 1:03}" if i else None),
-                new_checkpoint(f"{i:03}", {"m": [f"small-blob-{i:03}"]}, {"m": ver}),
-                META,
-                {"m": ver},
+            await put_values(
+                saver,
+                "wh",
+                f"{i:03}",
+                {"m": [f"small-blob-{i:03}"]},
+                versions={"m": f"{i + 1:04}"},
+                parent=f"{i - 1:03}" if i else None,
             )
             await saver.aput_writes(
                 config("wh", f"{i:03}"), [("w", messages(20))], "task"
@@ -536,12 +509,21 @@ async def _chain(saver: BaseCheckpointSaver[Any], thread: str, steps: range) -> 
     ``m`` one ~300 B message longer (~6 KB on, past the patch floor): the same values
     whichever saver stores them."""
     for i in steps:
-        version = f"{i + 1:04}"
-        await saver.aput(
-            config(thread, f"{i - 1:03}" if i else None),
-            new_checkpoint(f"{i:03}", {"m": messages(20 + i)}, {"m": version}),
-            META,
-            {"m": version},
+        await put_values(
+            saver,
+            thread,
+            f"{i:03}",
+            {"m": messages(20 + i)},
+            versions={"m": f"{i + 1:04}"},
+            parent=f"{i - 1:03}" if i else None,
+        )
+
+
+async def _tiny_threads(saver: BaseCheckpointSaver[Any], *threads: str) -> None:
+    """One checkpoint in each of ``threads``, holding a short list ``m``."""
+    for thread in threads:
+        await put_values(
+            saver, thread, "000", {"m": [f"tiny-{thread}"]}, versions={"m": "0001"}
         )
 
 
@@ -676,20 +658,18 @@ async def test_custom_patch_config_controls_stored_row_forms_and_reads_cross_con
                 cfg,
             )
 
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        cur = await conn.execute(
-            "SELECT count(*) FROM opc_blob_patch WHERE thread_id = %s", (tid_no_patch,)
-        )
-        row = await cur.fetchone()
-        assert row == (0,)
-        cur = await conn.execute(
-            """SELECT count(*) FROM checkpoint_blobs
-               WHERE thread_id = %s AND type LIKE 'opc:zstd:%%'""",
-            (tid_no_patch,),
-        )
-        row = await cur.fetchone()
-        assert row is not None
-        assert row[0] > 0
+    assert await fetch(
+        db,
+        "SELECT count(*) FROM opc_blob_patch WHERE thread_id = %s",
+        (tid_no_patch,),
+    ) == [(0,)]
+    ((compressed,),) = await fetch(
+        db,
+        """SELECT count(*) FROM checkpoint_blobs
+           WHERE thread_id = %s AND type LIKE 'opc:zstd:%%'""",
+        (tid_no_patch,),
+    )
+    assert compressed > 0
 
     # A default-configured saver reads rows written under custom PatchConfig identically.
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as reader:
@@ -728,14 +708,8 @@ async def test_calibrate_refuses_unmigrated_db(fresh_db: str) -> None:
 async def _upstream_migrated_to(uri: str, version: int) -> None:
     """Upstream's ledger, then its migrations 1..``version`` applied and 0..``version``
     recorded, as its setup() would; -1 leaves the ledger empty."""
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        await conn.execute(_migrations.MIGRATIONS[0])
-        for v in range(1, version + 1):
-            await conn.execute(_migrations.MIGRATIONS[v])
-        for v in range(version + 1):
-            await conn.execute(
-                "INSERT INTO checkpoint_migrations (v) VALUES (%s)", (v,)
-            )
+    await execute(uri, _migrations.MIGRATIONS[0])  # -1 leaves the ledger empty
+    await _migrate_to(uri, version + 1, 0)
 
 
 @pytest.mark.parametrize(
