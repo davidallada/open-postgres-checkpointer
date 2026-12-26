@@ -1427,28 +1427,28 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             idx = WRITES_IDX_MAP.get(channel, position)
             if upsert or idx not in by_idx:
                 by_idx[idx] = (channel, value)
-        full_copies = self._full_copies
-        writes_config = self._writes_config
 
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
         dumped = [self._dump(v) for _, v in by_idx.values()]
 
-        def encode() -> list[_patch.Encoded]:
-            """Each write in the form to write now."""
-            if full_copies:
-                return [_patch.Encoded(t, raw, None) for t, raw in dumped]
+        def plain() -> list[_patch.Encoded]:
+            return [_patch.Encoded(t, raw, None) for t, raw in dumped]
+
+        def compressed() -> list[_patch.Encoded]:
             # A write has no base, so it is never a patch: compressed as a full copy when
             # that is smaller. The version only matters against a base.
             return [
-                _patch.encode(t, raw, None, version="", config=writes_config)
+                _patch.encode(t, raw, None, version="", config=self._writes_config)
                 for t, raw in dumped
             ]
 
-        if full_copies or sum(len(raw) for _, raw in dumped) <= _INLINE_WRITES_BYTES:
-            encoded = encode()
+        if self._full_copies:
+            encoded = plain()
+        elif sum(len(raw) for _, raw in dumped) <= _INLINE_WRITES_BYTES:
+            encoded = compressed()
         else:
-            encoded = await self._on_codec_thread(encode)
+            encoded = await self._on_codec_thread(compressed)
         configurable = config.get("configurable", {})
         thread_id: str = configurable["thread_id"]
         token = _head_token(configurable, thread_id)
@@ -1473,12 +1473,12 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             )
         else:
             query = _sql.UPSERT_WRITES_SQL if upsert else _sql.INSERT_WRITES_SQL
-        if self._full_copies and not full_copies:
-            encoded = [_patch.Encoded(t, raw, None) for t, raw in dumped]
         # Loops at most twice: a call refused because `rehydrate` turned patching off
         # wrote nothing, and is written again as upstream's rows, which hold no tag of
         # ours, so the switch does not refuse them.
         while True:
+            if self._full_copies:  # by choice, or since `rehydrate` turned patching off
+                encoded = plain()
             rows = await self._fetch(
                 query,
                 {
@@ -1492,7 +1492,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             if refusal != "patching_off":
                 break
             self._turn_patching_off()
-            encoded = [_patch.Encoded(t, raw, None) for t, raw in dumped]
         if refusal == "fenced":
             msg = (
                 f"thread {thread_id!r}: pending writes for {params['checkpoint_id']!r} were "
