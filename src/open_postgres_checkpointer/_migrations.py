@@ -116,8 +116,6 @@ _CONCURRENT_INDEXES: Final = _concurrent_indexes(MIGRATIONS)
 ROOT_LATEST_INDEX_SQL: Final[LiteralString] = """CREATE INDEX CONCURRENTLY IF NOT EXISTS
     opc_checkpoints_root_latest ON checkpoints (checkpoint_id DESC, thread_id DESC)
     WHERE checkpoint_ns = ''"""
-#: Substring present in ``pg_get_indexdef`` once migration 8's index is in place.
-_ROOT_LATEST_V8_DEF_SUBSTR: Final = "(checkpoint_id DESC, thread_id DESC)"
 
 # Ours, in the same shape: the position is the version, recorded in `opc_migrations`.
 # Each statement autocommits before its version's ledger row, so every one must be
@@ -193,9 +191,7 @@ OPC_HEAD: Final = len(OPC_MIGRATIONS) - 1
 _OPC_CONCURRENT_INDEXES: Final = _concurrent_indexes(OPC_MIGRATIONS)
 #: Versions that replace an existing concurrent index's key definition: if the current
 #: index definition lacks this substring, migrate() drops and rebuilds it.
-_OPC_INDEX_REQUIRED_DEF: Final[dict[int, str]] = {
-    8: _ROOT_LATEST_V8_DEF_SUBSTR,
-}
+_OPC_INDEX_REQUIRED_DEF: Final = {8: "(checkpoint_id DESC, thread_id DESC)"}
 
 
 def _tables(migrations: Iterable[str]) -> tuple[str, ...]:
@@ -377,27 +373,13 @@ async def _recorded_head(
     return -1 if max_version is None else int(max_version)
 
 
-def _require_ledger(
-    head: int | None,
-    ledger: Literal["checkpoint_migrations", "opc_migrations"],
-) -> int:
-    if head is None:
-        msg = (
-            f"{ledger} does not exist: this database was never set up by this saver. "
-            "Call the saver's setup() once (it runs langgraph-checkpoint-postgres's "
-            "migrations, then adds this saver's tables)."
-        )
-        raise MigrationError(msg)
-    return head
-
-
-def _refuse_newer(upstream_head: int, opc_head: int) -> None:
+def _refuse_newer(upstream_head: int | None, opc_head: int | None) -> None:
     """Raise ``MigrationError`` when either ledger is ahead of the heads this saver knows.
 
     A newer saver (upstream's or ours) migrated the database, and its tables may differ
     from the ones this saver writes.
     """
-    if upstream_head > HEAD:
+    if upstream_head is not None and upstream_head > HEAD:
         msg = (
             f"checkpoint_migrations records version {upstream_head}, but this saver knows "
             f"upstream's migrations only up to {HEAD}. A newer langgraph-checkpoint-postgres "
@@ -405,13 +387,39 @@ def _refuse_newer(upstream_head: int, opc_head: int) -> None:
             "writes. Upgrade open-postgres-checkpointer before using it here."
         )
         raise MigrationError(msg)
-    if opc_head > OPC_HEAD:
+    if opc_head is not None and opc_head > OPC_HEAD:
         msg = (
             f"opc_migrations records version {opc_head}, but this saver knows its own "
             f"migrations only up to {OPC_HEAD}: a newer open-postgres-checkpointer set "
             "this database up. Upgrade before using it here."
         )
         raise MigrationError(msg)
+
+
+async def _required_heads(conn: AsyncConnection[Any]) -> tuple[int, int]:
+    """The heads both ledgers record. Raises ``MigrationError`` when one is missing or ahead
+    of the head this saver knows."""
+
+    async def required(
+        ledger: Literal["checkpoint_migrations", "opc_migrations"],
+    ) -> int:
+        head = await _recorded_head(conn, ledger)
+        if head is None:
+            msg = (
+                f"{ledger} does not exist: this database was never set up by this saver. "
+                "Call the saver's setup() once (it runs langgraph-checkpoint-postgres's "
+                "migrations, then adds this saver's tables)."
+            )
+            raise MigrationError(msg)
+        return head
+
+    heads = await required("checkpoint_migrations"), await required("opc_migrations")
+    _refuse_newer(*heads)
+    return heads
+
+
+def _label(head: int) -> str:
+    return "no versions" if head < 0 else f"version {head}"
 
 
 async def _drop_if_invalid(
@@ -485,10 +493,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
         if ledger is not None and _is_neighbours(ledger, _homes(found))
         else await _recorded_head(conn, "opc_migrations")
     )
-    _refuse_newer(
-        -1 if upstream_head is None else upstream_head,
-        -1 if opc_head is None else opc_head,
-    )
+    _refuse_newer(upstream_head, opc_head)
     if (upstream_head, opc_head) == (HEAD, OPC_HEAD):
         return
     # 2. Take the lock. Polled, not pg_advisory_lock: a session blocked in that statement
@@ -546,14 +551,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                 schema = _schema_to_name(await _find(conn))
                 await _apply(conn, MIGRATIONS[0], schema=schema)
                 await _apply(conn, OPC_MIGRATIONS[0], schema=schema)
-                upstream_head = _require_ledger(
-                    await _recorded_head(conn, "checkpoint_migrations"),
-                    "checkpoint_migrations",
-                )
-                opc_head = _require_ledger(
-                    await _recorded_head(conn, "opc_migrations"), "opc_migrations"
-                )
-                _refuse_newer(upstream_head, opc_head)
+                upstream_head, opc_head = await _required_heads(conn)
                 # 3b. Upstream's versions past its head, each recorded after it runs. Also
                 #     an index build of ours that died in an earlier pass: upstream's setup()
                 #     may have kept the invalid index it left, and recorded the version.
@@ -675,19 +673,11 @@ async def check_head(conn: AsyncConnection[Any]) -> None:
     only reads the two ledgers and raises ``MigrationError`` when one is missing, behind
     or ahead; ``setup()`` (``migrate``) fixes a missing or behind one.
     """
-    upstream_head = _require_ledger(
-        await _recorded_head(conn, "checkpoint_migrations"), "checkpoint_migrations"
-    )
-    opc_head = _require_ledger(
-        await _recorded_head(conn, "opc_migrations"), "opc_migrations"
-    )
-    _refuse_newer(upstream_head, opc_head)
+    upstream_head, opc_head = await _required_heads(conn)
     if upstream_head < HEAD or opc_head < OPC_HEAD:
-        up_label = "no versions" if upstream_head < 0 else f"version {upstream_head}"
-        opc_label = "no versions" if opc_head < 0 else f"version {opc_head}"
         msg = (
-            f"checkpoint_migrations records {up_label} (this saver's head is {HEAD}) "
-            f"and opc_migrations records {opc_label} (head {OPC_HEAD}): the database is "
+            f"checkpoint_migrations records {_label(upstream_head)} (this saver's head is {HEAD}) "
+            f"and opc_migrations records {_label(opc_head)} (head {OPC_HEAD}): the database is "
             "behind. Call the saver's setup() once to apply the remaining migrations."
         )
         raise MigrationError(msg)
@@ -714,11 +704,10 @@ async def check_calibrate_schema(conn: AsyncConnection[Any]) -> bool:
         )
         raise MigrationError(msg)
     opc_head = await _recorded_head(conn, "opc_migrations")
-    _refuse_newer(upstream_head, -1 if opc_head is None else opc_head)
+    _refuse_newer(upstream_head, opc_head)
     if upstream_head < _MIN_CALIBRATE_UPSTREAM_HEAD:
-        up_label = "no versions" if upstream_head < 0 else f"version {upstream_head}"
         msg = (
-            f"checkpoint_migrations records {up_label}, which is missing the checkpoint "
+            f"checkpoint_migrations records {_label(upstream_head)}, which is missing the checkpoint "
             "tables needed for calibration (migrations 0-3). Run setup() first."
         )
         raise MigrationError(msg)
