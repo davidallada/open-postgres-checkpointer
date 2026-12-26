@@ -258,12 +258,8 @@ class Measurement:
         return self.total_bytes - self.free_bytes
 
 
-async def measure(uri: str) -> Measurement:
-    """Upstream's tables and every ``opc_*`` table, after ``VACUUM (ANALYZE)``.
-
-    A table counts with its indexes, so ``checkpoints`` includes our listing index on it.
-    """
-    conn = cast(
+async def _dict_connect(uri: str) -> AsyncConnection[DictRow]:
+    return cast(
         "AsyncConnection[DictRow]",
         await AsyncConnection.connect(
             uri,
@@ -271,7 +267,14 @@ async def measure(uri: str) -> Measurement:
             row_factory=dict_row,  # pyright: ignore[reportArgumentType]
         ),
     )
-    async with conn:
+
+
+async def measure(uri: str) -> Measurement:
+    """Upstream's tables and every ``opc_*`` table, after ``VACUUM (ANALYZE)``.
+
+    A table counts with its indexes, so ``checkpoints`` includes our listing index on it.
+    """
+    async with await _dict_connect(uri) as conn:
         await conn.execute(sql.SQL("VACUUM (ANALYZE)"))
         await conn.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS pg_freespacemap"))
         cur = await conn.execute(SIZE_SQL, (list(UPSTREAM_TABLES),))
@@ -573,15 +576,7 @@ async def empty_schemas(
 
 
 async def server_line(base_uri: str) -> str:
-    conn = cast(
-        "AsyncConnection[DictRow]",
-        await AsyncConnection.connect(
-            base_uri,
-            autocommit=True,
-            row_factory=dict_row,  # pyright: ignore[reportArgumentType]
-        ),
-    )
-    async with conn:
+    async with await _dict_connect(base_uri) as conn:
         cur = await conn.execute(
             "SELECT version() AS v, current_setting('default_toast_compression') AS c"
         )
@@ -813,6 +808,14 @@ ARMS: dict[str, Arm] = {
 FOUR_ARMS = ("upstream", "upstream-delta", "ours", "ours-delta")
 
 
+#: Upstream's documented pool settings for AsyncPostgresSaver, the same on every arm.
+POOL_KWARGS: Final = {
+    "autocommit": True,
+    "prepare_threshold": 0,
+    "row_factory": dict_row,
+}
+
+
 def add_arms_argument(parser: argparse.ArgumentParser) -> None:
     def arm_set(text: str) -> frozenset[str]:
         arms = frozenset(text.split(","))
@@ -860,17 +863,12 @@ async def open_saver(uri: str, arm: Arm) -> AsyncIterator[TimedSaver | CoreSaver
                 ),
             )
         else:
-            # Upstream's documented pool settings for AsyncPostgresSaver.
             pool = await stack.enter_async_context(
                 AsyncConnectionPool(
                     uri,
                     min_size=POOL_SIZE,
                     max_size=POOL_SIZE,
-                    kwargs={
-                        "autocommit": True,
-                        "prepare_threshold": 0,
-                        "row_factory": dict_row,
-                    },
+                    kwargs=dict(POOL_KWARGS),
                     open=False,
                 )
             )

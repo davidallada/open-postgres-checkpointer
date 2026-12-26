@@ -71,7 +71,6 @@ import _server
 import _stats
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import Connection
-from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from open_postgres_checkpointer import OpenPostgresCheckpointer
@@ -378,17 +377,12 @@ def _sync_saver(uri: str, name: str) -> Iterator[_UpstreamSync | _OursSync]:
             # timed put, as the upstream arm's pool.wait() does
             saver._run(saver._saver.pool.wait())
         else:
-            # The async arms' pool settings (_greenfield.open_saver).
             pool = stack.enter_context(
                 ConnectionPool(
                     uri,
                     min_size=gf.POOL_SIZE,
                     max_size=gf.POOL_SIZE,
-                    kwargs={
-                        "autocommit": True,
-                        "prepare_threshold": 0,
-                        "row_factory": dict_row,
-                    },
+                    kwargs=dict(gf.POOL_KWARGS),
                     open=False,
                 )
             )
