@@ -93,12 +93,14 @@ def drain(
     ended = False
     while not ended:
         page, ended, error = hop()
-        yield from page
+        page.reverse()
+        while page:  # popped, so that the next page loads with this one gone
+            yield page.pop()
         if error is not None:
             try:
                 raise error
             finally:
-                del error  # its traceback holds this frame, and so the page
+                del error  # its traceback holds this frame, which has the error
 
 
 class SaverLoop:

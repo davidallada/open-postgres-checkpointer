@@ -2289,16 +2289,19 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             )
             for start in range(0, len(keys), _LIST_PAGE_SIZE):
                 page_keys = keys[start : start + _LIST_PAGE_SIZE]
-                rows = await self._fetch_tuples(
-                    _sql.SELECT_BY_KEYS_SQL,
-                    {
-                        "threads": [key[0] for key in page_keys],
-                        "nss": [key[1] for key in page_keys],
-                        "ids": [key[2] for key in page_keys],
-                    },
+                page = await load(
+                    await self._fetch_tuples(
+                        _sql.SELECT_BY_KEYS_SQL,
+                        {
+                            "threads": [key[0] for key in page_keys],
+                            "nss": [key[1] for key in page_keys],
+                            "ids": [key[2] for key in page_keys],
+                        },
+                    )
                 )
-                for checkpoint_tuple in await load(rows):
-                    yield checkpoint_tuple
+                page.reverse()
+                while page:  # popped, as in `_paged`
+                    yield page.pop()
             return
 
         # 3b. In one thread and namespace: keyset pages, each starting after the last tuple yielded.
@@ -2343,16 +2346,20 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 if remaining is None
                 else min(remaining, _LIST_PAGE_SIZE)
             )
-            rows = await fetch(query, {**params, "limit": page_size})
-            items = await load(rows)
-            for item in items:
-                yield item
+            items = await load(await fetch(query, {**params, "limit": page_size}))
             if remaining is not None:
                 remaining -= len(items)
-            if len(items) < page_size or remaining == 0:
+            last_page = len(items) < page_size or remaining == 0
+            if not last_page:
+                params = {**params, **cursor(items[-1])}
+                query = rest
+            # Popped, and the rows above not named: else a whole page of values would stay in
+            # memory while the caller works and the next page loads.
+            items.reverse()
+            while items:
+                yield items.pop()
+            if last_page:
                 return
-            params = {**params, **cursor(items[-1])}
-            query = rest
 
     def _load_page(
         self,
