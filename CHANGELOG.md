@@ -6,6 +6,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `setup()` no longer leaves one of upstream's `*_thread_id_idx` indexes invalid when `langgraph-checkpoint-postgres`
+  runs its own `setup()` at the same moment. If either side's index build died in that race, the index stayed
+  invalid for good and neither call raised. `opc status` names such an index and the statement that repairs it.
+
 ## [1.6.0] - 2026-12-25
 
 ### Changed

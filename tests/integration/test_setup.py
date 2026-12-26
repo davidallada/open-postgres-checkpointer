@@ -14,7 +14,7 @@ from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import InternalError_, UniqueViolation
+from psycopg.errors import DeadlockDetected, InternalError_, UniqueViolation
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -352,6 +352,11 @@ async def _leave_invalid(uri: str, version: int, table: str, index: str) -> None
     """A database upstream migrated up to ``version``, whose build of ``index`` stopped
     after its catalog entry committed."""
     await _migrate_to(uri, version, 0)
+    await _build_dies(uri, table, index)
+
+
+async def _build_dies(uri: str, table: str, index: str) -> None:
+    """Start to build ``index`` and fail, which leaves it invalid."""
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         for rows in _DUPLICATE_THREAD_ROWS:
             await conn.execute(rows)
@@ -439,6 +444,53 @@ async def test_setup_retries_when_its_index_repair_meets_upstreams_build_in_flig
         )
         assert await cur.fetchone() == (True,)
     assert _DropMeetsABuild.raised == 1
+
+
+class _Raced(AsyncCursor[Any]):
+    #: whether our build has met upstream's
+    met = False
+
+
+def _raced(uri: str, victim: str) -> type[_Raced]:
+    """Our first build of version 7's index meets upstream's, and Postgres ends the
+    ``victim``'s to resolve a deadlock. That leaves the index invalid. The other side's
+    ``IF NOT EXISTS`` keeps it and records the version."""
+
+    class Raced(_Raced):
+        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+            index = "checkpoint_blobs_thread_id_idx"
+            if not Raced.met and f"IF NOT EXISTS {index}" in str(query):
+                Raced.met = True
+                await _build_dies(uri, "checkpoint_blobs", index)
+                if victim == "ours":
+                    async with await AsyncConnection.connect(uri) as upstream:
+                        await upstream.execute(
+                            "INSERT INTO checkpoint_migrations (v) VALUES (7)"
+                        )
+                    raise DeadlockDetected("deadlock detected")
+            return await super().execute(query, *args, **kwargs)
+
+    return Raced
+
+
+@pytest.mark.parametrize("victim", ["ours", "upstream"])
+async def test_setup_rebuilds_an_index_whose_build_died_in_a_race_with_upstream(
+    fresh_db: str, postgres_uri: str, victim: str
+) -> None:
+    """Seen 2026-12-25 in test_setup_race.py, with neither setup() raising: the index
+    stayed invalid for good, since a recorded version is never applied again."""
+    cursor = _raced(fresh_db, victim)
+
+    async with await AsyncConnection.connect(
+        fresh_db, autocommit=True, cursor_factory=cursor
+    ) as conn:
+        await _migrations.migrate(conn)
+
+    assert cursor.met
+    async with _new_database(postgres_uri, "reference") as reference:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(reference) as saver:
+            await saver.setup()
+        assert await schema_of(fresh_db) == await schema_of(reference)
 
 
 class _FailUnlockAndBody(AsyncCursor[Any]):

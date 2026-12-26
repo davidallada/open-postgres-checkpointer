@@ -420,9 +420,10 @@ async def _drop_if_invalid(
     *,
     schema: str | None,
     required_def_substr: str | None = None,
-) -> None:
+) -> bool:
     """Drop ``index``, the one in ``schema`` when given, if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
     if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it.
+    Whether it dropped it.
 
     The migration that follows then builds the expected index, instead of keeping an
     invalid or outdated index because of ``IF NOT EXISTS``.
@@ -439,13 +440,15 @@ async def _drop_if_invalid(
         # no row when the index does not exist
         row = await cur.fetchone()
     if row is None:
-        return
+        return False
     is_invalid, indexdef = bool(row[0]), str(row[1])
     stale_shape = (
         required_def_substr is not None and required_def_substr not in indexdef
     )
     if is_invalid or stale_shape:
         await conn.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(name))
+        return True
+    return False
 
 
 async def migrate(conn: AsyncConnection[Any]) -> None:
@@ -488,6 +491,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     )
     if (upstream_head, opc_head) == (HEAD, OPC_HEAD):
         return
+    head_at_start = -1 if upstream_head is None else upstream_head
     # 2. Take the lock. Polled, not pg_advisory_lock: a session blocked in that statement
     #    holds an open transaction, and CREATE INDEX CONCURRENTLY waits for it, so the
     #    holder and the waiters deadlock.
@@ -532,9 +536,8 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
         # 3. Apply, in passes retried until the deadline: our lock does not exclude
         #    upstream's setup(), whose IF NOT EXISTS is not race-safe and whose ledger
         #    INSERT is not idempotent; our CREATE INDEX CONCURRENTLY beside its own can
-        #    also deadlock (ours is the victim and leaves no invalid index). Upstream's
-        #    setup() always finishes, so retrying until the deadline converges; each pass
-        #    re-reads the heads before applying.
+        #    also deadlock. Retrying until the deadline converges, since upstream's setup()
+        #    ends; each pass re-reads the heads before applying.
         while True:
             try:
                 # 3a. Create both ledgers if missing, then read their heads. The schema is
@@ -568,6 +571,16 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                         (version,),
                         schema=schema,
                     )
+                #     A build that dies in the race leaves its index invalid. The other
+                #     side's IF NOT EXISTS then keeps it and records the version, which no
+                #     later pass applies: check each index recorded since this call began.
+                for version, index in _CONCURRENT_INDEXES.items():
+                    while version > head_at_start and await _drop_if_invalid(
+                        conn, index, schema=schema
+                    ):
+                        await _apply(
+                            conn, MIGRATIONS[version], schema=schema, concurrent=True
+                        )
                 # 3c. Ours, after upstream's: the side table's keys reference
                 #     checkpoint_blobs.
                 for version in range(opc_head + 1, len(OPC_MIGRATIONS)):
