@@ -82,6 +82,7 @@ from ._lifecycle import (
     run_turns,
     set_default_isolation,
     tagged,
+    until_paused,
     user_message,
     wait_for_lock,
 )
@@ -129,8 +130,7 @@ async def test_e2_7_a_thread_deleted_and_re_created_after_the_sweep_picked_it_is
     await app.ainvoke(user_message("old"), config("t"))
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()  # the candidate is picked
+        await until_paused(sweep, arrived)  # the candidate is picked
         await delete(ours, db)
         await app.ainvoke(user_message("new"), config("t"))
         go.set()
@@ -152,8 +152,7 @@ async def test_e2_7_a_thread_re_created_at_generation_0_after_the_sweep_picked_i
     await backdate(db, "a")  # swept first
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()  # both candidates are picked; "a" is next
+        await until_paused(sweep, arrived)  # both candidates are picked; "a" is next
         await ours.adelete_thread("t")
         await ours.aput_writes(config("t", "01"), [("m", "new")], "task")
         assert await head_row(db, "t") == (None, 0)
@@ -411,8 +410,7 @@ async def test_a_thread_written_after_the_sweep_picked_it_is_not_swept(
     await backdate(db, "t")
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(hours=1)))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()
+        await until_paused(sweep, arrived)
         await put_checkpoint(ours, read, "02")
         go.set()
         report = await sweep
@@ -661,8 +659,7 @@ async def test_a_write_arriving_while_the_sweep_holds_the_head_row_waits_then_st
     await put_checkpoint(ours, config("t"), "01")
     async with paused_before(db, _sql.SWEEP_DELETE_SQL) as (sweeper, arrived, go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()  # the head row is locked
+        await until_paused(sweep, arrived)  # the head row is locked
         writing = asyncio.create_task(write(ours, "t"))
         # either writer's statement opens with the switch; the activity view truncates
         await wait_for_lock(db, marker="opc_patching_off")
@@ -755,7 +752,7 @@ async def test_our_first_put_to_upstreams_thread_is_refused_by_a_delete_under_wa
     read = await _read_upstreams_thread(ours, db)
     async with paused_before(db, _sql.DELETE_THREADS_SQL) as (deleter, arrived, go):
         deleting = asyncio.create_task(deleter.adelete_thread("t"))
-        await arrived.wait()
+        await until_paused(deleting, arrived)
         put = asyncio.create_task(put_checkpoint(ours, read, "02", ["v"]))
         await wait_for_lock(db, marker="opc_patching_off")  # the put
         go.set()
@@ -782,7 +779,7 @@ async def test_our_second_put_to_upstreams_thread_does_not_outlive_a_delete_the_
             await first.reached(2)
             await first.release()
             await put
-        await arrived.wait()
+        await until_paused(deleting, arrived)
         async with barrier(db) as second:
             put = asyncio.create_task(
                 put_checkpoint(ours, continuing_config(read, "02"), "03", ["v"])
@@ -866,7 +863,7 @@ async def test_a_write_of_our_first_run_that_comes_during_a_delete_is_refused(
     await adopt(ours, read)
     async with paused_before(db, _sql.DELETE_THREADS_SQL) as (deleter, arrived, go):
         deleting = asyncio.create_task(deleter.adelete_thread("t"))
-        await arrived.wait()
+        await until_paused(deleting, arrived)
         write = asyncio.create_task(ours.aput_writes(read, [(channel, "w")], "task"))
         await wait_for_lock(db, marker="checkpoint_writes")
         go.set()
@@ -1234,7 +1231,7 @@ async def test_a_sweep_that_gets_no_connection_back_still_names_what_it_deleted(
                 await asyncio.wait([sweep])
 
         sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
-        await arrived.wait()
+        await until_paused(sweep, arrived)
         # not earlier: the sweep's first connection can take longer
         saver.pool.timeout = 0.2
         client = asyncio.create_task(keep_the_connection())
@@ -1262,8 +1259,7 @@ async def test_a_sweep_that_loses_its_connection_names_what_it_deleted_or_raises
         await put_checkpoint(ours, config(f"t{i}"), "01")
     async with _paused_at(db, _sql.SWEEP_DELETE_SQL, nth) as (saver, arrived, go):
         sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()
+        await until_paused(sweep, arrived)
         await execute(
             db,
             """SELECT pg_terminate_backend(pid) FROM pg_stat_activity
@@ -1312,7 +1308,7 @@ async def test_a_saver_closed_during_a_sweep_stops_it_before_the_next_thread(
     async with paused_before(db, _sql.SWEEP_LOCK_SQL) as (saver, arrived, go):
         sweep = asyncio.create_task(saver.asweep_expired(timedelta(0)))
         async with asyncio.timeout(30):
-            await arrived.wait()
+            await until_paused(sweep, arrived)
             await saver.aclose()
             go.set()
             with pytest.raises(CheckpointerError, match="closed"):
@@ -1369,8 +1365,8 @@ async def test_two_sweeps_at_once_sweep_each_thread_exactly_once(
             for s in (first, second)
         ]
         async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await first_arrived.wait()
-            await second_arrived.wait()
+            await until_paused(sweeps[0], first_arrived)
+            await until_paused(sweeps[1], second_arrived)
         first_go.set()
         second_go.set()
         reports = await asyncio.gather(*sweeps)
@@ -1414,8 +1410,7 @@ async def test_a_sweep_cancelled_at_its_second_thread_leaves_each_thread_whole_o
         await put_checkpoint(ours, config(thread), "01")
     async with _paused_at(db, _sql.SWEEP_DELETE_SQL, 2) as (sweeper, arrived, _go):
         sweep = asyncio.create_task(sweeper.asweep_expired(timedelta(0)))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()
+        await until_paused(sweep, arrived)
         sweep.cancel()
         with pytest.raises(asyncio.CancelledError):
             await sweep

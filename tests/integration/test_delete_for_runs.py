@@ -54,6 +54,7 @@ from ._lifecycle import (
     read_config,
     root_ids,
     run_turns,
+    until_paused,
     user_message,
     wait_for_lock,
 )
@@ -90,8 +91,7 @@ async def _delete_paused_before(
     ``statement``, and the event that lets it go on."""
     async with paused_before(db, statement) as (deleter, arrived, go):
         delete = asyncio.create_task(deleter.adelete_for_runs([run]))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()
+        await until_paused(delete, arrived)
         yield delete, go
 
 

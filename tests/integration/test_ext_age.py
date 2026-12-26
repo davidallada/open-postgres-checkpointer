@@ -37,6 +37,7 @@ from ._lifecycle import (
     paused_before,
     read_back,
     run_turns,
+    until_paused,
     user_message,
 )
 from .conftest import (
@@ -457,17 +458,6 @@ async def _chain(saver: AsyncOpenPostgresCheckpointer, n: int) -> HandBuiltThrea
     return t
 
 
-async def _arrived(prune: asyncio.Task[int], arrived: asyncio.Event) -> None:
-    """``prune`` is at its paused statement; one that ended first raises its error."""
-    waiting = asyncio.create_task(arrived.wait())
-    async with asyncio.timeout(30):  # a hang guard, not a latency claim
-        await asyncio.wait([prune, waiting], return_when=asyncio.FIRST_COMPLETED)
-    waiting.cancel()
-    if prune.done():
-        prune.result()
-    assert arrived.is_set()
-
-
 @pytest.mark.parametrize(
     "statement",
     [_sql.RETAIN_CHECKPOINTS_SQL, _sql.RETAIN_DELETE_SQL],
@@ -482,7 +472,7 @@ async def test_a_run_appending_during_the_prune_is_kept_and_reads_back(
     await _age(db, "t", t.versions)
     async with paused_before(db, statement) as (pruner, arrived, go):
         prune = asyncio.create_task(aprune_older_than(pruner, ["t"], _MONTH))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         await t.put(25, parent="04", checkpoint_id="05")
         go.set()
         await prune
@@ -500,7 +490,7 @@ async def test_a_prune_that_loses_to_aprune_fails_whole_and_a_retry_succeeds(
     await _age(db, "t", t.versions)
     async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
         prune = asyncio.create_task(aprune_older_than(pruner, ["t"], _MONTH))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         await ours.aprune(["t"], keep_last=2)
         go.set()
         with pytest.raises(SerializationFailure):
@@ -529,7 +519,7 @@ async def test_a_fork_patched_on_a_base_the_prune_deletes_fails_the_prune(
         paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go),
     ):
         prune = asyncio.create_task(aprune_older_than(pruner, ["t"], _MONTH))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         t.saver = forker
         await t.put(21, parent="00", checkpoint_id="02")
         assert ("", "m", t.versions["", "02"]["m"]) in (await blobs(db, "t"))[1]

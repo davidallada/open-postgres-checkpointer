@@ -58,6 +58,7 @@ from ._lifecycle import (
     run_turns,
     set_default_isolation,
     step_value,
+    until_paused,
     user_message,
     wait_for_lock,
 )
@@ -513,7 +514,7 @@ async def test_a_put_to_upstreams_thread_that_comes_second_does_not_deadlock(
     run = await read_config(ours, "t")
     async with paused_before(db, _ext_sql.REWIND_HOLD_SQL) as (rewinder, arrived, go):
         rewind = asyncio.create_task(arewind_thread(rewinder, config("t", "c02")))
-        await arrived.wait()
+        await until_paused(rewind, arrived)
         put = asyncio.create_task(put_step(ours, run, 4, step_value(4)))
         await wait_for_lock(db, marker="opc_patching_off")  # the put
         go.set()

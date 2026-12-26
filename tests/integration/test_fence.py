@@ -46,6 +46,7 @@ from ._lifecycle import (
     put_checkpoint,
     read_config,
     root_ids,
+    until_paused,
     user_message,
     wait_for_lock,
 )
@@ -981,8 +982,7 @@ async def test_a_run_whose_writes_give_an_upstream_thread_its_head_row_first_is_
         run = asyncio.create_task(
             builder.compile(checkpointer=ours).ainvoke(user_message("o"), config("t"))
         )
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()  # the run's first put, not yet sent
+        await until_paused(run, arrived)  # the run's first put, not yet sent
         await held.reached()  # a write holds the new head row, not committed
         go.set()
         # the put, past its snapshot, waits on that row: `moved AS` is only in a put

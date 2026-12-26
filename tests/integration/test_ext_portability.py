@@ -57,6 +57,7 @@ from ._lifecycle import (
     read_config,
     root_ids,
     run_turns,
+    until_paused,
 )
 from .conftest import (
     _Chat,
@@ -293,8 +294,7 @@ async def test_an_export_reads_one_snapshot(
     await put_checkpoint(ours, config("t"), "01", ["old"])
     async with paused_before(db, ext_sql.EXPORT_BLOBS_SQL) as (exporter, arrived, go):
         export = asyncio.create_task(aexport_thread(exporter, "t"))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()  # the checkpoints are read
+        await until_paused(export, arrived)  # the checkpoints are read
         await put_checkpoint(ours, config("t", "01"), "02", ["new"])
         go.set()
         bundle = await export

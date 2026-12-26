@@ -911,6 +911,17 @@ async def paused_before(
         yield saver, arrived, go
 
 
+async def until_paused(task: asyncio.Task[Any], arrived: asyncio.Event) -> None:
+    """``task`` is at its paused statement; one that ended first raises its error."""
+    waiting = asyncio.create_task(arrived.wait())
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        await asyncio.wait([task, waiting], return_when=asyncio.FIRST_COMPLETED)
+    waiting.cancel()
+    if task.done():
+        task.result()
+    assert arrived.is_set()
+
+
 def id_versioned_checkpoint(checkpoint_id: str, value: Any = None) -> Checkpoint:
     if value is None:
         return new_checkpoint(checkpoint_id, {}, {})
