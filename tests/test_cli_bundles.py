@@ -12,7 +12,6 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import psycopg
@@ -26,6 +25,7 @@ from open_postgres_checkpointer.ext import (
     ThreadExport,
 )
 
+from .conftest import opens
 from .test_ext_bundle_stream import (
     BLOB_FIELDS,
     CHECKPOINT,
@@ -255,10 +255,6 @@ def exported(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     function called."""
     chunks: list[Any] = [b"first-", b"last"]
 
-    @asynccontextmanager
-    async def no_database(*_a: Any, **_kw: Any) -> AsyncGenerator[None]:
-        yield
-
     async def stream(_saver: Any, _thread_id: str) -> AsyncGenerator[bytes]:
         for chunk in chunks:
             if isinstance(chunk, BaseException):
@@ -268,10 +264,7 @@ def exported(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
                 continue
             yield chunk
 
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        no_database,
-    )
+    opens(monkeypatch)
     monkeypatch.setattr(
         "open_postgres_checkpointer.ext.portability.aexport_thread_stream", stream
     )
@@ -418,6 +411,7 @@ def test_help_lists_the_commands_and_import_warns_about_trust(
     assert "only from a trusted source" in " ".join(capsys.readouterr().out.split())
 
 
+@pytest.mark.usefixtures("no_connection")
 @pytest.mark.parametrize(
     "bad",
     [
@@ -431,15 +425,8 @@ def test_help_lists_the_commands_and_import_warns_about_trust(
     ],
 )
 def test_archive_refuses_bad_arguments_before_connecting(
-    bad: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    bad: list[str], tmp_path: Path
 ) -> None:
-    def refuse(*_a: Any, **_kw: Any) -> None:
-        pytest.fail("the CLI opened a connection")
-
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        refuse,
-    )
     with pytest.raises(SystemExit) as exited:
         cli_module.main(["archive", "--output-dir", str(tmp_path), *bad])
     assert exited.value.code == 2

@@ -10,7 +10,6 @@ import os
 import subprocess
 import sys
 from contextlib import (
-    asynccontextmanager,
     contextmanager,
     redirect_stderr,
     redirect_stdout,
@@ -35,8 +34,10 @@ from open_postgres_checkpointer import compact as compact_module
 from open_postgres_checkpointer import rehydrate as rehydrate_module
 from open_postgres_checkpointer.ext import SeedReport
 
+from .conftest import opens
+
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator
+    from collections.abc import Generator
 
 
 # ── Duration parsing ────────────────────────────────────────────────────────────────────
@@ -141,34 +142,22 @@ def test_cli_help_and_version(capsys: pytest.CaptureFixture[str]) -> None:
 def test_cli_setup_defaults_json_and_prepare_threshold(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    calls: list[dict[str, Any]] = []
-
     class _FakeSaver:
+        setup_called = False
+
         async def setup(self) -> None:
-            calls[-1]["setup_called"] = True
+            self.setup_called = True
 
-    @asynccontextmanager
-    async def fake_from_conn_string(
-        conn_string: str, **kwargs: Any
-    ) -> AsyncGenerator[_FakeSaver]:
-        calls.append({"conn_string": conn_string, "kwargs": kwargs})
-        yield _FakeSaver()
-
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        fake_from_conn_string,
-    )
+    saver = _FakeSaver()
+    calls = opens(monkeypatch, saver)
 
     # Default: no conninfo (PG* env), human-readable output
     cli_module.main(["setup"])
     out = capsys.readouterr().out
     assert f"checkpoint_migrations={_migrations.HEAD}" in out
     assert f"opc_migrations={_migrations.OPC_HEAD}" in out
-    assert calls[-1] == {
-        "conn_string": "",
-        "kwargs": {"min_size": 1, "max_size": 1, "conn_kwargs": None},
-        "setup_called": True,
-    }
+    assert calls[-1] == ("", {"min_size": 1, "max_size": 1, "conn_kwargs": None})
+    assert saver.setup_called
 
     # Explicit conninfo + --prepare-threshold none + --json
     cli_module.main(["setup", "dbname=app", "--prepare-threshold", "none", "--json"])
@@ -178,14 +167,14 @@ def test_cli_setup_defaults_json_and_prepare_threshold(
         "checkpoint_migrations_head": _migrations.HEAD,
         "opc_migrations_head": _migrations.OPC_HEAD,
     }
-    assert calls[-1]["conn_string"] == "dbname=app"
-    assert calls[-1]["kwargs"]["conn_kwargs"] == {"prepare_threshold": None}
+    assert calls[-1][0] == "dbname=app"
+    assert calls[-1][1]["conn_kwargs"] == {"prepare_threshold": None}
 
     # Numeric --prepare-threshold and flags before positional conninfo
     cli_module.main(["setup", "--prepare-threshold", "5", "dbname=other"])
     capsys.readouterr()
-    assert calls[-1]["conn_string"] == "dbname=other"
-    assert calls[-1]["kwargs"]["conn_kwargs"] == {"prepare_threshold": 5}
+    assert calls[-1][0] == "dbname=other"
+    assert calls[-1][1]["conn_kwargs"] == {"prepare_threshold": 5}
 
 
 def test_cli_setup_rejects_bad_prepare_threshold() -> None:
@@ -202,14 +191,7 @@ def test_cli_setup_errors_warnings_and_interrupt(
         async def setup(self) -> None:
             _migrations._log.warning("lock busy, retrying")
 
-    @asynccontextmanager
-    async def warn_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_WarnSaver]:
-        yield _WarnSaver()
-
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        warn_from_conn_string,
-    )
+    opens(monkeypatch, _WarnSaver())
     cli_module.main(["setup"])
     assert "opc setup: lock busy, retrying" in capsys.readouterr().err
 
@@ -218,18 +200,7 @@ def test_cli_setup_errors_warnings_and_interrupt(
         (psycopg.OperationalError("connection refused"), 1),
         (KeyboardInterrupt(), 130),
     ):
-
-        @asynccontextmanager
-        async def fail_from_conn_string(
-            *_a: Any, _exc: BaseException = exc, **_kw: Any
-        ) -> AsyncGenerator[Any]:
-            raise _exc
-            yield  # pragma: no cover
-
-        monkeypatch.setattr(
-            "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-            fail_from_conn_string,
-        )
+        opens(monkeypatch, error=exc)
         with pytest.raises(SystemExit) as exited:
             cli_module.main(["setup", "dbname=x"])
         assert exited.value.code == expected_rc
@@ -244,7 +215,6 @@ def test_cli_sweep_loops_batches_respects_max_threads_and_formats_output(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     batch_calls: list[tuple[timedelta, int, bool]] = []
-    conn_calls: list[dict[str, Any]] = []
     responses: list[SweepReport] = [
         SweepReport(swept=3, skipped=1, failed=0, more=True),
         SweepReport(swept=2, skipped=0, failed=1, more=True),
@@ -263,17 +233,7 @@ def test_cli_sweep_loops_batches_respects_max_threads_and_formats_output(
             batch_calls.append((idle_for, max_threads, dry_run))
             return responses.pop(0)
 
-    @asynccontextmanager
-    async def fake_from_conn_string(
-        conn_string: str, **kwargs: Any
-    ) -> AsyncGenerator[_FakeSaver]:
-        conn_calls.append({"conn_string": conn_string, "kwargs": kwargs})
-        yield _FakeSaver()
-
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        fake_from_conn_string,
-    )
+    conn_calls = opens(monkeypatch, _FakeSaver())
 
     cli_module.main(
         [
@@ -302,8 +262,8 @@ def test_cli_sweep_loops_batches_respects_max_threads_and_formats_output(
         (timedelta(days=1, hours=12), 4, False),
         (timedelta(days=1, hours=12), 4, False),
     ]
-    assert conn_calls[-1]["conn_string"] == "dbname=app"
-    assert conn_calls[-1]["kwargs"]["conn_kwargs"] == {"prepare_threshold": None}
+    assert conn_calls[-1][0] == "dbname=app"
+    assert conn_calls[-1][1]["conn_kwargs"] == {"prepare_threshold": None}
 
     # Bounded by --max-threads: last batch shrinks to remaining budget and stops with more=True
     batch_calls.clear()
@@ -346,14 +306,7 @@ def test_cli_sweep_dry_run_stops_at_its_bound(
             skip = skipped.pop(0) if skipped else 0
             return SweepReport(max_threads - skip, skipped=skip, failed=0, more=True)
 
-    @asynccontextmanager
-    async def fake_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_FakeSaver]:
-        yield _FakeSaver()
-
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        fake_from_conn_string,
-    )
+    opens(monkeypatch, _FakeSaver())
 
     cli_module.main(
         ["sweep", "--older-than", "7d", "--max-threads", "50", "--dry-run", "--json"]
@@ -394,14 +347,7 @@ def test_cli_sweep_goes_on_past_a_batch_that_deletes_nothing(
             passed.append(left_alone)
             return responses.pop(0)
 
-    @asynccontextmanager
-    async def fake_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_FakeSaver]:
-        yield _FakeSaver()
-
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        fake_from_conn_string,
-    )
+    opens(monkeypatch, _FakeSaver())
 
     cli_module.main(["sweep", "--older-than", "1h", "--batch-size", "2", "--json"])
     payload = json.loads(capsys.readouterr().out)
@@ -433,19 +379,6 @@ def test_cli_sweep_validates_arguments() -> None:
 
 
 # ── opc sweep --filter, opc thin, opc delete ────────────────────────────────────────────
-
-
-@pytest.fixture
-def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail the test when the CLI goes as far as opening the database."""
-
-    def refuse(*_a: Any, **_kw: Any) -> None:
-        pytest.fail("the CLI opened a connection")
-
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        refuse,
-    )
 
 
 @pytest.mark.usefixtures("no_connection")
@@ -620,15 +553,8 @@ def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
             ran_on.append(asyncio.get_running_loop())
             return SweepReport(0, 0, 0, False)
 
-    @asynccontextmanager
-    async def ok_from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[_LoopSaver]:
-        yield _LoopSaver()
-
     monkeypatch.setattr(cli_module._connection, "new_event_loop", factory)
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        ok_from_conn_string,
-    )
+    opens(monkeypatch, _LoopSaver())
 
     cli_module.main(["sweep", "--older-than", "1h"])
     assert ran_on == made
@@ -638,18 +564,7 @@ def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
         (psycopg.OperationalError("down"), 1, "opc sweep: down"),
         (KeyboardInterrupt(), 130, "opc sweep: interrupted"),
     ):
-
-        @asynccontextmanager
-        async def fail_from_conn_string(
-            *_a: Any, _exc: BaseException = exc, **_kw: Any
-        ) -> AsyncGenerator[Any]:
-            raise _exc
-            yield  # pragma: no cover
-
-        monkeypatch.setattr(
-            "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-            fail_from_conn_string,
-        )
+        opens(monkeypatch, error=exc)
         with pytest.raises(SystemExit) as exited:
             cli_module.main(["sweep", "--older-than", "1h"])
         assert exited.value.code == expected_rc
@@ -763,15 +678,8 @@ def test_cli_seed_heads_goes_on_from_the_last_thread_up_to_max_threads(
         took = tuple(left[:max_threads])
         return SeedReport(took, len(left) > max_threads, took[-1] if took else None)
 
-    @asynccontextmanager
-    async def from_conn_string(*_a: Any, **_kw: Any) -> AsyncGenerator[None]:
-        yield None
-
     monkeypatch.setattr("open_postgres_checkpointer.ext.aseed_thread_heads", seed)
-    monkeypatch.setattr(
-        "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string",
-        from_conn_string,
-    )
+    opens(monkeypatch)
     cli_module.main(["seed-heads", *arguments, "--json"])
     assert made == calls
     summary = json.loads(capsys.readouterr().out)

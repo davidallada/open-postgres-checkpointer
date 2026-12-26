@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,7 +18,7 @@ from open_postgres_checkpointer._connection import new_event_loop
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 
 if sys.platform == "win32":
 
@@ -52,6 +53,44 @@ def no_collector() -> Generator[None]:
     gc.disable()
     yield
     gc.enable()
+
+
+_FROM_CONN_STRING = (
+    "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string"
+)
+
+
+def opens(
+    monkeypatch: pytest.MonkeyPatch,
+    saver: object = None,
+    *,
+    error: BaseException | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Make ``from_conn_string`` yield ``saver``, or raise ``error``, without connecting.
+    Returns the connection string and keywords of each call."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    @asynccontextmanager
+    async def from_conn_string(
+        conn_string: str, **kwargs: Any
+    ) -> AsyncGenerator[object]:
+        calls.append((conn_string, kwargs))
+        if error is not None:
+            raise error
+        yield saver
+
+    monkeypatch.setattr(_FROM_CONN_STRING, from_conn_string)
+    return calls
+
+
+@pytest.fixture
+def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test when the CLI goes as far as opening the database."""
+
+    def refuse(*_a: Any, **_kw: Any) -> None:
+        pytest.fail("the CLI opened a connection")
+
+    monkeypatch.setattr(_FROM_CONN_STRING, refuse)
 
 
 def _waits_for_a_call(thread_id: int) -> bool:
