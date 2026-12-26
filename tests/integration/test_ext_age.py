@@ -42,10 +42,10 @@ from ._lifecycle import (
 from .conftest import (
     UpstreamWrittenDb,
     _Chat,
-    _chat_graph,
     _DeltaChat,
     _subgraph_graph,
     counted_saver,
+    own_history_graph,
 )
 
 if TYPE_CHECKING:
@@ -55,15 +55,6 @@ pytestmark = pytest.mark.integration
 
 _Key = tuple[str, str]  # (checkpoint_ns, checkpoint_id)
 _MONTH = timedelta(days=30)
-
-
-def _own_history_graph(schema: type[Any]) -> Any:
-    """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
-    g: Any = StateGraph(_Chat)
-    g.add_node("child", _chat_graph(schema).compile(checkpointer=True))
-    g.add_edge(START, "child")
-    g.add_edge("child", END)
-    return g
 
 
 async def _ask(state: dict[str, Any]) -> dict[str, list[AIMessage]]:
@@ -96,8 +87,8 @@ _GRAPHS: dict[str, Any] = {
     "plain": big_graph(delta=False),
     "delta": big_graph(),
     "calls": _subgraph_graph(),
-    "own-history": _own_history_graph(_Chat),
-    "own-delta-history": _own_history_graph(_DeltaChat),
+    "own-history": own_history_graph(_Chat),
+    "own-delta-history": own_history_graph(_DeltaChat),
 }
 
 
@@ -272,7 +263,7 @@ async def test_a_subgraph_with_its_own_history_replays_from_the_first_kept_root(
 ) -> None:
     """The cut falls between two turns. A run from the third turn's first checkpoint needs
     the subgraph's state from the second turn, which is old and not among its latest."""
-    app = _own_history_graph(_Chat).compile(checkpointer=ours)
+    app = own_history_graph(_Chat).compile(checkpointer=ours)
     await run_turns(app, "t", 4, run_id="run")
     before = await read_back(ours, "t")
     first_kept = min(

@@ -67,7 +67,9 @@ from .conftest import (
     _chat_graph,
     _DeltaChat,
     _interrupt_graph,
+    _nothing,
     checkpoint_key,
+    with_child,
 )
 
 if TYPE_CHECKING:
@@ -78,27 +80,6 @@ if TYPE_CHECKING:
     from .conftest import UpstreamWrittenDb
 
 pytestmark = pytest.mark.integration
-
-
-def _nothing(_state: dict[str, Any]) -> dict[str, Any]:
-    return {}
-
-
-def _with_child(
-    child: Any, *, schema: type[Any] = _Chat, **compile_args: Any
-) -> Callable[[], Any]:
-    """A graph whose second step calls the subgraph ``child``."""
-
-    def build() -> Any:
-        g: Any = StateGraph(schema)
-        g.add_node("before", _nothing)
-        g.add_node("child", child.compile(**compile_args))
-        g.add_edge(START, "before")
-        g.add_edge("before", "child")
-        g.add_edge("child", END)
-        return g
-
-    return build
 
 
 def _dispatch(state: dict[str, Any]) -> list[Send]:
@@ -136,9 +117,9 @@ GRAPHS = {
     "delta": lambda: big_graph(delta=True),
     "fan-out": _fan_out(_Chat),
     "fan-out-delta": _fan_out(_DeltaChat),
-    "subgraph-call": _with_child(_chat_graph(_Chat)),
-    "own-history-subgraph": _with_child(_chat_graph(_Chat), checkpointer=True),
-    "own-history-delta-subgraph": _with_child(
+    "subgraph-call": lambda: with_child(_chat_graph(_Chat)),
+    "own-history-subgraph": lambda: with_child(_chat_graph(_Chat), checkpointer=True),
+    "own-history-delta-subgraph": lambda: with_child(
         _chat_graph(_DeltaChat), schema=_DeltaChat, checkpointer=True
     ),
 }
@@ -354,7 +335,7 @@ async def test_an_answered_interrupt_asks_again_and_takes_another_answer(
     graph.add_edge("ask", END)
     if nested:
         own: dict[str, Any] = {"checkpointer": True} if nested != 1 else {}
-        graph = _with_child(graph, **own)()
+        graph = with_child(graph, **own)
     app = graph.compile(checkpointer=ours)
     await app.ainvoke(user_message("hi"), config("t"), durability=durability)
     asked = await newest_root_id(db, "t")
@@ -1074,7 +1055,7 @@ async def _going_on(app: Any, uri: str, thread: str) -> dict[str, tuple[Any, Any
     "build",
     [
         lambda: _titled_graph(_Logged),  # one can be whole where the other is cut
-        _with_child(_titled_graph(), checkpointer=True),
+        lambda: with_child(_titled_graph(), checkpointer=True),
     ],
     ids=["two-channels", "own-history-subgraph"],
 )

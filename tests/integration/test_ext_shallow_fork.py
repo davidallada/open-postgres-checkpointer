@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import TASKS
-from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
@@ -38,6 +37,7 @@ from .conftest import (
     _chat_graph,
     _DeltaChat,
     _interrupt_graph,
+    with_child,
     without_token,
 )
 
@@ -49,24 +49,9 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-def _nothing(_state: dict[str, Any]) -> dict[str, Any]:
-    return {}
-
-
-def _with_child(child: Any, **compile_args: Any) -> Any:
-    """A parent graph that calls the subgraph ``child`` in its second step."""
-    g: Any = StateGraph(_Chat)
-    g.add_node("before", _nothing)
-    g.add_node("child", child.compile(**compile_args))
-    g.add_edge(START, "before")
-    g.add_edge("before", "child")
-    g.add_edge("child", END)
-    return g
-
-
 def _own_history_graph(schema: type[Any] = _Chat) -> Any:
     """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
-    return _with_child(_chat_graph(schema), checkpointer=True)
+    return with_child(_chat_graph(schema), checkpointer=True)
 
 
 async def _head_id(saver: AsyncOpenPostgresCheckpointer, thread: str) -> str:
@@ -130,7 +115,7 @@ async def test_a_run_goes_on_from_a_shallow_fork_as_from_a_full_one(
 async def test_a_shallow_fork_at_an_interrupted_subgraph_resumes_inside_it(
     saver: AsyncOpenPostgresCheckpointer, db: str, durability: str
 ) -> None:
-    app = _with_child(_interrupt_graph()).compile(checkpointer=saver)
+    app = with_child(_interrupt_graph()).compile(checkpointer=saver)
     for step in (user_message("first"), Command(resume="yes"), user_message("second")):
         await app.ainvoke(step, config("src"), durability=durability)
     at = await _head_id(saver, "src")

@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
-from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -48,21 +47,18 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph, without_token
+from .conftest import (
+    _Chat,
+    _DeltaChat,
+    _subgraph_graph,
+    own_history_graph,
+    without_token,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
 pytestmark = pytest.mark.integration
-
-
-def _own_history_graph(schema: type[Any]) -> Any:
-    """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
-    g: Any = StateGraph(_Chat)
-    g.add_node("child", _chat_graph(schema).compile(checkpointer=True))
-    g.add_edge(START, "child")
-    g.add_edge("child", END)
-    return g
 
 
 async def _latest_big(
@@ -479,7 +475,7 @@ async def _namespaces(saver: AsyncOpenPostgresCheckpointer, thread: str) -> set[
 async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    app = _own_history_graph(_Chat).compile(checkpointer=saver)
+    app = own_history_graph(_Chat).compile(checkpointer=saver)
     await run_turns(app, "src", 2)
     at_fork = await read_back(saver, "src")
     head = await saver.aget_tuple(config("src"))
@@ -500,7 +496,7 @@ async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
 async def test_afork_thread_copies_own_history_subgraph_written_at_exit(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    app = _own_history_graph(_Chat).compile(checkpointer=saver)
+    app = own_history_graph(_Chat).compile(checkpointer=saver)
     await _run_exit_turns(app, "src", 2)
     at_fork = await read_back(saver, "src")
     head = await saver.aget_tuple(config("src"))
@@ -521,7 +517,7 @@ async def test_afork_thread_copies_own_history_subgraph_written_at_exit(
 async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
+    app = own_history_graph(_DeltaChat).compile(checkpointer=saver)
     await _run_exit_turns(app, "src", 2)
     at_fork = await read_back(saver, "src")
     head = await saver.aget_tuple(config("src"))
@@ -543,7 +539,7 @@ async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
 async def test_afork_thread_copies_subgraph_ancestors_outside_the_root_lineage(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
+    app = own_history_graph(_DeltaChat).compile(checkpointer=saver)
     await run_turns(app, "src", 1)
     first_turn_end = await saver.aget_tuple(config("src"))
     assert first_turn_end is not None
