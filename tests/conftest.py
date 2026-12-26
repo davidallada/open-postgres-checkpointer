@@ -8,10 +8,11 @@ import signal
 import sys
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 from open_postgres_checkpointer._connection import new_event_loop
 
 if TYPE_CHECKING:
@@ -100,3 +101,12 @@ class OpenPool:
 
     closed = False
     name = "stub-pool"
+
+    def connection(self) -> Any:
+        msg = "no statement may be sent"
+        raise AssertionError(msg)
+
+
+def stub_saver(**kwargs: Any) -> AsyncOpenPostgresCheckpointer:
+    """A saver on an ``OpenPool``: a call that would send a statement fails."""
+    return AsyncOpenPostgresCheckpointer(cast("Any", OpenPool()), **kwargs)

@@ -24,7 +24,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, CheckpointerError
 from open_postgres_checkpointer._connection import new_event_loop
 
-from .conftest import OpenPool
+from .conftest import stub_saver
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Generator
@@ -55,10 +55,6 @@ def _instead(name: str) -> str:
     return rf"forever: await {name}\(\) there"
 
 
-def _saver() -> AsyncOpenPostgresCheckpointer:
-    return AsyncOpenPostgresCheckpointer(cast("Any", OpenPool()))
-
-
 @contextmanager
 def _saver_on_a_loop() -> Generator[
     tuple[AsyncOpenPostgresCheckpointer, asyncio.AbstractEventLoop]
@@ -70,7 +66,7 @@ def _saver_on_a_loop() -> Generator[
     runner.start()
 
     async def build() -> AsyncOpenPostgresCheckpointer:
-        return _saver()
+        return stub_saver()
 
     saver = asyncio.run_coroutine_threadsafe(build(), loop).result(timeout=10)
     try:
@@ -101,7 +97,7 @@ def _answers(
 async def test_a_call_on_the_loops_own_thread_names_the_method_to_await(
     name: str,
 ) -> None:
-    async with _saver() as saver:
+    async with stub_saver() as saver:
         with pytest.raises(CheckpointerError, match=_instead(name)):
             _CALLS[name](saver)
 
@@ -111,7 +107,7 @@ async def test_a_saver_first_called_on_a_loops_thread_names_the_method_to_await(
 ):
     """Built outside any loop, it does not know this one yet; waiting here would hang all
     the same."""
-    saver = await asyncio.to_thread(_saver)
+    saver = await asyncio.to_thread(stub_saver)
     with pytest.raises(CheckpointerError, match=r"await aget_tuple\(\)"):
         saver.get_tuple(_CONFIG)
     await saver.aclose()
@@ -119,7 +115,7 @@ async def test_a_saver_first_called_on_a_loops_thread_names_the_method_to_await(
 
 @each_method
 def test_a_saver_that_has_seen_no_loop_says_so(name: str) -> None:
-    saver = _saver()
+    saver = stub_saver()
     with pytest.raises(CheckpointerError, match="there was none yet"):
         _CALLS[name](saver)
     asyncio.run(saver.aclose())
@@ -131,7 +127,7 @@ def test_a_saver_whose_loop_ended_says_so(name: str, *, closed: bool) -> None:
     loop = new_event_loop()
 
     async def build() -> AsyncOpenPostgresCheckpointer:
-        return _saver()
+        return stub_saver()
 
     saver = loop.run_until_complete(build())
     if closed:
@@ -149,7 +145,7 @@ async def test_a_saver_built_outside_a_loop_takes_the_one_it_is_used_on(
         return asyncio.get_running_loop()
 
     _answers(monkeypatch, answer)
-    saver = await asyncio.to_thread(_saver)
+    saver = await asyncio.to_thread(stub_saver)
     async with saver:
         used_on = await asyncio.to_thread(saver.get_tuple, _CONFIG)
     assert used_on is asyncio.get_running_loop()
@@ -162,7 +158,7 @@ def test_a_saver_whose_first_loop_closed_takes_the_next_one(
         return asyncio.get_running_loop()
 
     async def build() -> AsyncOpenPostgresCheckpointer:
-        return _saver()
+        return stub_saver()
 
     async def use(saver: AsyncOpenPostgresCheckpointer) -> None:
         async with saver:
@@ -208,10 +204,7 @@ async def test_an_allowlist_clone_made_before_the_first_async_call_has_the_loop(
     monkeypatch.setattr(AsyncOpenPostgresCheckpointer, "aget_tuple", aget_tuple)
 
     def build() -> tuple[AsyncOpenPostgresCheckpointer, AsyncOpenPostgresCheckpointer]:
-        saver = AsyncOpenPostgresCheckpointer(
-            cast("Any", OpenPool()),
-            serde=JsonPlusSerializer(allowed_msgpack_modules=None),
-        )
+        saver = stub_saver(serde=JsonPlusSerializer(allowed_msgpack_modules=None))
         clone = saver.with_allowlist({(_Item.__module__, _Item.__qualname__)})
         return saver, cast("AsyncOpenPostgresCheckpointer", clone)
 
@@ -407,7 +400,7 @@ async def test_closing_does_not_wait_for_a_thread_that_a_call_holds(
 
     _answers(monkeypatch, blocked)
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
-    saver = _saver()
+    saver = stub_saver()
     call = asyncio.create_task(asyncio.to_thread(saver.get_tuple, _CONFIG))
     try:
         async with asyncio.timeout(10):  # a hang guard, not a latency claim
@@ -437,7 +430,7 @@ async def test_the_callers_contextvars_reach_the_call(
         key.set(tenant)
         return saver.get_tuple(_CONFIG), next(saver.list(_CONFIG))
 
-    async with _saver() as saver:
+    async with stub_saver() as saver:
         seen = await asyncio.gather(
             *(asyncio.to_thread(as_tenant, tenant) for tenant in "abc")
         )
@@ -453,7 +446,7 @@ async def test_a_codec_thread_that_cannot_start_fails_only_that_call(
     def start(_self: threading.Thread) -> None:
         raise RuntimeError("can't start new thread")
 
-    async with _saver() as saver:
+    async with stub_saver() as saver:
         with monkeypatch.context() as m:
             m.setattr(threading.Thread, "start", start)
             with pytest.raises(RuntimeError, match="can't start"):
@@ -522,7 +515,7 @@ def test_a_call_on_the_thread_of_a_newer_loop_names_the_method_to_await(
     """The saver knows only its first loop, which has ended."""
 
     async def build() -> AsyncOpenPostgresCheckpointer:
-        return _saver()
+        return stub_saver()
 
     saver = asyncio.run(build())
 
@@ -540,7 +533,7 @@ async def test_a_list_collected_on_the_loops_thread_is_closed_without_waiting(
     """Garbage collection runs on whichever thread allocates, so mostly on the loop's.
     Waiting there for the loop to close the generator would hang the application."""
     _, closed = _listing(monkeypatch, page=1)
-    async with _saver() as saver:
+    async with stub_saver() as saver:
 
         def abandon() -> weakref.ref[object]:
             items = saver.list(_CONFIG)

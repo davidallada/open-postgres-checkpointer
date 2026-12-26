@@ -3,24 +3,18 @@
 from __future__ import annotations
 
 import pickle
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde import types as serde_types
 
-from open_postgres_checkpointer import (
-    AsyncOpenPostgresCheckpointer,
-    CheckpointerError,
-    aio,
-)
+from open_postgres_checkpointer import CheckpointerError, aio
 
-from .conftest import OpenPool
+from .conftest import stub_saver
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
-    from psycopg import AsyncConnection
-    from psycopg_pool import AsyncConnectionPool
 
 
 class PickleSerde:
@@ -57,8 +51,7 @@ async def test_a_put_refuses_a_transcript_before_it_sends_a_statement(
     checkpoint["channel_values"] = {"messages": value}
     checkpoint["channel_versions"] = {"messages": "1"}
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
-    async with AsyncOpenPostgresCheckpointer(pool, serde=PickleSerde()) as saver:
+    async with stub_saver(serde=PickleSerde()) as saver:
         # a put that got as far as a statement fails on the pool instead
         with pytest.raises(
             CheckpointerError, match="'messages' is a TranscriptChannel"

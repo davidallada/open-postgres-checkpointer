@@ -22,7 +22,7 @@ from open_postgres_checkpointer import (
     PoolConfigError,
 )
 
-from .conftest import OpenPool
+from .conftest import OpenPool, stub_saver
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -123,9 +123,8 @@ async def test_aclose_is_idempotent_and_safe_with_allowlist_clones() -> None:
 async def test_with_allowlist_clones_share_patching_off_and_migrations_checked() -> (
     None
 ):
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
-    async with AsyncOpenPostgresCheckpointer(pool, serde=strict) as saver:
+    async with stub_saver(serde=strict) as saver:
         clone_a = cast(
             "AsyncOpenPostgresCheckpointer",
             saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
@@ -152,14 +151,13 @@ async def test_with_allowlist_clones_share_patching_off_and_migrations_checked()
 async def test_aprune_deduplicates_thread_ids_preserving_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     seen: list[str] = []
 
     async def fake_retain(thread_id: str, _policy: object) -> int:
         seen.append(thread_id)
         return 0
 
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         monkeypatch.setattr(saver, "_retain", fake_retain)
         await saver.aprune(["t1", "t2", "t1", "t3", "t2"])
 
@@ -171,8 +169,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
 ) -> None:
     from open_postgres_checkpointer import _patch
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         serde = saver.serde
         base_items = [f"turn-{i}: payload-{i * 7919}" for i in range(200)]
         base_typ, base_raw = serde.dumps_typed(base_items)
@@ -674,11 +671,9 @@ def test_a_bare_connection_is_refused_at_construction() -> None:
 async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None:
     import gc
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
-
     # An owning saver dropped without closing emits ResourceWarning.
     def _drop_unclosed() -> None:
-        saver = AsyncOpenPostgresCheckpointer(pool)
+        saver = stub_saver()
         del saver
         gc.collect()
 
@@ -687,7 +682,7 @@ async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None
 
     # A closed saver and its with_allowlist() clones emit no ResourceWarning.
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
-    async with AsyncOpenPostgresCheckpointer(pool, serde=strict) as owned:
+    async with stub_saver(serde=strict) as owned:
         clone = owned.with_allowlist({(_Item.__module__, _Item.__qualname__)})
         assert clone is not owned
         del clone
@@ -701,12 +696,11 @@ async def test_a_clone_keeps_its_owner_until_both_are_gone(depth: int) -> None:
     import warnings
     import weakref
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
     allow = [{(_Item.__module__, _Item.__qualname__)}, {("builtins", "complex")}]
 
     def only_the_clone() -> tuple[Any, weakref.ref[Any]]:
-        owner = AsyncOpenPostgresCheckpointer(pool, serde=strict)
+        owner = stub_saver(serde=strict)
         clone: Any = owner
         for extra in allow[:depth]:
             previous, clone = clone, clone.with_allowlist(extra)

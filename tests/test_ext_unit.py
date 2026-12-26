@@ -7,12 +7,12 @@ import hashlib
 import subprocess
 import sys
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
 import pytest
 
 import open_postgres_checkpointer
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, ext
+from open_postgres_checkpointer import ext
 from open_postgres_checkpointer.ext import (
     EXPORT_FORMAT_VERSION,
     ExportedBlob,
@@ -36,18 +36,7 @@ from open_postgres_checkpointer.ext import (
 )
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
-if TYPE_CHECKING:
-    from psycopg import AsyncConnection
-    from psycopg_pool import AsyncConnectionPool
-
-
-class _ClosedTrapPool:
-    closed = False
-    name = "trap"
-
-    def connection(self) -> Any:
-        msg = "pool should not be touched for empty inputs"
-        raise AssertionError(msg)
+from .conftest import stub_saver
 
 
 def test_importing_ext_loads_none_of_its_modules() -> None:
@@ -161,24 +150,21 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
 
 
 async def test_aget_latest_tuples_validates_and_short_circuits_empty() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(TypeError, match="not a str"):
             await aget_latest_tuples(saver, "thread-1")
         assert await aget_latest_tuples(saver, []) == {}
 
 
 async def test_aget_thread_usage_validates_and_short_circuits_empty() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(TypeError, match="not a str"):
             await aget_thread_usage(saver, "thread-1")
         assert await aget_thread_usage(saver, []) == []
 
 
 async def test_aget_thread_statuses_validates_and_short_circuits_empty() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(TypeError, match="not a str"):
             await aget_thread_statuses(saver, "thread-1")
         assert await aget_thread_statuses(saver, []) == {}
@@ -191,8 +177,7 @@ async def test_aget_thread_statuses_validates_and_short_circuits_empty() -> None
 async def test_alist_interrupted_threads_refuses_a_before_that_is_no_cursor(
     configurable: Any,
 ) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match="before must be"):
             _ = [
                 t
@@ -203,8 +188,7 @@ async def test_alist_interrupted_threads_refuses_a_before_that_is_no_cursor(
 
 
 async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(TypeError, match="not a str"):
             await aget_channel_values(
                 saver, {"configurable": {"thread_id": "t"}}, "messages"
@@ -216,8 +200,7 @@ async def test_aget_channel_values_validates_and_short_circuits_empty() -> None:
 
 
 async def test_aget_latest_channel_values_validates_and_short_circuits_empty() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(TypeError, match=r"thread_ids must be .* not a str"):
             await aget_latest_channel_values(saver, "t", ["messages"])
         with pytest.raises(TypeError, match=r"channels must be .* not a str"):
@@ -244,8 +227,7 @@ def test_the_default_fork_statement_is_the_one_released_in_1_4_0() -> None:
 async def test_asweep_thin_refuses_arguments_before_reading_anything(
     idle_for: timedelta, keep_last: int, max_threads: int, message: str
 ) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match=message):
             await asweep_thin(
                 saver, idle_for, keep_last=keep_last, max_threads=max_threads
@@ -253,8 +235,7 @@ async def test_asweep_thin_refuses_arguments_before_reading_anything(
 
 
 async def test_aprune_older_than_refuses_arguments_before_reading_anything() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(TypeError, match="not a str"):
             await aprune_older_than(saver, "t", timedelta(days=1))
         with pytest.raises(ValueError, match="age must be non-negative"):
@@ -274,8 +255,7 @@ async def test_aprune_older_than_refuses_arguments_before_reading_anything() -> 
 async def test_adelete_threads_matching_refuses_arguments_before_reading_anything(
     filter_: dict[str, Any], max_threads: int, message: str
 ) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match=message):
             await adelete_threads_matching(saver, filter_, max_threads=max_threads)
 
@@ -291,15 +271,13 @@ async def test_adelete_threads_matching_refuses_arguments_before_reading_anythin
 async def test_asweep_older_than_refuses_arguments_before_reading_anything(
     age: timedelta, kwargs: dict[str, Any], message: str
 ) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match=message):
             await asweep_older_than(saver, age, **kwargs)
 
 
 async def test_aget_channel_history_validates_limit() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match="limit must be non-negative"):
             _ = [
                 x
@@ -316,8 +294,7 @@ async def test_aget_channel_history_validates_limit() -> None:
 
 
 async def test_aget_checkpoint_at_refuses_a_naive_datetime() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match="must have a time zone"):
             _ = await aget_checkpoint_at(
                 saver,
@@ -397,7 +374,6 @@ def test_thread_export_from_bytes_damaged_bundle_raises_value_error(
 
 
 async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
     bad_blob = ThreadExport(
         format_version=EXPORT_FORMAT_VERSION,
         thread_id="t",
@@ -412,7 +388,7 @@ async def test_aimport_thread_rejects_opc_encoded_bundle_before_db() -> None:
         blobs=(),
         writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "opc:zstd:msgpack", b"x"),),
     )
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match="non-portable encoding"):
             await aimport_thread(saver, bad_blob)
         with pytest.raises(ValueError, match="non-portable encoding"):
@@ -423,7 +399,6 @@ async def test_aimport_thread_names_a_value_too_large_for_a_statement_before_db(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(portability, "_VALUE_LIMIT", 2)
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
     big_blob = ThreadExport(
         format_version=EXPORT_FORMAT_VERSION,
         thread_id="t",
@@ -441,7 +416,7 @@ async def test_aimport_thread_names_a_value_too_large_for_a_statement_before_db(
         blobs=(),
         writes=(ExportedWrite("", "01", "t1", "", 0, "ch", "bytes", b"xxx"),),
     )
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         with pytest.raises(ValueError, match=r"'ch', '2'\) .* 3 bytes; .* 1 GiB"):
             await aimport_thread(saver, big_blob)
         with pytest.raises(ValueError, match=r"'t1', 0\) .* 3 bytes; .* 1 GiB"):
@@ -449,7 +424,6 @@ async def test_aimport_thread_names_a_value_too_large_for_a_statement_before_db(
 
 
 async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _ClosedTrapPool())
     for body in ({"id": "02", "v": 4}, {"v": 4}):
         bundle = ThreadExport(
             format_version=EXPORT_FORMAT_VERSION,
@@ -458,6 +432,6 @@ async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None
             blobs=(),
             writes=(),
         )
-        async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        async with stub_saver() as saver:
             with pytest.raises(ValueError, match="holds a checkpoint with id"):
                 await aimport_thread(saver, bundle)
