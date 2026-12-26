@@ -86,6 +86,15 @@ a Docker daemon — run them explicitly:
 just test-int        # pytest tests/integration -m integration
 ```
 
+CI runs them in four processes (pytest-xdist), each with its own Postgres container; the
+recipes use one. To repeat a CI failure, take the seed from the top of its log. If the file
+passes alone, run the whole tier the way CI does, since the test may need the load:
+
+```bash
+uv run pytest <file> -m integration --randomly-seed=<seed>
+uv run pytest -m integration -n 4 --randomly-seed=<seed>
+```
+
 ## Pull requests
 
 - Branch off the default branch (`feat/…`, `fix/…`, `chore/…`); never push to it

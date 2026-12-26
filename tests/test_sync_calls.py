@@ -375,24 +375,12 @@ def test_a_timeout_error_of_the_call_is_not_taken_for_one_of_the_wait(
     not hasattr(signal, "pthread_kill"), reason="POSIX pthread_kill required"
 )
 def test_ctrl_c_in_the_waiting_thread_cancels_the_call(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, press_ctrl_c: Callable[[], None]
 ) -> None:
     cancelled = threading.Event()
-    main = threading.get_ident()
-
-    def waits() -> bool:
-        frame = sys._current_frames().get(main)
-        while frame is not None:
-            if frame.f_code.co_name == "wait" and "futures" in frame.f_code.co_filename:
-                return True
-            frame = frame.f_back
-        return False
 
     async def blocked() -> None:
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            while not waits():
-                await asyncio.sleep(0.01)
-        signal.pthread_kill(main, signal.SIGINT)
+        press_ctrl_c()
         try:
             await asyncio.sleep(60)
         except asyncio.CancelledError:

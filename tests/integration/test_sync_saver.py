@@ -14,7 +14,6 @@ import gc
 import os
 import re
 import signal
-import sys
 import threading
 import time
 import warnings
@@ -22,7 +21,6 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
 import pytest
@@ -540,7 +538,11 @@ def test_leaving_the_block_lets_calls_in_other_threads_finish(db: str) -> None:
     ],
 )
 def test_leaving_the_block_cancels_a_call_that_does_not_finish(
-    db: str, monkeypatch: pytest.MonkeyPatch, *, interrupted: bool
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    press_ctrl_c: Callable[[], None],
+    *,
+    interrupted: bool,
 ) -> None:
     """The caller gets CheckpointerError, never a bare CancelledError, and the delete it
     was waiting on is cancelled in the server rather than left to run later. Ctrl-C while
@@ -550,7 +552,6 @@ def test_leaving_the_block_cancels_a_call_that_does_not_finish(
     with OpenPostgresCheckpointer.from_conn_string(db) as saver:
         _put(saver, config("t"), "01")
     before = asyncio.run(counts(db, "t"))
-    main = threading.get_ident()
 
     with (
         _locked(db, _LOCK_HEAD),
@@ -562,8 +563,8 @@ def test_leaving_the_block_cancels_a_call_that_does_not_finish(
         gate = saver._gate
 
         def interrupt() -> None:
-            _until(lambda: gate.closing and _waits_on_a_future(main))
-            signal.pthread_kill(main, signal.SIGINT)
+            _until(lambda: gate.closing)
+            press_ctrl_c()
 
         if interrupted:
             _in_thread(interrupt)
@@ -761,61 +762,27 @@ def test_cyclic_gc_of_abandoned_sync_iterator_on_loop_thread_never_deadlocks(
         assert saver.get_tuple(config("t")) is not None
 
 
-def _waits_on_a_future(thread_id: int) -> bool:
-    """Whether thread ``thread_id`` is inside ``concurrent.futures.Future.result``."""
-    frame = sys._current_frames().get(thread_id)
-    while frame is not None:
-        code = frame.f_code
-        if code.co_name == "result" and Path(code.co_filename).parts[-3:] == (
-            "concurrent",
-            "futures",
-            "_base.py",
-        ):
-            return True
-        frame = frame.f_back
-    return False
-
-
 @pytest.mark.skipif(
     not hasattr(signal, "pthread_kill"), reason="POSIX pthread_kill required"
 )
 def test_an_interrupted_call_cancels_its_work_on_the_loop(
-    sync_saver: OpenPostgresCheckpointer,
+    sync_saver: OpenPostgresCheckpointer, press_ctrl_c: Callable[[], None]
 ) -> None:
-    interrupted = threading.Event()
     cancelled = threading.Event()
-    main = threading.main_thread().ident or 0
-
-    def interrupt_once(*_: object) -> None:
-        if not interrupted.is_set():
-            interrupted.set()
-            raise KeyboardInterrupt
 
     async def blocked() -> None:
-        # Stands in for a statement in flight when the caller's thread is interrupted.
-        # SIGINT is sent once that thread waits on the call's result, so the interrupt
-        # lands in the wait that must cancel the work, not before the future exists. And it
-        # is sent until it is noticed: Python does not see a signal that comes in the moment
-        # before the thread blocks until the wait is over.
+        # stands in for a statement in flight when the caller's thread is interrupted
+        press_ctrl_c()
         try:
-            async with asyncio.timeout(30):  # a hang guard, not a latency claim
-                while not _waits_on_a_future(main):
-                    await asyncio.sleep(0.01)
-                while not interrupted.is_set():
-                    signal.pthread_kill(main, signal.SIGINT)
-                    await asyncio.sleep(0.01)
             await asyncio.sleep(60)
         except asyncio.CancelledError:
             cancelled.set()
             raise
 
-    previous = signal.signal(signal.SIGINT, interrupt_once)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            sync_saver._run(blocked())
-        assert cancelled.wait(timeout=10)
-    finally:
-        signal.signal(signal.SIGINT, previous)
+    with pytest.raises(KeyboardInterrupt):
+        sync_saver._run(blocked())
+
+    assert cancelled.wait(timeout=10)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import gc
 import os
+import signal
 import sys
+import threading
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -25,6 +28,15 @@ if sys.platform == "win32":
         return {"selector": new_event_loop}
 
 
+@pytest.fixture(scope="session", autouse=True)
+def leaks_fail_the_last_test() -> Generator[None]:
+    """Collect garbage while a test can still fail for it. pytest's own last collection comes
+    after a pytest-xdist worker has reported, so a connection left open or a coroutine never
+    awaited would pass unseen (https://github.com/pytest-dev/pytest-xdist/issues/1278)."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture
 def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the developer's own git config (commit signing, hooks, templates) out of the
@@ -39,6 +51,47 @@ def no_collector() -> Generator[None]:
     gc.disable()
     yield
     gc.enable()
+
+
+def _waits_for_a_call(thread_id: int) -> bool:
+    """Whether thread ``thread_id`` waits for the result of a call on another thread's loop."""
+    frame = sys._current_frames().get(thread_id)
+    while frame is not None:
+        code = frame.f_code
+        if code.co_name in {"result", "wait"} and Path(code.co_filename).parts[-3:] == (
+            "concurrent",
+            "futures",
+            "_base.py",
+        ):
+            return True
+        frame = frame.f_back
+    return False
+
+
+@pytest.fixture
+def press_ctrl_c() -> Generator[Callable[[], None]]:
+    """Ctrl-C for the main thread while it waits for a call, to be used from another thread.
+    It sends SIGINT until the signal is noticed: Python does not see one that comes in the
+    moment before the thread blocks until the wait is over. However many it sends, one
+    KeyboardInterrupt is raised."""
+    main = threading.main_thread().ident or 0
+    noticed = threading.Event()
+
+    def interrupt_once(*_: object) -> None:
+        if not noticed.is_set():
+            noticed.set()
+            raise KeyboardInterrupt
+
+    def press() -> None:
+        for _ in range(3000):  # 30 s: a hang guard, not a latency claim
+            if _waits_for_a_call(main):
+                signal.pthread_kill(main, signal.SIGINT)
+            if noticed.wait(0.01):
+                return
+
+    previous = signal.signal(signal.SIGINT, interrupt_once)
+    yield press
+    signal.signal(signal.SIGINT, previous)
 
 
 class OpenPool:

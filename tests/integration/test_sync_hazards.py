@@ -25,7 +25,7 @@ from open_postgres_checkpointer.ext import get_channel_history
 from ._lifecycle import META, config
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 pytestmark = pytest.mark.integration
 
@@ -452,20 +452,18 @@ def test_an_exit_in_a_callback_of_the_pools_own_tasks_strands_no_call(
     not hasattr(signal, "pthread_kill"), reason="POSIX pthread_kill required"
 )
 def test_an_interrupt_while_the_block_opens_ends_its_work_on_the_loop(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, press_ctrl_c: Callable[[], None]
 ) -> None:
     """Ctrl-C, or a time limit's signal, while the server does not answer. The loop must not
     be stopped with the opening half way: its connection or pool then stays until garbage
     collection finds it, which logs "Task was destroyed but it is pending!"."""
-    main = threading.get_ident()
     gc.collect()  # what earlier tests left must not be found below
     with socket.create_server(("127.0.0.1", 0)) as server:
         accepted: list[socket.socket] = []
 
         def interrupt_once_connected() -> None:
             accepted.append(server.accept()[0])
-            time.sleep(0.5)  # the caller waits for the server's answer now
-            signal.pthread_kill(main, signal.SIGINT)
+            press_ctrl_c()
 
         threading.Thread(target=interrupt_once_connected, daemon=True).start()
         port: int = server.getsockname()[1]

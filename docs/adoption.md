@@ -1464,8 +1464,8 @@ the saver does not retry it. Not tested.
 
 | | Supported |
 |---|---|
-| Python | 3.11, 3.12, 3.13, 3.14 (CI runs the unit suite on each; the integration suite runs on 3.13 and 3.14) |
-| PostgreSQL | 15 and 16, required in the weekly integration matrix; 17 and 18 run in that matrix as early warning, without failing it |
+| Python | 3.11, 3.12, 3.13, 3.14 (CI runs the unit suite on each; the integration suite runs on 3.13, 3.14 and, with the oldest supported dependencies, 3.11) |
+| PostgreSQL | 15 and 16, required in CI and in the weekly integration matrix; 17 and 18 run in that matrix as early warning, without failing it |
 | `langgraph-checkpoint` | 4.3.1 up to, not including, 5 |
 | `langgraph-checkpoint-postgres` | the tables and migrations of 3.2.0 and 3.3.0, which are the same (not a dependency: the saver carries its migrations) |
 | `psycopg` | 3.3.6 or newer (older versions can hang when a task is cancelled on Python 3.11) |

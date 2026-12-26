@@ -463,10 +463,12 @@ async def test_setup_terminates_connection_if_unlock_fails_without_masking_error
             await _migrations.migrate(conn)
         assert conn.closed
 
-    # The terminated session released the advisory lock immediately.
-    assert await fetch(
-        fresh_db, "SELECT pg_try_advisory_lock(%s)", (_migrations._LOCK_KEY,)
-    ) == [(True,)]
+    # The terminated session's end releases the advisory lock, once the server sees it.
+    await execute(
+        make_conninfo(fresh_db, options="-c lock_timeout=10s"),
+        "SELECT pg_advisory_lock(%s)",
+        (_migrations._LOCK_KEY,),
+    )
 
 
 class _FailUnlock(AsyncCursor[Any]):

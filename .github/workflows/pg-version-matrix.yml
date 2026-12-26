@@ -27,7 +27,7 @@ jobs:
     # `a && '' || b` always yields b ('' is falsy), so test the negation instead.
     name: postgres ${{ matrix.pg }}${{ !matrix.required && ' (non-blocking)' || '' }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 90
+    timeout-minutes: 20
     permissions:
       contents: read  # actions/checkout
     # 15 and 16 are what upstream tests (ADR-0006); 17 and 18 run as early warning
@@ -61,6 +61,7 @@ jobs:
       # ignores the matrix version (upstream-drift runs it too); bench scenarios test harness code.
       - name: Integration suite on PostgreSQL ${{ matrix.pg }}
         run: >
-          uv run --no-sync pytest tests/integration -m integration --maxfail=1 -q
+          uv run --no-sync pytest tests/integration -m integration --maxfail=1
+          -n 4 -v
           --ignore=tests/integration/test_corpus_regenerates.py
           --ignore=tests/integration/test_bench_scenarios.py
