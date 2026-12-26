@@ -261,6 +261,26 @@ def _check_jsonb_can_hold(value: Any) -> None:
     raise ValueError(msg)
 
 
+def _older_than_from_args(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> timedelta:
+    try:
+        return parse_duration(args.older_than)
+    except ValueError as e:
+        parser.error(str(e))
+
+
+def _check_page_args(args: argparse.Namespace) -> None:
+    """Refuse a ``--max-threads`` below 1, and paging through threads that are named."""
+    _console.require_positive(args, args.parser, "max_threads")
+    if args.thread_ids is not None and not (
+        args.max_threads is None and args.after_thread is None
+    ):
+        args.parser.error(
+            "--thread-id cannot be combined with --max-threads or --after-thread"
+        )
+
+
 def _filter_from_args(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> dict[str, Any] | None:
@@ -1780,14 +1800,8 @@ def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) 
 def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) -> None:
     from open_postgres_checkpointer import aio
 
-    try:
-        older_than = parse_duration(args.older_than)
-    except ValueError as e:
-        sweep_parser.error(str(e))
-    if args.batch_size < 1:
-        sweep_parser.error("--batch-size must be at least 1")
-    if args.max_threads is not None and args.max_threads < 1:
-        sweep_parser.error("--max-threads must be at least 1")
+    older_than = _older_than_from_args(args, sweep_parser)
+    _console.require_positive(args, sweep_parser, "batch_size", "max_threads")
     metadata_filter = _filter_from_args(args, sweep_parser)
     conn_kwargs = _console.conn_kwargs_from_args(args, sweep_parser)
 
@@ -1811,8 +1825,7 @@ def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) 
 
 
 def _run_usage(args: argparse.Namespace) -> None:
-    if args.top is not None and args.top < 1:
-        args.parser.error("--top must be at least 1")
+    _console.require_positive(args, args.parser, "top")
     report = _run_async(
         "usage",
         _usage(
@@ -1864,8 +1877,7 @@ async def _seed_heads(
 
 
 def _run_seed_heads(args: argparse.Namespace) -> None:
-    if args.max_threads is not None and args.max_threads < 1:
-        args.parser.error("--max-threads must be at least 1")
+    _console.require_positive(args, args.parser, "max_threads")
     summary = _run_async(
         "seed-heads",
         _seed_heads(
@@ -1932,14 +1944,7 @@ def _run_inspect(args: argparse.Namespace) -> None:
 
 
 def _run_verify(args: argparse.Namespace) -> None:
-    if args.max_threads is not None and args.max_threads < 1:
-        args.parser.error("--max-threads must be at least 1")
-    if args.thread_ids is not None and not (
-        args.max_threads is None and args.after_thread is None
-    ):
-        args.parser.error(
-            "--thread-id cannot be combined with --max-threads or --after-thread"
-        )
+    _check_page_args(args)
     report = _run_async(
         "verify",
         _verify(
@@ -1959,14 +1964,7 @@ def _run_verify(args: argparse.Namespace) -> None:
 
 
 def _run_digest(args: argparse.Namespace) -> None:
-    if args.max_threads is not None and args.max_threads < 1:
-        args.parser.error("--max-threads must be at least 1")
-    if args.thread_ids is not None and not (
-        args.max_threads is None and args.after_thread is None
-    ):
-        args.parser.error(
-            "--thread-id cannot be combined with --max-threads or --after-thread"
-        )
+    _check_page_args(args)
     complete = _run_async(
         "digest",
         _digest(
@@ -1985,12 +1983,8 @@ def _run_archive(args: argparse.Namespace) -> None:
     from open_postgres_checkpointer.ext import archive
 
     parser: argparse.ArgumentParser = args.parser
-    try:
-        older_than = parse_duration(args.older_than)
-    except ValueError as e:
-        parser.error(str(e))
-    if args.max_threads is not None and args.max_threads < 1:
-        parser.error("--max-threads must be at least 1")
+    older_than = _older_than_from_args(args, parser)
+    _console.require_positive(args, parser, "max_threads")
     coro = _archive(
         args.conninfo,
         older_than=older_than,
@@ -2020,14 +2014,8 @@ def _run_thin(args: argparse.Namespace) -> None:
     from open_postgres_checkpointer.ext import retention
 
     parser: argparse.ArgumentParser = args.parser
-    try:
-        older_than = parse_duration(args.older_than)
-    except ValueError as e:
-        parser.error(str(e))
-    if args.keep_last < 1:
-        parser.error("--keep-last must be at least 1")
-    if args.max_threads is not None and args.max_threads < 1:
-        parser.error("--max-threads must be at least 1")
+    older_than = _older_than_from_args(args, parser)
+    _console.require_positive(args, parser, "keep_last", "max_threads")
     coro = _thin(
         args.conninfo,
         older_than=older_than,
@@ -2053,14 +2041,8 @@ def _run_prune(args: argparse.Namespace) -> None:
     if args.older_than.strip().isdecimal():
         # seconds to the other commands; here a forgotten unit deletes nearly all history
         parser.error("--older-than needs a unit: write 30d for 30 days")
-    try:
-        older_than = parse_duration(args.older_than)
-    except ValueError as e:
-        parser.error(str(e))
-    if args.keep_last < 1:
-        parser.error("--keep-last must be at least 1")
-    if args.max_threads is not None and args.max_threads < 1:
-        parser.error("--max-threads must be at least 1")
+    older_than = _older_than_from_args(args, parser)
+    _console.require_positive(args, parser, "keep_last", "max_threads")
     paged = args.max_threads is not None or args.after_thread is not None
     if args.thread_ids is not None and paged:
         parser.error("--thread-id takes neither --max-threads nor --after-thread")
@@ -2153,8 +2135,7 @@ def _run_status(args: argparse.Namespace) -> None:
 
 def _run_threads(args: argparse.Namespace) -> None:
     parser: argparse.ArgumentParser = args.parser
-    if args.limit < 1:
-        parser.error("--limit must be at least 1")
+    _console.require_positive(args, parser, "limit")
     before: tuple[str, str] | None = None
     if args.before is not None:
         try:

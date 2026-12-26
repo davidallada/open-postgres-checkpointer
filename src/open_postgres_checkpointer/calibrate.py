@@ -1673,12 +1673,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
-    if args.max_threads < 1:
-        parser.error("--max-threads must be at least 1")
-    if args.max_bytes < 1:
-        parser.error("--max-bytes must be at least 1")
-    if args.active_threads < 1:
-        parser.error("--active-threads must be at least 1")
+    _console.require_positive(
+        args, parser, "max_threads", "max_bytes", "active_threads"
+    )
 
     _console.escape_stdout()
     with _console.exit_on_error("calibrate"):

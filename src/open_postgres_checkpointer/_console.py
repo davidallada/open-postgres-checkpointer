@@ -136,6 +136,16 @@ def conn_kwargs_from_args(
     return {"prepare_threshold": threshold}
 
 
+def require_positive(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, *options: str
+) -> None:
+    """Refuse the first of ``options`` that was given and is below 1."""
+    for option in options:
+        value = getattr(args, option)
+        if value is not None and value < 1:
+            parser.error(f"--{option.replace('_', '-')} must be at least 1")
+
+
 def check_conninfo(conninfo: str) -> None:
     """Refuse a connection string libpq cannot parse, without quoting it as libpq does: it
     can hold a password, and a job's log keeps stderr. Refuse as well a URI with a plain "@"

@@ -841,10 +841,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
-    if args.batch_bytes < 1:
-        parser.error("--batch-bytes must be at least 1")
-    if args.max_threads is not None and args.max_threads < 1:
-        parser.error("--max-threads must be at least 1")
+    _console.require_positive(args, parser, "batch_bytes", "max_threads")
     if args.after_thread is not None and args.thread_ids is not None:
         parser.error("--after-thread cannot be combined with --thread-id")
 
