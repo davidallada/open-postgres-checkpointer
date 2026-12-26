@@ -8,10 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `setup()` no longer leaves one of upstream's `*_thread_id_idx` indexes invalid when `langgraph-checkpoint-postgres`
-  runs its own `setup()` at the same moment. If either side's index build died in that race, ours returned
-  without an error and the index stayed invalid for good. `opc status` names such an index and the statement that
-  repairs it. A database already in that state needs that statement: `setup()` does not run a recorded version again.
+- `setup()` rebuilds an index whose build died because `langgraph-checkpoint-postgres` ran its own `setup()` at the
+  same moment. Two builds of one index can deadlock, and one of upstream's `*_thread_id_idx` indexes then stayed
+  invalid for good, while ours returned without an error. A database already in that state, or one whose `setup()`
+  was killed in the middle of such a race, is not repaired by the next `setup()`: `opc status` names the index and the
+  statement that repairs it.
 
 ## [1.6.0] - 2026-12-25
 
