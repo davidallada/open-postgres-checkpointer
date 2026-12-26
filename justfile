@@ -23,6 +23,7 @@ test-int:
 
 # Run unit and integration tests with coverage and the fail-under gate (needs Docker).
 coverage:
+    uv run coverage erase
     uv run coverage run -m pytest -m "integration or not integration"
     uv run coverage report
 

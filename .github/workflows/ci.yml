@@ -20,10 +20,13 @@ env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
 
+# `-n 4` where the integration tier runs: one process for each vCPU of the runner, each with
+# a Postgres container of its own. The unit tier alone needs a minute in one process.
+# `-v`, not `-q`: the log names a failed test at once, its process and the random seed.
 jobs:
   test:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    timeout-minutes: 20
     permissions:
       contents: read  # actions/checkout
     strategy:
@@ -59,23 +62,26 @@ jobs:
       - if: matrix.python-version == '3.11'
         run: uv run --no-sync ruff format --check .
       - name: Type check
-        # pyrightconfig.json pins pythonVersion 3.11, so the result is the same on every
-        # leg; on 3.14 the 3.11 branch's backports.zstd is not installed and cannot resolve.
-        if: matrix.python-version == '3.13'
+        # pyrightconfig.json pins pythonVersion 3.11, so the result is the same on every leg
+        # but 3.14, where the 3.11 branch's backports.zstd is not installed and cannot
+        # resolve. 3.12 is one of the two short ones.
+        if: matrix.python-version == '3.12'
         run: uv run --no-sync basedpyright
-      # On 3.13 the coverage step below runs the unit tier, so it is the unit gate there.
-      - if: matrix.python-version != '3.13'
-        run: uv run --no-sync pytest -q
+      # The unit tier alone; 3.13 and 3.14 run it with the integration tier below.
+      - if: matrix.python-version == '3.11' || matrix.python-version == '3.12'
+        run: uv run --no-sync pytest -v
       - name: Benchmark ledger schema
         # Re-validates every committed record under benchmarks/results/ against
         # results/schema.json. Runs no benchmark and needs no database.
         if: matrix.python-version == '3.11'
         run: uv run --no-sync python benchmarks/run_all.py --validate-ledger
-      - name: Integration tests (Python 3.14 stdlib compression.zstd)
+      - name: Unit and integration tests (Python 3.14 stdlib compression.zstd)
         # 3.14 is the only matrix leg exercising stdlib compression.zstd instead of
         # backports.zstd; run the integration suite against real Postgres here too.
         if: matrix.python-version == '3.14'
-        run: uv run --no-sync pytest tests/integration -m integration -q
+        run: >
+          uv run --no-sync pytest -m "integration or not integration"
+          -n 4 -v --durations=20
       - name: Coverage (primary Python, gated)
         # The pyproject ``fail_under`` threshold gates this step; only run on
         # the default interpreter to avoid duplicate coverage churn. Includes the
@@ -83,15 +89,22 @@ jobs:
         # upstream's conformance suite is the core gate.
         if: matrix.python-version == '3.13'
         run: |
-          uv run --no-sync coverage run -m pytest -m "integration or not integration"
+          uv run --no-sync coverage run -m pytest -m "integration or not integration" \
+            -n 4 -v --durations=20
           uv run --no-sync coverage report
+          # The report combines the processes' data files and deletes them, but only warns
+          # about one it cannot read.
+          if compgen -G '.coverage.*' > /dev/null; then
+            echo "::error::coverage could not read every process's data file"
+            exit 1
+          fi
 
   test-lowest:
     # The dependency floors pyproject.toml declares. The locked legs above install the
     # newest versions, so a floor that is too low would otherwise reach users first.
     name: test (lowest direct dependencies)
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read  # actions/checkout
     env:
@@ -115,7 +128,8 @@ jobs:
           uv venv "$RUNNER_TEMP/venv-lowest"
           uv pip install --python "$RUNNER_TEMP/venv-lowest" -e . --group test -c "$RUNNER_TEMP/lowest.txt"
       - run: |
-          "$RUNNER_TEMP/venv-lowest/bin/python" -m pytest -m "integration or not integration" -q
+          "$RUNNER_TEMP/venv-lowest/bin/python" -m pytest -m "integration or not integration" \
+            -n 4 -v --durations=20
 
   test-windows:
     # Unit suite on Windows: exercises new_event_loop() (SelectorEventLoop),
@@ -135,7 +149,7 @@ jobs:
           version: "0.13.10"
           python-version: "3.13"
       - run: uv sync --frozen
-      - run: uv run --no-sync pytest -q
+      - run: uv run --no-sync pytest -v
 
   build:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}

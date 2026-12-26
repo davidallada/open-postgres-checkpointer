@@ -94,7 +94,11 @@ test = [
     # so a test that only passes because an earlier one left state behind fails
     # here instead of mysteriously in someone else's branch.
     "pytest-randomly>=3.15",
-    "coverage[toml]>=7.6",
+    # `-n 4` runs the tests in four processes, as CI does; a plain run stays in one.
+    "pytest-xdist>=3.9",
+    # >=7.18: `patch` below measures the processes xdist and the tests start. Older ones
+    # change how a child dies of Ctrl-C on Python 3.13 and can lose another thread's lines.
+    "coverage[toml]>=7.18",
     # 4.15 is the first release with testcontainers.community.postgres.
     "testcontainers>=4.15",
     # Upstream as the baseline and the benchmarks' arms: its saver, the conformance suite
@@ -163,10 +167,21 @@ addopts = [
     "-ra",
     "-m",
     "not integration",
+    # With `-n`, a file's tests share a process: some files start containers of their own.
+    "--dist",
+    "loadfile",
+    # A worker that dies ends the run: loadfile would give its test to a new worker, so a
+    # test that hangs would hang again in each one until the job's time is up.
+    "--max-worker-restart=0",
 ]
 filterwarnings = [
     "error",
 ]
+# A test that hangs ends its process with every thread's stack; under xdist the run ends too,
+# and names the test. It covers the first test's wait for the Postgres image as well.
+# A string: pytest before 9.2 refuses a number here.
+faulthandler_timeout = "300"
+faulthandler_exit_on_timeout = true
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
@@ -177,6 +192,8 @@ markers = [
 source = ["src/open_postgres_checkpointer"]
 # Branch coverage: an `if` whose else-path no test takes counts against the total.
 branch = true
+# Without it nothing that runs in a pytest-xdist worker is measured, and pytest still passes.
+patch = ["subprocess"]
 
 [tool.coverage.report]
 show_missing = true

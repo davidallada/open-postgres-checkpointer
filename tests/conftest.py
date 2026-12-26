@@ -28,6 +28,15 @@ if sys.platform == "win32":
         return {"selector": new_event_loop}
 
 
+@pytest.fixture(scope="session", autouse=True)
+def leaks_fail_the_last_test() -> Generator[None]:
+    """Collect garbage while a test can still fail for it. pytest's own last collection comes
+    after a pytest-xdist worker has reported, so a connection left open or a coroutine never
+    awaited would pass unseen (https://github.com/pytest-dev/pytest-xdist/issues/1278)."""
+    yield
+    gc.collect()
+
+
 @pytest.fixture
 def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the developer's own git config (commit signing, hooks, templates) out of the
