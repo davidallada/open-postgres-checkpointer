@@ -80,12 +80,6 @@ def _thread_timeouts() -> Generator[None]:
         raise
 
 
-class _ExitError(Exception):
-    """Carries a `SystemExit` or `KeyboardInterrupt` that the sync saver's `write` or
-    `discard` raised, its only argument, to the caller. Raised on the saver's loop, either
-    would end the loop's thread, and the caller would wait forever."""
-
-
 @dataclass(frozen=True, slots=True)
 class ArchiveReport:
     """What one [`aarchive_expired`][open_postgres_checkpointer.ext.aarchive_expired] call did."""
@@ -412,38 +406,22 @@ def archive_expired(
                 write(thread_id, taken)
 
         try:
-            await _in_thread(call)
+            await asyncio.to_thread(without_stop_iteration, call)
         finally:
             over = True
         if not whole:
             raise _not_whole(thread_id)
 
     async def adiscard(thread_id: str, /) -> None:
-        await _in_thread(lambda: discard(thread_id))
+        await asyncio.to_thread(without_stop_iteration, discard, thread_id)
 
-    try:
-        return saver._run(  # pyright: ignore[reportPrivateUsage]
-            aarchive_expired(
-                saver._saver,  # pyright: ignore[reportPrivateUsage]
-                idle_for,
-                awrite,
-                discard=adiscard,
-                filter=filter,
-                max_threads=max_threads,
-            )
+    return saver._run(  # pyright: ignore[reportPrivateUsage]
+        aarchive_expired(
+            saver._saver,  # pyright: ignore[reportPrivateUsage]
+            idle_for,
+            awrite,
+            discard=adiscard,
+            filter=filter,
+            max_threads=max_threads,
         )
-    except _ExitError as e:
-        raise e.args[0] from None
-
-
-async def _in_thread(callback: Callable[[], None]) -> None:
-    """Run ``callback`` on a worker thread, and raise what it raises in a form the way back
-    to the caller can carry."""
-
-    def call() -> None:
-        try:
-            without_stop_iteration(callback)
-        except (SystemExit, KeyboardInterrupt) as e:
-            raise _ExitError(e) from None
-
-    await asyncio.to_thread(call)
+    )
