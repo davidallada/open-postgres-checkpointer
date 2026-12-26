@@ -42,6 +42,7 @@ from ._lifecycle import (
     META,
     barrier,
     big_graph,
+    collect,
     config,
     counts,
     execute,
@@ -62,7 +63,7 @@ else:
     from backports import zstd
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator
 
     from langchain_core.runnables import RunnableConfig
 
@@ -71,12 +72,8 @@ pytestmark = pytest.mark.integration
 _HEADS = "SELECT thread_id, head_id, seq FROM opc_thread_head ORDER BY thread_id"
 
 
-async def _collect(chunks: AsyncIterable[bytes]) -> list[bytes]:
-    return [chunk async for chunk in chunks]
-
-
 async def _streamed(saver: AsyncOpenPostgresCheckpointer, thread: str) -> list[bytes]:
-    return await _collect(aexport_thread_stream(saver, thread))
+    return await collect(aexport_thread_stream(saver, thread))
 
 
 def _rows(data: bytes) -> dict[str, list[dict[str, Any]]]:
@@ -166,7 +163,7 @@ async def test_a_stream_holds_the_rows_version_1_does_and_imports_them(
         assert v1 is not None
         v1_of[thread] = v1
 
-        chunks = await _collect(aexport_thread_stream(saver, thread))
+        chunks = await collect(aexport_thread_stream(saver, thread))
         rows = _rows(b"".join(chunks))
 
         assert _as_v1(rows) == _v1_rows(v1)
@@ -241,7 +238,7 @@ async def test_import_stream_takes_an_empty_target_id_as_given(
 async def test_a_missing_thread_streams_nothing(
     ours: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    assert await _collect(aexport_thread_stream(ours, "absent")) == []
+    assert await collect(aexport_thread_stream(ours, "absent")) == []
 
 
 def _idle(saver: AsyncOpenPostgresCheckpointer) -> bool:
@@ -339,7 +336,7 @@ async def _stream(
 ) -> bytes:
     """A bundle whose import takes several batches."""
     await _big_thread(saver, "src", 4, 300_000)
-    data = b"".join(await _collect(aexport_thread_stream(saver, "src")))
+    data = b"".join(await collect(aexport_thread_stream(saver, "src")))
     monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 100_000)
     return data
 
@@ -420,7 +417,7 @@ async def test_import_stream_refuses_an_occupied_target_and_a_repeated_row(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     await run_turns(big_graph().compile(checkpointer=ours), "src", 2)
-    chunks = await _collect(aexport_thread_stream(ours, "src"))
+    chunks = await collect(aexport_thread_stream(ours, "src"))
     before = await counts(db, "src")
 
     with pytest.raises(ValueError, match="already exists; import_thread_stream wrote"):
@@ -455,7 +452,7 @@ async def test_import_stream_refuses_a_put_committed_during_it(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
     await run_turns(big_graph().compile(checkpointer=ours), "src", 2)
-    chunks = await _collect(aexport_thread_stream(ours, "src"))
+    chunks = await collect(aexport_thread_stream(ours, "src"))
     await install_barrier(db, "checkpoint_writes", "dst")
 
     async with barrier(db) as gate:
@@ -479,7 +476,7 @@ async def test_import_stream_works_after_rehydrate_and_makes_a_fresh_head(
     cp["channel_values"] = {"m": messages(10)}
     cp["channel_versions"] = {"m": "1"}
     await ours.aput(config("src"), cp, META, {"m": "1"})
-    chunks = await _collect(aexport_thread_stream(ours, "src"))
+    chunks = await collect(aexport_thread_stream(ours, "src"))
     await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
 
     await aimport_thread_stream(ours, chunks, target_thread_id="dst")
@@ -557,7 +554,7 @@ async def test_a_block_that_decompresses_to_a_whole_thread_is_imported_in_batche
     _collect_after_inserts(monkeypatch)
     size, versions = 1 << 20, 48
     await _big_thread(ours, "src", versions, size, repeated=True)
-    data = b"".join(await _collect(aexport_thread_stream(ours, "src")))
+    data = b"".join(await collect(aexport_thread_stream(ours, "src")))
     assert len(data) < 2 * size
     gc.collect()
 
@@ -586,7 +583,7 @@ async def test_a_batch_of_tiny_rows_is_bounded_by_their_number(
         return await fetch_batch(cur, table, tid, batch)
 
     monkeypatch.setattr(portability, "_fetch_batch", recording)
-    rows = _rows(b"".join(await _collect(aexport_thread_stream(ours, "t"))))
+    rows = _rows(b"".join(await collect(aexport_thread_stream(ours, "t"))))
 
     assert len(rows["write"]) == 90
     assert sizes == [1, 20, 20, 20, 20, 10]
@@ -655,7 +652,7 @@ async def test_a_patch_whose_base_is_gone_is_still_refused(
     )
 
     with pytest.raises(PatchError, match="base row was not found"):
-        await _collect(aexport_thread_stream(ours, "t"))
+        await collect(aexport_thread_stream(ours, "t"))
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["v1", "stream"])
@@ -674,7 +671,7 @@ async def test_an_export_names_the_pending_write_that_does_not_decompress(
 
     async def export() -> None:
         if stream:
-            await _collect(aexport_thread_stream(ours, "t"))
+            await collect(aexport_thread_stream(ours, "t"))
         else:
             await aexport_thread(ours, "t")
 

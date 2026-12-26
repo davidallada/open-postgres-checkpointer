@@ -24,10 +24,10 @@ from open_postgres_checkpointer.ext import (
     alist_steps,
 )
 
-from ._lifecycle import config, flatten_writes, put_values
+from ._lifecycle import collect, config, flatten_writes, put_values
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import Awaitable, Callable
 
 pytestmark = pytest.mark.integration
 
@@ -55,15 +55,11 @@ def _ask(_state: _State) -> None:
     interrupt("go on?")
 
 
-async def _all(items: AsyncIterator[object]) -> list[object]:
-    return [item async for item in items]
-
-
 _CALLS: dict[str, Callable[[AsyncOpenPostgresCheckpointer], Awaitable[object]]] = {
     "aput": lambda s: put_values(s, "t", "02", {"items": ["new"]}),
     "aput_writes": lambda s: s.aput_writes(config("t", "01"), [("log", ["w"])], "task"),
     "aget_tuple": lambda s: s.aget_tuple(config("t")),
-    "alist": lambda s: _all(s.alist(config("t"))),
+    "alist": lambda s: collect(s.alist(config("t"))),
     "aget_delta_channel_history": lambda s: s.aget_delta_channel_history(
         config=config("t"), channels=["log"]
     ),
@@ -72,11 +68,11 @@ _CALLS: dict[str, Callable[[AsyncOpenPostgresCheckpointer], Awaitable[object]]] 
     "aget_latest_channel_values": lambda s: aget_latest_channel_values(
         s, ["t"], ["items"]
     ),
-    "aget_channel_history": lambda s: _all(
+    "aget_channel_history": lambda s: collect(
         aget_channel_history(s, config("t"), "items")
     ),
-    "alist_steps": lambda s: _all(alist_steps(s, config("t"))),
-    "alist_interrupted_threads": lambda s: _all(alist_interrupted_threads(s)),
+    "alist_steps": lambda s: collect(alist_steps(s, config("t"))),
+    "alist_interrupted_threads": lambda s: collect(alist_interrupted_threads(s)),
 }
 
 

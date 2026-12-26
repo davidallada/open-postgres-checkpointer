@@ -33,8 +33,10 @@ from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
     big_graph,
+    collect,
     config,
     execute,
+    plan_nodes,
     plan_of,
     put_values,
     root_ids,
@@ -51,8 +53,6 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointTuple
 
@@ -67,10 +67,6 @@ def _from_tuple(t: CheckpointTuple) -> CheckpointInfo:
         metadata=t.metadata,
         created_at=t.checkpoint["ts"],
     )
-
-
-async def _all(entries: AsyncIterator[CheckpointInfo]) -> list[CheckpointInfo]:
-    return [e async for e in entries]
 
 
 def _id(entry: CheckpointInfo) -> str:
@@ -156,7 +152,7 @@ async def test_lists_what_alist_lists(
         for before in (None, everything[len(everything) // 2].config, config("plain")):
             args: dict[str, Any] = {"filter": filter_, "before": before, "limit": limit}
             want = [_from_tuple(t) async for t in ours.alist(conf, **args)]
-            assert await _all(alist_checkpoints(ours, conf, **args)) == want, (
+            assert await collect(alist_checkpoints(ours, conf, **args)) == want, (
                 conf,
                 args,
             )
@@ -171,7 +167,7 @@ async def test_lists_upstreams_threads_as_upstreams_alist_does(
         upstream_written_db.uri
     ) as saver:
         await saver.setup()
-        got = await _all(alist_checkpoints(saver, None))
+        got = await collect(alist_checkpoints(saver, None))
     want = {
         key: _from_tuple(without_token(t))
         for key, t in upstream_written_db.checkpoints.items()
@@ -194,10 +190,10 @@ async def test_before_reads_the_next_page_and_a_delete_between_pages_skips_nothi
         await put_values(ours, "t", i, {"m": i})
     newest_first = ids[::-1]
 
-    first = await _all(alist_checkpoints(ours, config("t"), limit=3))
+    first = await collect(alist_checkpoints(ours, config("t"), limit=3))
     # the cursor's own checkpoint and the next one go
     await execute(db, "DELETE FROM checkpoints WHERE checkpoint_id IN ('06', '05')")
-    rest = await _all(alist_checkpoints(ours, config("t"), before=first[-1].config))
+    rest = await collect(alist_checkpoints(ours, config("t"), before=first[-1].config))
     assert _ids(first) == newest_first[:3]
     assert _ids(rest) == ["04", "03", "02", "01", "00"]
 
@@ -206,11 +202,11 @@ async def test_before_reads_the_next_page_and_a_delete_between_pages_skips_nothi
     entries = alist_checkpoints(ours, config("t"))
     assert _id(await anext(entries)) == "08"
     await execute(db, "DELETE FROM checkpoints WHERE checkpoint_id IN ('07', '04')")
-    assert _ids(await _all(entries)) == ["07", "03", "02", "01", "00"]
+    assert _ids(await collect(entries)) == ["07", "03", "02", "01", "00"]
     entries = alist_checkpoints(ours, _any_namespace("t"))
     assert _id(await anext(entries)) == "08"
     await execute(db, "DELETE FROM checkpoints WHERE checkpoint_id IN ('02', '01')")
-    assert _ids(await _all(entries)) == ["03", "00"]
+    assert _ids(await collect(entries)) == ["03", "00"]
 
 
 async def test_a_negative_limit_fails_as_alists_does(
@@ -220,7 +216,7 @@ async def test_a_negative_limit_fails_as_alists_does(
         with pytest.raises(InvalidRowCountInLimitClause):
             _ = [t async for t in ours.alist(conf, limit=-1)]
         with pytest.raises(InvalidRowCountInLimitClause):
-            _ = await _all(alist_checkpoints(ours, conf, limit=-1))
+            _ = await collect(alist_checkpoints(ours, conf, limit=-1))
 
 
 async def test_reads_no_value_and_no_write_also_from_a_dict_row_pool(
@@ -238,7 +234,7 @@ async def test_reads_no_value_and_no_write_also_from_a_dict_row_pool(
         db, kwargs={"autocommit": True, "row_factory": dict_row}, open=False
     )
     async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
-        assert [await _all(alist_checkpoints(saver, c)) for c in configs] == want
+        assert [await collect(alist_checkpoints(saver, c)) for c in configs] == want
 
 
 async def test_an_input_checkpoints_parent_undoes_its_turn(
@@ -249,7 +245,7 @@ async def test_an_input_checkpoints_parent_undoes_its_turn(
     app = _subgraph_graph().compile(checkpointer=ours)
     for text in ("one", "two", "three"):
         await app.ainvoke(user_message(text), config("t"))
-    turns = await _all(
+    turns = await collect(
         alist_checkpoints(ours, config("t"), filter={"source": "input"}, limit=20)
     )
     assert len(turns) == 3
@@ -273,7 +269,7 @@ async def test_a_run_from_an_entry_whose_checkpoint_is_gone_is_refused(
     if source == "alist":
         stale = [t.config async for t in ours.alist(config("t"))][-1]
     else:
-        stale = (await _all(alist_checkpoints(ours, config("t"))))[-1].config
+        stale = (await collect(alist_checkpoints(ours, config("t"))))[-1].config
     await ours.aprune(["t"], keep_last=1)
     left = await root_ids(db, "t")
 
@@ -307,10 +303,6 @@ _SCOPE: LiteralString = "thread_id = $1 AND checkpoint_ns = $2"
 
 
 _FILTER: LiteralString = ext_sql.TIMELINE_FILTER.replace("%(filter)s", "$5")
-
-
-def _nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    return [plan, *(n for p in plan.get("Plans", []) for n in _nodes(p))]
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
@@ -370,7 +362,7 @@ async def test_a_page_reads_the_primary_key_backwards_and_no_more_than_the_page(
                 )
             )
             plan = await plan_of(cur)
-            nodes = _nodes(plan)
+            nodes = plan_nodes(plan)
             (scan,) = [n for n in nodes if n.get("Relation Name") == "checkpoints"]
             assert scan["Index Name"] == "checkpoints_pkey", (name, plan)
             assert scan["Scan Direction"] == "Backward", (name, plan)

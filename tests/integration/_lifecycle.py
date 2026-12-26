@@ -21,7 +21,15 @@ import sys
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict, cast
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    LiteralString,
+    TypedDict,
+    TypeVar,
+    cast,
+)
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.channels.delta import DeltaChannel
@@ -36,7 +44,7 @@ from open_postgres_checkpointer import _sql
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterable, Sequence
 
     import pytest
     from langchain_core.runnables import RunnableConfig
@@ -50,6 +58,8 @@ if TYPE_CHECKING:
     from psycopg.abc import Params, Query, QueryNoTemplate
 
     from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+
+_Item = TypeVar("_Item")
 
 #: Metadata for a hand-built checkpoint whose test is not about metadata.
 META: CheckpointMetadata = {"source": "loop", "step": 1, "parents": {}}
@@ -339,6 +349,11 @@ def blobs_read(
     }
 
 
+def plan_nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """``plan`` and every node below it."""
+    return [plan, *(n for p in plan.get("Plans", []) for n in plan_nodes(p))]
+
+
 def rows_read(plan: dict[str, Any], relation: str) -> int:
     """Rows an ``EXPLAIN (ANALYZE, FORMAT JSON)`` plan's scans of ``relation`` read, over all
     their loops: returned or removed by a filter."""
@@ -348,6 +363,10 @@ def rows_read(plan: dict[str, Any], relation: str) -> int:
             "Actual Loops"
         ]
     return own + sum(rows_read(p, relation) for p in plan.get("Plans", []))
+
+
+async def collect(items: AsyncIterable[_Item]) -> list[_Item]:
+    return [item async for item in items]
 
 
 async def read_back(
