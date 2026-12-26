@@ -12,35 +12,25 @@ import pytest
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import rehydrate as rehydrate_module
 
-from .conftest import exit_code
-
-
-def _fails_with(error: BaseException) -> object:
-    async def rehydrate(*_args: object, **_kwargs: object) -> None:
-        raise error
-
-    return rehydrate
+from .conftest import exit_code, fails_with
 
 
 def test_cli_reports_a_database_error_without_a_traceback(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(
-        rehydrate_module, "rehydrate", _fails_with(psycopg.OperationalError("boom"))
+        rehydrate_module, "rehydrate", fails_with(psycopg.OperationalError("boom"))
     )
 
     assert exit_code(rehydrate_module.main, ["dbname=x"]) == 1
     assert capsys.readouterr().err.startswith("rehydrate: boom")
 
 
-def test_cli_runs_on_the_loop_psycopg_needs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_runs_on_the_loop_psycopg_needs(
+    monkeypatch: pytest.MonkeyPatch, loops_made: list[asyncio.AbstractEventLoop]
+) -> None:
     """On Windows the default loop is one psycopg's async connections refuse."""
-    made: list[asyncio.AbstractEventLoop] = []
     ran_on: list[asyncio.AbstractEventLoop] = []
-
-    def factory() -> asyncio.AbstractEventLoop:
-        made.append(asyncio.new_event_loop())
-        return made[-1]
 
     async def records_its_loop(
         *_args: object, **_kwargs: object
@@ -48,18 +38,17 @@ def test_cli_runs_on_the_loop_psycopg_needs(monkeypatch: pytest.MonkeyPatch) -> 
         ran_on.append(asyncio.get_running_loop())
         return rehydrate_module.RehydrateReport()
 
-    monkeypatch.setattr(rehydrate_module._connection, "new_event_loop", factory)
     monkeypatch.setattr(rehydrate_module, "rehydrate", records_its_loop)
 
     rehydrate_module.main(["dbname=x"])
 
-    assert ran_on == made
+    assert ran_on == loops_made
 
 
 def test_cli_interrupted_exits_130_with_a_resume_note(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(rehydrate_module, "rehydrate", _fails_with(KeyboardInterrupt()))
+    monkeypatch.setattr(rehydrate_module, "rehydrate", fails_with(KeyboardInterrupt()))
 
     assert exit_code(rehydrate_module.main, ["dbname=x"]) == 130
     assert "running rehydrate again" in capsys.readouterr().err
@@ -237,28 +226,26 @@ def test_rehydrate_forwards_conn_kwargs_and_rejects_autocommit_false(
 def test_rehydrate_sync_forwards_its_arguments_and_returns_the_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[tuple[str, int, bool, Any]] = []
+    seen: list[tuple[str, dict[str, Any]]] = []
     expected = rehydrate_module.RehydrateReport(patches=2, stored_bytes=100)
 
     async def fake_rehydrate(
-        conn_string: str, *, batch_bytes: int, dry_run: bool, conn_kwargs: Any
+        conn_string: str, **kwargs: Any
     ) -> rehydrate_module.RehydrateReport:
-        seen.append((conn_string, batch_bytes, dry_run, conn_kwargs))
+        seen.append((conn_string, kwargs))
         return expected
 
     monkeypatch.setattr(rehydrate_module, "rehydrate", fake_rehydrate)
+    arguments: dict[str, Any] = {
+        "batch_bytes": 4096,
+        "dry_run": True,
+        "conn_kwargs": {"application_name": "sync-rehyd"},
+    }
 
-    report = rehydrate_module.rehydrate_sync(
-        "postgresql://fake",
-        batch_bytes=4096,
-        dry_run=True,
-        conn_kwargs={"application_name": "sync-rehyd"},
-    )
+    report = rehydrate_module.rehydrate_sync("postgresql://fake", **arguments)
 
     assert report == expected
-    assert seen == [
-        ("postgresql://fake", 4096, True, {"application_name": "sync-rehyd"})
-    ]
+    assert seen == [("postgresql://fake", arguments)]
 
 
 async def test_rehydrate_sync_refuses_running_event_loop() -> None:
