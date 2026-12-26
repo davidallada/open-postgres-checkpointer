@@ -62,10 +62,9 @@ jobs:
       - if: matrix.python-version == '3.11'
         run: uv run --no-sync ruff format --check .
       - name: Type check
-        # pyrightconfig.json pins pythonVersion 3.11, so the result is the same on every leg
-        # but 3.14, where the 3.11 branch's backports.zstd is not installed and cannot
-        # resolve. 3.12 is one of the two short ones.
-        if: matrix.python-version == '3.12'
+        # pyrightconfig.json pins pythonVersion 3.11, so the result is the same on every
+        # leg; on 3.14 the 3.11 branch's backports.zstd is not installed and cannot resolve.
+        if: matrix.python-version == '3.13'
         run: uv run --no-sync basedpyright
       # The unit tier alone; 3.13 and 3.14 run it with the integration tier below.
       - if: matrix.python-version == '3.11' || matrix.python-version == '3.12'
