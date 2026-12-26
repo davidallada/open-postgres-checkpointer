@@ -8,7 +8,6 @@ import sys
 from datetime import timedelta
 
 import pytest
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import QueryCanceled
@@ -21,7 +20,6 @@ from open_postgres_checkpointer.ext import ThinReport, asweep_thin, sweep_thin
 
 from ._lifecycle import (
     HOLD_BAD,
-    META,
     all_read_back,
     assert_named,
     backdate,
@@ -32,10 +30,10 @@ from ._lifecycle import (
     fail_checkpoint_deletes,
     fetch,
     grow,
-    id_versioned_checkpoint,
     put_checkpoint,
     root_ids,
     tagged,
+    upstream_put,
     wait_for_lock,
 )
 
@@ -187,8 +185,7 @@ async def test_a_thread_upstream_wrote_since_our_last_put_is_left_whole(
 ) -> None:
     """Its touch time is ours alone, so the thread looks idle while upstream writes it."""
     await grow(ours, "t", 3)
-    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        await upstream.aput(config("t"), id_versioned_checkpoint("d"), META, {})
+    await upstream_put(db, "t", "d")
 
     report = await asweep_thin(ours, timedelta(0), keep_last=1)
 

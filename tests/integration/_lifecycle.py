@@ -34,6 +34,7 @@ from typing import (
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, AsyncCursor, sql
@@ -950,6 +951,24 @@ async def put_checkpoint(
 ) -> RunnableConfig:
     cp = id_versioned_checkpoint(checkpoint_id, value)
     return await saver.aput(conf, cp, META, dict(cp["channel_versions"]))
+
+
+async def put_threads(saver: AsyncOpenPostgresCheckpointer, *threads: str) -> None:
+    """One checkpoint, ``01``, in each of ``threads``."""
+    for thread in threads:
+        await put_checkpoint(saver, config(thread), "01")
+
+
+async def upstream_put(
+    uri: str, thread: str, *ids: str, parent: str | None = None, value: Any = None
+) -> None:
+    """Upstream's saver writes a chain of root checkpoints ``ids`` to ``thread``, the first
+    a child of ``parent``."""
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        conf = config(thread, parent)
+        for checkpoint_id in ids:
+            cp = id_versioned_checkpoint(checkpoint_id, value)
+            conf = await upstream.aput(conf, cp, META, dict(cp["channel_versions"]))
 
 
 async def read_config(

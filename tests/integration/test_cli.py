@@ -32,6 +32,7 @@ from ._lifecycle import (
     fail_checkpoint_deletes,
     fetch,
     put_checkpoint,
+    put_threads,
     root_ids,
     run_opc,
     tagged,
@@ -106,10 +107,9 @@ async def test_opc_setup_honors_pg_env_vars(fresh_db: str) -> None:
 
 async def test_opc_sweep_expires_old_threads_preserves_fresh_and_bounds_batches(
     db: str,
+    ours: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        for tid in ("old-1", "old-2", "old-3", "fresh-1"):
-            await put_checkpoint(saver, config(tid), "01")
+    await put_threads(ours, "old-1", "old-2", "old-3", "fresh-1")
     for tid in ("old-1", "old-2", "old-3"):
         await backdate(db, tid, timedelta(hours=48))
 
@@ -196,12 +196,15 @@ async def test_opc_forwards_calibrate_and_rehydrate_subcommands(db: str) -> None
     [(None, 13, False), (13, 13, False), (12, 12, True), (1, 1, True)],
 )
 async def test_opc_sweep_tries_a_thread_it_cannot_delete_once(
-    db: str, fate: str, max_threads: int | None, swept: int, more: bool
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    fate: str,
+    max_threads: int | None,
+    swept: int,
+    more: bool,
 ) -> None:
     threads = [f"t{i:02}" for i in range(14)]  # t00 is the longest idle
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        for thread in threads:
-            await put_checkpoint(saver, config(thread), "01")
+    await put_threads(ours, *threads)
     if fate == "failing":
         await fail_checkpoint_deletes(db, "t00", "40001")
 
@@ -223,12 +226,10 @@ async def test_opc_sweep_tries_a_thread_it_cannot_delete_once(
 
 @pytest.mark.parametrize("fate", ["locked", "failing"])
 async def test_opc_sweep_tries_each_thread_once_when_it_can_delete_none(
-    db: str, fate: str
+    db: str, ours: AsyncOpenPostgresCheckpointer, fate: str
 ) -> None:
     threads = ["t0", "t1", "t2", "t3", "t4"]
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        for thread in threads:
-            await put_checkpoint(saver, config(thread), "01")
+    await put_threads(ours, *threads)
     if fate == "failing":  # as with a table of the application's own
         await execute(
             db,
@@ -266,10 +267,10 @@ async def test_opc_sweep_names_a_thread_whose_delete_times_out(db: str) -> None:
     assert await root_ids(db, "bad") == ["01"]
 
 
-async def test_opc_sweep_goes_past_a_batch_of_locked_threads(db: str) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        for thread in ("a", "b", "c", "d"):
-            await put_checkpoint(saver, config(thread), "01")
+async def test_opc_sweep_goes_past_a_batch_of_locked_threads(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    await put_threads(ours, "a", "b", "c", "d")
 
     async with await AsyncConnection.connect(db) as holder:
         await holder.execute(

@@ -5,6 +5,7 @@ get the head row a sweep finds them by, and the fence decides as it did without 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, LiteralString, cast
@@ -52,6 +53,7 @@ from ._lifecycle import (
     rows_read,
     run_opc,
     run_turns,
+    upstream_put,
     user_message,
 )
 from .conftest import _Chat, _chat_graph, _interrupt_graph, _subgraph_graph
@@ -66,13 +68,7 @@ pytestmark = pytest.mark.integration
 _HANG = 30  # a hang guard, not a latency claim
 
 
-async def _upstream_puts(db: str, thread: str, *ids: str, value: Any = "v") -> None:
-    """Upstream's saver writes a chain of root checkpoints ``ids`` to ``thread``."""
-    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        conf: RunnableConfig = config(thread)
-        for checkpoint_id in ids:
-            cp = id_versioned_checkpoint(checkpoint_id, value)
-            conf = await upstream.aput(conf, cp, META, dict(cp["channel_versions"]))
+_upstream_puts = functools.partial(upstream_put, value="v")
 
 
 async def _seeded(saver: AsyncOpenPostgresCheckpointer) -> tuple[str, ...]:
