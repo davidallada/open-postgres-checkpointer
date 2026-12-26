@@ -3,9 +3,10 @@ type: gotcha
 title: aput fails on a parent value under 8 bytes when fetching a base
 description: aput raises 'Zstandard dictionary content too short' on a parent value under 8 bytes; fetched bases need the 256-byte floor too, checked in Python on full_len, since zstd refuses short prefixes.
 tags: [serde, sql]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:31:00Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:05:54Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:00Z, commit: 64a390cebd3b}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:05:54Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_patch.py, title: MIN_COMPRESS_BYTES floor and BaseCache.put comment about zstd refusing short prefixes}
   - {id: s2, resource: src/open_postgres_checkpointer/aio.py, title: _fetch_and_encode_missing applies the floor to fetched bases via full_len}
@@ -27,7 +28,8 @@ one. So a tiny fetched base reached `make_patch` when the writer held no base of
 
 ## What works
 
-Fetched bases obey the same `MIN_COMPRESS_BYTES` (256) floor as held bases[^s2][^s3]. The check runs
+Fetched bases pass the same `min_base_bytes` check as held bases[^s2][^s3]: the larger of 8 bytes and
+`min_compress_bytes`, which defaults to `MIN_COMPRESS_BYTES` (256). The check runs
 in Python against `_patch.full_len`, the serde byte count, not in SQL: `octet_length(blob)` is the
 stored size, which compression can shrink below the serde size.
 
@@ -39,4 +41,5 @@ A patch on a base this small would not be kept anyway: a zstd frame costs more t
 ## Verify
 
 - `src/open_postgres_checkpointer/_patch.py` :: `MIN_COMPRESS_BYTES`
+- `src/open_postgres_checkpointer/_patch.py` :: `min_base_bytes`
 - `src/open_postgres_checkpointer/aio.py` :: `_fetch_and_encode_missing`

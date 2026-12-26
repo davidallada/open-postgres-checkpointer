@@ -7,6 +7,7 @@ generated: {by: okf-wiki/unknown, at: 2026-12-02T23:45:21Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:05Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:21Z, commit: c10cfc9e06e1}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:07:10Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: docs/adr/0008-patch-placement.md, title: "ADR-0008: the base foreign key is DEFERRABLE INITIALLY DEFERRED; an immediate key rejected"}
   - {id: s2, resource: docs/design/s3-placement.md, title: "Stage 3 placement spike: Claims 2 and 4, scratch-run results"}

@@ -6,6 +6,7 @@ tags: [subgraphs, namespaces, lifecycle]
 generated: {by: okf-wiki/unknown, at: 2026-12-07T17:08:41Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-07T17:08:41Z, commit: dcd79a0e56e3}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:09:29Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: "langgraph 1.2.24 langgraph/pregel/_loop.py, lines 1326, 1339-1343, 1466-1487, 1543-1553", title: exit-mode checkpoint storage and DeltaChannel stub}
   - {id: s2, resource: "langgraph 1.2.24 langgraph/pregel/_algo.py, lines 743-746", title: parents built at task prepare}

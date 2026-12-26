@@ -5,13 +5,13 @@ description: Puts and root writes of a run that read generation 0 lock their par
 tags: [lifecycle, concurrency, data-loss]
 triggers:
   paths: [src/open_postgres_checkpointer/_sql.py]
-generated: {by: okf-wiki/unknown, at: 2026-12-24T17:17:10Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:12:51Z}
 verified:
-  - {by: okf-wiki/unknown, at: 2026-12-23T19:31:47Z, commit: 73900323968d}
-  - {by: okf-wiki/unknown, at: 2026-12-24T16:50:24Z, commit: 8b369d0fd559}
-  - {by: okf-wiki/unknown, at: 2026-12-24T16:50:34Z, commit: 8b369d0fd559}
   - {by: okf-wiki/unknown, at: 2026-12-24T17:16:58Z, commit: 291f86f0b3cf}
   - {by: okf-wiki/unknown, at: 2026-12-24T17:17:10Z, commit: 291f86f0b3cf}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:05:53Z, commit: 7f70dac94e4e}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:06:09Z, commit: 7f70dac94e4e}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:12:51Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "DELETE_ROOTS_SQL, GENERATION_0_PUT_SQL, DELETE_LOCK_SQL, PUT_SQL and the held and head CTEs of _ensure_head"}
   - {id: s2, resource: commit:81b2eac, title: "The insert, and the case it leaves open"}
@@ -72,6 +72,7 @@ these locks. A put or write by version 1.5.2 of this saver, sent beside the new 
 a thread (reproduced in review[^s13]). A rolling deploy is therefore not covered in either direction.
 
 Full design and open cases: [ADR-0078](../docs/adr/0078-first-put-and-delete-meet-at-the-parent.md).
+
 See also [why the lock is a statement of its own](./sweep-delete-snapshot-orphans-writer-rows.md) and
 [how a run that read a deleted thread is refused](./stale-run-admitted-after-thread-delete.md).
 

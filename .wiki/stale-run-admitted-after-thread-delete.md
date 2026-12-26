@@ -5,11 +5,11 @@ description: A run that read a deleted thread, or a first run with no token, can
 tags: [lifecycle, concurrency, data-loss]
 generated: {by: okf-wiki/unknown, at: 2026-12-24T16:50:42Z}
 verified:
-  - {by: okf-wiki/unknown, at: 2026-12-23T21:16:55Z, commit: 8fb58fdc3ba4}
   - {by: okf-wiki/unknown, at: 2026-12-23T21:17:15Z, commit: 8fb58fdc3ba4}
   - {by: okf-wiki/unknown, at: 2026-12-23T21:17:26Z, commit: 8fb58fdc3ba4}
   - {by: okf-wiki/unknown, at: 2026-12-24T16:50:34Z, commit: 8b369d0fd559}
   - {by: okf-wiki/unknown, at: 2026-12-24T16:50:42Z, commit: 8b369d0fd559}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:09:30Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "PUT_SQL fence: token arms, parent_exists, created ON CONFLICT DO UPDATE WHERE"}
   - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: COPY_TARGET_ROWS_SQL recount in copy_thread's transaction}

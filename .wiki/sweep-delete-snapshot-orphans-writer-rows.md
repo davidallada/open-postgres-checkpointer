@@ -3,18 +3,19 @@ type: gotcha
 title: Sweep and delete_thread decided from one snapshot orphan a concurrent writer's rows
 description: "Sweep or delete_thread leaves a concurrent put's rows with no head row: lock head rows first (SWEEP_LOCK_SQL), delete in a later statement, because one snapshot misses them."
 tags: [lifecycle, concurrency, data-loss]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:45:18Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:09:29Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:13Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:18Z, commit: c10cfc9e06e1}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:09:29Z, commit: 7f70dac94e4e}
 sources:
-  - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "fc0baa0: SWEEP_LOCK_SQL then SWEEP_DELETE_SQL; the delete's snapshot is taken after the lock"}
-  - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: "7322cce: delete_thread locks head rows FOR UPDATE before DELETE_THREADS_SQL"}
-  - {id: s3, resource: src/open_postgres_checkpointer/_sql.py, title: "dd3f666: delete_thread counted as two statements (DELETE_LOCK_SQL, DELETE_THREADS_SQL)"}
+  - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "SWEEP_LOCK_SQL, then SWEEP_DELETE_SQL, whose snapshot is taken after the lock"}
+  - {id: s2, resource: src/open_postgres_checkpointer/_sql.py, title: DELETE_LOCK_SQL locks head rows FOR UPDATE before DELETE_THREADS_SQL}
+  - {id: s3, resource: src/open_postgres_checkpointer/_sql.py, title: "DELETE_ROOTS_SQL, then DELETE_LOCK_SQL, then DELETE_THREADS_SQL in one transaction"}
   - {id: s4, resource: src/open_postgres_checkpointer/_sql.py, title: "_ensure_head: put_writes and subgraph put take FOR KEY SHARE on the head row"}
   - {id: s5, resource: tests/integration/test_sweep.py, title: _sweeper_held_before_its_lock shadows now() on the sweeper search_path}
-  - {id: s6, resource: src/open_postgres_checkpointer/aio.py, title: "fix/sweep-lock-then-delete"}
-  - {id: s7, resource: src/open_postgres_checkpointer/aio.py, title: "fix/lifecycle-head-races"}
+  - {id: s6, resource: src/open_postgres_checkpointer/aio.py, title: sweep runs SWEEP_LOCK_SQL and SWEEP_DELETE_SQL as separate statements}
+  - {id: s7, resource: src/open_postgres_checkpointer/_sql.py, title: "DELETE_LOCK_SQL: head rows locked FOR UPDATE in thread_id order"}
 ---
 
 # Sweep and delete_thread decided from one snapshot orphan a concurrent writer's rows

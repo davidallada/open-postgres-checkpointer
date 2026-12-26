@@ -3,12 +3,13 @@ type: gotcha
 title: from_conn_string on a bad conninfo raises PoolTimeout, not the cause
 description: from_conn_string with a bad conninfo or wrong password raises PoolTimeout after the pool's wait; one probe connection first makes psycopg's OperationalError show the real cause.
 tags: [psycopg, lifecycle]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:45:20Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:06:09Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:32:00Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:20Z, commit: c10cfc9e06e1}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:06:09Z, commit: 7f70dac94e4e}
 sources:
-  - {id: s1, resource: src/open_postgres_checkpointer/aio.py, title: from_conn_string opens a probe connection before the pool}
+  - {id: s1, resource: src/open_postgres_checkpointer/_connection.py, title: "open_pool builds the pool with open=False, then opens a probe connection before the pool opens"}
   - {id: s2, resource: git show 0fddfc2, title: Connect once in from_conn_string so a bad conninfo fails at once}
   - {id: s3, resource: src/open_postgres_checkpointer/sync.py, title: sync from_conn_string delegates to the async one}
 ---
@@ -29,9 +30,9 @@ async `from_conn_string`, so it shows the same symptom[^s3].
 
 ## What works
 
-`from_conn_string` opens one probe connection before it builds the pool, and closes it again.
-A bad conninfo then raises psycopg's `OperationalError` with its real message at the
-`async with` line[^s1][^s2].
+`from_conn_string` (through `open_pool`) builds the pool with `open=False`, then opens one probe
+connection and closes it before the pool opens. A bad conninfo then raises psycopg's
+`OperationalError` with its real message at the `async with` line[^s1][^s2].
 
 ## Why
 
@@ -44,4 +45,4 @@ Another pool and connection behaviour that depends on the psycopg version:
 
 ## Verify
 
-- `src/open_postgres_checkpointer/aio.py` :: `AsyncConnection.connect`
+- `src/open_postgres_checkpointer/_connection.py` :: `open_pool`

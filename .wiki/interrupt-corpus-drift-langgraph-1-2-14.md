@@ -3,11 +3,12 @@ type: gotcha
 title: langgraph >=1.2.14 adds response_schema to Interrupt and drifts the frozen corpus
 description: langgraph >=1.2.14 adds response_schema to Interrupt, so __interrupt__ writes grow 17 bytes and the upstream corpus stops round-tripping; recapture via generate.py, never regenerate ours/.
 tags: [round-trips, serde, corpus, upstream-drift]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:32:10Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z}
 verified:
   - {by: okf-wiki/claude-opus-5-5, at: 2026-11-12T05:30:37Z, commit: db6537e999c3}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:32:05Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:32:10Z, commit: 64a390cebd3b}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: tests/corpus/generate.py, title: Bump langgraph to 1.2.20 and recapture the upstream corpus}
   - {id: s2, resource: tests/test_corpus_files.py, title: test_blob_and_write_bodies_round_trip_byte_stable plus the legacy load-only test}
@@ -50,9 +51,9 @@ longer than the frozen bytes[^s1][^s2].
 
 ## Why
 
-Every fixed langgraph release from 1.2.14 on adds a `response_schema` field to `Interrupt` (the corpus
-commit bumped to 1.2.20, the first fixed release for GHSA-3fx2-cqw9-xr3c), so the msgpack encoding of
-an `__interrupt__` write grows 17 bytes[^s1][^s4]. The corpus freezes exact upstream bytes, so any
+langgraph 1.2.14 added a `response_schema` field to `Interrupt` (`tests/corpus/README.md`; the langgraph
+pin the corpus is checked against is in `pyproject.toml`), so the msgpack encoding of an `__interrupt__`
+write grows 17 bytes[^s1][^s4]. The corpus freezes exact upstream bytes, so any
 upstream encoding change trips the guard by design — the fix is regeneration, never loosening the
 guard[^s4].
 

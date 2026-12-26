@@ -8,6 +8,7 @@ verified:
   - {by: okf-wiki/claude-opus-5-5, at: 2026-11-13T02:18:02Z, commit: 14a301c50b00}
   - {by: okf-wiki/claude-opus-5-5, at: 2026-11-14T20:54:54Z, commit: 2403d4c51b98}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:45:33Z, commit: c10cfc9e06e1}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z, commit: 7f70dac94e4e}
 sources:
   - {id: s2, resource: benchmarks/_facts.py, title: host_facts contended verdict and IO_FULL_LIMIT rationale}
   - {id: s3, resource: benchmarks/run_all.py, title: HOST_SAMPLE_S samples the host during each harness; peak feeds the verdict}

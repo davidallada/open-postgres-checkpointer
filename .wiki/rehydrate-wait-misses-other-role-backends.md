@@ -3,15 +3,16 @@ type: gotcha
 title: Rehydrate under a migration role skips the wait for app transactions
 description: "rehydrate skips waiting for app transactions under a migration role: other roles' backend_type is NULL without pg_read_all_stats, so count NULL backend_type with a non-null usesysid as a client."
 tags: [lifecycle, concurrency, data-loss]
-generated: {by: okf-wiki/unknown, at: 2026-12-02T23:31:59Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-25T22:09:29Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T00:00:00Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:59Z, commit: 64a390cebd3b}
+  - {by: okf-wiki/unknown, at: 2026-12-25T22:09:29Z, commit: 7f70dac94e4e}
 sources:
   - {id: s1, resource: src/open_postgres_checkpointer/_sql.py, title: "OLDER_TRANSACTIONS_SQL: a NULL backend_type with a non-null usesysid counts as a client; comment says other roles see NULL backend_type"}
-  - {id: s2, resource: commit 96b5f4a, title: Wait for other roles' transactions when rehydrate runs as its own role}
-  - {id: s3, resource: commit c48b654, title: Name the sessions rehydrate's wait for older transactions is held by; the wait has no timeout by design}
-  - {id: s4, resource: commit 91606f4, title: Fetch a shared base once per rehydrate batch; --batch-bytes memory multiplier stated as inferred}
+  - {id: s2, resource: commit:db3b548, title: "Initial public release: OLDER_TRANSACTIONS_SQL with the usesysid condition"}
+  - {id: s3, resource: src/open_postgres_checkpointer/rehydrate.py, title: "_wait_for_older_transactions: no timeout; logs the holding pids and application_name every _WARN_EVERY_S"}
+  - {id: s4, resource: src/open_postgres_checkpointer/rehydrate.py, title: "batch_bytes docstring: decoded bytes rewritten per batch, default 64 MiB"}
 ---
 
 # Rehydrate under a migration role skips the wait for app transactions

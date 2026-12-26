@@ -42,6 +42,11 @@ instead of `&`.
 A shell without job control, as in a script, lets the jobs it starts with `&` ignore SIGINT[^s3], and
 pytest inherits that. The foreground has Python's `default_int_handler`[^s2].
 
+## See also
+
+- [A test that sends one SIGINT to a thread blocked in Future.result() can see it arrive late](./sigint-late-while-thread-blocks.md):
+  another reason an interrupt test fails.
+
 ## Verify
 
 - `tests/integration/test_sync_saver.py` :: `test_an_interrupted_call_cancels_its_work_on_the_loop`
