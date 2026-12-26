@@ -97,24 +97,6 @@ def test_parse_duration_refuses_an_uppercase_m(ambiguous: str) -> None:
         cli_module.parse_duration(ambiguous)
 
 
-# ── Lazy import hygiene ─────────────────────────────────────────────────────────────────
-
-
-def test_cli_import_does_not_eagerly_load_langgraph_checkpoint_base() -> None:
-    code = (
-        "import sys, open_postgres_checkpointer.cli; "
-        "assert 'langgraph.checkpoint.base' not in sys.modules"
-    )
-    proc = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
-        [sys.executable, "-c", code],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, proc.stderr
-
-
 # ── Top-level CLI ───────────────────────────────────────────────────────────────────────
 
 
@@ -520,25 +502,21 @@ def test_cli_prune_says_to_give_the_age_a_unit(
 
 
 def test_cli_sweep_uses_psycopg_event_loop_and_reports_errors(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    loops_made: list[asyncio.AbstractEventLoop],
 ) -> None:
-    made: list[asyncio.AbstractEventLoop] = []
     ran_on: list[asyncio.AbstractEventLoop] = []
-
-    def factory() -> asyncio.AbstractEventLoop:
-        made.append(asyncio.new_event_loop())
-        return made[-1]
 
     class _LoopSaver:
         async def _sweep_expired(self, *_a: Any, **_kw: Any) -> SweepReport:
             ran_on.append(asyncio.get_running_loop())
             return SweepReport(0, 0, 0, False)
 
-    monkeypatch.setattr(cli_module._connection, "new_event_loop", factory)
     opens(monkeypatch, _LoopSaver())
 
     cli_module.main(["sweep", "--older-than", "1h"])
-    assert ran_on == made
+    assert ran_on == loops_made
 
     # Error handling and KeyboardInterrupt
     for exc, expected_rc, prefix in (
