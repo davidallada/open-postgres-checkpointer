@@ -104,7 +104,6 @@ SYNC_KS = (1, gf.POOL_SIZE)
 _cell = functools.partial(gf.cell, HARNESS)
 _lat = functools.partial(gf.latency, HARNESS)
 _p = gf.p50_p95
-_q = gf.q_or_nan
 
 
 def _split(calls: Sequence[gf.Call]) -> dict[str, list[float]]:
@@ -192,7 +191,7 @@ async def sequential(
                 else ""
             )
             put_vs_upstream = (
-                f"p50/upstream={_q(puts, 0.5) / _q(ref_puts, 0.5):.2f} "
+                f"p50/upstream={gf.q_or_nan(puts, 0.5) / gf.q_or_nan(ref_puts, 0.5):.2f} "
                 f"vs-upstream={_stats.compare(puts, ref_puts)} "
                 if ref
                 else ""
@@ -202,7 +201,7 @@ async def sequential(
                 f"aput p50/p95(last{gf.PUT_WINDOW}, pooled reps)={_p(puts)} "
                 f"{put_vs_upstream}"
                 f"get p50/p95={_p(gets)} "
-                f"client cpu/turn p50={_q(cpu, 0.5):.2f}ms "
+                f"client cpu/turn p50={gf.q_or_nan(cpu, 0.5):.2f}ms "
                 f"rss growth={rs[0].peak_rss_kb / 1024:.1f}MB"
             )
 
@@ -311,7 +310,7 @@ async def concurrent(
                 _op_cells(
                     name, wl, k, rs, f"{workload} K={k} rep={rep}", writes, histories
                 )
-                p50s.setdefault((workload, name), []).append(_q(puts, 0.5))
+                p50s.setdefault((workload, name), []).append(gf.q_or_nan(puts, 0.5))
     # The concurrency bar is judged on the median of the per-repetition p50s: one
     # K-thread race is too noisy to judge alone.
     for (workload, name), xs in p50s.items():
@@ -472,7 +471,7 @@ async def sync_savers(
                 f"SUMMARY sync-seq W-graph {name:<14} "
                 f"put p50/p95(last{gf.PUT_WINDOW}, pooled reps)={_p(puts)} "
                 + (
-                    f"p50/upstream sync={_q(puts, 0.5) / _q(ref[0], 0.5):.2f} "
+                    f"p50/upstream sync={gf.q_or_nan(puts, 0.5) / gf.q_or_nan(ref[0], 0.5):.2f} "
                     f"vs-upstream sync={_stats.compare(puts, ref[0])} "
                     if ref
                     else ""
