@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -58,7 +59,6 @@ if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
-        Callable,
         Coroutine,
         Generator,
         Iterator,
@@ -1155,7 +1155,7 @@ async def _digest(
 
 
 def _prog_name() -> str | None:
-    argv0 = sys.argv[0] if sys.argv else ""
+    argv0 = sys.argv[0]
     if argv0.endswith("__main__.py"):
         return "python -m open_postgres_checkpointer"
     if argv0.endswith("cli.py"):
@@ -1202,9 +1202,15 @@ def _add_filter(parser: _Options, help_text: str) -> None:
     parser.add_argument("--filter", action="append", metavar="JSON", help=help_text)
 
 
-def _build_parser() -> tuple[
-    argparse.ArgumentParser, argparse.ArgumentParser, argparse.ArgumentParser
-]:
+_FORWARDED: Final = {
+    "calibrate": "analyze a corpus and recommend PatchConfig / base_cache_bytes",
+    "rehydrate": "roll back OPC rows to plain upstream format",
+    "compact": "compress existing upstream rows in place",
+}
+"""Commands with a module and a parser of their own, and what the top-level help says."""
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = _console.ArgumentParser(
         prog=_prog_name(),
         description=(
@@ -1234,6 +1240,7 @@ def _build_parser() -> tuple[
         ),
     )
     _add_common_args(setup_parser, json_help="emit structured JSON output")
+    setup_parser.set_defaults(run=_run_setup, parser=setup_parser)
 
     sweep_parser = subparsers.add_parser(
         "sweep",
@@ -1276,23 +1283,11 @@ def _build_parser() -> tuple[
         ),
     )
     _add_filter(sweep_parser, _FILTER_HELP)
+    sweep_parser.set_defaults(run=_run_sweep, parser=sweep_parser)
 
     # Listed in top-level --help; actual invocation is forwarded verbatim before parse_args.
-    subparsers.add_parser(
-        "calibrate",
-        add_help=False,
-        help="analyze a corpus and recommend PatchConfig / base_cache_bytes",
-    )
-    subparsers.add_parser(
-        "rehydrate",
-        add_help=False,
-        help="roll back OPC rows to plain upstream format",
-    )
-    subparsers.add_parser(
-        "compact",
-        add_help=False,
-        help="compress existing upstream rows in place",
-    )
+    for name, help_text in _FORWARDED.items():
+        subparsers.add_parser(name, add_help=False, help=help_text)
     _add_usage_parser(subparsers)
     _add_bundle_parsers(subparsers)
     _add_verify_parser(subparsers)
@@ -1304,7 +1299,7 @@ def _build_parser() -> tuple[
     _add_status_parser(subparsers)
     _add_seed_heads_parser(subparsers)
     _add_threads_parser(subparsers)
-    return parser, setup_parser, sweep_parser
+    return parser
 
 
 def _add_usage_parser(subparsers: _Subparsers) -> None:
@@ -1690,24 +1685,18 @@ def _print(text: str, *, failed: bool) -> None:
         sys.stdout.write(f"{text}\n")
 
 
-def _forward(
-    subcommand: str,
-    entry: Callable[[Sequence[str] | None], None],
-    rest: list[str],
-) -> None:
-    base = _prog_name() or (Path(sys.argv[0]).name if sys.argv else "opc")
-    prev = sys.argv[0] if sys.argv else None
-    if prev is not None:
-        sys.argv[0] = f"{base} {subcommand}"
+def _forward(subcommand: str, rest: list[str]) -> None:
+    module = importlib.import_module(f"open_postgres_checkpointer.{subcommand}")
+    prev = sys.argv[0]
+    sys.argv[0] = f"{_prog_name() or Path(prev).name} {subcommand}"
     try:
-        entry(rest)
+        module.main(rest)
     finally:
-        if prev is not None:
-            sys.argv[0] = prev
+        sys.argv[0] = prev
 
 
-def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) -> None:
-    conn_kwargs = _console.conn_kwargs_from_args(args, setup_parser)
+def _run_setup(args: argparse.Namespace) -> None:
+    conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
     with _console.warnings_on_stderr("opc setup", _migrations.__name__):
         result = _run_async("setup", _setup(args.conninfo, conn_kwargs=conn_kwargs))
 
@@ -1721,13 +1710,14 @@ def _run_setup(args: argparse.Namespace, setup_parser: argparse.ArgumentParser) 
         )
 
 
-def _run_sweep(args: argparse.Namespace, sweep_parser: argparse.ArgumentParser) -> None:
+def _run_sweep(args: argparse.Namespace) -> None:
     from open_postgres_checkpointer import aio
 
-    older_than = _older_than_from_args(args, sweep_parser)
-    _console.require_positive(args, sweep_parser, "batch_size", "max_threads")
-    metadata_filter = _filter_from_args(args, sweep_parser)
-    conn_kwargs = _console.conn_kwargs_from_args(args, sweep_parser)
+    parser: argparse.ArgumentParser = args.parser
+    older_than = _older_than_from_args(args, parser)
+    _console.require_positive(args, parser, "batch_size", "max_threads")
+    metadata_filter = _filter_from_args(args, parser)
+    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
 
     with _console.warnings_on_stderr("opc sweep", aio.__name__):
         summary = _run_async(
@@ -2104,38 +2094,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     _console.escape_stdout()
     argv_list = list(sys.argv[1:] if argv is None else argv)
     fwd = argv_list[1:] if argv_list[:1] == ["--"] else argv_list
-    if fwd:
-        head = fwd[0]
-        if head == "calibrate":
-            from open_postgres_checkpointer import calibrate
+    if fwd and fwd[0] in _FORWARDED:
+        _forward(fwd[0], fwd[1:])
+        return
 
-            _forward("calibrate", calibrate.main, fwd[1:])
-            return
-        if head == "rehydrate":
-            from open_postgres_checkpointer import rehydrate
-
-            _forward("rehydrate", rehydrate.main, fwd[1:])
-            return
-        if head == "compact":
-            from open_postgres_checkpointer import compact
-
-            _forward("compact", compact.main, fwd[1:])
-            return
-
-    parser, setup_parser, sweep_parser = _build_parser()
-    args = parser.parse_args(argv_list)
+    args = _build_parser().parse_args(argv_list)
     if "conninfo" in args:
         try:
             _console.check_conninfo(args.conninfo)
         except (psycopg.Error, ValueError) as e:
             sys.stderr.write(f"opc {args.command}: {e}\n")
             sys.exit(1)
-    if args.command == "setup":
-        _run_setup(args, setup_parser)
-    elif args.command == "sweep":
-        _run_sweep(args, sweep_parser)
-    else:
-        args.run(args)
+    args.run(args)
 
 
 if __name__ == "__main__":
