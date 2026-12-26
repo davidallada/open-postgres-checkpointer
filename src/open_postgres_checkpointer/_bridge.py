@@ -14,7 +14,7 @@ import asyncio
 import os
 from concurrent.futures import CancelledError, wait
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, ParamSpec, TypeVar, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
+_P = ParamSpec("_P")
 _T = TypeVar("_T")
 _DONE: Final = object()
 #: How often a waiting thread checks that the loop still runs. A loop that stops tells
@@ -60,11 +61,13 @@ class Exit(Exception):
 
 
 async def next_page(
-    agen: AsyncIterator[_T], size: int
+    agen: AsyncIterator[_T],
 ) -> tuple[list[_T], bool, Exception | None]:
-    """Pull up to ``size`` items from ``agen`` in one hop to the event loop without
-    prefetching past ``size``: the items, whether ``agen`` has ended, and the error that
+    """Pull up to a page of items from ``agen`` in one hop to the event loop without
+    prefetching past it: the items, whether ``agen`` has ended, and the error that
     ended it, which the caller gets after the items read before it."""
+    from open_postgres_checkpointer import aio  # it imports this module
+
     # `drain` asks no more after the end, so something else closed a finished generator:
     # asyncio.run() does when its main coroutine returns. It would look like the end.
     if getattr(agen, "ag_frame", True) is None:
@@ -74,7 +77,7 @@ async def next_page(
         )
         raise CheckpointerError(msg)
     page: list[_T] = []
-    for _ in range(size):
+    for _ in range(aio._LIST_PAGE_SIZE):  # pyright: ignore[reportPrivateUsage]
         try:
             item = await anext(agen, _DONE)
         except Exception as e:
@@ -121,9 +124,14 @@ class SaverLoop:
             self._loop = asyncio.get_running_loop()
             self._pid = os.getpid()
 
-    def run(self, name: str, call: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
-        """Run ``call()``, which calls the saver's async method ``name``, on the loop, and
-        wait for its result."""
+    def run(
+        self,
+        method: Callable[_P, Coroutine[Any, Any, _T]],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> _T:
+        """Run ``method``, an async method of the saver or ``next_page`` of its ``alist``, on
+        the loop, and wait for its result."""
         loop = self._loop
         try:
             here = asyncio.get_running_loop()
@@ -133,8 +141,8 @@ class SaverLoop:
         if here is not None and (loop is None or here is loop or not loop.is_running()):
             instead = (
                 "loop over alist() with async for"
-                if name == "alist"
-                else f"await {name}()"
+                if method is next_page
+                else f"await {method.__name__}()"
             )
             msg = (
                 "a synchronous call to the async saver on its event loop's own thread would "
@@ -159,7 +167,7 @@ class SaverLoop:
                 "loop uses OpenPostgresCheckpointer.from_conn_string()"
             )
             raise CheckpointerError(msg)
-        work = _contained(call)
+        work = _contained(method, *args, **kwargs)
         try:
             # runs in a copy of this thread's contextvars
             future = asyncio.run_coroutine_threadsafe(work, loop)
@@ -197,10 +205,12 @@ class SaverLoop:
             del future
 
 
-async def _contained(call: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
-    """``await call()``, with an exit of the caller's own code as ``Exit``."""
+async def _contained(
+    method: Callable[_P, Coroutine[Any, Any, _T]], *args: _P.args, **kwargs: _P.kwargs
+) -> _T:
+    """``await method(...)``, with an exit of the caller's own code as ``Exit``."""
     try:
-        return await call()
+        return await method(*args, **kwargs)
     except (SystemExit, KeyboardInterrupt) as e:
         raise Exit(e) from None
 
@@ -214,7 +224,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
         self._saver_loop = SaverLoop()
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
-        return self._saver_loop.run("aget_tuple", lambda: self.aget_tuple(config))
+        return self._saver_loop.run(self.aget_tuple, config)
 
     def list(
         self,
@@ -225,19 +235,12 @@ class SyncMethods(BaseCheckpointSaver[str]):
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
         """As lazy as `alist`: each hop to the loop takes one of its pages."""
-        from open_postgres_checkpointer import aio  # it imports this module
-
         # Nothing here closes `items` when the caller stops early: its event loop does, from
         # whichever thread the last reference goes on. `alist` holds no connection between
         # two items, and waiting for the close could hang, since garbage collection can drop
         # this generator on the loop's own thread.
         items = self.alist(config, filter=filter, before=before, limit=limit)
-        yield from drain(
-            lambda: self._saver_loop.run(
-                "alist",
-                lambda: next_page(items, aio._LIST_PAGE_SIZE),  # pyright: ignore[reportPrivateUsage]
-            )
-        )
+        yield from drain(lambda: self._saver_loop.run(next_page, items))
 
     def put(
         self,
@@ -247,7 +250,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
         return self._saver_loop.run(
-            "aput", lambda: self.aput(config, checkpoint, metadata, new_versions)
+            self.aput, config, checkpoint, metadata, new_versions
         )
 
     def put_writes(
@@ -257,21 +260,16 @@ class SyncMethods(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
-        self._saver_loop.run(
-            "aput_writes", lambda: self.aput_writes(config, writes, task_id, task_path)
-        )
+        self._saver_loop.run(self.aput_writes, config, writes, task_id, task_path)
 
     def delete_thread(self, thread_id: str) -> None:
-        self._saver_loop.run("adelete_thread", lambda: self.adelete_thread(thread_id))
+        self._saver_loop.run(self.adelete_thread, thread_id)
 
     def delete_for_runs(self, run_ids: Sequence[str]) -> None:
-        self._saver_loop.run("adelete_for_runs", lambda: self.adelete_for_runs(run_ids))
+        self._saver_loop.run(self.adelete_for_runs, run_ids)
 
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
-        self._saver_loop.run(
-            "acopy_thread",
-            lambda: self.acopy_thread(source_thread_id, target_thread_id),
-        )
+        self._saver_loop.run(self.acopy_thread, source_thread_id, target_thread_id)
 
     def prune(
         self,
@@ -282,14 +280,12 @@ class SyncMethods(BaseCheckpointSaver[str]):
     ) -> None:
         saver = cast("AsyncOpenPostgresCheckpointer", self)  # keep_last is its own
         self._saver_loop.run(
-            "aprune",
-            lambda: saver.aprune(thread_ids, strategy=strategy, keep_last=keep_last),
+            saver.aprune, thread_ids, strategy=strategy, keep_last=keep_last
         )
 
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:
         return self._saver_loop.run(
-            "aget_delta_channel_history",
-            lambda: self.aget_delta_channel_history(config=config, channels=channels),
+            self.aget_delta_channel_history, config=config, channels=channels
         )

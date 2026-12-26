@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
-from open_postgres_checkpointer import aio as _aio
 from open_postgres_checkpointer._bridge import Exit as _Exit
 from open_postgres_checkpointer._bridge import drain as _drain
 from open_postgres_checkpointer._bridge import next_page as _next_page
@@ -63,7 +62,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.base import SerializerProtocol
 
     from open_postgres_checkpointer._patch import PatchConfig
-    from open_postgres_checkpointer.aio import SweepReport
+    from open_postgres_checkpointer.aio import SaverStats, SweepReport
 
 _T = TypeVar("_T")
 #: How long leaving the block waits for calls other threads still have running before it
@@ -293,8 +292,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
         def hop() -> tuple[list[_T], bool, Exception | None]:
             nonlocal exhausted
-            # Read _LIST_PAGE_SIZE dynamically so tests monkeypatching it stay aligned.
-            page = self._run(_next_page(agen, _aio._LIST_PAGE_SIZE))  # pyright: ignore[reportPrivateUsage]
+            page = self._run(_next_page(agen))
             exhausted = page[1]
             return page
 
@@ -314,7 +312,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
                     else:
                         self._run(_closed(agen.aclose))
 
-    def stats(self) -> _aio.SaverStats:
+    def stats(self) -> SaverStats:
         """[`AsyncOpenPostgresCheckpointer.stats`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.stats]."""
         return self._saver.stats()
 
