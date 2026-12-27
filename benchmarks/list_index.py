@@ -141,14 +141,11 @@ def fanout_graph(n: int, *, subgraph: bool) -> Any:
     return builder
 
 
-_q = gf.q_or_nan
-
-
 def summary(
     kind: str, workload: str, name: str, without: list[float], with_: list[float]
 ) -> str:
     """The ``SUMMARY`` line of one arm: put p50 without and with the index, and the bar."""
-    ratio = _q(with_, 0.5) / _q(without, 0.5)
+    ratio = gf.q_or_nan(with_, 0.5) / gf.q_or_nan(without, 0.5)
     verdict = "meets" if ratio <= BAR else "FAILS"
     return (
         f"SUMMARY {kind:<5} {workload:<20} {name:<18} aput p50/p95 without={_p(without)} "
@@ -169,15 +166,7 @@ async def sequential(
                 gf.report_cell(r)
                 sys.stdout.flush()
                 by_arm.setdefault(name, []).append(r)
-                _lat(name, workload, n, f"aput_ms:rep{rep}", r.put_ms[-gf.PUT_WINDOW :])
-                _lat(name, workload, n, f"aget_tuple_ms:rep{rep}", r.get_ms)
-                _lat(
-                    name, workload, n, f"client_cpu_ms_per_turn:rep{rep}", r.step_cpu_ms
-                )
-                if rep == 0:
-                    gf.emit_disk_cells(
-                        HARNESS, name, workload, n, r.m, empty[name], r.peak_rss_kb
-                    )
+                gf.emit_run_cells(HARNESS, r, rep, empty[name])
         for name in _BASE[workload]:
             rs, ix = by_arm[name], by_arm[f"{name}{IDX}"]
             puts = [x for r in rs for x in r.put_ms[-gf.PUT_WINDOW :]]
@@ -188,7 +177,7 @@ async def sequential(
                 summary("seq", workload, name, puts, ix_puts)
                 + f" bytes with/without={ix[0].m.total_bytes / rs[0].m.total_bytes:.4f}"
                 f" index bytes +{ix[0].m.index_bytes - rs[0].m.index_bytes:,}"
-                f" with: get p50/p95={_p(gets)} client cpu/turn p50={_q(cpu, 0.5):.2f}ms"
+                f" with: get p50/p95={_p(gets)} client cpu/turn p50={gf.q_or_nan(cpu, 0.5):.2f}ms"
                 f" rss growth={ix[0].peak_rss_kb / 1024:.1f}MB"
             )
 
@@ -213,9 +202,7 @@ async def concurrent(base_uri: str, k: int, steps: int, reps: int) -> None:
                     )
                     wall = time.perf_counter() - t0
                     puts = list(saver.put_ms)
-                await gf.drop_db(
-                    base_uri, gf.bench_db_name(f"s6_conc_{workload}_{name}_{k}_{rep}")
-                )
+                await gf.drop_bench_db(base_uri, f"s6_conc_{workload}_{name}_{k}_{rep}")
                 wl = f"{workload}-concurrent"
                 gf.emit(
                     f"CONC {workload:<8} K={k:<3} rep={rep} {name:<24} "
@@ -231,7 +218,7 @@ async def concurrent(base_uri: str, k: int, steps: int, reps: int) -> None:
                     "turns/s",
                 )
                 _lat(name, wl, k, f"aput_ms:rep{rep}", puts)
-                p50s.setdefault((workload, name), []).append(_q(puts, 0.5))
+                p50s.setdefault((workload, name), []).append(gf.q_or_nan(puts, 0.5))
     for workload, arms in _BASE.items():
         for name in arms:
             without, with_ = p50s[workload, name], p50s[workload, f"{name}{IDX}"]
@@ -270,9 +257,7 @@ async def fanout(base_uri: str, tasks: int, steps: int, reps: int) -> None:
                        FROM checkpoints"""
                 )
                 row = await cur.fetchone()
-            await gf.drop_db(
-                base_uri, gf.bench_db_name(f"s6_fanout_{name}_{tasks}_{rep}")
-            )
+            await gf.drop_bench_db(base_uri, f"s6_fanout_{name}_{tasks}_{rep}")
             assert row is not None  # noqa: S101 -- an aggregate always returns one row
             roots, subs, entries = row
             if ARMS[name].root_index and entries != roots:
@@ -411,7 +396,7 @@ async def listing(base_uri: str, threads: int, per: int, hot: int) -> None:
                 sys.stdout.flush()
                 _cell(arm, workload, threads, "list_buffers", buffers, "buffers")
                 _lat(arm, workload, threads, "list_ms", ms)
-    await gf.drop_db(base_uri, gf.bench_db_name(f"s6_list_{threads}"))
+    await gf.drop_bench_db(base_uri, f"s6_list_{threads}")
 
 
 async def run(args: Any) -> None:
