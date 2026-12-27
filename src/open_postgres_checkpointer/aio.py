@@ -102,7 +102,6 @@ from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from contextvars import Context, copy_context
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
@@ -449,6 +448,16 @@ class _CodecState:
     full_copy_writes: int = 0
     thread_conflicts: int = 0
     fk_retries: int = 0
+
+
+def _json_copy(value: Any) -> Any:
+    """``value`` with its dicts and lists copied. `copy.deepcopy` would also copy, or fail to
+    copy, what a caller's own dict class holds beside its items."""
+    if isinstance(value, dict):
+        return {k: _json_copy(v) for k, v in cast("dict[Any, Any]", value).items()}
+    if isinstance(value, list | tuple):
+        return [_json_copy(v) for v in cast("Sequence[Any]", value)]
+    return value
 
 
 def _fits_jsonb(value: str | float) -> bool:
@@ -2324,8 +2333,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         yield. Stops after a page with fewer items than it asked for, or after ``limit``
         items. The pager of `alist` and `listing.alist_threads`.
         """
-        # the caller may change its `filter` between two pages
-        params = deepcopy(params)
+        if "filter" in params:  # the caller may change its dict between two pages
+            params = {**params, "filter": Jsonb(_json_copy(params["filter"].obj))}
         query = first
         remaining = limit
         while True:

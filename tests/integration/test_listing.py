@@ -301,6 +301,13 @@ async def test_listing_equals_aget_state_for_every_filter_and_page_size(
         assert [_entry(i) async for i in alist_threads(saver, limit=5)] == oracle[:5]
 
 
+class _AttrDict(dict[str, str]):
+    """A dict that `copy.deepcopy` cannot copy, and `json.dumps` takes."""
+
+    def __getattr__(self, name: str) -> str:
+        return self[name]
+
+
 @pytest.mark.parametrize("listed", ["checkpoints", "threads", "timeline"])
 async def test_the_filter_of_a_running_listing_is_the_one_it_started_with(
     ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch, listed: str
@@ -311,7 +318,7 @@ async def test_the_filter_of_a_running_listing_is_the_one_it_started_with(
         thread = f"t{n}" if listed == "threads" else "t"
         await put_checkpoint(ours, tagged(thread, tenant=("a", "b")[n % 2]), f"{n:02}")
     monkeypatch.setattr(aio, "_LIST_PAGE_SIZE", 2)
-    mine = {"tenant": "a"}
+    mine = _AttrDict(tenant="a")
     listing: AsyncIterator[CheckpointTuple | ThreadInfo | CheckpointInfo] = {
         "checkpoints": lambda: ours.alist(config("t"), filter=mine),
         "threads": lambda: alist_threads(ours, filter=mine),
