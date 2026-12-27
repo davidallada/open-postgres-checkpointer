@@ -3,14 +3,15 @@ type: gotcha
 title: Upstream-drift job upgrades only upstream packages
 description: "upstream-drift workflow shows UPSTREAM DRIFT on an install failure: upgrade with uv -P only the upstream packages, since a blanket --upgrade broke the psycopg import."
 tags: [upstream-drift, ci, dependencies]
-generated: {by: okf-wiki/unknown, at: 2026-12-25T22:08:26Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-27T21:13:30Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-12-02T23:31:40Z, commit: 64a390cebd3b}
   - {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z, commit: 7f70dac94e4e}
   - {by: okf-wiki/unknown, at: 2026-12-25T22:08:26Z, commit: 7f70dac94e4e}
+  - {by: okf-wiki/unknown, at: 2026-12-27T21:13:30Z, commit: 4b83a725ffc2}
 sources:
   - {id: s1, resource: .github/workflows/upstream-drift.yml, title: upgrade step and the failure-naming steps}
-  - {id: s2, resource: .github/dependabot.yml, title: ignore entries for pytest and the upstream pins}
+  - {id: s2, resource: .github/dependabot.yml, title: ignore entries for the two upstream checkpoint test packages}
 ---
 
 # Upstream-drift job upgrades only upstream packages
@@ -35,10 +36,8 @@ no upstream test ran in that case[^s1].
   seven-day cooldown for this step[^s1].
 - Name install failures (sync, upgrade, versions, imports) separately from drift. Each test group has
   its own failure message[^s1].
-- Dependabot ignores pytest 9.2 and later and the `langgraph-checkpoint-postgres` and
-  `langgraph-checkpoint-conformance` pins, so a grouped PR cannot move them without drift
-  evidence[^s2]. See [langsmith-plugin-masks-py314-deprecation](./langsmith-plugin-masks-py314-deprecation.md)
-  for why pytest is held.
+- Dependabot ignores `langgraph-checkpoint-postgres` and `langgraph-checkpoint-conformance`, so a
+  grouped PR cannot move them without drift evidence[^s2].
 
 ## Why
 
