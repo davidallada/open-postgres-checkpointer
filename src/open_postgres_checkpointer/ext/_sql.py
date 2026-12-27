@@ -542,7 +542,9 @@ ORDER BY c.checkpoint_ns, c.checkpoint_id DESC
 # ── aget_channel_history ────────────────────────────────────────────────────────────────
 
 
-def _channel_history_sql(target: LiteralString) -> LiteralString:
+def _channel_history_sql(
+    target: LiteralString, *, from_before: bool = False
+) -> LiteralString:
     """Walk the parent chain from one checkpoint to root for a single channel.
 
     Returns three row kinds in one snapshot, all from the ``needed`` hops only:
@@ -560,6 +562,10 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
     The wanted entries are the first ``%(limit)s`` (all when NULL) that come after the
     checkpoint ``%(before)s`` in the walk (any when NULL). When the walk does not pass it, they
     start at the first checkpoint whose id is below it.
+
+    ``from_before``: ``target`` starts the walk at ``%(before)s`` when that exists. In a loop of
+    parents this brings a page to the entries of earlier pages again, so there it ends at the
+    first higher id.
     """
     # Whether hop `s` holds a value a DeltaChannel can replay from. OFFSET 0: a primary-key
     # probe per hop, never a hash of the channel's blobs.
@@ -572,6 +578,16 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
               OFFSET 0
           )
       )"""
+    end: LiteralString = (
+        """      AND s.depth < coalesce((
+          SELECT min(depth) FROM chain WHERE checkpoint_id > %(before)s::text
+            AND %(before)s::text = (SELECT checkpoint_id FROM chain WHERE depth = 0)
+            AND EXISTS (SELECT 1 FROM chain WHERE parent_checkpoint_id = %(before)s::text)
+      ), s.depth + 1)
+"""
+        if from_before
+        else ""
+    )
     return f"""
 WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
     SELECT 0, t.checkpoint_id, t.parent_checkpoint_id, t.checkpoint_id
@@ -624,15 +640,6 @@ chain AS MATERIALIZED (
 has_delta AS (
     SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
 ),
--- A page without a `checkpoint_id` starts at `before`. In a loop of parents that brings it to
--- the entries of earlier pages again, so there it ends at the first higher id.
-again AS (
-    SELECT min(depth) AS depth
-    FROM chain
-    WHERE %(checkpoint_id)s::text IS NULL AND checkpoint_id > %(before)s::text
-      AND EXISTS (SELECT 1 FROM chain WHERE depth = 0 AND checkpoint_id = %(before)s::text)
-      AND EXISTS (SELECT 1 FROM chain WHERE parent_checkpoint_id = %(before)s::text)
-),
 -- The wanted entries: where the version differs from the parent's. A plain channel that
 -- was cleared there has no entry, so it must not count toward a limit. Here and in
 -- `needed`, OFFSET 0 keeps the sort inside, so LIMIT stops probing for values at the last
@@ -650,8 +657,7 @@ wanted AS MATERIALIZED (
       AND (%(before)s::text IS NULL OR s.depth >= coalesce(
           (SELECT depth + 1 FROM chain WHERE checkpoint_id = %(before)s::text),
           (SELECT min(depth) FROM chain WHERE checkpoint_id < %(before)s::text)))
-      AND s.depth < coalesce((SELECT depth FROM again), s.depth + 1)
-      AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
+{end}      AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
            OR s.has_inline OR {has_value})
     LIMIT least(%(limit)s::numeric, 9223372036854775807)::bigint  -- takes any int, or NULL
 ),
@@ -739,7 +745,8 @@ CHANNEL_HISTORY_LATEST_SQL: LiteralString = _channel_history_sql(
               (SELECT checkpoint_id FROM checkpoints
                WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
                ORDER BY checkpoint_id DESC LIMIT 1)
-          )"""
+          )""",
+    from_before=True,
 )
 
 
