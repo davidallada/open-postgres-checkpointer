@@ -17,11 +17,11 @@ import os
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
 from concurrent.futures import CancelledError
 from contextlib import AsyncExitStack, contextmanager, suppress
 from functools import wraps
 from inspect import isawaitable
+from types import AsyncGeneratorType
 from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -282,20 +282,12 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         An iterator the caller stops early closes ``agen`` before returning, so its
         connection is back in the pool. Where waiting could deadlock, the close is only
         scheduled."""
-        exhausted = False
-
-        def hop() -> tuple[list[_T], bool, Exception | None]:
-            nonlocal exhausted
-            page = self._run(_next_page(agen))
-            exhausted = page[1]
-            return page
-
         try:
-            yield from _drain(hop)
+            yield from _drain(lambda: self._run(_next_page(agen)))
         finally:
             if (
-                not exhausted
-                and isinstance(agen, AsyncGenerator)
+                isinstance(agen, AsyncGeneratorType)
+                and agen.ag_frame is not None  # it has not ended
                 and os.getpid() == self._gate.pid
                 and not sys.is_finalizing()  # else the loop's thread has stopped
                 and self._loop.is_running()
