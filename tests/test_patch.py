@@ -667,8 +667,9 @@ def test_stored_raw_unkept_base_populates_dict_and_patch_reuses_it() -> None:
     stored = Stored({k1: enc_v1, k2: enc_v2}, keep=())
 
     assert stored.raw(k1) == ("msgpack", raw_v1)
-    assert stored._dicts[k1] is not None
-    assert stored._base_lens[k1] == len(raw_v1)
+    held = stored._bases[k1]
+    assert held is not None
+    assert held.raw_len == len(raw_v1)
     assert k1 not in stored._decoded
     assert stored.raw(k2) == ("msgpack", raw_v2)
 
@@ -712,8 +713,8 @@ def test_stored_reuses_cached_base_dict_for_patch_without_decompressing_base() -
     stored = Stored({k1: enc_v1, k2: enc_v2}, cached_bases={k1: base})
 
     assert stored.raw(k2) == ("msgpack", raw_v2)
-    # _dicts[k1] stays None because the DB base blob was never decompressed
-    assert stored._dicts[k1] is None
+    # _bases[k1] stays None because the DB base blob was never decompressed
+    assert stored._bases[k1] is None
 
 
 def test_stored_falls_back_to_db_base_when_cached_base_is_stale() -> None:
@@ -735,7 +736,7 @@ def test_stored_falls_back_to_db_base_when_cached_base_is_stale() -> None:
 
     assert stored.raw(k2) == ("msgpack", raw_v2)
     # Fell back to decompressing the DB base row and built its dictionary
-    assert stored._dicts[k1] is not None
+    assert stored._bases[k1] is not None
 
 
 def test_stored_missing_base_row_raises_even_when_cached() -> None:
