@@ -725,8 +725,8 @@ async def _archive(
     from open_postgres_checkpointer.ext import archive
 
     path = Path(output_dir)
-    if not path.is_dir():
-        msg = f"--output-dir {output_dir} is not an existing directory"
+    if not output_dir or not path.is_dir():  # Path("") is the current directory
+        msg = f"--output-dir {output_dir!r} is not an existing directory"
         raise ValueError(msg)
     bundles = _BundleDir(path)
     archived: list[dict[str, str]] = []
@@ -1648,7 +1648,7 @@ def _print(
     """Write the result of a command: ``data`` with ``--json``, else ``text``. One that
     ``failed`` still says so in its exit code when nobody reads the result."""
     out = json.dumps(data, indent=2) if args.as_json else text()
-    with _console.ignore_closed_pipe() if failed else nullcontext():
+    with _console.keep_exit_code() if failed else nullcontext():
         sys.stdout.write(f"{out}\n")
 
 
@@ -1954,14 +1954,14 @@ def _run_delete(args: argparse.Namespace) -> None:
     )
     if failed:
         names = ", ".join(map(repr, failed))
-        with _console.ignore_closed_pipe():
+        with _console.keep_exit_code():
             sys.stderr.write(
                 f"opc delete: not deleted: {names}. "
                 + "Run it again, after removing any cause named above.\n"
             )
         sys.exit(1)
     if refused:
-        with _console.ignore_closed_pipe():
+        with _console.keep_exit_code():
             sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
         sys.exit(2)
 
@@ -2027,7 +2027,7 @@ def _run_threads(args: argparse.Namespace) -> None:
 @_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``opc`` and ``python -m open_postgres_checkpointer``."""
-    _console.escape_stdout()
+    _console.prepare_stdout()
     argv_list = list(sys.argv[1:] if argv is None else argv)
     fwd = argv_list[1:] if argv_list[:1] == ["--"] else argv_list
     if fwd and fwd[0] in _FORWARDED:

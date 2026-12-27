@@ -15,6 +15,7 @@ from contextlib import (
     redirect_stdout,
 )
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -37,7 +38,8 @@ from open_postgres_checkpointer.ext import SeedReport
 from .conftest import exit_code, opens
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
+    from contextlib import AbstractContextManager
 
 
 # ── Duration parsing ────────────────────────────────────────────────────────────────────
@@ -821,9 +823,64 @@ def test_a_result_nobody_reads_is_no_success_and_hides_no_failure(
     assert (exited, capsys.readouterr().err) == (code, said)
 
 
+_needs_dev_full = pytest.mark.skipif(
+    not Path("/dev/full").exists(), reason="/dev/full required"
+)
+
+
+@contextmanager
+def _full_stdout() -> Generator[io.TextIOWrapper]:
+    with Path("/dev/full").open("w") as stdout, redirect_stdout(stdout):
+        yield stdout
+
+
+@_needs_dev_full
+@pytest.mark.parametrize("threads", [1, 200, 20_000], ids=["short", "6 KB", "600 KB"])
+@pytest.mark.parametrize(
+    ("arguments", "failed", "code", "said"),
+    [
+        (["--yes"], False, 1, ""),
+        (["--yes"], True, 1, "not deleted: 'kept'"),
+        ([], False, 2, "nothing was deleted"),
+    ],
+    ids=["deleted", "failed", "refused"],
+)
+def test_a_result_a_full_disk_does_not_take_is_an_error_and_hides_no_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    threads: int,
+    code: int,
+    said: str,
+    *,
+    failed: bool,
+) -> None:
+    """Python reports it at exit by itself, but not when the last flush has dropped the text,
+    as it does for some 4 to 8 KB: `opc digest > before.txt` then left an empty file and
+    exited with 0."""
+
+    async def delete(_conninfo: str, **_kwargs: Any) -> dict[str, Any]:
+        rows = [{"thread_id": f"t{i}", "rows": 1} for i in range(threads)]
+        return {"threads": rows, "failed": ["kept"] if failed else []}
+
+    monkeypatch.setattr(cli_module, "_delete", delete)
+    with _full_stdout():
+        exited = exit_code(cli_module.main, ["delete", "--thread-id=t", *arguments])
+    err = capsys.readouterr().err
+    assert exited == code
+    assert "could not be written: [Errno 28] No space left on device" in err
+    assert said in err
+
+
+@pytest.mark.parametrize(
+    "unwritable", [_unread_stdout, pytest.param(_full_stdout, marks=_needs_dev_full)]
+)
 @pytest.mark.parametrize(("error", "code"), [(KeyboardInterrupt, 130), (ValueError, 1)])
 def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
-    monkeypatch: pytest.MonkeyPatch, error: type[BaseException], code: int
+    monkeypatch: pytest.MonkeyPatch,
+    unwritable: Callable[[], AbstractContextManager[io.TextIOWrapper]],
+    error: type[BaseException],
+    code: int,
 ) -> None:
     """Ctrl-C also ends the ``tee`` in ``opc threads 2>&1 | tee log``."""
 
@@ -831,10 +888,45 @@ def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
         raise error
 
     monkeypatch.setattr(cli_module, "_threads", threads)
-    with _unread_stdout() as pipe, redirect_stderr(pipe):
-        pipe.reconfigure(line_buffering=True)  # as stderr is
+    with unwritable() as output, redirect_stderr(output):
+        output.reconfigure(line_buffering=True)  # as stderr is
         exited = exit_code(cli_module.main, ["threads"])
     assert exited == code
+
+
+_CUT_SHORT = """
+import resource, sys
+from open_postgres_checkpointer import cli
+
+_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+cli._run_status = lambda args: sys.stdout.write("x" * 5000 + "\\n")
+resource.setrlimit(resource.RLIMIT_FSIZE, (1000, hard))
+try:
+    cli.main(["status"])
+finally:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))  # coverage writes a file at exit
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="file size limits required")
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+def test_output_that_a_full_disk_cuts_short_is_an_error(
+    tmp_path: Path, unbuffered: str
+) -> None:
+    """The disk takes a part of the write, which is no error yet."""
+    with (tmp_path / "out").open("w") as out:
+        done = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+            [sys.executable, "-c", _CUT_SHORT],
+            check=False,
+            stdout=out,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONUNBUFFERED": unbuffered},
+            timeout=60,
+        )
+    assert done.returncode == 1
+    assert done.stderr.startswith("the output could not be written: ")
+    assert done.stderr.count("\n") == 1
 
 
 @pytest.mark.parametrize("command", ["status", "verify"])

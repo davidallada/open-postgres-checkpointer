@@ -1,6 +1,7 @@
 # ADR-0082 — A command whose output nobody reads exits with 141
 
-- **Status:** Accepted
+- **Status:** Accepted (one point later amended: a command reports other errors on stdout itself, by
+  [ADR-0098](0098-a-command-reports-lost-output-itself.md))
 - **Date:** 2026-12-24
 - **Supersedes:** _none_
 - **Authors:** project maintainers
