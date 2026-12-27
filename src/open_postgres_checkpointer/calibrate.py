@@ -38,7 +38,7 @@ from typing import (
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _console, _patch, _sql
+from open_postgres_checkpointer import _connection, _console, _patch, _schema, _sql
 from open_postgres_checkpointer._console import format_bytes as _format_bytes
 from open_postgres_checkpointer._migrations import check_calibrate_schema
 
@@ -1244,6 +1244,7 @@ async def calibrate(
     thread_ids: Sequence[str] | None = None,
     thread_query: str | None = None,
     conn_kwargs: Mapping[str, Any] | None = None,
+    schema: str | None = None,
 ) -> CalibrationReport:
     """Analyze an existing PostgreSQL checkpoint corpus and recommend saver settings.
 
@@ -1276,6 +1277,9 @@ async def calibrate(
         conn_kwargs: Extra keyword arguments passed to ``psycopg.AsyncConnection.connect``
             (for example ``{"prepare_threshold": None}`` behind an older PgBouncer).
             ``autocommit=False`` is refused with ``PoolConfigError``.
+        schema: The schema of the tables, as the saver's own ``schema`` (default: the one the
+            ``search_path`` finds them in). In ``thread_query`` it is put before the name of
+            each checkpoint table that has no schema of its own.
 
     Returns:
         A [`CalibrationReport`][open_postgres_checkpointer.calibrate.CalibrationReport]
@@ -1318,6 +1322,7 @@ async def calibrate(
     calibrator = _Calibrator(active_threads=active_threads)
 
     async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
+        conn = _schema.in_schema(conn, schema)
         has_opc = await check_calibrate_schema(conn)
         source_format: Literal["upstream", "opc"] = "opc" if has_opc else "upstream"
         blobs_sql = (
@@ -1443,6 +1448,7 @@ def calibrate_sync(
     thread_ids: Sequence[str] | None = None,
     thread_query: str | None = None,
     conn_kwargs: Mapping[str, Any] | None = None,
+    schema: str | None = None,
 ) -> CalibrationReport:
     """Synchronous wrapper for [`calibrate`][open_postgres_checkpointer.calibrate.calibrate].
 
@@ -1460,6 +1466,7 @@ def calibrate_sync(
             thread_ids=thread_ids,
             thread_query=thread_query,
             conn_kwargs=conn_kwargs,
+            schema=schema,
         ),
     )
 
@@ -1521,7 +1528,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="emit the full calibration report as JSON",
     )
     args = parser.parse_args(argv)
-    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
+    connection = _console.connection_options(args, parser)
     _console.require_positive(
         args, parser, "max_threads", "max_bytes", "active_threads"
     )
@@ -1536,7 +1543,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             active_threads=args.active_threads,
             thread_ids=args.thread_ids,
             thread_query=args.thread_query,
-            conn_kwargs=conn_kwargs,
+            **connection,
         )
 
     if args.as_json:

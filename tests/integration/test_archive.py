@@ -565,7 +565,8 @@ async def test_a_thread_whose_delete_times_out_fails_alone_and_loses_its_bundle(
         await execute(
             db,
             """CREATE FUNCTION test_wait() RETURNS trigger AS $$
-               BEGIN LOCK TABLE test_gate; RETURN NULL; END $$ LANGUAGE plpgsql""",
+               BEGIN LOCK TABLE test_gate; RETURN NULL; END $$ LANGUAGE plpgsql
+               SET search_path FROM CURRENT""",
         )
         await execute(
             db,

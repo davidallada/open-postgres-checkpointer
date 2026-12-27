@@ -58,6 +58,7 @@ from ._lifecycle import (
     run_turns,
     wait_for_lock,
 )
+from ._schema_mode import PREFIX, skip_if_on
 from .conftest import _Chat, _chat_graph
 
 if TYPE_CHECKING:
@@ -607,6 +608,7 @@ async def test_aclose_ends_started_operations_without_cancelling_them(db: str) -
             await saver.aget_tuple(config("r"))
 
 
+@skip_if_on
 async def test_setup_and_ops_on_a_non_public_schema(fresh_db: str) -> None:
     """Two savers in one database, each on its own schema through search_path: each
     sets up its own tables there and sees only its own threads."""
@@ -853,7 +855,8 @@ async def test_hot_write_statements_prepare_once_per_connection(db: str) -> None
 
         async with pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT statement FROM pg_prepared_statements ORDER BY name"
+                "SELECT replace(statement, %s, '') FROM pg_prepared_statements ORDER BY name",
+                (PREFIX,),
             )
             prepared = [str(r[0]) for r in await cur.fetchall()]
 

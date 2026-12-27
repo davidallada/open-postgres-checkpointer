@@ -6,13 +6,14 @@ call through the pooler, where each transaction can land on another server conne
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from psycopg import AsyncConnection, capabilities
 from psycopg.conninfo import make_conninfo
-from psycopg_pool import AsyncNullConnectionPool
+from psycopg_pool import AsyncConnectionPool, AsyncNullConnectionPool
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -68,6 +69,14 @@ def pgbouncer(postgres_container: PostgresContainer) -> Iterator[DockerContainer
         yield container
 
 
+def _through(pgbouncer: DockerContainer, uri: str) -> str:
+    return make_conninfo(
+        uri,
+        host=pgbouncer.get_container_host_ip(),
+        port=str(pgbouncer.get_exposed_port(5432)),
+    )
+
+
 @asynccontextmanager
 async def _null_pool_unprepared(
     uri: str,
@@ -86,11 +95,7 @@ async def pooled(
 ) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
     """Our saver on ``db`` (set up directly) through PgBouncer: the recommended null pool
     without prepared statements, then ``from_conn_string``'s defaults (prepared on first use)."""
-    uri = make_conninfo(
-        db,
-        host=pgbouncer.get_container_host_ip(),
-        port=str(pgbouncer.get_exposed_port(5432)),
-    )
+    uri = _through(pgbouncer, db)
     if request.param == "null-pool-unprepared":
         async with _null_pool_unprepared(uri) as saver:
             yield saver
@@ -154,3 +159,35 @@ async def test_the_fence_refuses_the_losing_run_through_pgbouncer(
         await put_checkpoint(pooled, read_b, "b1")
     await put_checkpoint(pooled, read_a, "a1")
     assert await root_ids(db, "t") == ["01", "a1"]
+
+
+@pytest.mark.parametrize("prepare_threshold", [None, 0])
+async def test_savers_for_two_schemas_share_a_pool_through_pgbouncer(
+    db: str, pgbouncer: DockerContainer, prepare_threshold: int | None
+) -> None:
+    """Where a ``search_path`` would be reset, or be another client's, between two calls."""
+    if prepare_threshold is not None and not capabilities.has_send_close_prepared():
+        pytest.skip("psycopg needs libpq 17+ to prepare statements through PgBouncer")
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        _through(pgbouncer, db),
+        kwargs={"autocommit": True, "prepare_threshold": prepare_threshold},
+        max_size=4,
+        open=False,
+    )
+    schemas = ("tenant_a", "Tenant B")
+    for schema in schemas:
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, schema=schema
+        ) as direct:
+            await direct.setup()
+    async with pool:
+        savers = [AsyncOpenPostgresCheckpointer(pool, schema=s) for s in schemas]
+        await asyncio.gather(*(grow(s, "t", 3 + i) for i, s in enumerate(savers)))
+        await savers[0].acopy_thread("t", "copy")
+        await savers[1].adelete_thread("copy")
+
+        assert [await all_read_back(s, "t") for s in savers] == [3, 4]
+        assert await all_read_back(savers[0], "copy") == 3
+        for saver in savers:
+            await saver.aclose()
+    assert set((await counts(db, "t")).values()) == {0}

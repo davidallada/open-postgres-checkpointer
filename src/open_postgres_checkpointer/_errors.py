@@ -54,6 +54,9 @@ class PoolConfigError(CheckpointerError):
     - Every other operation either commits one statement on its own or opens its own
       transaction. That transaction must be a real one, not a savepoint inside an
       implicit one.
+
+    With `schema=`, the cursors must also come from the connection's `cursor_factory`: a
+    connection class of your own whose `cursor()` makes others is refused.
     """
 
 

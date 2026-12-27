@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString
 
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _migrations, _patch
+from open_postgres_checkpointer import _connection, _migrations, _patch, _schema
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import PatchError
 from open_postgres_checkpointer._twins import run_twin
@@ -334,6 +334,7 @@ async def averify(
     #    setup() has not run on.
     async with saver.pool.connection() as conn:
         _connection.require_autocommit(conn)
+        conn = _schema.in_schema(conn, saver.schema)
         await _migrations.check_calibrate_schema(conn)
         more = False
         if named is not None:
@@ -353,6 +354,7 @@ async def averify(
     problems: list[VerifyProblem] = []
     for thread_id in picked:
         async with saver.pool.connection() as conn, conn.transaction():
+            conn = _schema.in_schema(conn, saver.schema)
             await conn.execute(_ext_sql.VERIFY_SNAPSHOT_SQL)
             # asked again in each snapshot: setup() may make the table during the call
             patches = await _patches_source(conn)

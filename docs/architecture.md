@@ -65,6 +65,7 @@ upstream on disk by construction.
 | The checkpoint a thread had at a given time (`open_postgres_checkpointer.ext.aget_checkpoint_at`) | Ships ([ADR-0064](adr/0064-checkpoint-at-a-time.md)) |
 | Rewinding a thread to an earlier checkpoint, in place (`open_postgres_checkpointer.ext.arewind_thread`) | Ships ([ADR-0062](adr/0062-rewind-thread.md)) |
 | Saves, deletes and copies on a connection the caller holds, also in its transaction (`saver.on_connection(conn)`) | Ships ([ADR-0102](adr/0102-a-saver-on-a-connection-the-caller-holds.md)) |
+| Savers for several schemas on one pool, also through PgBouncer in transaction mode (`schema=`, `--schema`) | Ships ([ADR-0105](adr/0105-schema-setting.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
 Out of scope: compression as a serde wrapper and `synchronous_commit = off`

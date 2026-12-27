@@ -104,7 +104,7 @@ async def dump(uri: str) -> list[str]:
         conn.cursor(row_factory=dict_row) as cur,
     ):
         await cur.execute(
-            """SELECT tablename FROM pg_tables WHERE schemaname = 'public'
+            """SELECT tablename FROM pg_tables WHERE schemaname = current_schema()
                AND (tablename LIKE 'checkpoint%' OR tablename LIKE 'opc\\_%')
                ORDER BY 1"""
         )

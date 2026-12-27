@@ -38,6 +38,7 @@ from open_postgres_checkpointer.ext import (
 )
 from open_postgres_checkpointer.rehydrate import rehydrate
 
+from . import _schema_mode
 from ._lifecycle import (
     big_graph,
     drop_foreign_keys,
@@ -184,6 +185,7 @@ async def test_the_digest_of_fixed_rows_is_fixed(
         )
         try:
             uri = make_conninfo(postgres_uri, dbname=name)
+            await _schema_mode.prepare(uri)
             async with AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver:
                 await saver.setup()
                 await execute(uri, _ROWS)

@@ -47,7 +47,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _console, _patch, _sql
+from open_postgres_checkpointer import _connection, _console, _patch, _schema, _sql
 from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 from open_postgres_checkpointer._migrations import check_head
 
@@ -365,6 +365,7 @@ async def rehydrate(
     batch_bytes: int = DEFAULT_BATCH_BYTES,
     dry_run: bool = False,
     conn_kwargs: Mapping[str, Any] | None = None,
+    schema: str | None = None,
 ) -> RehydrateReport:
     """Rewrite every row of this saver's format on `conn_string` as plain
     `langgraph-checkpoint-postgres` rows (see module docstring for the four steps).
@@ -383,6 +384,8 @@ async def rehydrate(
         conn_kwargs: Extra keyword arguments passed to `psycopg.AsyncConnection.connect`
             (for example `{"prepare_threshold": None}` behind an older PgBouncer).
             `autocommit=False` is refused with `PoolConfigError`.
+        schema: The schema of the tables, as the saver's own `schema` (default: the one the
+            `search_path` finds them in). Only the tables in it are rewritten.
 
     Returns:
         A [`RehydrateReport`][open_postgres_checkpointer.rehydrate.RehydrateReport]
@@ -405,6 +408,7 @@ async def rehydrate(
     damaged = 0
     reasons: list[str] = []
     async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
+        conn = _schema.in_schema(conn, schema)
         await check_head(conn)
 
         # 1. Turn patching off. 2. Wait out the transactions that started before.
@@ -494,6 +498,7 @@ def rehydrate_sync(
     batch_bytes: int = DEFAULT_BATCH_BYTES,
     dry_run: bool = False,
     conn_kwargs: Mapping[str, Any] | None = None,
+    schema: str | None = None,
 ) -> RehydrateReport:
     """Synchronous wrapper for [`rehydrate`][open_postgres_checkpointer.rehydrate.rehydrate].
 
@@ -508,6 +513,7 @@ def rehydrate_sync(
             batch_bytes=batch_bytes,
             dry_run=dry_run,
             conn_kwargs=conn_kwargs,
+            schema=schema,
         ),
     )
 
@@ -536,7 +542,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         ),
     )
     args = parser.parse_args(argv)
-    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
+    connection = _console.connection_options(args, parser)
     _console.require_positive(args, parser, "batch_bytes")
     _console.prepare_stdout()
     with _console.exit_on_error(
@@ -550,7 +556,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.conninfo,
                 batch_bytes=args.batch_bytes,
                 dry_run=args.dry_run,
-                conn_kwargs=conn_kwargs,
+                **connection,
             )
     sys.stdout.write(f"{report}\n")
 

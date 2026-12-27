@@ -41,7 +41,7 @@ from psycopg import AsyncConnection
 from psycopg.errors import LockNotAvailable
 from psycopg.rows import dict_row, tuple_row
 
-from open_postgres_checkpointer import _connection, _console, _patch, _sql
+from open_postgres_checkpointer import _connection, _console, _patch, _schema, _sql
 from open_postgres_checkpointer._errors import CONFLICTS, CheckpointerError, timed_out
 from open_postgres_checkpointer._migrations import check_head
 
@@ -601,6 +601,7 @@ async def compact(
     thread_ids: Sequence[str] | None = None,
     dry_run: bool = False,
     conn_kwargs: Mapping[str, Any] | None = None,
+    schema: str | None = None,
 ) -> CompactReport:
     """Compress existing upstream history in place on ``conn_string``.
 
@@ -633,6 +634,8 @@ async def compact(
         conn_kwargs: Extra keyword arguments passed to ``psycopg.AsyncConnection.connect``
             (for example ``{"prepare_threshold": None}`` behind an older PgBouncer).
             ``autocommit=False`` is refused with ``PoolConfigError``.
+        schema: The schema of the tables, as the saver's own ``schema`` (default: the one the
+            ``search_path`` finds them in). Only the tables in it are compressed.
 
     Returns:
         A [`CompactReport`][open_postgres_checkpointer.compact.CompactReport] summarizing
@@ -668,6 +671,7 @@ async def compact(
     last_thread_id: str | None = None
 
     async with await AsyncConnection.connect(conn_string, **merged_conn_kwargs) as conn:
+        conn = _schema.in_schema(conn, schema)
         await check_head(conn)
         if not dry_run:
             await _check_patching_off(conn)
@@ -731,6 +735,7 @@ def compact_sync(
     thread_ids: Sequence[str] | None = None,
     dry_run: bool = False,
     conn_kwargs: Mapping[str, Any] | None = None,
+    schema: str | None = None,
 ) -> CompactReport:
     """Synchronous wrapper for [`compact`][open_postgres_checkpointer.compact.compact].
 
@@ -749,6 +754,7 @@ def compact_sync(
             thread_ids=thread_ids,
             dry_run=dry_run,
             conn_kwargs=conn_kwargs,
+            schema=schema,
         ),
     )
 
@@ -806,7 +812,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="emit the compaction report as JSON",
     )
     args = parser.parse_args(argv)
-    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
+    connection = _console.connection_options(args, parser)
     _console.require_positive(args, parser, "batch_bytes", "max_threads")
     if args.after_thread is not None and args.thread_ids is not None:
         parser.error("--after-thread cannot be combined with --thread-id")
@@ -840,7 +846,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 after_thread=args.after_thread,
                 thread_ids=args.thread_ids,
                 dry_run=args.dry_run,
-                conn_kwargs=conn_kwargs,
+                **connection,
             )
 
     if args.as_json:

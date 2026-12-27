@@ -148,7 +148,7 @@ from psycopg_pool import (
     PoolClosed,
 )
 
-from open_postgres_checkpointer import _connection, _patch, _sql
+from open_postgres_checkpointer import _connection, _patch, _schema, _sql
 from open_postgres_checkpointer._bridge import SaverLoop, SyncMethods
 from open_postgres_checkpointer._errors import (
     CONFLICTS,
@@ -683,6 +683,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         patch_config: Write-side compression and patching thresholds and zstd level
             ([`PatchConfig`][open_postgres_checkpointer.PatchConfig]; defaults to
             `DEFAULT_PATCH_CONFIG`).
+        schema: The schema the tables are in, which every statement then names. The
+            connection's `search_path` is neither used nor changed, so savers with different
+            schemas can share a pool, also behind PgBouncer in transaction mode. `setup()`
+            creates the schema if it is missing. None (default) leaves the tables to the
+            `search_path` ([ADR-0105](adr/0105-schema-setting.md)).
     """
 
     def __init__(
@@ -693,6 +698,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         full_copies_only: bool = False,
         base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
         patch_config: _patch.PatchConfig | None = None,
+        schema: str | None = None,
     ) -> None:
         # Upstream's saver also takes one connection or a sync pool, so a swapped class
         # name reaches here.
@@ -705,8 +711,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 "for synchronous code, use OpenPostgresCheckpointer.from_conn_string(conn_string)."
             )
             raise TypeError(msg)
+        if schema is not None:
+            _schema.quoted(schema)  # raises for a name no schema can have
         super().__init__(serde=serde)
         self.pool = pool
+        self.schema = schema
         self.full_copies_only = full_copies_only
         self.patch_config = (
             _patch.DEFAULT_PATCH_CONFIG if patch_config is None else patch_config
@@ -892,6 +901,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         full_copies_only: bool = False,
         base_cache_bytes: int = DEFAULT_BASE_CACHE_BYTES,
         patch_config: _patch.PatchConfig | None = None,
+        schema: str | None = None,
         min_size: int | None = None,
         max_size: int | None = None,
         pool_kwargs: Mapping[str, Any] | None = None,
@@ -936,6 +946,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 full_copies_only=full_copies_only,
                 base_cache_bytes=base_cache_bytes,
                 patch_config=patch_config,
+                schema=schema,
             ) as saver,
         ):
             yield saver
@@ -1089,6 +1100,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         CONCURRENTLY``) and restores the prior values on exit
         ([ADR-0055](adr/0055-migration-inherited-timeouts.md)).
 
+        A saver with ``schema`` looks at that schema alone. If it is missing, ``setup()`` creates
+        it, for which the role needs ``CREATE`` on the database.
+
         Raises:
             MigrationError: a ledger is ahead of the heads this saver knows, or setup()
                 timed out waiting for the migration lock, colliding with upstream's
@@ -1100,7 +1114,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # the database this method is for.
         async with self.pool.connection() as conn:
             _connection.require_autocommit(conn)
-            await migrate(conn)
+            await migrate(_schema.in_schema(conn, self.schema))
         self._codec_state.migrations_checked = True
 
     @asynccontextmanager
@@ -1117,6 +1131,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         ) as conn:
             if held is None:
                 _connection.require_autocommit(conn)
+            conn = _schema.in_schema(conn, self.schema)  # itself without a schema
             if not self._codec_state.migrations_checked:
                 await check_head(conn)
                 self._codec_state.migrations_checked = True

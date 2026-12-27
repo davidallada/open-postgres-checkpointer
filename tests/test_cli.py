@@ -134,7 +134,8 @@ def test_cli_setup_defaults_json_and_prepare_threshold(
     out = capsys.readouterr().out
     assert f"checkpoint_migrations={_migrations.HEAD}" in out
     assert f"opc_migrations={_migrations.OPC_HEAD}" in out
-    assert calls[-1] == ("", {"min_size": 1, "max_size": 1, "conn_kwargs": None})
+    one_connection = {"min_size": 1, "max_size": 1}
+    assert calls[-1] == ("", {**one_connection, "conn_kwargs": None, "schema": None})
     assert saver.setup_called
 
     # Explicit conninfo + --prepare-threshold none + --json
@@ -153,6 +154,10 @@ def test_cli_setup_defaults_json_and_prepare_threshold(
     capsys.readouterr()
     assert calls[-1][0] == "dbname=other"
     assert calls[-1][1]["conn_kwargs"] == {"prepare_threshold": 5}
+
+    cli_module.main(["setup", "--schema", "tenant_a"])
+    capsys.readouterr()
+    assert calls[-1][1]["schema"] == "tenant_a"
 
 
 def test_cli_setup_rejects_bad_prepare_threshold() -> None:

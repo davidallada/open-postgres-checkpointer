@@ -43,6 +43,7 @@ from ._lifecycle import (
     execute,
     fetch,
     grow,
+    is_statement,
     listing_index_valid,
     login_role,
     messages,
@@ -56,6 +57,7 @@ from ._lifecycle import (
     stored_forms,
     wait_for_lock,
 )
+from ._schema_mode import HOME, sent
 from .conftest import (
     _Chat,
     _chat_graph,
@@ -176,7 +178,7 @@ async def test_a_base_many_patches_share_is_fetched_once_per_batch(
     fetched: list[list[Any]] = []
 
     async def record(cur: Any, query: Any, params: Any = None, **kw: Any) -> Any:
-        if query is _sql.REHYDRATE_FETCH_SQL:
+        if is_statement(query, _sql.REHYDRATE_FETCH_SQL):
             fetched.append(list(zip(*params, strict=True)))
         return await real(cur, query, params, **kw)
 
@@ -412,8 +414,8 @@ async def test_rehydrate_run_by_another_role_waits_for_the_apps_transaction(
     async with login_role(db, "app") as app, login_role(db, "ops") as ops:
         await execute(
             db,
-            sql.SQL("GRANT ALL ON ALL TABLES IN SCHEMA public TO {}").format(
-                sql.Identifier(ops)
+            sql.SQL("GRANT ALL ON ALL TABLES IN SCHEMA {} TO {}").format(
+                sql.Identifier(HOME), sql.Identifier(ops)
             ),
         )
         async with await AsyncConnection.connect(
@@ -495,7 +497,8 @@ async def test_rehydrate_ends_though_the_database_is_never_without_a_transaction
         async def hand_over(cur: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal handed_over
             result = await real(cur, query, *args, **kwargs)
-            if query is _sql.OLDER_TRANSACTIONS_SQL and not handed_over:
+            older_ones = is_statement(query, _sql.OLDER_TRANSACTIONS_SQL)
+            if older_ones and not handed_over:
                 handed_over = True
                 # the next transaction starts before the one rehydrate saw ends
                 await newer.execute("SELECT 1")
@@ -1386,7 +1389,7 @@ async def test_each_row_beside_a_damaged_one_is_written_once(
     await execute(db, _hurt("03", _FLIP))
     await execute(db, f"UPDATE checkpoint_writes SET {_FLIP} WHERE task_id = 'b'")  # noqa: S608 -- fixed text
     statements = {
-        statement.format(locked=locked): key
+        sent(statement.format(locked=locked)): key
         for statement, key in (
             (_sql.REHYDRATE_REWRITE_SQL, 3),  # its version
             (_sql.REHYDRATE_REWRITE_WRITES_SQL, 3),  # its task

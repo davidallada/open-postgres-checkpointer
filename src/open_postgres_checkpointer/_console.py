@@ -11,7 +11,7 @@ import sys
 from contextlib import contextmanager, suppress
 from io import RawIOBase, TextIOWrapper
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict, cast
 
 from psycopg import Error, ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
@@ -92,6 +92,15 @@ def add_connection_args(parser: argparse.ArgumentParser) -> None:
             "transaction mode; default: psycopg/saver default 0)"
         ),
     )
+    parser.add_argument(
+        "--schema",
+        default=None,
+        metavar="NAME",
+        help=(
+            "the schema the tables are in, as the saver's schema= (default: the one the "
+            "search_path finds them in)"
+        ),
+    )
 
 
 def module_parser(module: str, description: str) -> ArgumentParser:
@@ -123,17 +132,25 @@ def _parse_prepare_threshold(raw: str) -> int | None:
     raise ValueError(msg)
 
 
-def conn_kwargs_from_args(
+class ConnectionOptions(TypedDict, total=False):
+    """What :func:`add_connection_args` asks for beside the connection string."""
+
+    conn_kwargs: dict[str, Any] | None
+    schema: str | None
+
+
+def connection_options(
     args: argparse.Namespace, parser: argparse.ArgumentParser
-) -> dict[str, Any] | None:
-    """The ``conn_kwargs`` that ``--prepare-threshold`` asks for, None without it."""
-    if args.prepare_threshold is None:
-        return None
-    try:
-        threshold = _parse_prepare_threshold(args.prepare_threshold)
-    except ValueError as e:
-        parser.error(str(e))
-    return {"prepare_threshold": threshold}
+) -> ConnectionOptions:
+    """The options of :func:`add_connection_args`, as the saver and the commands take them."""
+    conn_kwargs = None
+    if args.prepare_threshold is not None:
+        try:
+            threshold = _parse_prepare_threshold(args.prepare_threshold)
+        except ValueError as e:
+            parser.error(str(e))
+        conn_kwargs = {"prepare_threshold": threshold}
+    return {"conn_kwargs": conn_kwargs, "schema": args.schema}
 
 
 def require_positive(

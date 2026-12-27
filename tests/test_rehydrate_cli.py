@@ -153,17 +153,21 @@ def test_rehydrate_drains_scanned_buffer_without_rescanning(
 @pytest.mark.parametrize(
     ("argv", "called_with"),
     [
-        (["--dry-run"], ("", rehydrate_module.DEFAULT_BATCH_BYTES, True)),
-        (["--batch-bytes", "4096"], ("", 4096, False)),
+        (["--dry-run"], ("", rehydrate_module.DEFAULT_BATCH_BYTES, True, None)),
+        (["--batch-bytes", "4096"], ("", 4096, False, None)),
+        (
+            ["--schema", "tenant_a"],
+            ("", rehydrate_module.DEFAULT_BATCH_BYTES, False, "tenant_a"),
+        ),
     ],
-    ids=["dry-run", "batch-bytes"],
+    ids=["dry-run", "batch-bytes", "schema"],
 )
 def test_cli_passes_its_options_on_and_conninfo_defaults_to_empty(
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],
-    called_with: tuple[str, int, bool],
+    called_with: tuple[str, int, bool, str | None],
 ) -> None:
-    seen: list[tuple[str, int, bool]] = []
+    seen: list[tuple[str, int, bool, str | None]] = []
 
     async def fake_rehydrate(
         conn_string: str = "",
@@ -171,8 +175,9 @@ def test_cli_passes_its_options_on_and_conninfo_defaults_to_empty(
         batch_bytes: int = rehydrate_module.DEFAULT_BATCH_BYTES,
         dry_run: bool = False,
         conn_kwargs: object = None,
+        schema: str | None = None,
     ) -> rehydrate_module.RehydrateReport:
-        seen.append((conn_string, batch_bytes, dry_run))
+        seen.append((conn_string, batch_bytes, dry_run, schema))
         return rehydrate_module.RehydrateReport()
 
     monkeypatch.setattr(rehydrate_module, "rehydrate", fake_rehydrate)
@@ -245,6 +250,7 @@ def test_rehydrate_sync_forwards_its_arguments_and_returns_the_report(
         "batch_bytes": 4096,
         "dry_run": True,
         "conn_kwargs": {"application_name": "sync-rehyd"},
+        "schema": "tenant_a",
     }
 
     report = rehydrate_module.rehydrate_sync("postgresql://fake", **arguments)

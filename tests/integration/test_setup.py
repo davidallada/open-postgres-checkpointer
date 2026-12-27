@@ -43,6 +43,7 @@ from ._lifecycle import (
     schema_of,
     wait_for_lock,
 )
+from ._schema_mode import HOME
 from .conftest import _new_database
 
 if TYPE_CHECKING:
@@ -333,15 +334,21 @@ async def test_setup_on_a_current_database_needs_no_create_privilege(db: str) ->
         await AsyncConnection.connect(db, autocommit=True) as owner,
     ):
         # PG 15+ withholds it from PUBLIC already; revoked so the test holds on any server
-        await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        await owner.execute(
+            sql.SQL("REVOKE CREATE ON SCHEMA {} FROM PUBLIC").format(
+                sql.Identifier(HOME)
+            )
+        )
         for grant in (
-            "GRANT USAGE ON SCHEMA public TO {}",
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}",
-            "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
+            "GRANT USAGE ON SCHEMA {} TO {}",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}",
+            "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}",
         ):
-            await owner.execute(sql.SQL(grant).format(sql.Identifier(role)))
+            await owner.execute(
+                sql.SQL(grant).format(sql.Identifier(HOME), sql.Identifier(role))
+            )
         cur = await owner.execute(
-            "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (role,)
+            "SELECT has_schema_privilege(%s, current_schema(), 'CREATE')", (role,)
         )
         assert await cur.fetchone() == (False,)
         before = await schema_of(db)

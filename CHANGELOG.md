@@ -12,6 +12,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transaction of yours, `adelete_thread`, `acopy_thread`, `ext.afork_thread` and saves commit or roll back with your own
   rows. Such a saver shares the first one's threads and base cache, so one for each run or request costs next to nothing
   ([ADR-0102](docs/adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
+- `schema="tenant_a"` on both savers, `rehydrate`, `compact` and `calibrate`, and `--schema` on the `opc` commands, name
+  the schema the tables are in. Async savers for several schemas can share one pool, also behind PgBouncer in transaction
+  mode, where a `search_path` does not hold
+  ([langgraph#7345](https://github.com/langchain-ai/langgraph/issues/7345)). `setup()` creates the schema if it is
+  missing. Without the setting nothing changes ([ADR-0105](docs/adr/0105-schema-setting.md)).
 
 ### Changed
 

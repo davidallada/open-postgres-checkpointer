@@ -853,6 +853,7 @@ def test_cli_text_and_json_output_and_arg_forwarding(
         thread_ids: Any = None,
         thread_query: str | None = None,
         conn_kwargs: Any = None,
+        schema: str | None = None,
     ) -> CalibrationReport:
         assert conn_kwargs is None
         calls.append(
@@ -863,6 +864,7 @@ def test_cli_text_and_json_output_and_arg_forwarding(
                 "active_threads": active_threads,
                 "thread_ids": thread_ids,
                 "thread_query": thread_query,
+                "schema": schema,
             }
         )
         return _dummy_report()
@@ -893,15 +895,19 @@ def test_cli_text_and_json_output_and_arg_forwarding(
         "active_threads": 32,
         "thread_ids": ["t1", "t2"],
         "thread_query": None,
+        "schema": None,
     }
 
     query = "SELECT DISTINCT thread_id FROM checkpoints WHERE metadata->>'agent' = 'a'"
-    calibrate_module.main(["dbname=x", "--json", "--thread-query", query])
+    calibrate_module.main(
+        ["dbname=x", "--json", "--schema", "tenant_a", "--thread-query", query]
+    )
     json_out = json.loads(capsys.readouterr().out)
     assert json_out["upstream_bytes"] == 8500
     assert json_out["recommended_base_cache_bytes"] == 16 * 1024 * 1024
     assert calls[-1]["conn_string"] == "dbname=x"
     assert calls[-1]["thread_query"] == query
+    assert calls[-1]["schema"] == "tenant_a"
 
     # --thread-id and --thread-query are mutually exclusive
     assert (
@@ -961,6 +967,7 @@ def test_calibrate_sync_forwards_its_arguments_and_returns_the_report(
         "thread_ids": ["t1"],
         "thread_query": "SELECT 1",
         "conn_kwargs": {"application_name": "sync-calibrate"},
+        "schema": "tenant_a",
     }
 
     assert calibrate_module.calibrate_sync("postgresql://fake", **arguments) is expected
