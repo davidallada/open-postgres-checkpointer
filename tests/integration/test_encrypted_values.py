@@ -448,6 +448,22 @@ async def test_each_value_that_a_version_has_in_the_json_can_be_copied(db: str) 
             assert repr(await _values(saver)) == repr({"n": n})
 
 
+async def test_a_value_beside_an_empty_row_goes_on(db: str) -> None:
+    """Upstream stores such a row for a version without a value, and a read skips it."""
+    async with _saver(db) as saver:
+        await _put(saver, "1", {"v": ["readable-item"]})
+    await execute(db, "UPDATE checkpoint_blobs SET type = 'empty', blob = NULL")
+    await execute(
+        db,
+        """UPDATE checkpoints SET checkpoint =
+               jsonb_set(checkpoint, '{channel_values}', '{"v": "readable-1"}')""",
+    )
+    async with _saver(db) as saver:
+        read = await _values(saver)
+        await _put(saver, "2", read, parent="1", new=(), since="1")
+        assert read == await _values(saver) == {"v": "readable-1"}
+
+
 async def test_a_text_that_no_read_would_return_is_refused(db: str) -> None:
     """A list is stored for the version, and a read takes it, whatever the JSON has."""
     async with _saver(db) as saver:

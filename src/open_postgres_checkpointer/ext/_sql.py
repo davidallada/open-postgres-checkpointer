@@ -548,8 +548,8 @@ def _channel_history_sql(
     """Walk the parent chain from one checkpoint to root for a single channel.
 
     Returns three row kinds in one snapshot, all from the ``needed`` hops only:
-    - ``c``: each checkpoint hop (``depth`` 0 at target, increasing toward root);
-      ``is_delta`` is the whole chain's: whether any hop records
+    - ``c``: each checkpoint hop (``depth`` 0 at target, increasing toward root), and whether
+      it is a wanted entry; ``is_delta`` is the whole chain's: whether any hop records
       ``counters_since_delta_snapshot`` for ``%(channel)s``;
     - ``b``: each distinct stored blob version for ``%(channel)s`` (plus its
       ``opc_blob_patch`` base, with a NULL ``blob`` when it is only a base and
@@ -564,8 +564,8 @@ def _channel_history_sql(
     start at the first checkpoint whose id is below it.
 
     ``from_before``: ``target`` starts the walk at ``%(before)s`` when that exists. In a loop of
-    parents this brings a page to the entries of earlier pages again, so there it ends at the
-    first higher id.
+    parents this brings a page to the entries of earlier pages again, so there only lower ids
+    are wanted.
     """
     # Whether hop `s` holds a value a DeltaChannel can replay from. OFFSET 0: a primary-key
     # probe per hop, never a hash of the channel's blobs.
@@ -579,11 +579,10 @@ def _channel_history_sql(
           )
       )"""
     end: LiteralString = (
-        """      AND s.depth < coalesce((
-          SELECT min(depth) FROM chain WHERE checkpoint_id > %(before)s::text
-            AND %(before)s::text = (SELECT checkpoint_id FROM chain WHERE depth = 0)
-            AND EXISTS (SELECT 1 FROM chain WHERE parent_checkpoint_id = %(before)s::text)
-      ), s.depth + 1)
+        """      AND (s.checkpoint_id < %(before)s::text OR NOT EXISTS (
+          SELECT 1 FROM chain first JOIN chain last
+            ON last.parent_checkpoint_id = first.checkpoint_id
+          WHERE first.depth = 0 AND first.checkpoint_id = %(before)s::text))
 """
         if from_before
         else ""
@@ -697,13 +696,13 @@ fetch_keys AS (
 )
 SELECT 'c'::text AS kind, c.depth, c.checkpoint_id, c.parent_checkpoint_id,
        c.version, c.inline, c.has_inline, (SELECT need_writes FROM has_delta) AS is_delta,
-       c.metadata, c.created_at,
+       c.metadata, c.created_at, c.depth IN (SELECT depth FROM wanted) AS wanted,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version,
        NULL::text AS task_id, NULL::text AS task_path, NULL::int AS idx
 FROM needed c
 UNION ALL
 SELECT 'b'::text, NULL::int, NULL::text, NULL::text,
-       bl.version, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
+       bl.version, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text, FALSE,
        bl.type,
        CASE WHEN bl.version = %(held_version)s::text
                  AND NOT EXISTS (SELECT 1 FROM vers v WHERE v.version = bl.version)
@@ -718,7 +717,7 @@ CROSS JOIN LATERAL (
 ) bl
 UNION ALL
 SELECT 'w'::text, c.depth, c.checkpoint_id, NULL::text,
-       NULL::text, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
+       NULL::text, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text, FALSE,
        cw.type, cw.blob, NULL::text, cw.task_id, cw.task_path, cw.idx
 FROM needed c
 CROSS JOIN LATERAL (

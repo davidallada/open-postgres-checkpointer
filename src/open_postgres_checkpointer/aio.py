@@ -1367,7 +1367,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self, thread_id: str, checkpoint_ns: str, versions: Mapping[str, str]
     ) -> dict[str, _patch.ScalarId | None]:
         """The ids of what is stored under ``versions``, by channel: ``None`` for anything but
-        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.22."""
+        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.22, and stores an
+        ``empty`` row for a version without a value: its id is that of no value."""
         rows = await self._fetch(
             _sql.STORED_VALUES_SQL,
             {
@@ -1395,11 +1396,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 key = (thread_id, checkpoint_ns, channel, version)
                 if (row := stored.rows.get(key)) is None:
                     continue
-                value = (
-                    None
-                    if row.typ == "empty"
-                    else self.serde.loads_typed(stored.raw(key))
-                )
+                if row.typ == "empty":  # a read skips it, and takes the JSON's value
+                    ids[channel] = _patch.scalar_id(version, None)
+                    continue
+                value = self.serde.loads_typed(stored.raw(key))
                 ids[channel] = (
                     _patch.scalar_id(version, _as_json(value))
                     if isinstance(value, (str, int, float, bool))
