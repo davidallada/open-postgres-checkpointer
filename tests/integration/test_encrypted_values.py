@@ -315,14 +315,73 @@ async def test_a_first_checkpoint_saved_again_changed_is_refused(db: str) -> Non
     async with _saver(db) as saver:
         await _put(saver, "1", {"n": 1})
         await _put(saver, "1", {"n": 1})  # a retry
-        with pytest.raises(CheckpointerError, match="'n' changed, but its version did"):
+        with pytest.raises(CheckpointerError, match="'n' keeps the value it had"):
             await _put(saver, "1", {"n": 2})
         assert await _values(saver) == {"n": 1}
 
 
-async def test_an_update_goes_on_from_a_text_changed_under_its_version(db: str) -> None:
+@pytest.mark.parametrize(
+    ("first", "second"), [(5, 6), (-1, -2), (-1.0, -2.0), ("readable-1", "readable-2")]
+)
+@pytest.mark.parametrize("own", [True, False], ids=["own-config", "parent-config"])
+async def test_a_value_changed_after_a_listing_is_refused(
+    db: str, first: Any, second: Any, own: bool
+) -> None:
+    """A listing tells the saver nothing, and ``-1`` and ``-2`` have the same `hash`."""
+    async with _saver(db) as saver:
+        await _put(saver, "1", {"n": 0})
+        await _put(saver, "2", {"n": first}, parent="1")
+    async with _saver(db) as saver:
+        (found,) = [t async for t in saver.alist(config("t"), limit=1)]
+        found.checkpoint["channel_values"]["n"] = second
+        with pytest.raises(CheckpointerError, match="'n' changed, but its version did"):
+            await saver.aput(
+                config("t", "2" if own else "1"), found.checkpoint, found.metadata, {}
+            )
+        assert await _values(saver) == {"n": first}
+
+
+async def test_an_edit_of_an_older_checkpoint_stops_no_other(db: str) -> None:
+    """The edited value is stored for the version. The others have theirs in the JSON."""
+
+    class State(TypedDict):
+        name: str
+        count: int
+
+    def step(state: State) -> dict[str, Any]:
+        return {"count": state["count"] + 1}
+
+    builder: Any = StateGraph(State)
+    builder.add_node("step", step)
+    builder.add_edge(START, "step")
+    builder.add_edge("step", END)
+    async with _saver(db, encrypted=False) as old:
+        graph = builder.compile(checkpointer=old)
+        await graph.ainvoke({"name": "al", "count": 0}, config("t"))
+        await graph.ainvoke({"count": 5}, config("t"))
+    async with _saver(db) as saver:
+        last = await saver.aget_tuple(config("t"))
+        assert last is not None
+        last.checkpoint["channel_values"]["name"] = "bo"
+        await saver.aput(last.config, last.checkpoint, last.metadata, {})
+    async with _saver(db) as saver:
+        graph = builder.compile(checkpointer=saver)
+        states = [s async for s in graph.aget_state_history(config("t"))]
+        names = [s.values["name"] for s in states if "name" in s.values]
+        ran = [
+            (await graph.ainvoke({"count": 100}, s.config))["name"]
+            for s in states
+            if "name" in s.values
+        ]
+
+    assert names[0] == "bo"
+    assert set(names[1:]) == {"al"}
+    assert ran == names
+
+
+async def test_a_run_goes_on_from_a_text_changed_under_its_version(db: str) -> None:
     """Releases before this one kept such a change in the checkpoint's JSON, beside the text
-    that is stored for the version."""
+    that is stored for the version. It stays there until the text is set again."""
 
     class State(TypedDict):
         text: str
@@ -347,14 +406,19 @@ async def test_an_update_goes_on_from_a_text_changed_under_its_version(db: str) 
     )
     async with _saver(db) as saver:
         graph = builder.compile(checkpointer=saver)
-        before = await _values(saver)
-        with pytest.raises(CheckpointerError, match="'text' changed, but its version"):
-            await graph.ainvoke({"count": 5}, config("t"))
-        await graph.aupdate_state(config("t"), {"text": before["text"]})
-        out = await graph.ainvoke({"count": 5}, config("t"))
+        out = [await graph.ainvoke({"count": 5}, config("t"))]
+        out.append(await graph.ainvoke({"text": "readable", "count": 7}, config("t")))
+        last = await saver.aget_tuple(config("t"))
+    ((inline,),) = await fetch(
+        db,
+        """SELECT checkpoint -> 'channel_values' FROM checkpoints
+           ORDER BY checkpoint_id DESC LIMIT 1""",
+    )
 
-    assert before["text"] == changed
-    assert out == {"text": changed, "count": 6}
+    assert out == [{"text": changed, "count": 6}, {"text": "readable", "count": 8}]
+    assert last is not None
+    assert last.checkpoint["channel_values"]["text"] == "readable"
+    assert inline == {}
 
 
 @pytest.mark.parametrize(

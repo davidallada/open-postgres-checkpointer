@@ -196,6 +196,11 @@ _Row = TypeVar("_Row")
 _log = logging.getLogger(__name__)
 _checkpoint_key = itemgetter("checkpoint_ns", "checkpoint_id")
 
+_STORED_ONCE = (
+    "An encrypted value is stored once for each version, so give the channel a new one, as "
+    "`graph.update_state` does"
+)
+
 # Rows read per `alist` round trip; also bounds the values one page holds in memory.
 _LIST_PAGE_SIZE = 100
 
@@ -984,7 +989,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             ThreadConflictError: the fence refused the put; nothing was written and the
                 saver does not retry it.
             CheckpointerError: a channel is a `TranscriptChannel`, which this saver does not
-                support; nothing was written.
+                support; nothing was written. With an `EncryptedSerializer` also: a text,
+                number or boolean has no version, or was changed under a version that is
+                stored. Nothing was written then either, unless `new_versions` names that
+                version: the checkpoint is stored, and the channel keeps the value it had.
         """
         configurable = config.get("configurable", {})
         thread_id = configurable["thread_id"]
@@ -1012,6 +1020,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 and not (isinstance(v, str) and _utf8_len(v) < 0)
             ):
                 encrypted[k] = _as_json(v)
+                if k in new_versions:
+                    blob_values[k] = encrypted[k]
             elif v is None or (
                 isinstance(v, (str, int, float, bool)) and _fits_jsonb(v)
             ):
@@ -1056,10 +1066,15 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         scalars: dict[str, _patch.ScalarId] = {}
         versions = new_versions
         if encrypted:
-            scalars, unsent = await self._encrypted_ids(
+            scalars, unsent, readable = await self._encrypted_ids(
                 config, checkpoint, encrypted, new_versions
             )
-            blob_values.update((k, encrypted[k]) for k in unsent)
+            for k, v in encrypted.items():
+                if k in readable:
+                    inline_values[k] = v
+                    del scalars[k]
+                elif k in unsent:
+                    blob_values[k] = v
             versions = {**new_versions, **unsent}
         changed = [k for k in versions if k in blob_values]
         values: list[_Value] = []
@@ -1226,6 +1241,23 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     # past the cache bound.
                     self._base_cache.drop(key)
         if encrypts:
+            # A version that was stored before keeps its value. After a put that is sent again
+            # that is this one, unless the checkpoint was changed in between.
+            inserted = {v.channel for v, _ in stored}
+            kept = {
+                v.channel: v.version
+                for v in values
+                if v.channel in scalars and v.channel not in inserted
+            }
+            if kept:
+                found = await self._stored_scalars(thread_id, checkpoint_ns, kept)
+                for k, scalar in found.items():
+                    if scalar != scalars[k]:
+                        msg = (
+                            f"checkpoint {checkpoint['id']!r} was stored again, but channel "
+                            f"{k!r} keeps the value it had. {_STORED_ONCE}"
+                        )
+                        raise CheckpointerError(msg)
             self._base_cache.note_scalars(
                 (thread_id, checkpoint_ns, checkpoint["id"]), scalars
             )
@@ -1243,10 +1275,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         checkpoint: Checkpoint,
         values: Mapping[str, str | float],
         new_versions: ChannelVersions,
-    ) -> tuple[dict[str, _patch.ScalarId], ChannelVersions]:
-        """The ids of ``values``, a checkpoint's texts, numbers and booleans to encrypt, and the
-        versions of those to store: the new ones, and any that the parent holds readable in its
-        JSON or not at all. A parent this saver neither read nor stored is read first.
+    ) -> tuple[dict[str, _patch.ScalarId], ChannelVersions, set[str]]:
+        """How to store ``values``, a checkpoint's texts, numbers and booleans to encrypt: their
+        ids, the versions of those to send beside the new ones, and the channels whose value
+        stays readable in the JSON, as it already is in a stored checkpoint.
 
         Raises ``CheckpointerError`` for a value that no read would return: one without a
         version, or one changed under a version that is stored with another value.
@@ -1257,38 +1289,102 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             configurable["checkpoint_ns"],
         )
         parent_id: str | None = configurable.get("checkpoint_id")
-        # the checkpoint itself, when it is saved again
-        stored = dict(self._base_cache.scalars((*scope, checkpoint["id"])) or {})
-        if parent_id is not None:
-            of_parent = self._base_cache.scalars((*scope, parent_id))
-            if of_parent is None:
-                await self.aget_tuple(config)
-                of_parent = self._base_cache.scalars((*scope, parent_id))
-            for channel, scalar in (of_parent or {}).items():
-                stored.setdefault(channel, scalar)
+        channel_versions = checkpoint["channel_versions"]
         ids: dict[str, _patch.ScalarId] = {}
-        unsent: ChannelVersions = {}
         for channel, value in values.items():
-            version = checkpoint["channel_versions"].get(channel)
+            version = channel_versions.get(channel)
             if version is None:
                 msg = (
                     f"channel {channel!r} has a value but no version, so no read would find "
                     "the encrypted value: nothing of this checkpoint was stored"
                 )
                 raise CheckpointerError(msg)
-            ids[channel] = new_id = _patch.scalar_id(str(version), value)
-            held = stored.get(channel)
-            if held is not None and held[0] == new_id[0] and held != new_id:
-                msg = (
-                    f"the value of channel {channel!r} changed, but its version did not. "
-                    "An encrypted value is stored once for each version, so give the channel a "
-                    "new one, as `graph.update_state` does: nothing of this checkpoint was "
-                    "stored"
+            ids[channel] = _patch.scalar_id(str(version), value)
+
+        # 1. What is new is sent, and what the parent is known to have stored is not.
+        held = parent_id and self._base_cache.scalars((*scope, parent_id))
+        unknown = {
+            channel: scalar[0]
+            for channel, scalar in ids.items()
+            if str(new_versions.get(channel)) != scalar[0]
+            and not (held and held.get(channel) == scalar)
+        }
+        if not unknown:
+            return ids, {}, set()
+        # 2. The database tells for the others: the parent, or the checkpoint itself when it is
+        #    saved again, may be older than ADR-0100, or not have been read, or be changed.
+        stored = await self._stored_scalars(*scope, unknown)
+        unsent = {k: channel_versions[k] for k in unknown if k not in stored}
+        # 3. Another value under its version: the row of a stored checkpoint may have this one.
+        changed = {k for k, scalar in stored.items() if scalar != ids[k]}
+        readable: set[str] = set()
+        for checkpoint_id in dict.fromkeys((parent_id, checkpoint["id"])):
+            if not changed or checkpoint_id is None:
+                continue
+            read = await self.aget_tuple(
+                {"configurable": {**configurable, "checkpoint_id": checkpoint_id}}
+            )
+            if read is not None:
+                versions = read.checkpoint["channel_versions"]
+                readable |= {
+                    k
+                    for k in changed & read.checkpoint["channel_values"].keys()
+                    if ids[k]
+                    == _patch.scalar_id(
+                        str(versions.get(k)), read.checkpoint["channel_values"][k]
+                    )
+                }
+                changed -= readable
+        if changed:
+            msg = (
+                f"the value of channel {min(changed)!r} changed, but its version did not. "
+                f"{_STORED_ONCE}: nothing of this checkpoint was stored"
+            )
+            raise CheckpointerError(msg)
+        return ids, unsent, readable
+
+    async def _stored_scalars(
+        self, thread_id: str, checkpoint_ns: str, versions: Mapping[str, str]
+    ) -> dict[str, _patch.ScalarId]:
+        """The ids of what is stored under ``versions``, by channel. That of anything but a text,
+        a number or a boolean is no value's."""
+        rows = await self._fetch(
+            _sql.STORED_VALUES_SQL,
+            {
+                "thread_id": thread_id,
+                "checkpoint_ns": checkpoint_ns,
+                "channels": list(versions),
+                "versions": list(versions.values()),
+            },
+        )
+
+        def decode() -> dict[str, _patch.ScalarId]:
+            stored = _patch.Stored(
+                {
+                    (thread_id, checkpoint_ns, r["channel"], r["version"]): (
+                        _patch.Encoded(r["type"], r["blob"], r["base_version"])
+                    )
+                    for r in rows
+                }
+            )
+            ids: dict[str, _patch.ScalarId] = {}
+            for channel, version in versions.items():
+                key = (thread_id, checkpoint_ns, channel, version)
+                if (row := stored.rows.get(key)) is None:
+                    continue
+                value = (
+                    None
+                    if row.typ == "empty"
+                    else self.serde.loads_typed(stored.raw(key))
                 )
-                raise CheckpointerError(msg)
-            if channel in new_versions or held != new_id:
-                unsent[channel] = version
-        return ids, unsent
+                ids[channel] = (
+                    _patch.scalar_id(version, value)
+                    if _patch.is_scalar(value)
+                    else (version, type(value), 0)
+                )
+            return ids
+
+        return await self._on_codec_thread(decode)
 
     def _encode_values(
         self, values: Sequence[_Value], bases: Mapping[str, _patch.Base]

@@ -417,8 +417,9 @@ such check, and hangs under gevent on those later releases. A few partial patche
   before stay readable until you delete or prune them.** Thread IDs, channel names and metadata are never encrypted. A
   serializer of your own has to be a subclass of `EncryptedSerializer`, or an `EncryptedSerializer` with a cipher of
   your own. A script that changes such a value in a stored checkpoint has to give the channel a new version, as
-  `graph.update_state` does. Without one the save is refused with a `CheckpointerError`
-  ([ADR-0100](adr/0100-encrypt-every-channel-value.md)).
+  `graph.update_state` does. Without one the save is refused with a `CheckpointerError`. A long text that a script
+  changed that way under 1.6.x stays readable until the channel is set again. Run no such script while servers of an
+  earlier release still use the database ([ADR-0100](adr/0100-encrypt-every-channel-value.md)).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
   `subgraph.invoke()`, and `asyncio.to_thread(graph.get_state, config)` works, as with
   `AsyncPostgresSaver`. On the event loop's own thread every synchronous method raises
