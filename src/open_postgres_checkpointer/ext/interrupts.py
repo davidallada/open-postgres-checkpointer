@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, LiteralString, cast
 
@@ -17,6 +17,7 @@ from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import distinct
 from open_postgres_checkpointer.listing import (
     ThreadInfo,
+    _cursor,  # pyright: ignore[reportPrivateUsage]
     _thread_fields,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -64,25 +65,6 @@ def _interrupts(value: object) -> tuple[Any, ...]:
     if isinstance(value, Sequence):
         return tuple(cast("Sequence[Any]", value))
     return (value,)
-
-
-def _cursor(config: RunnableConfig) -> dict[str, Any]:
-    """The `_core_sql.LIST_THREADS_AFTER` parameters that continue after ``config``."""
-    given = config.get("configurable")
-    configurable: Mapping[str, Any] = given if isinstance(given, Mapping) else {}
-    thread_id = configurable.get("thread_id")
-    checkpoint_id = configurable.get("checkpoint_id")
-    if (
-        not isinstance(thread_id, str)
-        or not isinstance(checkpoint_id, str)
-        or not checkpoint_id
-    ):
-        msg = (
-            "before must be a listed thread's config, with a string configurable.thread_id "
-            f"and a non-empty configurable.checkpoint_id (configurable keys: {sorted(configurable)!r})"
-        )
-        raise ValueError(msg)
-    return {"after_id": checkpoint_id, "after_thread": thread_id}
 
 
 async def alist_interrupted_threads(
