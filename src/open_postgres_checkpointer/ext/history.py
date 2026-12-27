@@ -13,7 +13,6 @@ from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
-from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer._twins import iterate_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -32,6 +31,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.types import ChannelProtocol
     from psycopg.rows import DictRow
 
+    from open_postgres_checkpointer import _patch
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
@@ -172,8 +172,10 @@ def _decode_channel_history(
                     raise ValueError(needs_spec)
                 is_delta_channel = True
                 return
-            # as in core's `_load_tuple`, the row's own value beside a stored scalar wins
-            if row["has_inline"] and (not found_blob or _patch.is_scalar(val)):
+            # as in core's `_load_tuple`
+            if row["has_inline"] and (
+                not found_blob or saver._inline_wins(val, row["inline"])  # pyright: ignore[reportPrivateUsage]
+            ):
                 val = row["inline"]
             elif not found_blob:
                 continue
@@ -214,7 +216,9 @@ def _decode_channel_history(
             return False, None
         found_blob, blob_val = _load_blob(ver)
         # the rule of `_plain_entries`, but a null is no seed
-        if row["inline"] is not None and (not found_blob or _patch.is_scalar(blob_val)):
+        if row["inline"] is not None and (
+            not found_blob or saver._inline_wins(blob_val, row["inline"])  # pyright: ignore[reportPrivateUsage]
+        ):
             return True, row["inline"]
         return found_blob, blob_val
 
@@ -311,8 +315,8 @@ async def aget_channel_history(
         channel_spec: Optional channel prototype (`ChannelProtocol`, e.g.
             `graph.channels[channel]`), required when `channel` is a `DeltaChannel`.
         before: Yield only entries that come after this config's `checkpoint_id` in the
-            history. When the history does not pass it, those whose checkpoint is older, as
-            `alist`'s `before` does. When `config` names no
+            history. When the history does not pass it, those from its first older
+            checkpoint on. When `config` names no
             `checkpoint_id` and this checkpoint exists, the walk starts at it and not at the
             latest one, so for a checkpoint on an abandoned branch you get that branch's
             older entries.
