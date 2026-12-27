@@ -717,9 +717,11 @@ class CoreSaver(_Timed, AsyncOpenPostgresCheckpointer):
     # guards against renames in aio.py silently leaving a timer reading zero.
     @override
     @asynccontextmanager
-    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any]]:
+    async def _connection(
+        self, *, joins: bool = False
+    ) -> AsyncGenerator[AsyncConnection[Any]]:
         call, t0 = _CALL.get(), time.perf_counter()
-        async with super()._connection() as conn:
+        async with super()._connection(joins=joins) as conn:
             if call is not None:
                 call.pool_ms += (time.perf_counter() - t0) * 1e3
             yield conn
