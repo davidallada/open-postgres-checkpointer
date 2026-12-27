@@ -316,14 +316,12 @@ class Stored:
         self._skipped_bases: AbstractSet[Key] = skipped_bases or frozenset()
         # the serde's (type, bytes) of each key in keep, once decoded
         self._decoded: dict[Key, tuple[str, bytes]] = {}
-        # each base a patch names; its dictionary is built on first use
-        self._dicts: dict[Key, zstd.ZstdDict | None] = {
+        # each base a patch names, built on first use
+        self._bases: dict[Key, Base | None] = {
             (*key[:3], row.base_version): None
             for key, row in rows.items()
             if row.base_version is not None
         }
-        # tracks raw base byte lengths so as_base() avoids copying ZstdDict.dict_content
-        self._base_lens: dict[Key, int] = {}
 
     def base_key(self, key: Key) -> Key:
         """The full copy ``key``'s value rests on: its base for a patch, else itself."""
@@ -335,76 +333,63 @@ class Stored:
         is in ``keep``."""
         if (cached := self._decoded.get(key)) is not None:
             return cached
-        typ, blob, base_version = self.rows[key]
-        if not typ.startswith(PATCH_PREFIX):
-            if key in self._skipped_bases and key in self._cached_bases:
-                held = self._cached_bases[key].prefix
-                decoded = typ.removeprefix(FULL_PREFIX), held.dict_content
-            elif key in self._dicts:
-                if (base_dict := self._dicts[key]) is not None:
-                    # A patch on this page already built the dictionary; reuse its bytes
-                    # rather than decompressing the blob a second time.
-                    decoded = typ.removeprefix(FULL_PREFIX), base_dict.dict_content
-                else:
-                    # First use of this base: decode once and populate the dictionary
-                    # directly from raw so an unkept base never copies via dict_content.
-                    decoded = decode(typ, blob, None, _where(key))
-                    _, raw = decoded
-                    self._dicts[key] = zstd.ZstdDict(raw, is_raw=True)
-                    self._base_lens[key] = len(raw)
-            else:
-                decoded = decode(typ, blob, None, _where(key))
+        typ, blob, _ = self.rows[key]
+        if typ.startswith(PATCH_PREFIX):
+            decoded = self._patched(key)
+        elif key in self._skipped_bases and key in self._cached_bases:
+            held = self._cached_bases[key]
+            decoded = typ.removeprefix(FULL_PREFIX), held.prefix.dict_content
+        elif (base := self._bases.get(key)) is not None:
+            # A patch on this page already built the base; reuse its bytes rather than
+            # decompressing the blob a second time.
+            decoded = typ.removeprefix(FULL_PREFIX), base.prefix.dict_content
         else:
-            if base_version is None:
-                msg = (
-                    f"{_where(key)} is a patch, but opc_blob_patch names no base for it"
-                )
-                raise PatchError(msg)
-            base_key = (*key[:3], base_version)
-            base_row = self.rows.get(base_key)
-            if base_row is None:
-                # base row was not fetched; decode raises PatchError
-                decoded = decode(typ, blob, None, _where(key))
-            elif base_row.typ.startswith(PATCH_PREFIX):
-                msg = f"{_where(key)} is a patch whose base is itself a patch"
-                raise PatchError(msg)
-            elif (
-                self._dicts[base_key] is None
-                and (cached_base := self._cached_bases.get(base_key)) is not None
-            ):
-                # Warm BaseCache hit: decode directly against the cached ZstdDict,
-                # skipping decompression of the base blob and a throwaway ZstdDict copy.
-                # Every patch carries a zstd checksum; if the cached base ever went stale
-                # (e.g., reused synthetic version after an external delete), fall back to
-                # the database's own base row (or trigger a re-fetch when wire-skipped)
-                # so a stale cache never returns a wrong value.
-                try:
-                    decoded = decode(typ, blob, cached_base.prefix, _where(key))
-                except PatchError:
-                    if base_key in self._skipped_bases:
-                        raise StaleCachedBaseError(base_key) from None
-                    decoded = decode(typ, blob, self._dict(base_key), _where(key))
-            elif base_key in self._skipped_bases:
-                raise StaleCachedBaseError(base_key)
-            else:
-                decoded = decode(typ, blob, self._dict(base_key), _where(key))
+            decoded = decode(typ, blob, None, _where(key))
+            if key in self._bases:
+                # built from raw: dict_content copies the bytes at each access
+                self._bases[key] = Base.from_raw(key[3], decoded[1], len(blob))
         if key in self._keep:
             self._decoded[key] = decoded
         return decoded
 
-    def _dict(self, key: Key) -> zstd.ZstdDict:
-        """The zstd dictionary holding base ``key``'s bytes, decompressed on first use."""
-        if (cached := self._dicts[key]) is not None:
-            return cached
-        typ, blob, _ = self.rows[key]
-        decoded = decode(typ, blob, None, _where(key))
-        if key in self._keep:
-            self._decoded[key] = decoded
-        _, raw = decoded
-        base_dict = zstd.ZstdDict(raw, is_raw=True)
-        self._dicts[key] = base_dict
-        self._base_lens[key] = len(raw)
-        return base_dict
+    def _patched(self, key: Key) -> tuple[str, bytes]:
+        """The serde's ``(type, bytes)`` of the patch at ``key``."""
+        typ, blob, base_version = self.rows[key]
+        where = _where(key)
+        if base_version is None:
+            msg = f"{where} is a patch, but opc_blob_patch names no base for it"
+            raise PatchError(msg)
+        base_key = (*key[:3], base_version)
+        base_row = self.rows.get(base_key)
+        if base_row is None:
+            # base row was not fetched; decode raises PatchError
+            return decode(typ, blob, None, where)
+        if base_row.typ.startswith(PATCH_PREFIX):
+            msg = f"{where} is a patch whose base is itself a patch"
+            raise PatchError(msg)
+        base = self._bases[base_key]
+        if base is None and (held := self._cached_bases.get(base_key)) is not None:
+            # Decode against the held base, without decompressing the stored one. Every patch
+            # carries a zstd checksum: if the held base went stale (e.g. a synthetic version
+            # reused after an external delete), use the database's own row instead, or have it
+            # fetched when it came without its bytes, so a stale cache never returns a wrong
+            # value.
+            try:
+                return decode(typ, blob, held.prefix, where)
+            except PatchError:
+                if base_key in self._skipped_bases:
+                    raise StaleCachedBaseError(base_key) from None
+        if base is None:
+            if base_key in self._skipped_bases:
+                raise StaleCachedBaseError(base_key)
+            # Not `raw`: when zstd refuses a base under 8 bytes as a prefix, a kept one must
+            # already be in `_decoded`, where it stays readable.
+            decoded = decode(base_row.typ, base_row.blob, None, _where(base_key))
+            if base_key in self._keep:
+                self._decoded[base_key] = decoded
+            base = Base.from_raw(base_version, decoded[1], len(base_row.blob))
+            self._bases[base_key] = base
+        return decode(typ, blob, base.prefix, where)
 
     def as_base(
         self,
@@ -413,18 +398,14 @@ class Stored:
         *,
         min_base_bytes: int,
     ) -> Base | None:
-        """Build a :class:`Base` for full copy ``key`` if its size fits ``bound``, reusing
-        an already-built dictionary when a patch on this read used it."""
-        stored_len = len(self.rows[key].blob)
-        if (existing := self._dicts.get(key)) is not None:
-            raw_len = self._base_lens[key]
-            if not min_base_bytes <= raw_len <= bound:
-                return None
-            return Base(key[3], existing, raw_len, stored_len)
+        """Build a :class:`Base` for full copy ``key`` if its size fits ``bound``, or return
+        the one a patch on this read used."""
+        if (base := self._bases.get(key)) is not None:
+            return base if min_base_bytes <= base.raw_len <= bound else None
         _, raw = self.raw(key)
         if not min_base_bytes <= len(raw) <= bound:
             return None
-        return Base.from_raw(key[3], raw, stored_len)
+        return Base.from_raw(key[3], raw, len(self.rows[key].blob))
 
 
 def _where(key: Key) -> str:

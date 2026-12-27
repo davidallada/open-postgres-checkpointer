@@ -499,38 +499,6 @@ def _inflate_small_writes(rows: Sequence[DictRow]) -> None:
                 )
 
 
-def _encode_with_base(
-    v: _Value, base: _patch.Base | None, bound: int, config: _patch.PatchConfig
-) -> tuple[_patch.Encoded, _patch.Base | None]:
-    """Encode v against base; also the full-copy base to cache when it was stored whole."""
-    enc = _patch.encode(v.typ, v.raw, base, v.version, config=config)
-    if (
-        enc.base_version is None
-        and _is_cacheable_channel(v.channel)
-        and config.min_base_bytes <= len(v.raw) <= bound
-    ):
-        return enc, _patch.Base.from_raw(v.version, v.raw, len(enc.blob))
-    return enc, None
-
-
-def _encode_values(
-    values: Sequence[_Value],
-    bases: Mapping[str, _patch.Base],
-    bound: int,
-    config: _patch.PatchConfig,
-) -> tuple[dict[str, _patch.Encoded], dict[str, _patch.Base]]:
-    """Encode each value against its base in ``bases`` (if any) and collect new bases."""
-    done: dict[str, _patch.Encoded] = {}
-    built_bases: dict[str, _patch.Base] = {}
-    for v in values:
-        done[v.channel], built = _encode_with_base(
-            v, bases.get(v.channel), bound, config
-        )
-        if built is not None:
-            built_bases[v.channel] = built
-    return done, built_bases
-
-
 @dataclass(frozen=True, slots=True)
 class _Value:
     """One blob value a put changed: its channel, new version and the serde's output."""
@@ -1036,7 +1004,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # Snapshot held bases on the event loop before entering the codec thread
             # (BaseCache is event-loop-only).
             full_copies = self._full_copies
-            bound = self._base_cache.bound
             patch_config = self.patch_config
             if not full_copies:
                 for k in changed:
@@ -1058,24 +1025,23 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 done: dict[str, _patch.Encoded] = {}
                 missing_limits: dict[str, int] = {}
                 built_bases: dict[str, _patch.Base] = {}
+                # One value at a time: compressing a large one while the serialized bytes
+                # of all the others wait would raise the put's peak memory.
                 for k in changed:
-                    typ, raw = self._dump(blob_values[k])
-                    v = _Value(k, str(new_versions[k]), typ, raw)
+                    v = _Value(k, str(new_versions[k]), *self._dump(blob_values[k]))
                     vals.append(v)
                     if full_copies:
-                        done[k] = _patch.Encoded(typ, raw, None)
                         continue
-                    base = cached_bases.get(k)
                     if (
-                        base is None
+                        k not in cached_bases
                         and _is_cacheable_channel(k)
                         and parent_id is not None
-                        and len(raw) >= patch_config.min_patch_bytes
+                        and len(v.raw) >= patch_config.min_patch_bytes
                         and (
                             limit := min(
-                                bound,
+                                self._base_cache.bound,
                                 _patch.max_base_len(
-                                    len(raw), patch_config.patch_fraction
+                                    len(v.raw), patch_config.patch_fraction
                                 ),
                             )
                         )
@@ -1083,9 +1049,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     ):
                         missing_limits[k] = limit
                         continue
-                    done[k], built = _encode_with_base(v, base, bound, patch_config)
-                    if built is not None:
-                        built_bases[k] = built
+                    encoded, built = self._encode_values([v], cached_bases)
+                    done |= encoded
+                    built_bases |= built
                 return vals, done, missing_limits, built_bases
 
             values, done, missing_limits, ready_bases = await self._on_codec_thread(
@@ -1105,19 +1071,17 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     parent_id,
                     [v for v in values if v.channel in missing_limits],
                     missing_limits,
-                    bound,
-                    patch_config,
                 )
                 cached_bases |= fetched_bases
                 done |= missing_done
                 ready_bases |= missing_bases
-            elif missing_limits:
-                # Patching turned off concurrently during hop #1: write plain rows.
-                for v in values:
-                    if v.channel not in done:
-                        done[v.channel] = _patch.Encoded(v.typ, v.raw, None)
 
-            pre_encoded = [(v, done[v.channel]) for v in values]
+            # A value with no entry is written plain: full-copies mode, or patching turned
+            # off concurrently during hop #1.
+            pre_encoded = [
+                (v, done.get(v.channel) or _patch.Encoded(v.typ, v.raw, None))
+                for v in values
+            ]
 
         # 4. Write the checkpoint and its values in one statement, behind the fence.
         token = _head_token(configurable, thread_id)
@@ -1199,6 +1163,29 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             }
         }
 
+    def _encode_values(
+        self, values: Sequence[_Value], bases: Mapping[str, _patch.Base]
+    ) -> tuple[dict[str, _patch.Encoded], dict[str, _patch.Base]]:
+        """Encode each value against its base in ``bases`` (if any); also the full-copy base
+        to cache of each value stored whole."""
+        config = self.patch_config
+        done: dict[str, _patch.Encoded] = {}
+        built_bases: dict[str, _patch.Base] = {}
+        for v in values:
+            enc = _patch.encode(
+                v.typ, v.raw, bases.get(v.channel), v.version, config=config
+            )
+            done[v.channel] = enc
+            if (
+                enc.base_version is None
+                and _is_cacheable_channel(v.channel)
+                and config.min_base_bytes <= len(v.raw) <= self._base_cache.bound
+            ):
+                built_bases[v.channel] = _patch.Base.from_raw(
+                    v.version, v.raw, len(enc.blob)
+                )
+        return done, built_bases
+
     async def _fetch_and_encode_missing(
         self,
         thread_id: str,
@@ -1206,8 +1193,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         parent_id: str,
         missing_values: Sequence[_Value],
         missing_limits: Mapping[str, int],
-        bound: int,
-        config: _patch.PatchConfig,
     ) -> tuple[
         dict[str, _patch.Base], dict[str, _patch.Encoded], dict[str, _patch.Base]
     ]:
@@ -1241,7 +1226,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 full_len = _patch.full_len(typ, blob)
                 # The same floor BaseCache.put keeps: zstd refuses a prefix under
                 # 8 bytes, and a patch on a tiny base is never kept.
-                too_small = full_len < config.min_base_bytes
+                too_small = full_len < self.patch_config.min_base_bytes
                 if too_small or full_len > missing_limits[channel]:
                     continue
                 raw = _patch.decode(typ, blob, None, "a base")[1]
@@ -1249,7 +1234,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     r["version"], raw, len(blob), r["xid"]
                 )
 
-            done, built_bases = _encode_values(missing_values, fetched, bound, config)
+            done, built_bases = self._encode_values(missing_values, fetched)
             return fetched, done, built_bases
 
         fetched, done, built_bases = await self._on_codec_thread(decode_and_encode)
@@ -1304,9 +1289,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         )
                 return stored, xid, ready_bases
         values = [v for v, _ in encoded]
-        bound, config = self._base_cache.bound, self.patch_config
         done, ready_bases = await self._on_codec_thread(
-            lambda: _encode_values(values, {}, bound, config)
+            lambda: self._encode_values(values, {})
         )
         stored, xid = await self._store(
             params, [(v, done[v.channel]) for v in values], {}
@@ -1351,9 +1335,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     ),
                 },
             )
-            refusal = next(
-                (r["refusal"] for r in rows if r["refusal"] is not None), None
-            )
+            refusal = rows[0]["refusal"] if rows else None
             if refusal != "patching_off":
                 break
             # nothing was written; the retry writes upstream's rows, which hold no tag
@@ -1431,28 +1413,28 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             idx = WRITES_IDX_MAP.get(channel, position)
             if upsert or idx not in by_idx:
                 by_idx[idx] = (channel, value)
-        full_copies = self._full_copies
-        writes_config = self._writes_config
 
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
         dumped = [self._dump(v) for _, v in by_idx.values()]
 
-        def encode() -> list[_patch.Encoded]:
-            """Each write in the form to write now."""
-            if full_copies:
-                return [_patch.Encoded(t, raw, None) for t, raw in dumped]
+        def plain() -> list[_patch.Encoded]:
+            return [_patch.Encoded(t, raw, None) for t, raw in dumped]
+
+        def compressed() -> list[_patch.Encoded]:
             # A write has no base, so it is never a patch: compressed as a full copy when
             # that is smaller. The version only matters against a base.
             return [
-                _patch.encode(t, raw, None, version="", config=writes_config)
+                _patch.encode(t, raw, None, version="", config=self._writes_config)
                 for t, raw in dumped
             ]
 
-        if full_copies or sum(len(raw) for _, raw in dumped) <= _INLINE_WRITES_BYTES:
-            encoded = encode()
+        if self._full_copies:
+            encoded = plain()
+        elif sum(len(raw) for _, raw in dumped) <= _INLINE_WRITES_BYTES:
+            encoded = compressed()
         else:
-            encoded = await self._on_codec_thread(encode)
+            encoded = await self._on_codec_thread(compressed)
         configurable = config.get("configurable", {})
         thread_id: str = configurable["thread_id"]
         token = _head_token(configurable, thread_id)
@@ -1477,12 +1459,12 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             )
         else:
             query = _sql.UPSERT_WRITES_SQL if upsert else _sql.INSERT_WRITES_SQL
-        if self._full_copies and not full_copies:
-            encoded = [_patch.Encoded(t, raw, None) for t, raw in dumped]
         # Loops at most twice: a call refused because `rehydrate` turned patching off
         # wrote nothing, and is written again as upstream's rows, which hold no tag of
         # ours, so the switch does not refuse them.
         while True:
+            if self._full_copies:  # by choice, or since `rehydrate` turned patching off
+                encoded = plain()
             rows = await self._fetch(
                 query,
                 {
@@ -1496,7 +1478,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             if refusal != "patching_off":
                 break
             self._turn_patching_off()
-            encoded = [_patch.Encoded(t, raw, None) for t, raw in dumped]
         if refusal == "fenced":
             msg = (
                 f"thread {thread_id!r}: pending writes for {params['checkpoint_id']!r} were "
@@ -2177,7 +2158,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     rows,
                     prime_bound=prime_bound,
                     cached_bases=cached_bases,
-                    mint_claim=True,
                 )
             )
         except _patch.StaleCachedBaseError:
@@ -2195,9 +2175,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             def reload() -> tuple[
                 list[CheckpointTuple], list[tuple[_patch.ChannelKey, _patch.Base]]
             ]:
-                tuples, primed = self._load_page(
-                    rows, prime_bound=prime_bound, mint_claim=True
-                )
+                tuples, primed = self._load_page(rows, prime_bound=prime_bound)
                 for i, (key, base) in enumerate(primed):
                     held = cached_bases.get(key[2])
                     if held is not None and held.version == base.version:
@@ -2367,7 +2345,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         *,
         prime_bound: int | None = None,
         cached_bases: Mapping[str, _patch.Base] | None = None,
-        mint_claim: bool = False,
     ) -> tuple[list[CheckpointTuple], list[tuple[_patch.ChannelKey, _patch.Base]]]:
         """Checkpoint tuples from one `_sql.select_sql` result, in the statement's order, and
         (when ``prime_bound`` is set for ``aget_tuple``) the bases to prime the cache with.
@@ -2385,7 +2362,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         )
         texts: dict[str, str] = {}
         tuples = [
-            self._load_tuple(row, stored, mint_claim=mint_claim, texts=texts)
+            self._load_tuple(row, stored, mint_claim=True, texts=texts)
             for row in checkpoint_rows
         ]
         primed: list[tuple[_patch.ChannelKey, _patch.Base]] = []
@@ -2459,6 +2436,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 checkpoint_rows.append(r)
         # A value several checkpoints name is decoded once and kept for the page, which
         # holds one loaded object per name anyway. A single-row read has no duplicates.
+        keep: set[_patch.Key] = set()
         if len(checkpoint_rows) > 1:
             checkpoint_rows.sort(key=lambda r: r[0])
             times_named = Counter(
@@ -2466,45 +2444,35 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 for r in checkpoint_rows
                 for channel, version in r[8] or ()
             )
-            keep: set[_patch.Key] = {
-                key for key, count in times_named.items() if count > 1
-            }
-        else:
-            keep = set()
+            keep.update(key for key, count in times_named.items() if count > 1)
         # Only retain decoded bytes for values read more than once or uncached full copies
         # that as_base() below will prime (patches prime from their base's ZstdDict).
         stored_cached_bases: dict[_patch.Key, _patch.Base] = {}
-        if checkpoint_rows and (prime_bound is not None or cached_bases):
+        if prime_bound is not None and checkpoint_rows:
             row0 = checkpoint_rows[0]
             t0: str = row0[1]
             ns0: str = row0[2]
-            held0 = cached_bases or {}
-            if held0:
-                for channel, base in held0.items():
-                    key = (t0, ns0, channel, base.version)
-                    if xids.get(key, base.xid) != base.xid:
-                        raise _patch.StaleCachedBaseError(key)
-                    stored_cached_bases[key] = base
-            if prime_bound is not None:
-                for channel, version in row0[8] or ():
-                    if not _is_cacheable_channel(channel):
-                        continue
-                    held_base = held0.get(channel)
-                    if held_base is not None and held_base.version == version:
-                        continue
-                    key = (t0, ns0, channel, version)
-                    vrow = value_rows.get(key)
-                    if (
-                        vrow is not None
-                        and vrow.typ != "empty"
-                        and not vrow.typ.startswith(_patch.PATCH_PREFIX)
-                    ):
-                        keep.add(key)
+            for channel, base in (cached_bases or {}).items():
+                key = (t0, ns0, channel, base.version)
+                if xids.get(key, base.xid) != base.xid:
+                    raise _patch.StaleCachedBaseError(key)
+                stored_cached_bases[key] = base
+            for channel, version in row0[8] or ():
+                key = (t0, ns0, channel, version)
+                if not _is_cacheable_channel(channel) or key in stored_cached_bases:
+                    continue
+                vrow = value_rows.get(key)
+                if (
+                    vrow is not None
+                    and vrow.typ != "empty"
+                    and not vrow.typ.startswith(_patch.PATCH_PREFIX)
+                ):
+                    keep.add(key)
         stored = _patch.Stored(
             value_rows,
             keep=keep,
-            cached_bases=stored_cached_bases or None,
-            skipped_bases=skipped_bases or None,
+            cached_bases=stored_cached_bases,
+            skipped_bases=skipped_bases,
         )
         return checkpoint_rows, stored, xids, len(skipped_bases)
 
@@ -2574,46 +2542,27 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
         # 3. Pending writes, in the order live execution applied them. Each is the
         #    SQL's array of task_id, channel, type, blob, task_path, idx, all bytes.
-        writes: list[list[bytes]] = row_pending_writes or []
-        if not writes:
-            pending_writes: list[PendingWrite] = []
-        elif len(writes) == 1:
-            task_id, channel, typ, blob, _task_path, _idx = writes[0]
-            pending_writes = [
-                (
-                    task_id.decode(),
-                    channel.decode(),
-                    self.serde.loads_typed(
-                        _patch.decode(typ.decode(), blob, None, "pending write")
-                    ),
+        writes: list[tuple[str, list[bytes]]] = [
+            (w[0].decode(), w) for w in row_pending_writes or ()
+        ]
+        if len(writes) > 1:
+            writes.sort(
+                key=lambda item: writes_sort_key(
+                    task_path=item[1][4].decode(),
+                    task_id=item[0],
+                    idx=int(item[1][5]),
                 )
-            ]
-        else:
-            decoded_writes = [
-                (
-                    writes_sort_key(
-                        task_path=w[4].decode(),
-                        task_id=(tid := w[0].decode()),
-                        idx=int(w[5]),
-                    ),
-                    tid,
-                    w[1],
-                    w[2],
-                    w[3],
-                )
-                for w in writes
-            ]
-            decoded_writes.sort(key=lambda item: item[0])
-            pending_writes = [
-                (
-                    tid,
-                    channel.decode(),
-                    self.serde.loads_typed(
-                        _patch.decode(typ.decode(), blob, None, "pending write")
-                    ),
-                )
-                for _, tid, channel, typ, blob in decoded_writes
-            ]
+            )
+        pending_writes: list[PendingWrite] = [
+            (
+                task_id,
+                w[1].decode(),
+                self.serde.loads_typed(
+                    _patch.decode(w[2].decode(), w[3], None, "pending write")
+                ),
+            )
+            for task_id, w in writes
+        ]
 
         # 4. Configs. A root-namespace one carries the fence's token (subgraph
         #    namespaces are not fenced); so does its parent's, because

@@ -678,10 +678,37 @@ def test_stored_raw_unkept_base_populates_dict_and_patch_reuses_it() -> None:
     stored = Stored({_K1: enc_v1, _K2: enc_v2}, keep=())
 
     assert stored.raw(_K1) == ("msgpack", raw_v1)
-    assert stored._dicts[_K1] is not None
-    assert stored._base_lens[_K1] == len(raw_v1)
+    held = stored._bases[_K1]
+    assert held is not None
+    assert held.raw_len == len(raw_v1)
     assert _K1 not in stored._decoded
     assert stored.raw(_K2) == ("msgpack", raw_v2)
+
+
+def test_a_base_zstd_refuses_as_a_prefix_stays_readable_when_a_patch_kept_it() -> None:
+    """This saver writes no patch on so short a base; a damaged side row can name one."""
+    k1 = ("t1", "", "m", "1")
+    k2 = ("t1", "", "m", "2")
+    rows: _Rows = {
+        k1: Encoded("msgpack", b"7 bytes", None),
+        k2: Encoded(PATCH_PREFIX + "msgpack", b"patch", "1"),
+    }
+
+    for keep in ((), rows):
+        base_first = Stored(rows, keep=keep)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="eight bytes"):
+                base_first.raw(k1)
+
+        patch_first = Stored(rows, keep=keep)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="eight bytes"):
+                patch_first.raw(k2)
+        if keep:
+            assert patch_first.raw(k1) == ("msgpack", b"7 bytes")
+        else:
+            with pytest.raises(ValueError, match="eight bytes"):
+                patch_first.raw(k1)
 
 
 def test_stored_reuses_cached_base_dict_for_patch_without_decompressing_base() -> None:
@@ -689,8 +716,8 @@ def test_stored_reuses_cached_base_dict_for_patch_without_decompressing_base() -
     stored = Stored({_K1: enc_v1, _K2: enc_v2}, cached_bases={_K1: base})
 
     assert stored.raw(_K2) == ("msgpack", raw_v2)
-    # _dicts[_K1] stays None because the DB base blob was never decompressed
-    assert stored._dicts[_K1] is None
+    # _bases[_K1] stays None because the DB base blob was never decompressed
+    assert stored._bases[_K1] is None
 
 
 def test_stored_falls_back_to_db_base_when_cached_base_is_stale() -> None:
@@ -701,7 +728,7 @@ def test_stored_falls_back_to_db_base_when_cached_base_is_stale() -> None:
 
     assert stored.raw(_K2) == ("msgpack", raw_v2)
     # Fell back to decompressing the DB base row and built its dictionary
-    assert stored._dicts[_K1] is not None
+    assert stored._bases[_K1] is not None
 
 
 def test_stored_missing_base_row_raises_even_when_cached() -> None:

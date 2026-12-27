@@ -107,19 +107,28 @@ _ADMITS: LiteralString = f"""(%(unfenced)s
                                  AND (h.seq = %(token_seq)s OR h.claim_seq < 0)))))))"""
 
 
-# What a run whose token has generation 0 adds to its root puts and writes: it read a thread
-# no put of ours had reached, and keeps that token to its end. A delete that found no head
-# row in the thread had none to lock, and a write, a subgraph or a seed may have made one
-# since. So the run locks the checkpoint it goes on from, which every delete deletes:
-# whichever comes second waits for the first. It locks the head row before that, if there is
-# one, in the order a delete takes them (ADR-0078). The runs after it read a newer generation
-# and send the statements without these.
-_HEAD_LOCK: LiteralString = """head_lock AS (
+def _parent_cte(checkpoint_id: LiteralString, *, locks_parent: bool) -> LiteralString:
+    """The ``parent`` CTE: whether the root checkpoint a put or a write goes on from exists.
+
+    ``locks_parent`` is for a run whose token has generation 0: it read a thread no put of
+    ours had reached, and keeps that token to its end. A delete that found no head row in the
+    thread had none to lock, and a write, a subgraph or a seed may have made one since. So the
+    run locks the checkpoint it goes on from, which every delete deletes: whichever comes
+    second waits for the first. It locks the head row before that, if there is one, in the
+    order a delete takes them (ADR-0078). The runs after it read a newer generation and send
+    the statements without these.
+    """
+    head_lock: LiteralString = """head_lock AS (
     SELECT 1 FROM opc_thread_head WHERE thread_id = %(thread_id)s FOR NO KEY UPDATE
 ),
 """
-_PARENT_LOCK: LiteralString = """ AND (SELECT count(*) FROM head_lock) >= 0
+    parent_lock: LiteralString = """ AND (SELECT count(*) FROM head_lock) >= 0
                    FOR KEY SHARE"""
+    return f"""{head_lock if locks_parent else ""}parent AS (
+    SELECT EXISTS (SELECT 1 FROM checkpoints
+                   WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
+                     AND checkpoint_id = {checkpoint_id}{parent_lock if locks_parent else ""}) AS parent_exists
+)"""  # noqa: S608 -- interpolates only callers' fixed expressions
 
 
 # One put. Upstream's two statements (blobs, then the checkpoint) as one, plus each patch's
@@ -166,8 +175,6 @@ _PARENT_LOCK: LiteralString = """ AND (SELECT count(*) FROM head_lock) >= 0
 # hex-escaped at twice the blob's size, which the client spends CPU encoding and the
 # server spends time parsing.
 def _put_sql(*, locks_parent: bool = False) -> LiteralString:
-    head_lock = _HEAD_LOCK if locks_parent else ""
-    parent_lock = _PARENT_LOCK if locks_parent else ""
     return f"""
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
@@ -181,11 +188,7 @@ next_seq AS MATERIALIZED (
 -- A head row cannot tell a thread from one deleted under it (upstream's delete_thread
 -- leaves the row; generation 0 is also every adopted thread's); the put's parent still
 -- being there can. The forward and from-the-read arms build on the parent, so both need it.
-{head_lock}parent AS (
-    SELECT EXISTS (SELECT 1 FROM checkpoints
-                   WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
-                     AND checkpoint_id = {_FROM}{parent_lock}) AS parent_exists
-),
+{_parent_cte(_FROM, locks_parent=locks_parent)},
 moved AS (
     UPDATE opc_thread_head h
     SET head_id = %(checkpoint_id)s,
@@ -483,8 +486,6 @@ SELECT (SELECT count(*) FROM checkpoints WHERE thread_id = %(target)s)
 def _put_writes_sql(
     on_conflict: LiteralString, *, locks_parent: bool = False
 ) -> LiteralString:
-    head_lock = _HEAD_LOCK if locks_parent else ""
-    parent_lock = _PARENT_LOCK if locks_parent else ""
     return f"""/* checkpoint_writes */
 WITH refused AS (
     SELECT %(ours)s AND EXISTS (SELECT 1 FROM opc_patching_off) AS refused
@@ -494,11 +495,7 @@ next_seq AS MATERIALIZED (
     WHERE %(checkpoint_ns)s = '' AND %(read_id)s::text IS NOT NULL
       AND NOT (SELECT refused FROM refused)
 ),
-{head_lock}parent AS (
-    SELECT EXISTS (SELECT 1 FROM checkpoints
-                   WHERE thread_id = %(thread_id)s AND checkpoint_ns = ''
-                     AND checkpoint_id = %(token_at)s{parent_lock}) AS parent_exists
-),
+{_parent_cte("%(token_at)s", locks_parent=locks_parent)},
 claimed AS (
     UPDATE opc_thread_head h
     SET seq = (SELECT v FROM next_seq),
