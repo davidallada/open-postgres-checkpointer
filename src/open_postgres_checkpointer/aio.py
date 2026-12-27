@@ -109,6 +109,7 @@ from contextvars import Context, copy_context
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from decimal import Decimal
 from functools import partial
 from math import isfinite
 from operator import itemgetter
@@ -568,6 +569,15 @@ def _as_json(value: str | float) -> str | float:
     return value if _patch.is_scalar(value) else json.loads(json.dumps(value))
 
 
+def _from_jsonb(value: str | float) -> str | float:
+    """``value`` as Postgres gives it back from the checkpoint's JSON, where a number is a
+    decimal: a large float comes back as an int, and ``-0.0`` as ``0.0``."""
+    value = _as_json(value)
+    if type(value) is not float or not isfinite(value):
+        return value
+    return json.loads(f"{Decimal(repr(value or 0.0)):f}")
+
+
 def _utf8_len(text: str) -> int:
     """The bytes of ``text``, or -1 if it has a lone surrogate. A save with one fails, as it
     does upstream: the serializer would store ``?`` (ADR-0086)."""
@@ -1011,10 +1021,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
     def _inline_wins(self, stored: object, inline: object) -> bool:
         """Whether a checkpoint whose JSON has ``inline`` was given that, and not ``stored``,
-        the value stored for the channel's version: a text (ADR-0096), or another number or
-        boolean than an ``EncryptedSerializer`` stored (ADR-0100)."""
+        the value stored for the channel's version: a text (ADR-0096), or with an
+        ``EncryptedSerializer`` any that the JSON is no copy of (ADR-0100)."""
         return type(stored) is str or (
-            self._encrypts and _patch.is_scalar(stored) and stored != inline
+            self._encrypts
+            and isinstance(stored, (str, int, float, bool))
+            # `repr`: 5 and 5.0 are equal, and so are 1 and True
+            and repr(_from_jsonb(stored)) != repr(inline)
         )
 
     def _dump_scalar(self, value: str | float) -> tuple[str, bytes]:
@@ -1517,7 +1530,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             readable |= {
                 r["channel"]
                 for r in rows
-                if _patch.is_scalar(r["value"])
+                if stored[r["channel"]] is not None  # else a read takes what is stored
+                and _patch.is_scalar(r["value"])
                 and _patch.scalar_id(ids[r["channel"]][0], r["value"])
                 == ids[r["channel"]]
             }
@@ -1533,7 +1547,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self, thread_id: str, checkpoint_ns: str, versions: Mapping[str, str]
     ) -> dict[str, _patch.ScalarId | None]:
         """The ids of what is stored under ``versions``, by channel: ``None`` for anything but
-        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.21."""
+        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.22."""
         rows = await self._fetch(
             _sql.STORED_VALUES_SQL,
             {
@@ -2594,6 +2608,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             )
             if not rows:
                 return None
+            scalars.clear()
 
             def reload() -> tuple[
                 list[CheckpointTuple], list[tuple[_patch.ChannelKey, _patch.Base]]

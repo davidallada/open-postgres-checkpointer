@@ -424,6 +424,43 @@ async def test_a_place_the_history_does_not_pass_is_before_its_first_older_check
     assert [e.value async for e in entries] == rest[:limit]
 
 
+@pytest.mark.parametrize("size", [1, 2, 3])
+@pytest.mark.parametrize(
+    ("loop", "paged"),
+    [
+        (["01", "02"], ["02", "01"]),
+        # each page starts at the last entry, so ids tell what the pages before it had
+        (["05", "04", "06", "03"], None),
+    ],
+)
+async def test_pages_of_a_loop_come_to_an_end(
+    saver: AsyncOpenPostgresCheckpointer,
+    size: int,
+    loop: list[str],
+    paged: list[str] | None,
+) -> None:
+    for i, parent in zip(loop, [loop[-1], *loop], strict=False):
+        await put_values(saver, "t", i, {"tag": i}, versions={"tag": i}, parent=parent)
+
+    got: list[str] = []
+    before = None
+    for _ in range(10):
+        page = [
+            e
+            async for e in aget_channel_history(
+                saver, config("t"), "tag", before=before, limit=size
+            )
+        ]
+        got += [e.value for e in page]
+        if len(page) < size:
+            break
+        before = page[-1].config
+    else:
+        pytest.fail(f"no last page: {got}")
+    assert len(set(got)) == len(got)
+    assert paged is None or got == paged
+
+
 async def test_history_reads_each_checkpoint_of_a_loop_once(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:

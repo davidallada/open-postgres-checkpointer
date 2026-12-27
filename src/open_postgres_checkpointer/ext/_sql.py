@@ -559,7 +559,7 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
     them back to the oldest, then on to the nearest hop that holds a value to replay from.
     The wanted entries are the first ``%(limit)s`` (all when NULL) that come after the
     checkpoint ``%(before)s`` in the walk (any when NULL). When the walk does not pass it, they
-    are those whose checkpoint id is below it, as ``alist``'s ``before`` reads.
+    start at the first checkpoint whose id is below it.
     """
     # Whether hop `s` holds a value a DeltaChannel can replay from. OFFSET 0: a primary-key
     # probe per hop, never a hash of the channel's blobs.
@@ -624,6 +624,15 @@ chain AS MATERIALIZED (
 has_delta AS (
     SELECT EXISTS (SELECT 1 FROM chain WHERE is_delta) AS need_writes
 ),
+-- A page without a `checkpoint_id` starts at `before`. In a loop of parents that brings it to
+-- the entries of earlier pages again, so there it ends at the first higher id.
+again AS (
+    SELECT min(depth) AS depth
+    FROM chain
+    WHERE %(checkpoint_id)s::text IS NULL AND checkpoint_id > %(before)s::text
+      AND EXISTS (SELECT 1 FROM chain WHERE depth = 0 AND checkpoint_id = %(before)s::text)
+      AND EXISTS (SELECT 1 FROM chain WHERE parent_checkpoint_id = %(before)s::text)
+),
 -- The wanted entries: where the version differs from the parent's. A plain channel that
 -- was cleared there has no entry, so it must not count toward a limit. Here and in
 -- `needed`, OFFSET 0 keeps the sort inside, so LIMIT stops probing for values at the last
@@ -641,6 +650,7 @@ wanted AS MATERIALIZED (
       AND (%(before)s::text IS NULL OR s.depth >= coalesce(
           (SELECT depth + 1 FROM chain WHERE checkpoint_id = %(before)s::text),
           (SELECT min(depth) FROM chain WHERE checkpoint_id < %(before)s::text)))
+      AND s.depth < coalesce((SELECT depth FROM again), s.depth + 1)
       AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
            OR s.has_inline OR {has_value})
     LIMIT least(%(limit)s::numeric, 9223372036854775807)::bigint  -- takes any int, or NULL

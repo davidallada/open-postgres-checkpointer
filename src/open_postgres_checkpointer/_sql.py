@@ -671,12 +671,12 @@ CROSS JOIN LATERAL (
 # What the JSON of a thread's checkpoints holds for the given channels at the given versions.
 # Beside a stored text, number or boolean, a read can take the JSON's.
 INLINE_VALUES_SQL: LiteralString = """
-SELECT DISTINCT k.channel, c.checkpoint -> 'channel_values' -> k.channel AS value
+SELECT DISTINCT ON (k.channel, v.value::text) k.channel, v.value  -- as text: 5 = 5.0 in jsonb
 FROM checkpoints c
 CROSS JOIN unnest(%(channels)s::text[], %(versions)s::text[]) AS k(channel, version)
+CROSS JOIN LATERAL (SELECT c.checkpoint -> 'channel_values' -> k.channel AS value) v
 WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = %(checkpoint_ns)s
-  AND c.checkpoint -> 'channel_versions' ->> k.channel = k.version
-  AND c.checkpoint -> 'channel_values' ? k.channel
+  AND c.checkpoint -> 'channel_versions' ->> k.channel = k.version AND v.value IS NOT NULL
 """
 # The same of the given checkpoints only.
 INLINE_VALUES_OF_SQL: LiteralString = f"""{INLINE_VALUES_SQL}
