@@ -18,7 +18,7 @@ sources:
   - {id: s3, resource: benchmarks/_facts.py, title: contended is computed from the load average and PSI io full only}
   - {id: s4, resource: fix/warm-patch-base, title: uncommitted measurements of 2026-12-25 on a Coder workspace; the script ships in that branch's pull request}
   - {id: s5, resource: "uncommitted measurements of 2026-12-25 on an idle 13-core Coder workspace, PostgreSQL 16, Python 3.13", title: "process-to-process spread of one commit, 200-round starts and 12 whole starts"}
-  - {id: s6, resource: "uncommitted measurements of 2026-12-27 on one 13-core Coder workspace, PostgreSQL 16, Python 3.13, base 6f0ea73 (1.6.1) against the same commit in a second checkout", title: "control and branch put p50 over 12, 16 and 45 rounds, a fresh process per version each round"}
+  - {id: s6, resource: "uncommitted measurements of 2026-12-27 on one 13-core Coder workspace, PostgreSQL 16, Python 3.13, base 6f0ea73 (1.6.1) against the same commit in a second checkout", title: "put p50 of one commit against itself over 12, 16 and 45 rounds, a fresh process per copy each round; noise of the host, no claim about the saver"}
 ---
 
 # A/B runs on a Coder workspace can still be contended; check each run before quoting
@@ -70,9 +70,9 @@ geometric means over all workloads[^s4]. Neither run was flagged contended.
   earlier is not a floor.
 - Run a control (a second checkout of the base) in the same rounds. Believe a difference only if it is
   clearly larger than the control's and than twice its standard error; with a standard error above
-  about 1 %, add rounds first. Observed on 2026-12-27, `put` p50 against the base (standard error):
-  control, one thread, 16 rounds +6.4 % (2.3); eight threads, 12 rounds -1.9 % (3.8), 45 rounds of 2 s
-  -0.4 % (0.5). A branch read +5.5 % (3.2) after 12 eight-thread rounds and +0.4 % (0.5) after 45[^s6].
+  about 1 %, add rounds first. Observed on 2026-12-27, `put` p50 of the same commit against itself, so
+  noise alone (standard error): one thread, 16 rounds +6.4 % (2.3); eight threads, 12 rounds -1.9 %
+  (3.8), 45 rounds of 2 s -0.4 % (0.5)[^s6].
 - Then run `_ab.py --summarize <base dirs> <fix dirs>`. It writes `_ab.md` into the last directory
   named, so name a fix directory last, and do not commit the `_ab.md` of the first try. It tables clean
   runs with any tags[^s1].
