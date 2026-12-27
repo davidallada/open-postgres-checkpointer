@@ -219,6 +219,7 @@ def test_cli_reports_errors_without_traceback(
     for err in (
         psycopg.OperationalError("boom"),
         CheckpointerError("opc_patching_off is set"),
+        OSError(24, "Too many open files"),
     ):
         monkeypatch.setattr(compact_module, "compact", fails_with(err))
         assert exit_code(compact_module.main, ["dbname=x"]) == 1

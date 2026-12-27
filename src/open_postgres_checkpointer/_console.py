@@ -222,14 +222,12 @@ def warnings_on_stderr(command: str, logger: str) -> Generator[None]:
 
 
 @contextmanager
-def exit_on_error(
-    command: str, *also: type[Exception], interrupted: str = "interrupted"
-) -> Generator[None]:
-    """End ``command`` with one line on stderr: exit code 1 for an error it expects, those of
-    ``also`` among them, and 130 for Ctrl-C."""
+def exit_on_error(command: str, *, interrupted: str = "interrupted") -> Generator[None]:
+    """End ``command`` with one line on stderr: exit code 1 for an error it expects, and 130
+    for Ctrl-C."""
     try:
         yield
-    except (CheckpointerError, Error, ValueError, *also) as e:
+    except (CheckpointerError, Error, ValueError, OSError) as e:
         sys.stderr.write(f"{command}: {e}\n")
         sys.exit(1)
     except KeyboardInterrupt:

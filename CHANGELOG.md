@@ -18,6 +18,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `opc calibrate`, `opc compact` and `opc rehydrate` report an operating-system error (`OSError`) in one line on
+  stderr, as the other commands do. It was a traceback. The exit code stays 1.
 - Code that changes the `config` of a checkpoint a listing gave it no longer changes where the listing goes on. The
   next page could skip or repeat checkpoints.
 - `setup()` rebuilds an index whose build died because `langgraph-checkpoint-postgres` ran its own `setup()` at the

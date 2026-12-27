@@ -1630,7 +1630,7 @@ def _add_threads_parser(subparsers: _Subparsers) -> None:
 def _run_async(args: argparse.Namespace, coro: Coroutine[Any, Any, _T]) -> _T:
     command = f"opc {args.command}"
     with (
-        _console.exit_on_error(command, OSError),
+        _console.exit_on_error(command),
         # from any module: one can say why a thread failed, which it can do on every run
         _console.warnings_on_stderr(command, "open_postgres_checkpointer"),
         asyncio.Runner(loop_factory=_connection.new_event_loop) as runner,

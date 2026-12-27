@@ -975,13 +975,13 @@ async def test_calibrate_sync_refuses_running_event_loop() -> None:
 def test_cli_errors_and_interrupt(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(
-        calibrate_module,
-        "calibrate",
-        fails_with(psycopg.OperationalError("connection refused")),
-    )
-    assert exit_code(calibrate_module.main, ["dbname=x"]) == 1
-    assert capsys.readouterr().err.startswith("calibrate: connection refused")
+    for error in (
+        psycopg.OperationalError("connection refused"),
+        OSError(24, "Too many open files"),
+    ):
+        monkeypatch.setattr(calibrate_module, "calibrate", fails_with(error))
+        assert exit_code(calibrate_module.main, ["dbname=x"]) == 1
+        assert capsys.readouterr().err == f"calibrate: {error}\n"
 
     monkeypatch.setattr(calibrate_module, "calibrate", fails_with(KeyboardInterrupt()))
     assert exit_code(calibrate_module.main, ["dbname=x"]) == 130
