@@ -36,7 +36,7 @@ from open_postgres_checkpointer import (
     alist_threads,
 )
 
-from ._lifecycle import TYPED_FILTERS, TYPED_METADATA
+from ._lifecycle import TYPED_FILTERS, TYPED_METADATA, config
 from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
 
 if TYPE_CHECKING:
@@ -169,23 +169,12 @@ async def fleet(fresh_db: str, request: Any) -> dict[str, Any]:
         graphs["ours-plain-copy"] = _GRAPHS["plain"]
         # never listed: a thread with only writes, and one with only a subgraph checkpoint
         await ours.aput_writes(
-            {
-                "configurable": {
-                    "thread_id": "only-writes",
-                    "checkpoint_ns": "",
-                    "checkpoint_id": "1ef00000-0000-6000-8000-000000000000",
-                }
-            },
+            config("only-writes", "1ef00000-0000-6000-8000-000000000000"),
             [("messages", "orphan")],
             "task",
         )
         await ours.aput(
-            {
-                "configurable": {
-                    "thread_id": "only-subgraph",
-                    "checkpoint_ns": "child:x",
-                }
-            },
+            config("only-subgraph", checkpoint_ns="child:x"),
             empty_checkpoint(),
             {"source": "loop", "step": 0, "parents": {}},
             {},
@@ -342,13 +331,6 @@ async def test_a_write_between_pages_is_never_listed_twice(
     ]
 
 
-def _root(thread: str, checkpoint_id: str | None = None) -> RunnableConfig:
-    configurable: dict[str, Any] = {"thread_id": thread, "checkpoint_ns": ""}
-    if checkpoint_id is not None:
-        configurable["checkpoint_id"] = checkpoint_id
-    return {"configurable": configurable}
-
-
 async def _put_root(
     saver: AsyncOpenPostgresCheckpointer,
     thread: str,
@@ -358,7 +340,7 @@ async def _put_root(
     cp = empty_checkpoint()
     cp["id"] = checkpoint_id
     meta: Any = {"source": "loop", "step": 1, "parents": {}, **(metadata or {})}
-    await saver.aput(_root(thread), cp, meta, {})
+    await saver.aput(config(thread), cp, meta, {})
 
 
 def _names(infos: list[ThreadInfo]) -> list[tuple[str, str]]:
@@ -385,7 +367,7 @@ async def test_listing_with_typed_filters_equals_upstreams_filter_on_each_latest
 
     newest_first: list[tuple[str, str]] = []  # (thread, its latest checkpoint id)
     for thread in sorted((f"t{i}" for i in range(n)), reverse=True):
-        latest = await ours.aget_tuple(_root(thread))
+        latest = await ours.aget_tuple(config(thread))
         assert latest is not None
         newest_first.append(
             (thread, latest.config.get("configurable", {})["checkpoint_id"])
@@ -398,7 +380,7 @@ async def test_listing_with_typed_filters_equals_upstreams_filter_on_each_latest
             for thread, checkpoint_id in newest_first:
                 matching = [
                     t.config.get("configurable", {})["checkpoint_id"]
-                    async for t in upstream.alist(_root(thread), filter=f)
+                    async for t in upstream.alist(config(thread), filter=f)
                 ]
                 if checkpoint_id in matching:
                     want.append((thread, checkpoint_id))
@@ -414,7 +396,7 @@ async def test_a_negative_limit_fails_in_postgres_as_upstreams_list_does(
     await _put_root(ours, "t", "01")
     async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         with pytest.raises(InvalidRowCountInLimitClause):
-            _ = [t async for t in upstream.alist(_root("t"), limit=-1)]
+            _ = [t async for t in upstream.alist(config("t"), limit=-1)]
     with pytest.raises(InvalidRowCountInLimitClause):
         _ = [i async for i in alist_threads(ours, limit=-1)]
 
@@ -441,26 +423,27 @@ async def test_limit_and_before_at_their_bounds(
             _names([i async for i in alist_threads(ours, limit=limit)]) == every[:limit]
         )
     # after the last entry: nothing; after the first: the rest
-    assert [i async for i in alist_threads(ours, before=_root("t0", "00"))] == []
+    assert [i async for i in alist_threads(ours, before=config("t0", "00"))] == []
     assert (
-        _names([i async for i in alist_threads(ours, before=_root("t3", "03"))])
+        _names([i async for i in alist_threads(ours, before=config("t3", "03"))])
         == every[1:]
     )
     # a cursor names no row: one between two entries, and one past the newest
     assert (
-        _names([i async for i in alist_threads(ours, before=_root("t", "015"))])
+        _names([i async for i in alist_threads(ours, before=config("t", "015"))])
         == every[2:]
     )
     assert (
-        _names([i async for i in alist_threads(ours, before=_root("t", "99"))]) == every
+        _names([i async for i in alist_threads(ours, before=config("t", "99"))])
+        == every
     )
     # a tie on the id goes by thread id, so a cursor at (02, t9) keeps t2 and (02, t0) drops it
     assert (
-        _names([i async for i in alist_threads(ours, before=_root("t9", "02"))])
+        _names([i async for i in alist_threads(ours, before=config("t9", "02"))])
         == every[1:]
     )
     assert (
-        _names([i async for i in alist_threads(ours, before=_root("t0", "02"))])
+        _names([i async for i in alist_threads(ours, before=config("t0", "02"))])
         == every[2:]
     )
 

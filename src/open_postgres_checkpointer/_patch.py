@@ -20,7 +20,7 @@ import math
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -433,6 +433,16 @@ def _where(key: Key) -> str:
     return (
         f"stored value (thread_id={thread_id!r}, checkpoint_ns={checkpoint_ns!r}, "
         f"channel={channel!r}, version={version!r})"
+    )
+
+
+def where_write(thread_id: str, row: Mapping[str, Any]) -> str:
+    """How an error message names the pending write in ``row``, a row of ``thread_id``'s."""
+    return (
+        f"pending write (thread_id={thread_id!r}, "
+        + f"checkpoint_ns={row['checkpoint_ns']!r}, "
+        + f"checkpoint_id={row['checkpoint_id']!r}, "
+        + f"task_id={row['task_id']!r}, idx={row['idx']!r})"
     )
 
 

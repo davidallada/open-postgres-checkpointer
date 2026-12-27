@@ -235,6 +235,30 @@ def _interrupt_graph() -> Any:
     return g
 
 
+def own_history_graph(schema: type[Any]) -> Any:
+    """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
+    g: Any = StateGraph(_Chat)
+    g.add_node("child", _chat_graph(schema).compile(checkpointer=True))
+    g.add_edge(START, "child")
+    g.add_edge("child", END)
+    return g
+
+
+def _nothing(_state: dict[str, Any]) -> dict[str, Any]:
+    return {}
+
+
+def with_child(child: Any, *, schema: type[Any] = _Chat, **compile_args: Any) -> Any:
+    """A graph whose second step calls the subgraph ``child``."""
+    g: Any = StateGraph(schema)
+    g.add_node("before", _nothing)
+    g.add_node("child", child.compile(**compile_args))
+    g.add_edge(START, "before")
+    g.add_edge("before", "child")
+    g.add_edge("child", END)
+    return g
+
+
 # thread_id -> (graph builder, turns to run); the interrupt thread stops at its interrupt
 _GRAPH_THREADS: dict[str, tuple[Any, int]] = {
     "seed-plain": (_chat_graph(_Chat), 5),
@@ -366,6 +390,13 @@ async def ours_full(db: str) -> AsyncIterator[AsyncOpenPostgresCheckpointer]:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
         db, full_copies_only=True
     ) as saver:
+        yield saver
+
+
+@pytest.fixture
+async def upstream(db: str) -> AsyncIterator[AsyncPostgresSaver]:
+    """Upstream's saver on ``db``, as ``from_conn_string`` builds it."""
+    async with AsyncPostgresSaver.from_conn_string(db) as saver:
         yield saver
 
 

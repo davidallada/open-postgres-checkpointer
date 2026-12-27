@@ -19,24 +19,22 @@ from open_postgres_checkpointer.ext import (
     aget_latest_channel_values,
 )
 
-from ._lifecycle import config, grow, put_step, run_value, step_value
+from ._lifecycle import config, flatten_writes, grow, put_step, run_value, step_value
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from langchain_core.runnables import RunnableConfig
     from psycopg.rows import DictRow
 
 pytestmark = pytest.mark.integration
 
 
-def _extend(state: list[str], writes: Sequence[list[str]]) -> list[str]:
-    return [*state, *(line for write in writes for line in write)]
-
-
 class _Mixed(TypedDict):
-    every_3: Annotated[list[str], DeltaChannel(_extend, list, snapshot_frequency=3)]
-    every_1: Annotated[list[str], DeltaChannel(_extend, list, snapshot_frequency=1)]
+    every_3: Annotated[
+        list[str], DeltaChannel(flatten_writes, list, snapshot_frequency=3)
+    ]
+    every_1: Annotated[
+        list[str], DeltaChannel(flatten_writes, list, snapshot_frequency=1)
+    ]
     notes: list[str]
     turn: int
 

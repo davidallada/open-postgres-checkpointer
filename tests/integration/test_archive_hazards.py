@@ -24,7 +24,6 @@ from open_postgres_checkpointer import (
     OpenPostgresCheckpointer,
     PatchError,
 )
-from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.ext import (
     ArchiveReport,
     aarchive_expired,
@@ -43,9 +42,10 @@ from ._lifecycle import (
     is_statement,
     put_checkpoint,
     root_ids,
+    run_opc,
 )
 from .conftest import saver_with_cursor
-from .test_cli import _run_opc
+from .test_archive import _archive
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -267,11 +267,7 @@ async def test_a_thread_deleted_before_its_export_is_not_passed_to_write(
     ):
         await _idle(other, db, "gone", ["v"])
         await _idle(other, db, "next", ["v"])
-        await execute(
-            db,
-            """UPDATE opc_thread_head SET touched_at = touched_at - interval '1 hour'
-               WHERE thread_id = 'gone'""",
-        )
+        await backdate(db, "gone", timedelta(hours=3))
 
         async def write(thread_id: str, chunks: AsyncIterator[bytes], /) -> None:
             await aimport_thread_stream(
@@ -297,11 +293,7 @@ async def test_an_unreadable_thread_does_not_hold_up_the_others(
            WHERE thread_id = 'damaged'""",
     )
     await _idle(ours, db, "good", ["v"])
-    await execute(
-        db,
-        """UPDATE opc_thread_head SET touched_at = touched_at - interval '1 hour'
-           WHERE thread_id = 'damaged'""",
-    )
+    await backdate(db, "damaged", timedelta(hours=3))
 
     archived: list[str] = []
     more = True
@@ -324,12 +316,7 @@ async def test_failed_threads_are_reported_once_and_leave_max_threads_to_the_oth
 ) -> None:
     for i, thread in enumerate(("bad1", "bad2", "a", "bad3", "b", "c")):
         await _idle(ours, db, thread, ["v" * 5000])
-        await execute(
-            db,
-            """UPDATE opc_thread_head SET touched_at = touched_at - make_interval(hours => %s)
-               WHERE thread_id = %s""",
-            (9 - i, thread),
-        )
+        await backdate(db, thread, timedelta(hours=11 - i))
     await execute(
         db,
         """UPDATE checkpoint_blobs SET blob = substr(blob, 1, 9)
@@ -383,14 +370,7 @@ async def test_opc_archive_leaves_no_file_when_the_directory_sync_fails(
     monkeypatch.setattr(os, "fsync", fsync)
     async with asyncio.timeout(_HANG):
         with pytest.raises(OSError, match="I/O error"):
-            await cli_module._archive(
-                db,
-                older_than=HOUR,
-                output_dir=str(tmp_path),
-                metadata_filter=None,
-                max_threads=None,
-                conn_kwargs=None,
-            )
+            await _archive(db, tmp_path)
 
     assert await root_ids(db, "t") == ["01"]
     assert list(tmp_path.iterdir()) == []
@@ -409,7 +389,7 @@ async def test_opc_seed_heads_names_the_empty_thread_id_as_the_last(
             await upstream.aput(config(thread), id_versioned_checkpoint("01"), META, {})
 
     ran = await asyncio.to_thread(
-        _run_opc, "seed-heads", db, "--max-threads", "1", "--json"
+        run_opc, "seed-heads", db, "--max-threads", "1", "--json"
     )
 
     assert ran.returncode == 0, ran.stderr

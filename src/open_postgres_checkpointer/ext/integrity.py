@@ -7,15 +7,17 @@ import sys
 from contextlib import aclosing
 from dataclasses import dataclass
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString
 
 from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _migrations, _patch
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import PatchError
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext import portability
+from open_postgres_checkpointer.ext._arguments import at_least_one, distinct
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -94,20 +96,6 @@ class VerifyReport:
     last_thread_id: str | None
     """The last thread checked; pass it as `after_thread` to go on while `more` is true.
     `None` when there was none, or with `thread_ids`."""
-
-
-class _Table(NamedTuple):
-    """A table to check, read as a streamed export reads its tables."""
-
-    keys_sql: LiteralString
-    rows_sql: LiteralString
-    key: tuple[str, ...]
-    check: Callable[
-        [str, Sequence[DictRow], Mapping[tuple[Any, ...], DictRow]],
-        list[VerifyProblem],
-    ]
-    """The problems of a batch's rows that were found: from the thread, their key rows, and
-    each fetched row by key."""
 
 
 def _problem(kind: ProblemKind, thread_id: str, row: DictRow) -> VerifyProblem:
@@ -204,12 +192,9 @@ def _check_writes(
     ]
 
 
-_WRITES: Final = _Table(
-    _ext_sql.VERIFY_WRITE_KEYS_SQL,
-    _ext_sql.STREAM_WRITES_SQL,
-    ("checkpoint_ns", "checkpoint_id", "task_id", "idx"),
-    _check_writes,
-)
+# Read as a streamed export reads its tables, but by key rows of our own.
+_, _VALUES, _EXPORT_WRITES = portability._STREAM_TABLES  # pyright: ignore[reportPrivateUsage]
+_WRITES: Final = _EXPORT_WRITES._replace(keys_sql=_ext_sql.VERIFY_WRITE_KEYS_SQL)
 
 
 async def _patches_source(conn: AsyncConnection[Any]) -> LiteralString:
@@ -223,10 +208,37 @@ async def _patches_source(conn: AsyncConnection[Any]) -> LiteralString:
         )
 
 
+async def _next_threads(
+    conn: AsyncConnection[Any],
+    sql: LiteralString,
+    after_thread: str | None,
+    limit: int,
+) -> list[str]:
+    """The first ``limit`` threads of ``sql``, a `_THREADS_SQL`, after ``after_thread``."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute(
+            sql.replace(
+                "{after}",
+                "TRUE" if after_thread is None else _ext_sql.VERIFY_THREADS_AFTER,
+            ),
+            {"after_thread": after_thread, "limit": limit},
+        )
+        return [thread_id for (thread_id,) in await cur.fetchall()]
+
+
 async def _check_table(
-    conn: AsyncConnection[Any], table: _Table, thread_id: str
+    conn: AsyncConnection[Any],
+    table: portability._StreamTable,  # pyright: ignore[reportPrivateUsage]
+    check: Callable[
+        [str, Sequence[DictRow], Mapping[tuple[Any, ...], DictRow]],
+        list[VerifyProblem],
+    ],
+    thread_id: str,
 ) -> tuple[int, list[VerifyProblem]]:
-    """How many of the thread's rows were checked, and their problems, a batch at a time."""
+    """How many of the thread's rows were checked, and their problems, a batch at a time.
+
+    ``check`` gives the problems of a batch's rows that were found: from the thread, their
+    key rows, and each fetched row by key."""
     checked = 0
     problems: list[VerifyProblem] = []
     async with (
@@ -245,7 +257,7 @@ async def _check_table(
                 else:
                     problems.append(_problem("not-found-by-key", thread_id, key))
             # a worker thread, as in aexport_thread
-            problems += await asyncio.to_thread(table.check, thread_id, found, rows)
+            problems += await asyncio.to_thread(check, thread_id, found, rows)
             # a side row alone, or a plain value's, is a problem but no value of ours
             checked += sum(
                 1
@@ -310,41 +322,31 @@ async def averify(
         ValueError: `max_threads` is below 1, or `after_thread` is given with `thread_ids`.
         MigrationError: there are no checkpoint tables, or a newer version made them.
     """
-    if isinstance(thread_ids, str):
-        msg = "thread_ids must be a sequence of thread IDs, not a str"
-        raise TypeError(msg)
-    if after_thread is not None and thread_ids is not None:
+    named = (
+        None if thread_ids is None else distinct(thread_ids, "thread_ids", "thread IDs")
+    )
+    if after_thread is not None and named is not None:
         msg = "after_thread cannot be combined with thread_ids"
         raise ValueError(msg)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
+    at_least_one("max_threads", max_threads)
     saver._check_open()  # pyright: ignore[reportPrivateUsage]
     # 1. The schema, and the threads. Not saver._connection: it refuses a database our
     #    setup() has not run on.
-    async with (
-        saver.pool.connection() as conn,
-        conn.cursor(row_factory=dict_row) as cur,
-    ):
+    async with saver.pool.connection() as conn:
         _connection.require_autocommit(conn)
         await _migrations.check_calibrate_schema(conn)
         more = False
-        if thread_ids is not None:
-            picked = list(dict.fromkeys(str(t) for t in thread_ids))
+        if named is not None:
+            picked = named
         else:
             patches = await _patches_source(conn)
             # one extra tells whether more wait
-            await cur.execute(
-                _ext_sql.VERIFY_THREADS_SQL.replace("{patches}", patches).replace(
-                    "{after}",
-                    "TRUE" if after_thread is None else _ext_sql.VERIFY_THREADS_AFTER,
-                ),
-                {
-                    "after_thread": after_thread,
-                    "limit": _core_sql.one_more(max_threads),
-                },
+            found = await _next_threads(
+                conn,
+                _ext_sql.VERIFY_THREADS_SQL.replace("{patches}", patches),
+                after_thread,
+                _core_sql.one_more(max_threads),
             )
-            found = [row["thread_id"] for row in await cur.fetchall()]
             picked, more = found[:max_threads], len(found) > max_threads
     # 2. Each thread in its own transaction, on a connection given back between two.
     values = writes = 0
@@ -354,16 +356,15 @@ async def averify(
             await conn.execute(_ext_sql.VERIFY_SNAPSHOT_SQL)
             # asked again in each snapshot: setup() may make the table during the call
             patches = await _patches_source(conn)
-            values_table = _Table(
-                _ext_sql.VERIFY_BLOB_KEYS_SQL.replace("{patches}", patches),
-                _ext_sql.STREAM_BLOBS_SQL,
-                ("checkpoint_ns", "channel", "version"),
-                _check_values,
+            values_table = _VALUES._replace(
+                keys_sql=_ext_sql.VERIFY_BLOB_KEYS_SQL.replace("{patches}", patches)
             )
-            checked, bad = await _check_table(conn, values_table, thread_id)
+            checked, bad = await _check_table(
+                conn, values_table, _check_values, thread_id
+            )
             values += checked
             problems += bad
-            checked, bad = await _check_table(conn, _WRITES, thread_id)
+            checked, bad = await _check_table(conn, _WRITES, _check_writes, thread_id)
             writes += checked
             problems += bad
     return VerifyReport(
@@ -372,7 +373,7 @@ async def averify(
         writes=writes,
         problems=tuple(problems),
         more=more,
-        last_thread_id=picked[-1] if picked and thread_ids is None else None,
+        last_thread_id=picked[-1] if picked and named is None else None,
     )
 
 
@@ -384,11 +385,10 @@ def verify(
     max_threads: int = 100,
 ) -> VerifyReport:
     """[`averify`][open_postgres_checkpointer.ext.averify] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        averify(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids=thread_ids,
-            after_thread=after_thread,
-            max_threads=max_threads,
-        )
+    return run_twin(
+        saver,
+        averify,
+        thread_ids=thread_ids,
+        after_thread=after_thread,
+        max_threads=max_threads,
     )

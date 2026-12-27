@@ -37,15 +37,16 @@ from ._lifecycle import (
     paused_before,
     read_back,
     run_turns,
+    until_paused,
     user_message,
 )
 from .conftest import (
     UpstreamWrittenDb,
     _Chat,
-    _chat_graph,
     _DeltaChat,
     _subgraph_graph,
     counted_saver,
+    own_history_graph,
 )
 
 if TYPE_CHECKING:
@@ -55,15 +56,6 @@ pytestmark = pytest.mark.integration
 
 _Key = tuple[str, str]  # (checkpoint_ns, checkpoint_id)
 _MONTH = timedelta(days=30)
-
-
-def _own_history_graph(schema: type[Any]) -> Any:
-    """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
-    g: Any = StateGraph(_Chat)
-    g.add_node("child", _chat_graph(schema).compile(checkpointer=True))
-    g.add_edge(START, "child")
-    g.add_edge("child", END)
-    return g
 
 
 async def _ask(state: dict[str, Any]) -> dict[str, list[AIMessage]]:
@@ -96,8 +88,8 @@ _GRAPHS: dict[str, Any] = {
     "plain": big_graph(delta=False),
     "delta": big_graph(),
     "calls": _subgraph_graph(),
-    "own-history": _own_history_graph(_Chat),
-    "own-delta-history": _own_history_graph(_DeltaChat),
+    "own-history": own_history_graph(_Chat),
+    "own-delta-history": own_history_graph(_DeltaChat),
 }
 
 
@@ -272,7 +264,7 @@ async def test_a_subgraph_with_its_own_history_replays_from_the_first_kept_root(
 ) -> None:
     """The cut falls between two turns. A run from the third turn's first checkpoint needs
     the subgraph's state from the second turn, which is old and not among its latest."""
-    app = _own_history_graph(_Chat).compile(checkpointer=ours)
+    app = own_history_graph(_Chat).compile(checkpointer=ours)
     await run_turns(app, "t", 4, run_id="run")
     before = await read_back(ours, "t")
     first_kept = min(
@@ -466,17 +458,6 @@ async def _chain(saver: AsyncOpenPostgresCheckpointer, n: int) -> HandBuiltThrea
     return t
 
 
-async def _arrived(prune: asyncio.Task[int], arrived: asyncio.Event) -> None:
-    """``prune`` is at its paused statement; one that ended first raises its error."""
-    waiting = asyncio.create_task(arrived.wait())
-    async with asyncio.timeout(30):  # a hang guard, not a latency claim
-        await asyncio.wait([prune, waiting], return_when=asyncio.FIRST_COMPLETED)
-    waiting.cancel()
-    if prune.done():
-        prune.result()
-    assert arrived.is_set()
-
-
 @pytest.mark.parametrize(
     "statement",
     [_sql.RETAIN_CHECKPOINTS_SQL, _sql.RETAIN_DELETE_SQL],
@@ -491,7 +472,7 @@ async def test_a_run_appending_during_the_prune_is_kept_and_reads_back(
     await _age(db, "t", t.versions)
     async with paused_before(db, statement) as (pruner, arrived, go):
         prune = asyncio.create_task(aprune_older_than(pruner, ["t"], _MONTH))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         await t.put(25, parent="04", checkpoint_id="05")
         go.set()
         await prune
@@ -509,7 +490,7 @@ async def test_a_prune_that_loses_to_aprune_fails_whole_and_a_retry_succeeds(
     await _age(db, "t", t.versions)
     async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
         prune = asyncio.create_task(aprune_older_than(pruner, ["t"], _MONTH))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         await ours.aprune(["t"], keep_last=2)
         go.set()
         with pytest.raises(SerializationFailure):
@@ -538,7 +519,7 @@ async def test_a_fork_patched_on_a_base_the_prune_deletes_fails_the_prune(
         paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go),
     ):
         prune = asyncio.create_task(aprune_older_than(pruner, ["t"], _MONTH))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         t.saver = forker
         await t.put(21, parent="00", checkpoint_id="02")
         assert ("", "m", t.versions["", "02"]["m"]) in (await blobs(db, "t"))[1]

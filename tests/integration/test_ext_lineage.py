@@ -35,7 +35,7 @@ from open_postgres_checkpointer.ext import (
     list_namespaces,
 )
 
-from ._lifecycle import config, execute, put_values, rows_read
+from ._lifecycle import config, execute, plan_of, put_values, rows_read
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable
@@ -666,9 +666,7 @@ async def test_both_reads_go_through_the_primary_key(
                 + ")"
             )
             cur = await conn.execute(explain)
-            row = await cur.fetchone()
-            assert row is not None
-            plan = row[0][0]["Plan"]
+            plan = await plan_of(cur)
             assert _indexes(plan) == {"checkpoints_pkey"}, (name, plan)
             most = each + tips if "branches" in name else 2 * namespaces + 1
             assert rows_read(plan, "checkpoints") <= most, (name, plan)

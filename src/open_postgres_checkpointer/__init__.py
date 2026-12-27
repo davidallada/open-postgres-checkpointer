@@ -35,34 +35,22 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 # Lazy top-level exports keep lightweight subcommands (e.g. `opc-rehydrate`) from
 # eagerly importing `langgraph.checkpoint.base` and `langchain_core`.
-_EXPORTS: dict[str, tuple[str, str]] = {
-    "AsyncOpenPostgresCheckpointer": (
-        "open_postgres_checkpointer.aio",
-        "AsyncOpenPostgresCheckpointer",
-    ),
-    "CheckpointerError": ("open_postgres_checkpointer._errors", "CheckpointerError"),
-    "DEFAULT_PATCH_CONFIG": (
-        "open_postgres_checkpointer._patch",
-        "DEFAULT_PATCH_CONFIG",
-    ),
-    "MigrationError": ("open_postgres_checkpointer._errors", "MigrationError"),
-    "OpenPostgresCheckpointer": (
-        "open_postgres_checkpointer.sync",
-        "OpenPostgresCheckpointer",
-    ),
-    "PatchConfig": ("open_postgres_checkpointer._patch", "PatchConfig"),
-    "PatchError": ("open_postgres_checkpointer._errors", "PatchError"),
-    "PoolConfigError": ("open_postgres_checkpointer._errors", "PoolConfigError"),
-    "SaverStats": ("open_postgres_checkpointer.aio", "SaverStats"),
-    "SweepReport": ("open_postgres_checkpointer.aio", "SweepReport"),
-    "ThreadConflictError": (
-        "open_postgres_checkpointer._errors",
-        "ThreadConflictError",
-    ),
-    "ThreadInfo": ("open_postgres_checkpointer.listing", "ThreadInfo"),
-    "alist_threads": ("open_postgres_checkpointer.listing", "alist_threads"),
-    "list_threads": ("open_postgres_checkpointer.listing", "list_threads"),
-    "open_pool": ("open_postgres_checkpointer._connection", "open_pool"),
+_EXPORTS: dict[str, str] = {
+    "AsyncOpenPostgresCheckpointer": "aio",
+    "CheckpointerError": "_errors",
+    "DEFAULT_PATCH_CONFIG": "_patch",
+    "MigrationError": "_errors",
+    "OpenPostgresCheckpointer": "sync",
+    "PatchConfig": "_patch",
+    "PatchError": "_errors",
+    "PoolConfigError": "_errors",
+    "SaverStats": "aio",
+    "SweepReport": "aio",
+    "ThreadConflictError": "_errors",
+    "ThreadInfo": "listing",
+    "alist_threads": "listing",
+    "list_threads": "listing",
+    "open_pool": "_connection",
 }
 
 __all__ = [
@@ -86,12 +74,11 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    target = _EXPORTS.get(name)
-    if target is None:
+    module = _EXPORTS.get(name)
+    if module is None:
         msg = f"module {__name__!r} has no attribute {name!r}"
         raise AttributeError(msg)
-    module_name, attr_name = target
-    value = getattr(importlib.import_module(module_name), attr_name)
+    value = getattr(importlib.import_module(f"{__name__}.{module}"), name)
     globals()[name] = value
     return value
 

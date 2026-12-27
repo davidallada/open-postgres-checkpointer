@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from collections import defaultdict
 
 import pytest
@@ -30,6 +28,7 @@ from ._lifecycle import (
     grow,
     messages,
     put_values,
+    run_opc,
     run_turns,
 )
 
@@ -181,22 +180,14 @@ async def test_named_threads_are_found_by_index_without_statistics(db: str) -> N
     assert plan.count("Index Cond: (thread_id = t.thread_id)") >= 3, plan
 
 
-def _opc_usage(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", "usage", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-
 async def test_opc_usage(ours: AsyncOpenPostgresCheckpointer, db: str) -> None:
-    empty = _opc_usage(db, "--top", "3")
+    empty = run_opc("usage", db, "--top", "3")
     assert (empty.returncode, empty.stdout) == (0, "No threads.\n"), empty.stderr
 
     await _seed(ours, db)
-    named = _opc_usage(db, "--thread-id", "t", "--thread-id", "no\x1b[1m", "--json")
+    named = run_opc(
+        "usage", db, "--thread-id", "t", "--thread-id", "no\x1b[1m", "--json"
+    )
     assert named.returncode == 0, named.stderr
     expected = await aget_thread_usage(ours, ["t", "no\x1b[1m"])
     assert json.loads(named.stdout) == {
@@ -214,18 +205,24 @@ async def test_opc_usage(ours: AsyncOpenPostgresCheckpointer, db: str) -> None:
     usages = await aget_thread_usage(ours, ["t", "graph", "other", "orphan"])
     largest = sorted(usages, key=lambda u: -u.bytes)
     assert largest[0].thread_id == "orphan"
-    top = _opc_usage(db, "--top", "3", "--json")
+    top = run_opc("usage", db, "--top", "3", "--json")
     assert [t["thread_id"] for t in json.loads(top.stdout)["threads"]] == [
         u.thread_id for u in largest[:3]
     ]
 
-    text = _opc_usage(db, "--thread-id", "t", "--thread-id", "no\x1b[1m").stdout
+    text = run_opc("usage", db, "--thread-id", "t", "--thread-id", "no\x1b[1m").stdout
     assert f"Thread 't': {expected[0].bytes:,} bytes\n" in text
     assert "  'm' writes: plain 1 (" in text
+    (blobs,) = (c.blobs for c in expected[0].channels if c.channel == "m")
+    assert (
+        f"  'm' blobs: full copy {blobs.full_copy.rows} "
+        f"({blobs.full_copy.bytes:,} bytes), "
+        f"patch {blobs.patch.rows} ({blobs.patch.bytes:,} bytes)\n"
+    ) in text
     assert "Thread 'no\\x1b[1m': 0 bytes\n  checkpoints: 0 (0 bytes)\n" in text
     assert "\x1b" not in text
 
 
 def test_opc_usage_refuses_a_missing_or_double_choice() -> None:
     for args in ((), ("--top", "0"), ("--top", "1", "--thread-id", "t")):
-        assert _opc_usage(*args).returncode == 2
+        assert run_opc("usage", *args).returncode == 2

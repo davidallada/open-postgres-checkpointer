@@ -41,6 +41,7 @@ from ._lifecycle import (
     config,
     counts,
     execute,
+    flatten_writes,
     head_row,
     install_barrier,
     messages,
@@ -53,6 +54,7 @@ from ._lifecycle import (
     read_config,
     root_ids,
     run_turns,
+    until_paused,
     user_message,
     wait_for_lock,
 )
@@ -67,7 +69,7 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import (
@@ -81,10 +83,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-def _extend(state: Any, writes: Sequence[Any]) -> Any:
-    return [*state, *(line for write in writes for line in write)]
-
-
 @asynccontextmanager
 async def _delete_paused_before(
     db: str, statement: str, run: str
@@ -93,8 +91,7 @@ async def _delete_paused_before(
     ``statement``, and the event that lets it go on."""
     async with paused_before(db, statement) as (deleter, arrived, go):
         delete = asyncio.create_task(deleter.adelete_for_runs([run]))
-        async with asyncio.timeout(30):  # a hang guard, not a latency claim
-            await arrived.wait()
+        await until_paused(delete, arrived)
         yield delete, go
 
 
@@ -214,7 +211,7 @@ async def test_a_deleted_runs_subgraph_call_goes_with_it_in_the_thread_and_its_c
 
 class _Memory(TypedDict):
     plain: Annotated[list[str], operator.add]
-    delta: Annotated[list[str], DeltaChannel(_extend)]
+    delta: Annotated[list[str], DeltaChannel(flatten_writes)]
 
 
 class _Told(TypedDict):

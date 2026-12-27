@@ -8,7 +8,6 @@ import sys
 from datetime import timedelta
 
 import pytest
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import AsyncConnection
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import QueryCanceled
@@ -20,26 +19,25 @@ from open_postgres_checkpointer import (
 from open_postgres_checkpointer.ext import ThinReport, asweep_thin, sweep_thin
 
 from ._lifecycle import (
-    META,
+    HOLD_BAD,
     all_read_back,
     assert_named,
     backdate,
+    cancel_the_blocked_statement,
     clocks_moved,
     config,
     execute,
     fail_checkpoint_deletes,
     fetch,
     grow,
-    id_versioned_checkpoint,
     put_checkpoint,
     root_ids,
     tagged,
+    upstream_put,
     wait_for_lock,
 )
 
 pytestmark = pytest.mark.integration
-
-_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
 
 
 async def test_only_idle_threads_are_thinned_and_what_stays_reads_back(
@@ -187,8 +185,7 @@ async def test_a_thread_upstream_wrote_since_our_last_put_is_left_whole(
 ) -> None:
     """Its touch time is ours alone, so the thread looks idle while upstream writes it."""
     await grow(ours, "t", 3)
-    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        await upstream.aput(config("t"), id_versioned_checkpoint("d"), META, {})
+    await upstream_put(db, "t", "d")
 
     report = await asweep_thin(ours, timedelta(0), keep_last=1)
 
@@ -262,7 +259,7 @@ async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
         AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
         await AsyncConnection.connect(db) as holder,
     ):
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         with caplog.at_level(
             logging.WARNING, "open_postgres_checkpointer.ext.retention"
         ):
@@ -300,15 +297,9 @@ async def test_a_prune_that_is_cancelled_on_the_server_ends_the_pass(
     for thread in ("a", "bad", "c"):
         await grow(ours, thread, 3)
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         thin = asyncio.create_task(asweep_thin(ours, timedelta(0), keep_last=1))
-        await wait_for_lock(db, marker="checkpoints")
-        cancelled = await fetch(
-            db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(db, "checkpoints")
         with pytest.raises(QueryCanceled, match="user request"):
             await thin
 

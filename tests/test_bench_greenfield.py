@@ -34,7 +34,7 @@ def test_db_uri_targets_the_bench_database(base: str) -> None:
 
 def _result() -> Any:
     """A report-ready Result."""
-    m = gf.Measurement("l", 1, 0, 0, 0, 0, 0, 0, "pglz", (), ())
+    m = gf.Measurement(0, 0, 0, "pglz", (), ())
     times = [1.0] * 12
     return gf.Result(
         workload="W1",
@@ -54,7 +54,7 @@ def _ignore(*_: object) -> None:
     """A stand-in for a reporter or cell writer that the test does not read."""
 
 
-_CELL_SIZE = gf.Measurement("l", 1, 1, 0, 0, 0, 0, 0, "pglz", (), ())
+_CELL_SIZE = gf.Measurement(1, 0, 0, "pglz", (), ())
 
 
 def _record_cells(
@@ -262,12 +262,8 @@ def test_used_bytes_above_an_empty_schema_leave_its_free_space_out_once(
 ) -> None:
     """The baseline is what the empty schema stores, not the size of its files."""
     cells: dict[str, object] = {}
-    empty = gf.Measurement(
-        "e", 0, 100, 0, 0, 0, 0, 0, "pglz", (), (("checkpoints", 8),)
-    )
-    full = gf.Measurement(
-        "f", 1, 1000, 0, 0, 0, 0, 0, "pglz", (), (("checkpoints", 50),)
-    )
+    empty = gf.Measurement(100, 0, 0, "pglz", (), (("checkpoints", 8),))
+    full = gf.Measurement(1000, 0, 0, "pglz", (), (("checkpoints", 50),))
     core_set = importlib.import_module("core_set")
 
     def cell(*args: object) -> None:

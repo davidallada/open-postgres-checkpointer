@@ -95,7 +95,6 @@ def _tool_result(rng: random.Random, size: int) -> str:
 def conversation(seed: int, target: int) -> tuple[list[BaseMessage], list[int]]:
     """Messages until their serialized size reaches *target*; and where each run starts."""
     rng = random.Random(seed)  # noqa: S311 — a reproducible conversation
-    prose = gf.prose
     msgs: list[BaseMessage] = []
     starts: list[int] = []
     size = 0
@@ -103,7 +102,7 @@ def conversation(seed: int, target: int) -> tuple[list[BaseMessage], list[int]]:
     while size < target:
         run = len(starts)
         starts.append(len(msgs))
-        text = prose(rng.randrange(1 << 30), rng.randint(KB // 2, 2 * KB))
+        text = gf.prose(rng.randrange(1 << 30), rng.randint(KB // 2, 2 * KB))
         content: Any = text
         if run == attach_at:
             data = rng.randbytes(rng.randint(MB // 2, 2 * MB) * 3 // 4)
@@ -122,7 +121,9 @@ def conversation(seed: int, target: int) -> tuple[list[BaseMessage], list[int]]:
             cid = f"call-{run}-{call}"
             new.append(
                 AIMessage(
-                    content=prose(rng.randrange(1 << 30), rng.randint(KB // 2, 2 * KB)),
+                    content=gf.prose(
+                        rng.randrange(1 << 30), rng.randint(KB // 2, 2 * KB)
+                    ),
                     id=f"t{run}-{call}",
                     tool_calls=[
                         {"name": "search", "args": {"q": text[:40]}, "id": cid}
@@ -138,7 +139,7 @@ def conversation(seed: int, target: int) -> tuple[list[BaseMessage], list[int]]:
             )
         new.append(
             AIMessage(
-                content=prose(rng.randrange(1 << 30), rng.randint(KB // 2, 2 * KB)),
+                content=gf.prose(rng.randrange(1 << 30), rng.randint(KB // 2, 2 * KB)),
                 id=f"a{run}",
             )
         )
@@ -163,9 +164,6 @@ def agent_graph(msgs: Sequence[BaseMessage], *, delta: bool) -> Any:
     builder.add_conditional_edges("agent", route, ["tools", END])
     builder.add_edge("tools", "agent")
     return builder
-
-
-_config = gf.thread_config
 
 
 # ──────────────────────────────────────────────────────────────── growth
@@ -203,27 +201,23 @@ async def grow(
                 seen = len(saver.put_ms)
                 graph = builder.compile(checkpointer=saver)
                 c0 = time.process_time()
-                await graph.ainvoke({"messages": [msgs[start]]}, _config(gf.THREAD_ID))
+                await graph.ainvoke(
+                    {"messages": [msgs[start]]}, gf.thread_config(gf.THREAD_ID)
+                )
                 run_cpu.append((time.process_time() - c0) * 1e3)
                 puts += saver.put_ms[seen:]
     seed_s = time.perf_counter() - t0
     peak_kb = gf.proc_kb("VmHWM") - rss0
     async with gf.open_saver(uri, arm) as saver:
         snap = await builder.compile(checkpointer=saver).aget_state(
-            _config(gf.THREAD_ID)
+            gf.thread_config(gf.THREAD_ID)
         )
         if gf.serialized(snap.values["messages"]) != gf.serialized(msgs):
             msg = f"{wl}/{name}: latest value did not round-trip"
             raise AssertionError(msg)
         get_ms = await gf.timed_reads(saver)
-    m = await gf.measure(
-        uri,
-        name,
-        len(starts),
-        gf.PAYLOAD_SQL_UPSTREAM,
-        gf.COMPRESSION_SQL_UPSTREAM,
-    )
-    await gf.drop_db(base_uri, gf.bench_db_name(f"s1_large_{wl}_{name}"))
+    m = await gf.measure(uri)
+    await gf.drop_bench_db(base_uri, f"s1_large_{wl}_{name}")
     gf.emit(
         f"LARGE {wl:<20} {name:<9} runs={len(starts)} total={m.total_bytes:>14,} "
         f"above-empty={m.total_bytes - empty.total_bytes:>14,} "
@@ -280,16 +274,16 @@ async def memory_bound(
                 for t in order:
                     msgs, starts = convs[t]
                     await graphs[t].ainvoke(
-                        {"messages": [msgs[starts[r]]]}, _config(f"t{t}")
+                        {"messages": [msgs[starts[r]]]}, gf.thread_config(f"t{t}")
                     )
             peak_kb = gf.proc_kb("VmHWM") - rss0
             for t, (msgs, _) in enumerate(convs):
-                snap = await graphs[t].aget_state(_config(f"t{t}"))
+                snap = await graphs[t].aget_state(gf.thread_config(f"t{t}"))
                 if gf.serialized(snap.values["messages"]) != gf.serialized(msgs):
                     msg = f"{wl}/{arm.name}: thread t{t} did not round-trip"
                     raise AssertionError(msg)
             puts = saver.put_ms
-        await gf.drop_db(base_uri, gf.bench_db_name(f"s1_mem_{k}_{arm.name}"))
+        await gf.drop_bench_db(base_uri, f"s1_mem_{k}_{arm.name}")
         gf.emit(
             f"MEM {arm.name:<12} K={k} rss growth={peak_kb / 1024:.1f}MB "
             f"aput p50/p95={_p(puts)} roundtrip=ok({k} threads)"

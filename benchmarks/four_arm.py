@@ -71,7 +71,6 @@ import _server
 import _stats
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import Connection
-from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from open_postgres_checkpointer import OpenPostgresCheckpointer
@@ -105,7 +104,6 @@ SYNC_KS = (1, gf.POOL_SIZE)
 _cell = functools.partial(gf.cell, HARNESS)
 _lat = functools.partial(gf.latency, HARNESS)
 _p = gf.p50_p95
-_q = gf.q_or_nan
 
 
 def _split(calls: Sequence[gf.Call]) -> dict[str, list[float]]:
@@ -179,16 +177,7 @@ async def sequential(
                 )
                 sys.stdout.flush()
                 by_arm.setdefault(name, []).append(r)
-                window = r.put_ms[-gf.PUT_WINDOW :]
-                _lat(name, workload, n, f"aput_ms:rep{rep}", window)
-                _lat(name, workload, n, f"aget_tuple_ms:rep{rep}", r.get_ms)
-                _lat(
-                    name, workload, n, f"client_cpu_ms_per_turn:rep{rep}", r.step_cpu_ms
-                )
-                if rep == 0:
-                    gf.emit_disk_cells(
-                        HARNESS, name, workload, n, r.m, empty[name], r.peak_rss_kb
-                    )
+                gf.emit_run_cells(HARNESS, r, rep, empty[name])
         ref = by_arm.get("upstream")  # absent when --arms leaves it out
         ref_puts = [x for r in ref or () for x in r.put_ms[-gf.PUT_WINDOW :]]
         for name, rs in by_arm.items():
@@ -202,7 +191,7 @@ async def sequential(
                 else ""
             )
             put_vs_upstream = (
-                f"p50/upstream={_q(puts, 0.5) / _q(ref_puts, 0.5):.2f} "
+                f"p50/upstream={gf.q_or_nan(puts, 0.5) / gf.q_or_nan(ref_puts, 0.5):.2f} "
                 f"vs-upstream={_stats.compare(puts, ref_puts)} "
                 if ref
                 else ""
@@ -212,7 +201,7 @@ async def sequential(
                 f"aput p50/p95(last{gf.PUT_WINDOW}, pooled reps)={_p(puts)} "
                 f"{put_vs_upstream}"
                 f"get p50/p95={_p(gets)} "
-                f"client cpu/turn p50={_q(cpu, 0.5):.2f}ms "
+                f"client cpu/turn p50={gf.q_or_nan(cpu, 0.5):.2f}ms "
                 f"rss growth={rs[0].peak_rss_kb / 1024:.1f}MB"
             )
 
@@ -283,7 +272,7 @@ async def concurrent(
                     timed_puts = list(saver.puts)
                     puts = saver.put_ms
                     locks = [c.lock_ms for c in timed_puts]
-                await gf.drop_db(base_uri, gf.bench_db_name(db))
+                await gf.drop_bench_db(base_uri, db)
                 turns = k * (steps - warm)
                 wl = f"{workload}-concurrent"
                 if lag_run:
@@ -321,7 +310,7 @@ async def concurrent(
                 _op_cells(
                     name, wl, k, rs, f"{workload} K={k} rep={rep}", writes, histories
                 )
-                p50s.setdefault((workload, name), []).append(_q(puts, 0.5))
+                p50s.setdefault((workload, name), []).append(gf.q_or_nan(puts, 0.5))
     # The concurrency bar is judged on the median of the per-repetition p50s: one
     # K-thread race is too noisy to judge alone.
     for (workload, name), xs in p50s.items():
@@ -387,17 +376,12 @@ def _sync_saver(uri: str, name: str) -> Iterator[_UpstreamSync | _OursSync]:
             # timed put, as the upstream arm's pool.wait() does
             saver._run(saver._saver.pool.wait())
         else:
-            # The async arms' pool settings (_greenfield.open_saver).
             pool = stack.enter_context(
                 ConnectionPool(
                     uri,
                     min_size=gf.POOL_SIZE,
                     max_size=gf.POOL_SIZE,
-                    kwargs={
-                        "autocommit": True,
-                        "prepare_threshold": 0,
-                        "row_factory": dict_row,
-                    },
+                    kwargs=dict(gf.POOL_KWARGS),
                     open=False,
                 )
             )
@@ -462,7 +446,7 @@ async def sync_savers(
     async def run(name: str, db: str, turns: int, k: int) -> Any:
         uri = await gf.new_db(base_uri, db)
         out = await asyncio.to_thread(_sync_run, uri, name, turns, k)
-        await gf.drop_db(base_uri, gf.bench_db_name(db))
+        await gf.drop_bench_db(base_uri, db)
         return out
 
     for n in ns:
@@ -487,7 +471,7 @@ async def sync_savers(
                 f"SUMMARY sync-seq W-graph {name:<14} "
                 f"put p50/p95(last{gf.PUT_WINDOW}, pooled reps)={_p(puts)} "
                 + (
-                    f"p50/upstream sync={_q(puts, 0.5) / _q(ref[0], 0.5):.2f} "
+                    f"p50/upstream sync={gf.q_or_nan(puts, 0.5) / gf.q_or_nan(ref[0], 0.5):.2f} "
                     f"vs-upstream sync={_stats.compare(puts, ref[0])} "
                     if ref
                     else ""

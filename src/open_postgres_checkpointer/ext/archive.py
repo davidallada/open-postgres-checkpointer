@@ -6,7 +6,6 @@ import asyncio
 import logging
 from contextlib import aclosing, closing, contextmanager, suppress
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
@@ -23,7 +22,9 @@ from open_postgres_checkpointer._errors import (
     timed_out,
     without_stop_iteration,
 )
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext._arguments import at_least_one, non_negative
 from open_postgres_checkpointer.ext.portability import (
     _StreamReader,  # pyright: ignore[reportPrivateUsage]
     aexport_thread_stream,
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
         Generator,
         Iterator,
     )
+    from datetime import timedelta
     from typing import Protocol
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
@@ -77,12 +79,6 @@ def _thread_timeouts() -> Generator[None]:
         if timed_out(e):
             raise _ThreadTimeoutError(str(e)) from e
         raise
-
-
-class _ExitError(Exception):
-    """Carries a `SystemExit` or `KeyboardInterrupt` that the sync saver's `write` or
-    `discard` raised, its only argument, to the caller. Raised on the saver's loop, either
-    would end the loop's thread, and the caller would wait forever."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,12 +196,8 @@ async def _archive_expired(
     it adds those it keeps or fails on, as the saver's ``_sweep_expired`` does. It tries at
     most ``max_threads``; each is then gone or left out of the next pass, so a caller that
     goes on while ``more`` is true ends."""
-    if idle_for < timedelta(0):
-        msg = f"idle_for must be non-negative; got {idle_for!r}"
-        raise ValueError(msg)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
+    non_negative("idle_for", idle_for)
+    at_least_one("max_threads", max_threads)
     candidates = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
         _core_sql.SWEEP_CANDIDATES_MATCHING_SQL
         if filter
@@ -415,38 +407,21 @@ def archive_expired(
                 write(thread_id, taken)
 
         try:
-            await _in_thread(call)
+            await asyncio.to_thread(without_stop_iteration, call)
         finally:
             over = True
         if not whole:
             raise _not_whole(thread_id)
 
     async def adiscard(thread_id: str, /) -> None:
-        await _in_thread(lambda: discard(thread_id))
+        await asyncio.to_thread(without_stop_iteration, discard, thread_id)
 
-    try:
-        return saver._run(  # pyright: ignore[reportPrivateUsage]
-            aarchive_expired(
-                saver._saver,  # pyright: ignore[reportPrivateUsage]
-                idle_for,
-                awrite,
-                discard=adiscard,
-                filter=filter,
-                max_threads=max_threads,
-            )
-        )
-    except _ExitError as e:
-        raise e.args[0] from None
-
-
-async def _in_thread(callback: Callable[[], None]) -> None:
-    """Run ``callback`` on a worker thread, and raise what it raises in a form the way back
-    to the caller can carry."""
-
-    def call() -> None:
-        try:
-            without_stop_iteration(callback)
-        except (SystemExit, KeyboardInterrupt) as e:
-            raise _ExitError(e) from None
-
-    await asyncio.to_thread(call)
+    return run_twin(
+        saver,
+        aarchive_expired,
+        idle_for,
+        awrite,
+        discard=adiscard,
+        filter=filter,
+        max_threads=max_threads,
+    )

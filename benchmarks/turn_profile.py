@@ -302,7 +302,7 @@ async def _one_run(
             histories = list(saver.history_calls)
             plans = await _plan_counts(saver, core=arm.core)
     explain = await _explain(uri, core=arm.core)
-    await gf.drop_db(base_uri, gf.bench_db_name(db))
+    await gf.drop_bench_db(base_uri, db)
     return run, histories, plans, explain
 
 

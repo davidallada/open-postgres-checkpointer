@@ -41,8 +41,10 @@ from ._lifecycle import (
     config,
     execute,
     fetch,
+    flatten_writes,
     messages,
     new_checkpoint,
+    plan_of,
     rows_read,
     run_turns,
     stored_forms,
@@ -59,7 +61,7 @@ from .conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import BaseCheckpointSaver, ChannelVersions
@@ -71,13 +73,6 @@ pytestmark = pytest.mark.integration
 
 # our saver's list page, read at call time; patched down so a few puts cross pages
 _LIST_PAGE_ATTR = "open_postgres_checkpointer.aio._LIST_PAGE_SIZE"
-
-
-@pytest.fixture
-async def upstream(db: str) -> AsyncIterator[AsyncPostgresSaver]:
-    """Upstream's saver reading the same database as ``ours_full``."""
-    async with AsyncPostgresSaver.from_conn_string(db) as saver:
-        yield saver
 
 
 @pytest.fixture
@@ -387,9 +382,7 @@ async def test_list_without_a_namespace_reads_each_row_a_bounded_number_of_times
             for query, params in sent:
                 async with AsyncClientCursor(plain) as cur:
                     await cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + query, params)
-                    explained = await cur.fetchone()
-                assert explained is not None
-                read += rows_read(explained[0][0]["Plan"], "checkpoints")
+                    read += rows_read(await plan_of(cur), "checkpoints")
             # one pass for the keys and one probe per row listed; paging with the
             # cursor reads about rows * rows / (2 * page): 32,680 for the thread.
             # The pass may read the whole table: another session's snapshot keeps VACUUM from
@@ -627,16 +620,12 @@ class _Boom(Exception):
     """The failing sibling's error."""
 
 
-def _append(state: list[str], writes: Sequence[list[str]]) -> list[str]:
-    return [*state, *(x for w in writes for x in w)]
-
-
 class _FanOut(TypedDict):
     out: Annotated[list[str], operator.add]
 
 
 class _DeltaFanOut(TypedDict):
-    out: Annotated[list[str], DeltaChannel(_append)]
+    out: Annotated[list[str], DeltaChannel(flatten_writes)]
 
 
 def _fan_out(delta: bool, calls: Counter[str], stop: str) -> Any:
@@ -942,14 +931,14 @@ _TABLES = (*TABLES, "opc_thread_head")
 
 
 async def _rows_per_thread(uri: str) -> dict[tuple[str, str], int]:
-    async with await AsyncConnection.connect(uri, autocommit=True) as conn:
-        counts: dict[tuple[str, str], int] = {}
-        for table in _TABLES:
-            cur = await conn.execute(
-                f"SELECT thread_id, count(*) FROM {table} GROUP BY thread_id"  # noqa: S608
-            )
-            counts.update({(table, t): n for t, n in await cur.fetchall()})
-        return counts
+    counts: dict[tuple[str, str], int] = {}
+    for table in _TABLES:
+        rows = await fetch(
+            uri,
+            f"SELECT thread_id, count(*) FROM {table} GROUP BY thread_id",  # noqa: S608
+        )
+        counts.update({(table, t): n for t, n in rows})
+    return counts
 
 
 async def test_delete_thread_removes_that_thread_from_every_table_and_nothing_else(

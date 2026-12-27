@@ -29,21 +29,21 @@ from open_postgres_checkpointer.ext import (
 )
 
 from ._lifecycle import (
+    HOLD_BAD,
     META,
     all_read_back,
     assert_named,
+    cancel_the_blocked_statement,
     config,
     execute,
     fail_checkpoint_deletes,
-    fetch,
     grow,
     id_versioned_checkpoint,
     put_checkpoint,
     root_ids,
+    run_opc,
     tagged,
-    wait_for_lock,
 )
-from .test_cli import _run_opc
 from .test_ext_age import _age
 
 pytestmark = pytest.mark.integration
@@ -189,9 +189,7 @@ async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
         AsyncOpenPostgresCheckpointer.from_conn_string(uri) as saver,
         await AsyncConnection.connect(db) as holder,
     ):
-        await holder.execute(
-            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-        )
+        await holder.execute(HOLD_BAD)
         with caplog.at_level(logging.WARNING, "open_postgres_checkpointer.ext.age"):
             report = await asweep_older_than(saver, _MONTH)
         assert report == AgeSweepReport(
@@ -218,19 +216,11 @@ async def test_a_prune_that_is_cancelled_on_the_server_ends_the_pass(
     job to stop: it exits with 1 and prunes no other thread."""
     await _daily(ours, db, "a", "bad", "c")
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(
-            "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-        )
+        await holder.execute(HOLD_BAD)
         run = asyncio.create_task(
-            asyncio.to_thread(_run_opc, "prune", db, "--older-than=30d", "--json")
+            asyncio.to_thread(run_opc, "prune", db, "--older-than=30d", "--json")
         )
-        await wait_for_lock(db, marker="checkpoints")
-        cancelled = await fetch(
-            db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(db, "checkpoints")
         proc = await run
         await holder.rollback()
 
@@ -298,7 +288,7 @@ async def test_opc_prune_goes_on_from_its_hint_also_past_an_empty_thread_id(
     await _daily(ours, db, "", "-it's 1", "t2")
     prune = ("prune", db, "--older-than", "30d", "--max-threads", "1")
 
-    first = _run_opc(*prune)
+    first = run_opc(*prune)
     assert first.returncode == 0, first.stderr
     assert (
         "Deleted 2 checkpoint(s), checking 1 thread(s) in 1 batch(es) "
@@ -307,7 +297,7 @@ async def test_opc_prune_goes_on_from_its_hint_also_past_an_empty_thread_id(
     (hint,) = [w for w in shlex.split(first.stdout) if w.startswith("--after-thread=")]
     assert hint == "--after-thread="
 
-    second = _run_opc(*prune, hint, "--json")
+    second = run_opc(*prune, hint, "--json")
     assert json.loads(second.stdout) == {
         "threads": 1,
         "deleted": 2,
@@ -339,7 +329,7 @@ async def test_opc_prune_reports_a_failed_thread_and_exits_0(
     assert (summary.threads, summary.deleted, summary.failed) == (2, 2, 1)
     assert (summary.batches, summary.more, summary.last_thread_id) == (2, True, "c")
 
-    proc = _run_opc("prune", db, "--older-than=30d", "--json")
+    proc = run_opc("prune", db, "--older-than=30d", "--json")
     assert proc.returncode == 0, proc.stderr
     assert proc.stderr.startswith("opc prune: thread 'bad' was not pruned by age: ")
     result = json.loads(proc.stdout)
@@ -354,7 +344,7 @@ async def test_opc_prune_takes_a_filter_or_named_threads(
     await _daily(ours, db, "b", tenant="b")
     prune = ("prune", db, "--older-than=30d", "--json")
 
-    named = _run_opc(*prune, "--thread-id=c", "--thread-id=absent", "--thread-id=c")
+    named = run_opc(*prune, "--thread-id=c", "--thread-id=absent", "--thread-id=c")
     assert named.returncode == 0, named.stderr
     assert json.loads(named.stdout) == {
         "threads": 2,
@@ -367,7 +357,7 @@ async def test_opc_prune_takes_a_filter_or_named_threads(
     left = [len(await root_ids(db, t)) for t in ("a", "b", "c", "d")]
     assert left == [3, 3, 1, 3]
 
-    matching = _run_opc(*prune, "--filter", '{"tenant": "b"}')
+    matching = run_opc(*prune, "--filter", '{"tenant": "b"}')
     assert json.loads(matching.stdout)["threads"] == 1
     left = [len(await root_ids(db, t)) for t in ("a", "b", "c", "d")]
     assert left == [3, 1, 1, 3]
