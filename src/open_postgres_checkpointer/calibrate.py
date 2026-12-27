@@ -1141,17 +1141,13 @@ async def _fetch_budgeted_rows(
             name="opc_calibrate_blobs", binary=True, row_factory=dict_row
         ) as cur,
     ):
+        cur.itersize = 16  # psycopg holds a page's raw values beside its rows
         await cur.execute(query, {**params, "budget": max(budget, 1)})
-        while batch := await cur.fetchmany(16):
-            for i, row in enumerate(batch):
-                rows.append(row)
-                total += _row_raw_bytes(row)
-                if total >= budget:
-                    # the first unread row is used for its key only
-                    if i + 1 < len(batch):
-                        return rows, total, batch[i + 1]
-                    tail = await cur.fetchmany(1)
-                    return rows, total, (tail[0] if tail else None)
+        async for row in cur:
+            if rows and total >= budget:
+                return rows, total, row  # the first unread row, for its key only
+            rows.append(row)
+            total += _row_raw_bytes(row)
         return rows, total, None
 
 
@@ -1229,41 +1225,26 @@ async def _sample_threads_by_query(
     been collected.
     """
     seen: dict[str, None] = {}
-    has_more = False
-    checked_cols = False
     async with conn.transaction():
         await conn.execute("SET TRANSACTION READ ONLY")
         async with conn.cursor(
             name="opc_calibrate_sample", row_factory=tuple_row
         ) as cur:
+            cur.itersize = 500
             # Operator-supplied read-only SELECT; PostgreSQL enforces READ ONLY above.
             await cur.execute(cast("LiteralString", query))
-            while True:
-                batch = await cur.fetchmany(500)
-                if not checked_cols:
-                    checked_cols = True
-                    if cur.description is None or len(cur.description) != 1:
-                        cols = 0 if cur.description is None else len(cur.description)
-                        msg = (
-                            "thread_query must return exactly 1 column (thread_id); "
-                            f"got {cols}"
-                        )
-                        raise ValueError(msg)
-                if not batch:
-                    break
-                for row in batch:
-                    val = row[0]
-                    if val is None:
-                        continue
-                    tid = str(val)
-                    if tid not in seen:
-                        if len(seen) >= max_threads:
-                            has_more = True
-                            break
-                        seen[tid] = None
-                if has_more:
-                    break
-    return list(seen), has_more
+            if (cols := len(cur.description or ())) != 1:
+                msg = (
+                    f"thread_query must return exactly 1 column (thread_id); got {cols}"
+                )
+                raise ValueError(msg)
+            async for (value,) in cur:
+                if value is None or (tid := str(value)) in seen:
+                    continue
+                if len(seen) >= max_threads:
+                    return list(seen), True
+                seen[tid] = None
+    return list(seen), False
 
 
 async def calibrate(
