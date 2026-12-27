@@ -65,30 +65,18 @@ def merge_conn_kwargs(
     except ProgrammingError:
         uri_params = {}
     defaults: dict[str, Any] = {"prepare_threshold": 0}
-    keepalives_setting = extra_conn.get("keepalives", uri_params.get("keepalives"))
-    if str(keepalives_setting).lower() not in {"0", "false"}:
-        for key, value in DEFAULT_KEEPALIVES.items():
-            if key not in uri_params and key not in extra_conn:
-                defaults[key] = value
-        if (
-            "tcp_user_timeout" not in uri_params
-            and "tcp_user_timeout" not in extra_conn
-            and pq.version() >= 120000  # an older libpq refuses the option
-        ):
+    keepalives = {**uri_params, **extra_conn}.get("keepalives")
+    if str(keepalives).lower() not in {"0", "false"}:
+        defaults |= DEFAULT_KEEPALIVES
+        if pq.version() >= 120000:  # an older libpq refuses the option
             defaults["tcp_user_timeout"] = DEFAULT_TCP_USER_TIMEOUT
-    if (
-        "connect_timeout" not in uri_params
-        and "connect_timeout" not in extra_conn
-        and "PGCONNECT_TIMEOUT" not in os.environ
-    ):
+    if "PGCONNECT_TIMEOUT" not in os.environ:
         defaults["connect_timeout"] = DEFAULT_CONNECT_TIMEOUT
-    if (
-        "application_name" not in uri_params
-        and "application_name" not in extra_conn
-        and "PGAPPNAME" not in os.environ
-    ):
+    if "PGAPPNAME" not in os.environ:
         defaults["application_name"] = DEFAULT_APPLICATION_NAME
-    return {**defaults, **extra_conn, "autocommit": True}
+    # psycopg lets keywords win over the conn_string, so leave out what that one names
+    kept = {k: v for k, v in defaults.items() if k not in uri_params}
+    return {**kept, **extra_conn, "autocommit": True}
 
 
 def new_event_loop() -> asyncio.AbstractEventLoop:
@@ -255,8 +243,7 @@ async def open_pool(
         names = ", ".join(sorted(reserved))
         msg = f"pool_kwargs cannot set reserved parameter(s): {names}"
         raise ValueError(msg)
-    extra_conn: dict[str, Any] = dict(conn_kwargs or {})
-    merged_conn_kwargs = merge_conn_kwargs(conn_string, extra_conn)
+    merged_conn_kwargs = merge_conn_kwargs(conn_string, conn_kwargs or {})
     resolved_min = (
         (4 if max_size is None else min(4, max_size)) if min_size is None else min_size
     )

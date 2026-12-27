@@ -104,6 +104,7 @@ from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
 from math import isfinite
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
 
 from langgraph.checkpoint.base import (
@@ -181,6 +182,7 @@ _TRANSCRIPT_TYPES: Final[tuple[type[Any], ...]] = tuple(
 _T = TypeVar("_T")
 _Row = TypeVar("_Row")
 _log = logging.getLogger(__name__)
+_checkpoint_key = itemgetter("checkpoint_ns", "checkpoint_id")
 
 # Rows read per `alist` round trip; also bounds the values one page holds in memory.
 _LIST_PAGE_SIZE = 100
@@ -1634,7 +1636,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             runs_seen: set[tuple[str, str]] = set()  # (checkpoint_ns, run_id)
             for r in rows:  # newest first per namespace
                 ns = r["checkpoint_ns"]
-                key = (ns, r["checkpoint_id"])
+                key = _checkpoint_key(r)
                 rank_in_ns[ns] = rank_in_ns.get(ns, 0) + 1
                 if rank_in_ns[ns] <= keep_per_ns:
                     kept.add(key)
@@ -1715,11 +1717,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         def policy(rows: Sequence[DictRow]) -> set[tuple[str, str]]:
             matched_rows = [r for r in rows if r["run_id"] in runs]
             matched_per_thread.append(len(matched_rows))
-            kept = {
-                (r["checkpoint_ns"], r["checkpoint_id"])
-                for r in rows
-                if r["run_id"] not in runs
-            }
+            kept = {_checkpoint_key(r) for r in rows if r["run_id"] not in runs}
             # The next run of a subgraph with a history of its own (`checkpointer=True`: no
             # task id in its namespace) goes on from its newest checkpoint, whichever run
             # stored it. It stays while the thread's newest root checkpoint does (ADR-0077).
@@ -1770,26 +1768,22 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # 2. Keep the ancestors each kept checkpoint's DeltaChannel history walks.
             # Skip completely on plain-channel threads or when nothing is kept.
             delta_kept = [
-                (r["checkpoint_ns"], r["checkpoint_id"])
+                key
                 for r in rows
-                if r["has_delta"] and (r["checkpoint_ns"], r["checkpoint_id"]) in kept
+                if r["has_delta"] and (key := _checkpoint_key(r)) in kept
             ]
             if delta_kept:
                 params["kept_ns"] = [ns for ns, _ in delta_kept]
                 params["kept_ids"] = [i for _, i in delta_kept]
                 # Unprepared, so Postgres plans each statement knowing its arrays' sizes.
                 await cur.execute(_sql.RETAIN_CHAINS_SQL, params, prepare=False)
-                kept |= {
-                    (r["checkpoint_ns"], r["checkpoint_id"])
-                    for r in await cur.fetchall()
-                }
+                kept |= set(map(_checkpoint_key, await cur.fetchall()))
 
             # 3. Keep the parent that holds a kept pre-v4 checkpoint's pending sends.
             kept |= {
                 (r["checkpoint_ns"], r["sends_parent"])
                 for r in rows
-                if r["sends_parent"] is not None
-                and (r["checkpoint_ns"], r["checkpoint_id"]) in kept
+                if r["sends_parent"] is not None and _checkpoint_key(r) in kept
             }
 
             # 4. Drop each subgraph call whose root checkpoint goes. A call's namespace
@@ -1798,9 +1792,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # Rows are newest first per namespace, so reversed, each namespace's newest
             # row is written last and stays.
             newest_by_ns = {r["checkpoint_ns"]: r for r in reversed(rows)}
-            saved_root_ids = {
-                r["checkpoint_id"] for r in rows if r["checkpoint_ns"] == ""
-            }
+            roots = [r["checkpoint_id"] for r in rows if r["checkpoint_ns"] == ""]
+            saved_root_ids = set(roots)
             dropped_calls = {
                 ns
                 for ns, newest in newest_by_ns.items()
@@ -1812,13 +1805,12 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
             # 5. Delete the rest, unless every checkpoint is kept. A subset test, not a
             # count: kept can hold a sends parent that has writes but no checkpoint row.
-            if {(r["checkpoint_ns"], r["checkpoint_id"]) for r in rows} <= kept:
+            if set(map(_checkpoint_key, rows)) <= kept:
                 return 0
             # When the newest root checkpoint goes, a run going on from it is refused.
-            roots = [r["checkpoint_id"] for r in rows if r["checkpoint_ns"] == ""]
-            roots_left = [i for i in roots if ("", i) in kept]
-            if roots[:1] != roots_left[:1]:
-                params["head_id"] = roots_left[0] if roots_left else None
+            newest_left = next((i for i in roots if ("", i) in kept), None)
+            if roots and newest_left != roots[0]:
+                params["head_id"] = newest_left
                 await cur.execute(_sql.RETAIN_HEAD_SQL, params)
             params["kept_ns"] = [ns for ns, _ in kept]
             params["kept_ids"] = [i for _, i in kept]
@@ -2045,30 +2037,29 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         # a held connection outlives neither the saver nor its pool
                         self._check_open(check_pool=True)
                         candidate = remaining.popleft()
+                        thread_id = candidate["thread_id"]
                         try:
                             deleted = await self._sweep_thread(
                                 conn, candidate, idle_for
                             )
-                        except CONFLICTS:
-                            failed += 1
-                            left_alone.add(candidate["thread_id"])
                         except Error as e:
-                            # By a table of the application's, not by a new patch: a put
-                            # needs the head row, which the sweep holds.
-                            if not (isinstance(e, REFERENCED) or timed_out(e)):
-                                raise
-                            first_error = first_error or e
+                            if not isinstance(e, CONFLICTS):
+                                # By a table of the application's, not by a new patch: a put
+                                # needs the head row, which the sweep holds.
+                                if not (isinstance(e, REFERENCED) or timed_out(e)):
+                                    raise
+                                first_error = first_error or e
+                                _log.warning(  # it can fail on every sweep
+                                    "thread %r was not swept: %s", thread_id, e
+                                )
                             failed += 1
-                            left_alone.add(candidate["thread_id"])
-                            _log.warning(  # it can fail on every sweep
-                                "thread %r was not swept: %s", candidate["thread_id"], e
-                            )
+                            left_alone.add(thread_id)
                         else:
                             if deleted:
-                                swept.append(candidate["thread_id"])
+                                swept.append(thread_id)
                             else:
                                 skipped += 1
-                                left_alone.add(candidate["thread_id"])
+                                left_alone.add(thread_id)
                         # returned now, the pool gives it to whoever has waited longest
                         if self.pool.get_stats()["requests_waiting"]:
                             break
@@ -2298,16 +2289,19 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             )
             for start in range(0, len(keys), _LIST_PAGE_SIZE):
                 page_keys = keys[start : start + _LIST_PAGE_SIZE]
-                rows = await self._fetch_tuples(
-                    _sql.SELECT_BY_KEYS_SQL,
-                    {
-                        "threads": [key[0] for key in page_keys],
-                        "nss": [key[1] for key in page_keys],
-                        "ids": [key[2] for key in page_keys],
-                    },
+                page = await load(
+                    await self._fetch_tuples(
+                        _sql.SELECT_BY_KEYS_SQL,
+                        {
+                            "threads": [key[0] for key in page_keys],
+                            "nss": [key[1] for key in page_keys],
+                            "ids": [key[2] for key in page_keys],
+                        },
+                    )
                 )
-                for checkpoint_tuple in await load(rows):
-                    yield checkpoint_tuple
+                page.reverse()
+                while page:  # popped, as in `_paged`
+                    yield page.pop()
             return
 
         # 3b. In one thread and namespace: keyset pages, each starting after the last tuple yielded.
@@ -2352,16 +2346,20 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 if remaining is None
                 else min(remaining, _LIST_PAGE_SIZE)
             )
-            rows = await fetch(query, {**params, "limit": page_size})
-            items = await load(rows)
-            for item in items:
-                yield item
+            items = await load(await fetch(query, {**params, "limit": page_size}))
             if remaining is not None:
                 remaining -= len(items)
-            if len(items) < page_size or remaining == 0:
+            last_page = len(items) < page_size or remaining == 0
+            if not last_page:
+                params = {**params, **cursor(items[-1])}
+                query = rest
+            # Popped, and the rows above not named: else a whole page of values would stay in
+            # memory while the caller works and the next page loads.
+            items.reverse()
+            while items:
+                yield items.pop()
+            if last_page:
                 return
-            params = {**params, **cursor(items[-1])}
-            query = rest
 
     def _load_page(
         self,
