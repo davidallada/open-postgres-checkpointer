@@ -5,14 +5,19 @@ from __future__ import annotations
 
 import asyncio
 import random
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, nullcontext
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
-from psycopg import AsyncConnection, Connection, IsolationLevel
-from psycopg.errors import InFailedSqlTransaction, SerializationFailure
+from psycopg import AsyncConnection, Connection, IsolationLevel, OperationalError
+from psycopg.errors import (
+    DivisionByZero,
+    InFailedSqlTransaction,
+    SerializationFailure,
+)
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
@@ -45,7 +50,7 @@ from .conftest import assert_conformance
 from .test_encrypted_values import _Cipher
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncGenerator, Callable, Coroutine
 
 pytestmark = pytest.mark.integration
 
@@ -251,6 +256,71 @@ async def test_after_a_rollback_nothing_is_taken_for_stored(
                 assert await _values(fresh, thread) == _VALUES
 
 
+async def test_a_pipeline_counts_as_a_transaction(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """Its statements commit together, at its next sync. Until then the connection shows no
+    transaction, and a later statement that fails takes a stored checkpoint with it."""
+    values = {"text": _LONG, "items": ["kept"]}
+    versions: Any = {"text": "1", "items": "1"}
+
+    async def fails_after_a_save(conn: AsyncConnection[Any]) -> None:
+        async with conn.pipeline(), ours.on_connection(conn) as lent:
+            await put_values(lent, "t", "01", values, versions=versions)
+            with pytest.raises(CheckpointerError, match="transactions of its own"):
+                await lent.setup()
+            await conn.execute("SELECT 1 / 0")
+
+    async with _connect(db) as conn:
+        with pytest.raises(DivisionByZero):
+            await fails_after_a_save(conn)
+    assert await _values(ours, "t") is None
+
+    # saved again on the pool, naming only one value as new: the text is sent all the same
+    await put_values(
+        ours, "t", "01", values, versions=versions, new_versions={"items": "1"}
+    )
+    assert await _values(ours, "t") == values
+
+
+@pytest.mark.parametrize("late", ["read", "save"])
+async def test_a_call_that_ends_after_the_rollback_remembers_nothing(
+    db: str, late: str
+) -> None:
+    """A cancelled run can leave one behind: a read that decodes its value on the codec
+    thread, or a checkpoint saved again, which reads what is stored."""
+    go_on = threading.Event()
+
+    class Held(EncryptedSerializer):
+        waits = False
+
+        def loads_typed(self, data: tuple[str, bytes]) -> Any:
+            if self.waits:
+                assert go_on.wait(20)
+            return super().loads_typed(data)
+
+    serde = Held(_Cipher())
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver,
+        _lent(saver, db) as (conn, lent),
+    ):
+        await put_values(saver, "t", "01", {"n": 1})
+        async with conn.transaction(force_rollback=True):
+            await put_values(lent, "t", "02", {"n": 2}, parent="01")
+            serde.waits = True
+            call = asyncio.create_task(
+                lent.aget_tuple(config("t"))
+                if late == "read"
+                else put_values(lent, "t", "02", {"n": 2}, parent="01")
+            )
+            await asyncio.sleep(0.2)
+            assert not call.done()
+        go_on.set()
+        assert await call
+        assert saver._base_cache.scalars(("t", "", "01"))
+        assert not saver._base_cache.scalars(("t", "", "02"))
+
+
 async def test_it_stores_no_patch_in_a_transaction(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
@@ -322,18 +392,27 @@ async def test_a_copy_and_a_fork_commit_with_the_transaction(
 
 
 @pytest.mark.parametrize("level", ["REPEATABLE_READ", "SERIALIZABLE"])
-async def test_a_delete_or_copy_is_refused_at_another_isolation_level(
+async def test_what_writes_is_refused_at_another_isolation_level(
     db: str, ours: AsyncOpenPostgresCheckpointer, level: str
 ) -> None:
-    await grow(ours, "t", 1)
+    """The snapshot still shows a checkpoint that was deleted since, for instance: a save
+    that goes on from it would lack the values it did not change."""
+    first = await grow(ours, "t", 1)
     async with _lent(ours, db) as (conn, lent):
         await conn.set_isolation_level(IsolationLevel[level])
         async with conn.transaction():
-            for call in (lent.adelete_thread("t"), lent.acopy_thread("t", "copy")):
+            for call in (
+                put_step(lent, first, 2, step_value(2)),
+                lent.aput_writes(first, [("m", "write")], "task"),
+                lent.adelete_thread("t"),
+                lent.acopy_thread("t", "copy"),
+            ):
                 with pytest.raises(CheckpointerError, match="READ COMMITTED"):
                     await call
             assert await _values(lent, "t")  # the transaction goes on
-        # outside a transaction the saver opens its own, at the level it needs
+        # outside a transaction it works as on a pool
+        last = await put_step(lent, first, 2, step_value(2))
+        await lent.aput_writes(last, [("m", "write")], "task")
         await lent.adelete_thread("t")
         assert conn.isolation_level is IsolationLevel[level]
     assert await _values(ours, "t") is None
@@ -345,17 +424,6 @@ async def _import(
     bundle = await ext.aexport_thread(other, "t")
     assert bundle is not None
     await ext.aimport_thread(saver, bundle, target_thread_id="imported")
-
-
-async def _archive(saver: AsyncOpenPostgresCheckpointer, _: Any) -> None:
-    async def write(_: str, chunks: AsyncIterator[bytes]) -> None:
-        await collect(chunks)
-
-    async def discard(_: str) -> None:
-        pytest.fail("the thread was changed meanwhile")
-
-    report = await ext.aarchive_expired(saver, timedelta(0), write, discard=discard)
-    assert report.thread_ids == ("t",)
 
 
 async def _rewind(
@@ -376,7 +444,6 @@ _OWN_TRANSACTIONS: dict[str, Callable[[Any, Any], Coroutine[Any, Any, Any]]] = {
     "sweep_thin": lambda s, _: ext.asweep_thin(s, timedelta(0), keep_last=1),
     "export": lambda s, _: ext.aexport_thread(s, "t"),
     "import": _import,
-    "archive": _archive,
     "rewind": _rewind,
     "digest": lambda s, _: ext.athread_digest(s, "t"),
     "verify": lambda s, _: ext.averify(s, thread_ids=["t"]),
@@ -411,10 +478,31 @@ async def test_it_does_all_of_that_outside_a_transaction(
         assert conn.info.transaction_status == TransactionStatus.IDLE
 
 
+@pytest.mark.parametrize("in_transaction", [False, True])
+async def test_an_export_in_pieces_is_refused(
+    db: str, ours: AsyncOpenPostgresCheckpointer, in_transaction: bool
+) -> None:
+    """It has the connection until its reader is done or closes it. With a reader that left
+    early, the end of the block would wait for ever."""
+
+    async def unused(*_: Any) -> None:
+        pytest.fail("nothing is archived")
+
+    await grow(ours, "t", 1)
+    async with (
+        _lent(ours, db) as (conn, lent),
+        conn.transaction() if in_transaction else nullcontext(),
+    ):
+        with pytest.raises(CheckpointerError, match="saver with a pool"):
+            await collect(ext.aexport_thread_stream(lent, "t"))
+        with pytest.raises(CheckpointerError, match="saver with a pool"):
+            await ext.aarchive_expired(lent, timedelta(0), unused, discard=unused)
+        assert await _values(lent, "t")
+
+
 async def test_a_call_waits_for_the_connection_as_long_as_for_the_pools(
     db: str,
 ) -> None:
-    """One made between two chunks of an export on the same connection would wait for ever."""
     await install_barrier(db, "checkpoints", "t")
     async with (
         AsyncOpenPostgresCheckpointer.from_conn_string(
@@ -430,6 +518,48 @@ async def test_a_call_waits_for_the_connection_as_long_as_for_the_pools(
         await held.release()
         await running
         assert await _values(lent, "t")
+
+
+async def test_a_sweep_lets_a_waiting_call_go_first(
+    db: str, ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As on a pool of one connection: it gives the connection back between two threads."""
+    for i in range(12):
+        await grow(ours, f"t{i}", 1)
+    began = asyncio.Event()
+    order: list[str] = []
+
+    async with _lent(ours, db) as (_, lent):
+        sweep_thread = lent._sweep_thread
+
+        async def note(*args: Any) -> bool:
+            began.set()
+            await asyncio.sleep(0)  # the read comes to wait
+            order.append("thread")
+            return await sweep_thread(*args)
+
+        async def read() -> None:
+            await began.wait()
+            await lent.aget_tuple(config("other"))
+            order.append("read")
+
+        monkeypatch.setattr(lent, "_sweep_thread", note)
+        await asyncio.gather(lent.asweep_expired(timedelta(0)), read())
+    assert order == ["thread", "read", *["thread"] * 11]
+
+
+async def test_a_lost_connection_is_told_as_psycopg_does(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    async with _lent(ours, db) as (conn, lent):
+        await execute(db, "SELECT pg_terminate_backend(%s)", [conn.info.backend_pid])
+        for call in (
+            lambda: lent.aget_tuple(config("t")),
+            lent.setup,
+            lambda: lent.aprune(["t"]),
+        ):
+            with pytest.raises(OperationalError):
+                await call()
 
 
 async def test_a_refused_save_leaves_the_transaction_usable(
@@ -452,18 +582,18 @@ async def test_a_serialization_failure_is_the_callers(
 ) -> None:
     """On its own the saver sends the statement again; here only the whole transaction can
     be repeated, and a second try would hide why."""
-    last = await grow(ours, "t", 1)
+    await grow(ours, "t", 1)
+    await execute(db, "DELETE FROM opc_thread_head")
     async with _lent(ours, db) as (conn, lent):
         await conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         await conn.execute("SELECT FROM checkpoints")  # its snapshot
-        await put_step(ours, last, 2, step_value(2))
+        assert (await ext.aseed_thread_heads(ours)).thread_ids == ("t",)
         with pytest.raises(SerializationFailure):
-            await put_step(lent, last, 3, step_value(3))
+            await ext.aseed_thread_heads(lent)
         with pytest.raises(InFailedSqlTransaction):
             await lent.aget_tuple(config("t"))
         await conn.rollback()
-        assert await _values(lent, "t") == {"m": step_value(2)}
-    assert await _values(ours, "t") == {"m": step_value(2)}
+        assert await _values(lent, "t") == {"m": step_value(1)}
 
 
 # ───────────────────────── the end of the block ─────────────────────────

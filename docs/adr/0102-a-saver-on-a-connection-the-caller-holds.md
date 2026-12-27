@@ -25,19 +25,26 @@ run on `conn`. It shares the first saver's codec threads, base cache and counter
   let them (30 s by default, then `PoolTimeout`).
 - **Leaving the block** waits for the call that runs and refuses every later one with a `CheckpointerError`: a late
   task of a cancelled run must not use a connection that someone else has by then.
-- **Outside a transaction** it behaves as on a pool.
+- **Outside a transaction** it behaves as on a pool, with one exception: `ext.aexport_thread_stream`, and with it
+  `ext.aarchive_expired`, is refused on a lent connection. It keeps the connection while its reader takes the pieces.
+  With a reader that stopped early, leaving the block would wait for ever.
 - **In a transaction of the caller** saves, pending writes, reads, `adelete_thread`, `aprune(strategy="delete")`,
   `acopy_thread` and `ext.afork_thread` are part of it. What takes more than one statement runs in a savepoint. The
-  connection counts as in a transaction when one is open, or when it is not in autocommit mode, since its next
-  statement opens one. That is what SQLAlchemy hands out.
+  connection counts as in a transaction when one is open, when it is not in autocommit mode, since its next statement
+  opens one (that is what SQLAlchemy hands out), or when it is in pipeline mode, whose statements commit together at the
+  next sync.
 - **There a save stores full copies and no patches, and nothing is remembered.** Postgres checks at the commit that a
   patch's full copy is there. The saver cannot store the value whole at that point, as it otherwise does, and the
   caller's commit would fail. What the transaction read or stored may be rolled back, so a later patch must not rest on
-  it.
-- **A delete or copy there is refused above READ COMMITTED.** It locks the thread and then needs to see what was
-  committed until then. Outside, the saver sets the level itself.
+  it. A call settles this before it first waits: the transaction can end under the late call of a cancelled run.
+- **What writes there is refused above READ COMMITTED.** A delete or copy locks the thread and then needs to see what
+  was committed until then. A save could go on from a checkpoint that was pruned since the snapshot, and would lack the
+  values it did not change. Outside, the saver sets the level itself where it needs it. The check is one more round
+  trip for each save in a transaction.
 - **Everything that needs several transactions is refused** there, before it does anything: `setup`, the other prune
-  strategies, `adelete_for_runs`, the sweeps, and in `ext` import, export, rewind, archive, verify, digest and status.
+  strategies, `adelete_for_runs`, the sweeps, and in `ext` import, export, rewind, verify, digest and status.
+  `ext.adelete_threads_matching` is not, since it deletes each thread as `adelete_thread` does. Nor are
+  `ext.aseed_thread_heads` and a sweep's `dry_run=True`, which send single statements.
 - A serialization failure is raised and not repeated: it has failed the caller's transaction.
 
 ## Alternatives considered
@@ -62,7 +69,8 @@ run on `conn`. It shares the first saver's codec threads, base cache and counter
 - A `ThreadConflictError` leaves the transaction usable: the refused statement wrote nothing and did not fail.
 - `adelete_for_runs` with no matching thread does nothing in a transaction, instead of being refused.
 - The caller must not use the connection while one of the calls runs. psycopg serializes statements, but a statement or
-  transaction of the caller's could come between two of ours.
+  transaction of the caller's could come between two of ours. So could a call of a second saver the same connection is
+  lent to: each takes turns only with its own calls.
 - `with_allowlist()` of such a saver runs on the same connection and ends with it.
 
 ## References

@@ -304,10 +304,13 @@ What to know ([ADR-0102](adr/0102-a-saver-on-a-connection-the-caller-holds.md)):
 
 - In your transaction a save stores whole values, compressed, and no patches. Do not put whole runs into one: they take
   more disk, and other saves to the thread wait until it ends.
-- `adelete_thread`, `aprune` and the copies need READ COMMITTED there, Postgres's default. `setup`, the sweeps, the
-  other prune strategies and most of `ext` need transactions of their own and are refused, with nothing done.
-- A connection that is not in autocommit mode is always in a transaction: commit it yourself.
-- Do not use the connection for anything else while one of the saver's calls runs on it.
+- Whatever writes needs READ COMMITTED there, Postgres's default. `setup`, the sweeps, the other prune strategies and
+  most of `ext` need transactions of their own and are refused, with nothing done.
+- A connection that is not in autocommit mode is always in a transaction: commit it yourself. One in pipeline mode
+  counts as in one too.
+- `ext.aexport_thread_stream` and `ext.aarchive_expired` need a saver with a pool, in a transaction or not.
+- Do not use the connection for anything else while one of the saver's calls runs on it, and lend it to one saver at a
+  time.
 - Use it on the event loop that the first saver runs on. The sync saver has no such method.
 
 ### Close a sync stream you stop reading

@@ -769,8 +769,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         for the call that runs, and refuses every later one, so that a run's late task cannot
         use a connection that somebody else has by then.
 
-        **In a transaction of the caller** (one is open on ``conn``, or it is not in autocommit
-        mode) every call becomes part of it: what it stored is there once the caller commits,
+        **In a transaction of the caller** (one is open on ``conn``, or it is in pipeline mode or
+        not in autocommit mode) every call becomes part of it: what it stored is there once the caller commits,
         and gone after a rollback.
 
         - A save stores full copies and no patches: Postgres checks that a patch's full copy is
@@ -778,19 +778,20 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
           transaction reads or stores is remembered for later saves.
         - The thread's head row stays locked until the transaction ends, and other saves to
           the thread wait for it. Keep the transaction short.
-        - ``adelete_thread``, ``aprune`` with ``strategy="delete"`` and ``acopy_thread`` need the
-          isolation level READ COMMITTED, Postgres's default.
+        - Whatever writes needs the isolation level READ COMMITTED, Postgres's default.
         - Refused, since they need transactions of their own: ``setup``, the other ``aprune``
           strategies, ``adelete_for_runs``, the sweeps, and in ``ext`` export, import, rewind,
-          archive, verify, digest and status.
+          verify, digest and status.
         - A database error leaves the transaction unusable, as any statement's does. A
           refused save (``ThreadConflictError``) does not.
 
-        Outside a transaction it works as on a pool of one connection, patches included.
+        Outside a transaction it works as on a pool of one connection, patches included. Only
+        ``ext.aexport_thread_stream`` and ``ext.aarchive_expired`` are refused there too: they
+        keep the connection while their reader takes the next piece.
 
         Use it on the event loop this saver runs on. While one of its calls runs, leave the
-        connection alone: do not send it a statement of your own, or begin or end a
-        transaction ([ADR-0102](adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
+        connection alone: do not send it a statement of your own, begin or end a transaction,
+        or call another saver you lent it to ([ADR-0102](adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
 
         Raises:
             TypeError: ``conn`` is not a psycopg ``AsyncConnection``.
@@ -966,7 +967,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
     @property
     def _base_cache(self) -> _patch.BaseCache:
         """What this saver remembers of the database. In the caller's transaction that is
-        nothing: a rollback would make it false, and a patch on it could fail their commit."""
+        nothing: a rollback would make it false, and a patch on it could fail their commit.
+
+        A call that waits takes this once, before: the transaction can end meanwhile, under a
+        cancelled run's late call, and what it then found must not be remembered."""
         if self._in_transaction:
             return _patch.BaseCache(0, min_base_bytes=self.patch_config.min_base_bytes)
         return self._shared_cache
@@ -1146,6 +1150,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
     # ── writes ──────────────────────────────────────────────────────────────
 
+    async def _require_read_committed(self) -> None:
+        """Raise ``CheckpointerError`` in a transaction of the caller at another isolation
+        level. Its snapshot can show a parent that was pruned since, and a put that goes on
+        from it would be stored without the values it did not change."""
+        if self._in_transaction:
+            async with self._connection(joins=True) as conn:
+                await _connection.require_read_committed(conn)
+
     async def aput(
         self,
         config: RunnableConfig,
@@ -1182,6 +1194,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 stored. Nothing was written then either, unless `new_versions` names that
                 version: the checkpoint is stored, and the channel keeps the value it had.
         """
+        await self._require_read_committed()
+        cache = self._base_cache  # for the whole call: see there
         configurable = config.get("configurable", {})
         thread_id = configurable["thread_id"]
         checkpoint_ns = configurable["checkpoint_ns"]
@@ -1211,7 +1225,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 isinstance(v, (str, int, float, bool)) and _fits_jsonb(v)
             ):
                 version = str(checkpoint["channel_versions"].get(k))
-                held = self._base_cache.text((thread_id, checkpoint_ns, k))
+                held = cache.text((thread_id, checkpoint_ns, k))
                 other_version = held is None or held[0] != version
                 # not a subclass of `str`: it may have no hash
                 same = (
@@ -1274,13 +1288,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 for k in changed:
                     if k in encrypted:
                         continue  # stored as it is
-                    if (
-                        base := self._base_cache.get((thread_id, checkpoint_ns, k))
-                    ) is not None:
+                    if (base := cache.get((thread_id, checkpoint_ns, k))) is not None:
                         cached_bases[k] = base
-                        self._base_cache.hits += 1
+                        cache.hits += 1
                     elif _is_cacheable_channel(k):
-                        self._base_cache.misses += 1
+                        cache.misses += 1
 
             def dump_and_encode() -> tuple[
                 list[_Value],
@@ -1307,7 +1319,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         and len(v.raw) >= patch_config.min_patch_bytes
                         and (
                             limit := min(
-                                self._base_cache.bound,
+                                cache.bound,
                                 _patch.max_base_len(
                                     len(v.raw), patch_config.patch_fraction
                                 ),
@@ -1398,7 +1410,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # move included, so the retry meets the fence afresh.
             self._codec_state.fk_retries += 1
             for v in values:
-                self._base_cache.drop((thread_id, checkpoint_ns, v.channel))
+                cache.drop((thread_id, checkpoint_ns, v.channel))
             stored, xid, ready_bases = await self._store_again(
                 params, pre_encoded, patched_on, ready_bases
             )
@@ -1418,13 +1430,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 value = blob_values[v.channel]
                 text = (v.version, hash(value)) if type(value) is str else None
                 if e.base_version is not None:
-                    self._base_cache.count_patch(key, e.base_version, len(e.blob), text)
+                    cache.count_patch(key, e.base_version, len(e.blob), text)
                 elif (new_base := ready_bases.get(v.channel)) is not None:
-                    self._base_cache.put(key, replace(new_base, xid=xid, text=text))
+                    cache.put(key, replace(new_base, xid=xid, text=text))
                 else:
                     # An internal channel, or a value below patch_config.min_base_bytes or
                     # past the cache bound.
-                    self._base_cache.drop(key)
+                    cache.drop(key)
         if encrypts:
             # A version that was stored before keeps its value. After a put that is sent again
             # that is this one, unless the checkpoint was changed in between.
@@ -1443,9 +1455,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                             f"{k!r} keeps the value it had. {_STORED_ONCE}"
                         )
                         raise CheckpointerError(msg)
-            self._base_cache.note_scalars(
-                (thread_id, checkpoint_ns, checkpoint["id"]), scalars
-            )
+            cache.note_scalars((thread_id, checkpoint_ns, checkpoint["id"]), scalars)
         return {
             "configurable": {
                 "thread_id": thread_id,
@@ -1614,6 +1624,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
     ]:
         """Fetch parent bases for ``missing_values``, decode them and encode the values in
         one codec-thread hop. Returns those bases, then what `_encode_values` returns."""
+        cache = self._base_cache
         channels = [v.channel for v in missing_values]
         # A base's stored size never exceeds its serde size, so the statement can leave out
         # every base over the limit without reading it. Int8 pins limits to OID 1016
@@ -1661,7 +1672,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # safe.
         if self._can_cache:
             for channel, base in fetched.items():
-                self._base_cache.put((thread_id, checkpoint_ns, channel), base)
+                cache.put((thread_id, checkpoint_ns, channel), base)
         return fetched, done, built_bases
 
     async def _store_again(
@@ -1674,6 +1685,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """Write a put again whose patches on ``bases`` the database refused: as it was when
         the stored rows still hold the bases' bytes (``compact`` rewrites a row and keeps its
         value), else as full copies. Returns what `_store` does, then the put's new bases."""
+        cache = self._base_cache
         rows = await self._fetch(
             _sql.HELD_BASES_SQL,
             {
@@ -1704,7 +1716,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 stored, xid = await self._store(params, encoded, same)
                 if self._can_cache:
                     for channel, base in same.items():
-                        self._base_cache.put((*scope, channel), base)
+                        cache.put((*scope, channel), base)
                 return stored, xid, ready_bases
         values = [v for v, _ in encoded]
         done, ready_bases = await self._on_codec_thread(
@@ -1822,6 +1834,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """
         if not writes:
             return
+        await self._require_read_committed()
         upsert = any(channel in WRITES_IDX_MAP for channel, _ in writes)
         # A special channel has one index, so its last write counts. Upstream sends one
         # statement per write; one statement may not touch a row twice.
@@ -2529,17 +2542,17 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         thread_id: str = configurable["thread_id"]
         checkpoint_ns: str = configurable.get("checkpoint_ns", "")
         checkpoint_id = get_checkpoint_id(config)
+        cache = self._base_cache  # for the whole call: see there
         # Snapshot cached Base objects on the event loop so warm reads can skip
         # transferring held full copies over the wire, reuse their pre-built ZstdDicts,
         # and skip priming channels whose base is already held.
         prime_bound = (
             None
-            if self._full_copies
-            or self._base_cache.bound < self.patch_config.min_base_bytes
-            else self._base_cache.bound
+            if self._full_copies or cache.bound < self.patch_config.min_base_bytes
+            else cache.bound
         )
         cached_bases = (
-            self._base_cache.scope_bases(thread_id, checkpoint_ns)
+            cache.scope_bases(thread_id, checkpoint_ns)
             if prime_bound is not None
             else {}
         )
@@ -2570,7 +2583,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 if row[0] is not None:
                     for channel, _ in row[8] or ():
                         if channel in cached_bases:
-                            self._base_cache.get((thread_id, checkpoint_ns, channel))
+                            cache.get((thread_id, checkpoint_ns, channel))
                     break
         large = _has_large_checkpoint(rows, cached_bases)
         self._codec_state.note_size((thread_id, checkpoint_ns), large=large)
@@ -2589,7 +2602,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # A cached base is not the stored row (stale cache entry); drop this scope's
             # cached bases and re-fetch full blobs from Postgres.
             for ch in cached_bases:
-                self._base_cache.drop((thread_id, checkpoint_ns, ch))
+                cache.drop((thread_id, checkpoint_ns, ch))
             rows = await self._fetch_tuples(
                 _sql.GET_BY_ID_SQL if checkpoint_id else _sql.GET_LATEST_SQL,
                 base_params,
@@ -2623,14 +2636,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # The run's own read primes its next put: each
             # value's full copy, or a patch's base, is what that put patches against.
             for channel_key, base in primed:
-                cached = self._base_cache.get(channel_key)
+                cached = cache.get(channel_key)
                 if cached is None or cached.version != base.version:
-                    self._base_cache.put(channel_key, base)
+                    cache.put(channel_key, base)
                 else:
-                    self._base_cache.note_text(channel_key, base.version, base.text)
+                    cache.note_text(channel_key, base.version, base.text)
         if self._encrypts:
             read = tuples[0].checkpoint
-            self._base_cache.note_scalars(
+            cache.note_scalars(
                 (thread_id, checkpoint_ns, read["id"]),
                 {
                     channel: _patch.scalar_id(
