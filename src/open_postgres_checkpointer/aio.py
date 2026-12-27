@@ -1299,6 +1299,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """Fetch parent bases for ``missing_values``, decode them and encode the values in
         one codec-thread hop. Returns those bases, then what `_encode_values` returns."""
         channels = [v.channel for v in missing_values]
+        # read before the wait: a read of a small old checkpoint can change it meanwhile
+        large = (thread_id, checkpoint_ns) in self._codec_state.large
         # A base's stored size never exceeds its serde size, so the statement can leave out
         # every base over the limit without reading it. Int8 pins limits to OID 1016
         # (int8[]) so BASES_SQL stays a single prepared statement.
@@ -1338,8 +1340,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             return fetched, done, built_bases
 
         fetched, done, built_bases = await self._on_codec_thread(
-            decode_and_encode,
-            large=(thread_id, checkpoint_ns) in self._codec_state.large,
+            decode_and_encode, large=large
         )
         # Committed parent rows: holding them in the base cache before this put commits is
         # safe.
@@ -1358,6 +1359,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """Write a put again whose patches on ``bases`` the database refused: as it was when
         the stored rows still hold the bases' bytes (``compact`` rewrites a row and keeps its
         value), else as full copies. Returns what `_store` does, then the put's new bases."""
+        scope = (params["thread_id"], params["checkpoint_ns"])
+        # before the wait, as in `_fetch_and_encode_missing`
+        large = scope in self._codec_state.large
         rows = await self._fetch(
             _sql.HELD_BASES_SQL,
             {
@@ -1380,8 +1384,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         same[r["channel"]] = kept
             return same
 
-        scope = (params["thread_id"], params["checkpoint_ns"])
-        large = scope in self._codec_state.large
         same = await self._on_codec_thread(rewritten, large=large)
         if same and len(same) == len(bases):
             with suppress(ForeignKeyViolation, NotNullViolation):  # changed once more
