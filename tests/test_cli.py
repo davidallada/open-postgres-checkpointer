@@ -898,9 +898,13 @@ _CUT_SHORT = """
 import resource, sys
 from open_postgres_checkpointer import cli
 
-resource.setrlimit(resource.RLIMIT_FSIZE, (1000, 1000))
+_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
 cli._run_status = lambda args: sys.stdout.write("x" * 5000 + "\\n")
-cli.main(["status"])
+resource.setrlimit(resource.RLIMIT_FSIZE, (1000, hard))
+try:
+    cli.main(["status"])
+finally:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))  # coverage writes a file at exit
 """
 
 
