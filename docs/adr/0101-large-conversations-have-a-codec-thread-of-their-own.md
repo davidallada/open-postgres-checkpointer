@@ -8,9 +8,9 @@
 ## Context
 
 A saver serialized, compressed and decoded everything on one thread. That keeps the event loop free and zstd's
-buffers in one allocator arena ([design](../design/patch-write-path.md)), but the jobs wait for each other. Beside a conversation of 50 MB, whose every save
-takes some 100 ms of that thread, the saves and reads of all small conversations of the process waited for it: a
-`put` took 36 ms at the median where upstream's saver took 7 ms (`measured`).
+buffers in one allocator arena ([design](../design/patch-write-path.md)), but the jobs wait for each other. While a
+conversation of 50 MB was saved, the saves and reads of all small conversations of the process waited for that thread: a
+graph step of a small one took 212 ms at the median where it took 45 ms with upstream's saver (`measured`).
 
 ## Decision
 
@@ -31,43 +31,45 @@ A saver has a second codec thread, for large conversations. All others stay on t
 
 ## Measurements
 
-On an isolated machine of 13 cores, 4 to 10 rounds of 4 or 5 s, each in a fresh process: `6f0ea73` (one thread),
-`42d2f59` (two threads) and upstream's saver (`measured`). `put` and `get_tuple` are those of the small conversations,
-p50 / p95 in ms.
+Eight conversations of 200 small steps each, all at once, beside one that saves 50 MB and then appends to it twice, on
+an isolated machine of 13 cores: `6f0ea73` (one thread) and `cc6bce9` (two threads) in turns, three runs each, and
+upstream's saver 3.3.0 in all six (`measured`; `core_set.py --benches 6 --mice 8 --mouse-steps 200 --burst 8`, ledger
+`benchmarks/results/2026-12-27-*-few1` to `-few3`). Medians over the runs, times p50 / p95 in ms. A step is a whole
+graph step with its reads and saves.
 
-Eight small conversations, each saving every 50 ms:
+| Graph | Saver | Small steps during the large saves | All small steps | `put` | Client CPU | RSS growth | Disk |
+|---|---|---|---|---|---|---|---|
+| Plain | one thread | 212 / 549 | 50.0 / 78.9 | 9.3 / 17.6 | 11.9 s | 298 MiB | 44.9 MB |
+| | **two threads** | **43 / 218** | 49.2 / 88.9 | 9.3 / 18.1 | 11.9 s | 299 MiB | 44.9 MB |
+| | upstream | 45 / 187 | 50.8 / 132.5 | 10.9 / 21.4 | 11.6 s | 474 MiB | 105.8 MB |
+| `DeltaChannel` | one thread | 124 / 373 | 53.2 / 84.0 | 6.6 / 17.9 | 12.0 s | 296 MiB | 26.0 MB |
+| | **two threads** | **42 / 127** | 53.6 / 78.6 | 6.7 / 17.9 | 12.0 s | 296 MiB | 26.0 MB |
+| | upstream | 44 / 176 | 57.0 / 88.0 | 7.2 / 17.2 | 12.5 s | 350 MiB | 30.1 MB |
 
-| Beside | Saver | `put` | `get_tuple` | Small saves | Large `put` p50 | Peak RSS |
-|---|---|---|---|---|---|---|
-| 1 of 50 MB | one thread | 36.0 / 86.6 | 69.4 / 104.9 | 1,689 | 103 | 261 MB |
-| | **two threads** | **9.5 / 36.0** | **3.6 / 32.8** | **3,127** | 106 | 260 MB |
-| | upstream | 7.2 / 115.4 | 2.4 / 15.6 | 2,731 | 1,868 | 392 MB |
-| 3 of 50 MB | one thread | 310.0 / 526.6 | 312.7 / 404.7 | 375 | 396 | 634 MB |
-| | **two threads** | **12.6 / 53.4** | **4.3 / 18.1** | **1,777** | 385 | 702 MB |
-| | upstream | 19.3 / 241.5 | 3.1 / 17.5 | 907 | 2,658 | 630 MB |
-| 2 of 5 MB | one thread | 10.8 / 20.1 | 11.7 / 17.5 | 2,307 | 14 | 119 MB |
-| | **two threads** | **4.3 / 9.3** | **2.7 / 7.4** | **2,664** | 15 | 133 MB |
-| | upstream | 7.1 / 63.1 | 2.0 / 14.0 | 1,769 | 177 | 150 MB |
-| 2 of 1.2 MB | one thread | 6.3 / 11.1 | 4.4 / 9.8 | 2,591 | 7 | 82 MB |
-| | **two threads** | **4.3 / 8.3** | **2.9 / 6.2** | **2,706** | 7 | 82 MB |
+The large saves take a second or two of a run of twelve, so the figures over all steps hardly move. The p95 of all steps
+of the plain graph is higher with two threads: more small steps now run during a large save, 169 instead of 49, where
+before they stood still (`inferred`).
 
-Small conversations that save without a pause:
+With 100 small conversations at once (`-mice1` to `-mice3`) the client's CPU is the limit. Small steps during the large
+saves took 615 / 724 ms instead of 693 / 970 on the plain graph and 546 / 595 instead of 581 / 655 with `DeltaChannel`.
 
-| | Saver | Saves | `put` |
-|---|---|---|---|
-| 32, nothing large | one thread | 32,024 | 19.0 / 24.9 |
-| | two threads | 32,505 | 18.7 / 24.5 |
-| 16 beside 2 of 5 MB | one thread | 13,502 | 18.8 / 27.5 |
-| | two threads | 14,965 | 12.9 / 18.8 |
+Without a large conversation no change shows. In four four-arm runs in turns (`-codec-ab1`, `-codec-ab2`) every async arm
+was faster in the runs of `cc6bce9`, upstream's as much as ours: `put` p50 by 19 % and 17 %, `get_tuple` p50 by 21 % and
+20 %. Disk is the same within 0.4 %.
+
+In scratch runs outside the ledger (`measured`, the same two commits, eight small conversations that save every 50 ms),
+the median small `put` fell from 272 to 6 ms beside three conversations of 50 MB, and from 10 to 4 ms beside two of
+5 MB. Sixteen that saved without a pause beside two of 5 MB stored 9 % more.
 
 ## Alternatives considered
 
 - **Several threads for every job** — rejected: they compete for Python's lock with each other and the event loop.
-  Eight small conversations that save without a pause stored 9 % less with two threads and 12 % less with four
-  (`measured`).
-- **More threads for the large ones** — rejected: two or three did not make the small ones faster (`measured`).
+  In a scratch run, eight small conversations that save without a pause stored 9 % less with two threads and 12 % less
+  with four (`measured`).
+- **More threads for the large ones** — rejected: two or three did not make the small ones faster
+  (`measured` in a scratch run).
 - **Take turns on one thread**, as `alist` does between checkpoints — rejected: serializing one large value cannot be
-  interrupted, and the turns cost 13 % of the saves (`measured`).
+  interrupted, and the turns cost 13 % of the saves (`measured` in a scratch run).
 - **Python's default thread pool**, as upstream's saver — rejected: its threads each get an arena, and `def`
   nodes can hold all of them.
 - **An option for the limit or the number of threads** — rejected: no workload measured needs another value.
@@ -78,7 +80,8 @@ Small conversations that save without a pause:
 - The calls of `BaseCheckpointSaver` can ask a serializer to load two values at the same time, and to save two. Before,
   only `aput_writes`, which serializes on the event loop, could overlap with another of them. A serializer of your own
   has to allow for that, as LangGraph's do. Several of the `ext` reads already needed it.
-- With several large conversations the peak memory is higher, by 14 MB of 119 and 68 MB of 634 above.
+- With several large conversations the peak memory is higher: 130 instead of 120 MB with two of 5 MB, and 742 instead of
+  654 MB with three of 50 MB (`measured` in the scratch runs).
 - Both threads need Python's lock where they do not compress. A small save beside a large one is still slower than
   alone.
 - `aclose()` waits for both threads.
