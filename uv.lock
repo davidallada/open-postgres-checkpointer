@@ -727,14 +727,14 @@ wheels = [
 
 [[package]]
 name = "langgraph-checkpoint-conformance"
-version = "0.0.2"
+version = "0.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "langgraph-checkpoint" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/81/da/93e4e31f1f64eb12eb9b1a721161708ed7cdcacf9a105d6f6c203f903721/langgraph_checkpoint_conformance-0.0.2.tar.gz", hash = "sha256:6718e00937bf2f04cdfd2cdfabea23e1dabb79a534ff4c127f305f6b40dad4e0", size = 93726, upload-time = "2026-04-08T23:02:08.74Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/9c/6c2632548ba03e3e74f2b45405fb15589bf57d9f14155e3bc07c72106334/langgraph_checkpoint_conformance-0.0.3.tar.gz", hash = "sha256:2ba9f39f682d2e70d9df597922243cf4eb03000a306347946415813d89226d3c", size = 99561, upload-time = "2026-12-14T23:05:05.824Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ff/ed/27dc4ce19f9c848521e45cbf778b1a8d8d774fa468bab67f5a5fd51e9fe0/langgraph_checkpoint_conformance-0.0.2-py3-none-any.whl", hash = "sha256:c112ddc0416b097c90a145fd1908ba570db4cba209e1ae0330205e9f466ad4f9", size = 28425, upload-time = "2026-04-08T23:02:07.668Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/97/18272838b39bda8e7aa536c1fc5359705995d5ff996a83690e240964f03b/langgraph_checkpoint_conformance-0.0.3-py3-none-any.whl", hash = "sha256:3cf50ec2fd2fa964ca7754823f4b296195fbbf91dd72bcf91faeb9387c38c087", size = 39722, upload-time = "2026-12-14T23:05:04.672Z" },
 ]
 
 [[package]]
@@ -1237,7 +1237,7 @@ dev = [
     { name = "coverage", extras = ["toml"], specifier = ">=7.18" },
     { name = "langchain-core", specifier = ">=1" },
     { name = "langgraph", specifier = ">=1.2.20" },
-    { name = "langgraph-checkpoint-conformance", specifier = "==0.0.2" },
+    { name = "langgraph-checkpoint-conformance", specifier = ">=0.0.2,<=0.0.3" },
     { name = "langgraph-checkpoint-postgres", specifier = "==3.3.0" },
     { name = "pre-commit", specifier = ">=4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.6" },
@@ -1257,7 +1257,7 @@ test = [
     { name = "coverage", extras = ["toml"], specifier = ">=7.18" },
     { name = "langchain-core", specifier = ">=1" },
     { name = "langgraph", specifier = ">=1.2.20" },
-    { name = "langgraph-checkpoint-conformance", specifier = "==0.0.2" },
+    { name = "langgraph-checkpoint-conformance", specifier = ">=0.0.2,<=0.0.3" },
     { name = "langgraph-checkpoint-postgres", specifier = "==3.3.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.6" },
     { name = "pytest", specifier = ">=9" },

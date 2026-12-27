@@ -1437,11 +1437,14 @@ while True:
 
 Figures below come from the benchmark cases in
 [benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md)
-on PostgreSQL 16, run before the first release against upstream 3.2.0.
+on PostgreSQL 16, run before the first release against upstream 3.2.0, whose async saver held a saver-wide lock.
+3.2.1 dropped it on a pool. Where there is a figure against 3.3.0, the limit gives it too.
 
 - On a `DeltaChannel` graph, where upstream's `put` is already cheap, ours pays about 1–1.5 ms
   more per `put` on a new connection, planning its larger statement; on a pool that stays open it
-  is 0.72–1.16× upstream's. Keep the saver's pool open across runs, not one per request.
+  is 0.72–1.16× upstream's. Those figures are against 3.2.0. Against 3.3.0, with one thread and 100 turns, its `put`
+  p50 was 1.56–1.78× upstream's ([against upstream 3.3.0](design/upstream-3-3-0.md)). Keep the saver's pool open
+  across runs, not one per request.
 - **Long texts.** Upstream's saver stores a state field that is a plain `str` whole in every checkpoint. This one
   stores a text of 1,024 characters or more once, and as a patch when it grows
   ([ADR-0096](adr/0096-a-long-text-is-a-value-of-its-own.md)). SQL of your own that reads such a text from
@@ -1455,7 +1458,8 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   single-thread p50, below upstream 3.2.0's at the same concurrency. The time is spent
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
-  processes should shorten it (not measured).
+  processes should shorten it (not measured). Against 3.3.0 on a pool, our `put` p50 at 8 threads is 0.90× upstream's
+  on this graph ([after ADR-0075](design/upstream-3-3-0.md#after-adr-0075)).
 - `TranscriptChannel`, in beta in `langgraph` 1.3.3, is not supported. A put that holds one raises
   `CheckpointerError` and stores nothing of that checkpoint. A graph compiles without an error,
   because LangGraph does not tell the saver which channels it has. A thread that already holds a
