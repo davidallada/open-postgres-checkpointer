@@ -725,8 +725,8 @@ async def _archive(
     from open_postgres_checkpointer.ext import archive
 
     path = Path(output_dir)
-    if not path.is_dir():
-        msg = f"--output-dir {output_dir} is not an existing directory"
+    if not output_dir or not path.is_dir():  # Path("") is the current directory
+        msg = f"--output-dir {output_dir!r} is not an existing directory"
         raise ValueError(msg)
     bundles = _BundleDir(path)
     archived: list[dict[str, str]] = []

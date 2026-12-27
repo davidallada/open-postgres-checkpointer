@@ -27,6 +27,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   invalid for good, while ours returned without an error. A database already in that state, or one whose `setup()`
   was killed in the middle of such a race, is not repaired by the next `setup()`: `opc status` names the index and the
   statement that repairs it.
+- An `opc` command whose output does not fit on the disk says so and exits with 1. With some 4 to 8 KB of output it
+  lost all of it and exited with 0: two runs of `opc digest > file` then compared as equal, whatever had changed
+  between them.
+- `opc archive --output-dir ""` is refused, as a directory that does not exist is. It wrote the bundles to the current
+  directory and deleted the threads, which a script does whose variable for the directory is not set.
 
 ## [1.6.0] - 2026-12-25
 
