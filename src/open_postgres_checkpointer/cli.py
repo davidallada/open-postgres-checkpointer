@@ -1048,10 +1048,7 @@ def _format_verification(report: Mapping[str, Any]) -> str:
         + f"in {report['threads']} thread(s): {len(report['problems'])} problem(s).",
         *map(line, report["problems"]),
     ]
-    if report["more"]:
-        after = shlex.quote(f"--after-thread={report['last_thread_id']}")
-        lines.append(f"More threads remain; pass {after} to continue.")
-    return "\n".join(lines)
+    return "\n".join(lines) + _more_hint(report["more"], report["last_thread_id"])
 
 
 _DIGEST_PAGE: Final = 100
@@ -1108,10 +1105,9 @@ async def _digest(
                     missed(thread_id, "it has no rows")
             done += len(page)
             after_thread = page[-1] if page else after_thread
-    if more:
+    if hint := _more_hint(more, after_thread):
         # not on stdout, which holds only lines to compare
-        after = shlex.quote(f"--after-thread={after_thread}")
-        sys.stderr.write(f"More threads remain; pass {after} to continue.\n")
+        sys.stderr.write(f"{hint.lstrip()}\n")
     return complete
 
 
@@ -1634,7 +1630,7 @@ def _add_threads_parser(subparsers: _Subparsers) -> None:
 def _run_async(args: argparse.Namespace, coro: Coroutine[Any, Any, _T]) -> _T:
     command = f"opc {args.command}"
     with (
-        _console.exit_on_error(command, OSError),
+        _console.exit_on_error(command),
         # from any module: one can say why a thread failed, which it can do on every run
         _console.warnings_on_stderr(command, "open_postgres_checkpointer"),
         asyncio.Runner(loop_factory=_connection.new_event_loop) as runner,

@@ -648,7 +648,7 @@ async def test_opc_verify_reports_and_exits_1_on_a_problem(
     assert (first.returncode, first.stdout) == (
         0,
         "Checked 2 value(s) and 1 pending write(s) in 1 thread(s): 0 problem(s).\n"
-        + "More threads remain; pass '--after-thread=a b' to continue.\n",
+        + "More threads remain; pass --after-thread='a b' to continue.\n",
     )
     rest = _opc(db, "--after-thread=a b")
     assert (rest.returncode, rest.stdout) == (

@@ -55,6 +55,24 @@ def _thread_fields(row: DictRow) -> dict[str, Any]:
     }
 
 
+def _cursor(before: RunnableConfig) -> dict[str, Any]:
+    """The `_sql.LIST_THREADS_AFTER` parameters that continue after ``before``."""
+    cursor = before.get("configurable")
+    if (
+        not isinstance(cursor, Mapping)
+        or not isinstance(cursor.get("thread_id"), str)
+        or not isinstance(cursor.get("checkpoint_id"), str)
+        or not cursor["checkpoint_id"]
+    ):
+        keys = sorted(cursor.keys()) if isinstance(cursor, Mapping) else None
+        msg = (
+            "before must be a ThreadInfo.config with string configurable.thread_id "
+            f"and non-empty configurable.checkpoint_id (configurable keys: {keys!r})"
+        )
+        raise ValueError(msg)
+    return {"after_id": cursor["checkpoint_id"], "after_thread": cursor["thread_id"]}
+
+
 async def alist_threads(
     saver: AsyncOpenPostgresCheckpointer,
     *,
@@ -110,21 +128,7 @@ async def alist_threads(
         first = _sql.list_threads_sql(" AND ".join(wheres) or "TRUE")
     else:
         first = rest
-        cursor = before.get("configurable")
-        if (
-            not isinstance(cursor, Mapping)
-            or not isinstance(cursor.get("thread_id"), str)
-            or not isinstance(cursor.get("checkpoint_id"), str)
-            or not cursor["checkpoint_id"]
-        ):
-            keys = sorted(cursor.keys()) if isinstance(cursor, Mapping) else None
-            msg = (
-                "before must be a ThreadInfo.config with string configurable.thread_id "
-                f"and non-empty configurable.checkpoint_id (configurable keys: {keys!r})"
-            )
-            raise ValueError(msg)
-        params["after_id"] = cursor["checkpoint_id"]
-        params["after_thread"] = cursor["thread_id"]
+        params |= _cursor(before)
 
     # 3. Read page by page. ``load`` is async only because the pager awaits it: alist's
     # load decodes values on the codec thread, but a thread's entry holds no value.

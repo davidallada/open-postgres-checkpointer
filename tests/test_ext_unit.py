@@ -174,7 +174,7 @@ async def test_alist_interrupted_threads_refuses_a_before_that_is_no_cursor(
     configurable: Any,
 ) -> None:
     async with stub_saver() as saver:
-        with pytest.raises(ValueError, match="before must be"):
+        with pytest.raises(ValueError, match=r"before must be a ThreadInfo\.config"):
             _ = [
                 t
                 async for t in alist_interrupted_threads(

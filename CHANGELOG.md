@@ -11,9 +11,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `alist`, `list` and the thread listings free a page of checkpoints before they load the next one, so reading a
   long history holds one page of values in memory instead of two. For 400 checkpoints with 100 KB values, the peak
   fell from 19.8 to 10.1 MiB.
+- `opc verify` and `opc digest` quote the thread ID in their hint for the next page as the other commands do:
+  `--after-thread='a b'`, where it was `'--after-thread=a b'`. A shell reads both the same way.
+- `ext.alist_interrupted_threads` refuses a `before` it cannot use with the message of `alist_threads`. It is a
+  `ValueError`, as before.
 
 ### Fixed
 
+- `opc calibrate`, `opc compact` and `opc rehydrate` report an operating-system error (`OSError`) in one line on
+  stderr, as the other commands do. It was a traceback. The exit code stays 1.
 - Code that changes the `config` of a checkpoint a listing gave it no longer changes where the listing goes on. The
   next page could skip or repeat checkpoints.
 - `setup()` rebuilds an index whose build died because `langgraph-checkpoint-postgres` ran its own `setup()` at the

@@ -15,15 +15,20 @@ from open_postgres_checkpointer import rehydrate as rehydrate_module
 from .conftest import exit_code, fails_with
 
 
-def test_cli_reports_a_database_error_without_a_traceback(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "error",
+    [psycopg.OperationalError("boom"), OSError(24, "Too many open files")],
+    ids=["database", "system"],
+)
+def test_cli_reports_an_error_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
 ) -> None:
-    monkeypatch.setattr(
-        rehydrate_module, "rehydrate", fails_with(psycopg.OperationalError("boom"))
-    )
+    monkeypatch.setattr(rehydrate_module, "rehydrate", fails_with(error))
 
     assert exit_code(rehydrate_module.main, ["dbname=x"]) == 1
-    assert capsys.readouterr().err.startswith("rehydrate: boom")
+    assert capsys.readouterr().err == f"rehydrate: {error}\n"
 
 
 def test_cli_runs_on_the_loop_psycopg_needs(
