@@ -27,6 +27,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   invalid for good, while ours returned without an error. A database already in that state, or one whose `setup()`
   was killed in the middle of such a race, is not repaired by the next `setup()`: `opc status` names the index and the
   statement that repairs it.
+- An `opc` command whose output cannot be written, as on a full disk, says so in one line and exits with 1, or with
+  its own exit code when it failed. On Python 3.11 to 3.13 it lost some 4 to 8 KB of output without an error and
+  exited with 0: two runs of `opc digest > file` then compared as equal, whatever had changed between them. With
+  `PYTHONUNBUFFERED=1` a report could be cut short in the same way.
+- `opc archive --output-dir ""` is refused, as a directory that does not exist is. It wrote the bundles to the current
+  directory and deleted the threads, which a script does whose variable for the directory is not set.
 - Two threads that import from the package for the first time at the same moment no longer get an `ImportError`
   about `psycopg`, as could happen with imports inside request handlers. `import open_postgres_checkpointer` now
   loads `psycopg` at once.

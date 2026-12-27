@@ -538,6 +538,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
     _console.require_positive(args, parser, "batch_bytes")
+    _console.prepare_stdout()
     with _console.exit_on_error(
         "rehydrate",
         interrupted="interrupted; every batch already rewritten stays readable, "
