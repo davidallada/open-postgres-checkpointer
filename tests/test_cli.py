@@ -894,24 +894,35 @@ def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
     assert exited == code
 
 
-def test_output_to_a_pipe_that_is_full_for_now_is_left_to_python(
-    monkeypatch: pytest.MonkeyPatch,
+_CUT_SHORT = """
+import resource, sys
+from open_postgres_checkpointer import cli
+
+resource.setrlimit(resource.RLIMIT_FSIZE, (1000, 1000))
+cli._run_status = lambda args: sys.stdout.write("x" * 5000 + "\\n")
+cli.main(["status"])
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="file size limits required")
+@pytest.mark.parametrize("unbuffered", ["1", ""], ids=["unbuffered", "buffered"])
+def test_output_that_a_full_disk_cuts_short_is_an_error(
+    tmp_path: Path, unbuffered: str
 ) -> None:
-    """Its reader may be only slow, and Python writes the rest when it closes stdout."""
-    flushed: list[BlockingIOError] = []
-
-    class Slow(io.StringIO):
-        def flush(self) -> None:
-            flushed.append(BlockingIOError(11, "write could not complete"))
-            raise flushed[-1]
-
-    def status(_args: object) -> None:
-        pass
-
-    monkeypatch.setattr(cli_module, "_run_status", status)
-    monkeypatch.setattr(sys, "stdout", Slow())
-    cli_module.main(["status"])
-    assert flushed
+    """The disk takes a part of the write, which is no error yet."""
+    with (tmp_path / "out").open("w") as out:
+        done = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
+            [sys.executable, "-c", _CUT_SHORT],
+            check=False,
+            stdout=out,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONUNBUFFERED": unbuffered},
+            timeout=60,
+        )
+    assert done.returncode == 1
+    assert done.stderr.startswith("the output could not be written: ")
+    assert done.stderr.count("\n") == 1
 
 
 @pytest.mark.parametrize("command", ["status", "verify"])

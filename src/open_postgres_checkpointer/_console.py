@@ -9,7 +9,7 @@ import os
 import re
 import sys
 from contextlib import contextmanager, suppress
-from io import TextIOWrapper
+from io import RawIOBase, TextIOWrapper
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
@@ -177,11 +177,21 @@ def format_bytes(n: int) -> str:
     return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
 
 
-def escape_stdout() -> None:
+def prepare_stdout() -> None:
     """Print a character stdout's encoding lacks as an escape. The error would otherwise
     come after the command's work is committed, and exit as if it had failed."""
     if isinstance(sys.stdout, TextIOWrapper):
         stdout = cast("TextIOWrapper", sys.stdout)
+        if isinstance(stdout.buffer, RawIOBase):
+            # PYTHONUNBUFFERED. Python would not notice a write that a full disk cut short.
+            sys.stdout = stdout = open(  # noqa: SIM115 -- the descriptor, left open
+                stdout.fileno(),
+                "w",
+                buffering=1,
+                encoding=stdout.encoding,
+                errors=stdout.errors,
+                closefd=False,
+            )
         if stdout.errors == "strict":
             stdout.reconfigure(errors="backslashreplace")
 
@@ -194,11 +204,18 @@ def is_closed_pipe(e: OSError) -> bool:
     )
 
 
-def _say_lost(e: OSError) -> None:
-    """Report output that ``e`` lost, such as to a full disk. Nobody reads a closed pipe."""
+def _give_up(e: OSError) -> None:
+    """Report the output that ``e`` lost, such as to a full disk, and drop what is left of it.
+    Python would try again at exit, and exit with 120. Nobody reads a closed pipe."""
     if not is_closed_pipe(e):
         with suppress(OSError):
             sys.stderr.write(f"the output could not be written: {e}\n")
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            stream.flush()
+        except OSError:
+            with suppress(OSError), Path(os.devnull).open("wb") as null:
+                os.dup2(null.fileno(), stream.fileno())
 
 
 @contextmanager
@@ -207,7 +224,7 @@ def keep_exit_code() -> Generator[None]:
     try:
         yield
     except OSError as e:
-        _say_lost(e)
+        _give_up(e)
 
 
 @contextmanager
@@ -253,7 +270,7 @@ def quiet_on_closed_pipe() -> Generator[None]:
         code = e.code
     except OSError as e:
         # from a write: `exit_on_error` has ended the command on any other
-        _say_lost(e)
+        _give_up(e)
         if e.__context__:  # it was reporting that error
             code = 130 if isinstance(e.__context__, KeyboardInterrupt) else 1
         else:
@@ -261,14 +278,9 @@ def quiet_on_closed_pipe() -> Generator[None]:
     for stream in filter(None, (sys.stdout, sys.stderr)):
         try:
             stream.flush()
-        except BlockingIOError:
-            continue  # a pipe that is full for now: Python tries again at exit
         except OSError as e:
-            _say_lost(e)
+            _give_up(e)
+            # said here, as this flush may have dropped the text: Python would exit with 0
             code = code or (CLOSED_PIPE if is_closed_pipe(e) else 1)
-            # Python tries again at exit: it exits with 120, or with 0 when this flush has
-            # dropped the text
-            with suppress(OSError), Path(os.devnull).open("wb") as null:
-                os.dup2(null.fileno(), stream.fileno())
     if code is not None:
         sys.exit(code)

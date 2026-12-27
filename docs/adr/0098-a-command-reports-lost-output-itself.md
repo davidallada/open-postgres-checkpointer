@@ -13,7 +13,8 @@ flush that fails can still drop the text it held: with some 4 to 8 KB of output 
 Python's own flush at exit then had nothing left to write, so nothing was reported and the command exited with 0.
 
 Longer output failed in the write itself. That ended with a traceback and 1, in place of the exit code of a
-command that had failed.
+command that had failed. With `PYTHONUNBUFFERED=1`, output that the disk took a part of was cut there and the
+command exited with 0: Python ignores that an unbuffered write is cut short.
 
 `opc digest > before.txt` on a full disk left an empty file that way, for some 45 to 85 threads. The check that
 `docs/adoption.md` gives for a move compared two empty files and printed "nothing was lost", with two threads
@@ -23,8 +24,8 @@ deleted between the runs (`measured`).
 
 When a write to stdout or stderr, or the last flush, fails for another reason than a closed pipe, the command
 writes the error to stderr in one line and exits with 1. A failure keeps its own exit code, and a closed pipe
-stays as ADR-0082 decided. A pipe that is full for now, which only a non-blocking one can be, is left to Python's
-flush at exit.
+stays as ADR-0082 decided. With `PYTHONUNBUFFERED=1` stdout gets a buffer that is written at the end of each
+line, so that a write cut short is noticed.
 
 ## Alternatives considered
 
@@ -35,6 +36,8 @@ flush at exit.
 
 ## Consequences
 
+- A non-blocking pipe that is full at the last flush counts as output lost. Python's flush at exit could still
+  write that text, or a part of it without an error.
 - Short output on a full disk exits with 1, where Python gave 120.
 - A command that changes data has done its work by then, as with a closed pipe: 1 says that its result is lost.
 

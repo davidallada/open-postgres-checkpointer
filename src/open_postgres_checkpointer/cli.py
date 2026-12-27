@@ -2027,7 +2027,7 @@ def _run_threads(args: argparse.Namespace) -> None:
 @_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``opc`` and ``python -m open_postgres_checkpointer``."""
-    _console.escape_stdout()
+    _console.prepare_stdout()
     argv_list = list(sys.argv[1:] if argv is None else argv)
     fwd = argv_list[1:] if argv_list[:1] == ["--"] else argv_list
     if fwd and fwd[0] in _FORWARDED:

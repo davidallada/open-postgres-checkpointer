@@ -29,7 +29,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   statement that repairs it.
 - An `opc` command whose output cannot be written, as on a full disk, says so in one line and exits with 1, or with
   its own exit code when it failed. On Python 3.11 to 3.13 it lost some 4 to 8 KB of output without an error and
-  exited with 0: two runs of `opc digest > file` then compared as equal, whatever had changed between them.
+  exited with 0: two runs of `opc digest > file` then compared as equal, whatever had changed between them. With
+  `PYTHONUNBUFFERED=1` a report could be cut short in the same way.
 - `opc archive --output-dir ""` is refused, as a directory that does not exist is. It wrote the bundles to the current
   directory and deleted the threads, which a script does whose variable for the directory is not set.
 
