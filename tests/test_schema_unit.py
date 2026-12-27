@@ -90,6 +90,18 @@ def test_only_names_that_postgres_looks_up_get_the_schema() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'CREATE SCHEMA IF NOT EXISTS "checkpoints"',
+        'DROP INDEX CONCURRENTLY IF EXISTS "checkpoints"."checkpoints_thread_id_idx"',
+        'SELECT thread_id FROM "checkpoints"."checkpoints"',
+    ],
+)
+def test_a_schema_with_the_name_of_a_table_is_no_table(statement: str) -> None:
+    assert _rewritten(statement, "checkpoints") == statement
+
+
 def test_a_query_without_parameters_keeps_its_percent_signs() -> None:
     query = "SELECT thread_id FROM Checkpoints WHERE thread_id LIKE 'a%%' OR 5 % 2 = 1"
 

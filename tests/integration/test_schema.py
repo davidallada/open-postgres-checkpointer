@@ -307,18 +307,19 @@ async def test_values_go_in_the_same_form_as_without_a_schema(db: str) -> None:
 # ───────────────────────── setup() ─────────────────────────
 
 
+@pytest.mark.parametrize("schema", [_B, "checkpoints"])
 async def test_setup_creates_a_missing_schema_and_migrates_only_there(
-    fresh_db: str,
+    fresh_db: str, schema: str
 ) -> None:
     async with AsyncOpenPostgresCheckpointer.from_conn_string(
-        fresh_db, schema=_B
+        fresh_db, schema=schema
     ) as saver:
         await saver.setup()
         await saver.setup()
         await grow(saver, "t", 3)
         status = await aget_status(saver)
 
-    assert await _tables(fresh_db, _B) == {
+    assert await _tables(fresh_db, schema) == {
         *_THREADS_TABLES,
         "checkpoint_migrations",
         "opc_migrations",
@@ -326,7 +327,7 @@ async def test_setup_creates_a_missing_schema_and_migrates_only_there(
     }
     assert await _tables(fresh_db, "public") == set()
     assert status.failures == ()
-    assert {t.schema for t in status.tables} == {_B}
+    assert {t.schema for t in status.tables} == {schema}
 
 
 async def test_setup_finishes_one_schema_beside_another_that_is_current(

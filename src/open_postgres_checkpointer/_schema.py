@@ -43,11 +43,13 @@ _RELATION: Final = "|".join(RELATIONS)
 # Everything a table's name can be part of is a token too: a comment, a string, another quoted
 # name or a placeholder's name is none. Postgres looks a name up in the strings of `nextval` and
 # `to_regclass`, and in a value cast to `regclass`. In capitals or in quotes, a table's name
-# comes only from `calibrate`'s `thread_query`, which its caller writes.
+# comes only from `calibrate`'s `thread_query`, which its caller writes. A schema can have the
+# name of a table.
 _TOKEN: Final = re.compile(
     rf"""(?P<comment>--[^\n]*|/\*.*?\*/)
     |(?P<lookup>nextval|to_regclass)\('(?P<looked_up>{_RELATION})'
     |to_regclass\((?P<column>\w+\.\w+)\)
+    |(?P<schema>SCHEMA\ IF\ NOT\ EXISTS\ "(?:[^"]|"")*"|"(?:[^"]|"")*"(?=\."))
     |(?<![\w.$])(?P<relation>"(?:{_RELATION})"|(?i:{_RELATION})(?!\w))
     |(?P<quoted>'(?:[^']|'')*'|"(?:[^"]|"")*")
     |%(?:\((?P<key>\w+)\))?(?P<format>[sb])(?P<regclass>::regclass)?
@@ -88,7 +90,7 @@ def _parsed(query: str, *, has_params: bool) -> _Statement:
             return f"to_regclass('{_IN_LITERAL}' || {token['column']})"
         if not has_params or token["comment"]:
             return token[0]
-        if token["quoted"] or token["percent"]:
+        if token["schema"] or token["quoted"] or token["percent"]:
             return token[0].replace("%%", "%")
         key = token["key"] or len(numbers)
         number = f"${numbers.setdefault(key, len(numbers) + 1)}"
