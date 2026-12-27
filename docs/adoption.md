@@ -83,7 +83,9 @@ upstream's saver is left running, and [`rehydrate`](rollback.md) is the way back
    without `client_encoding=utf8`: add it to every connection string. Such a database takes only ASCII
    text in the JSON columns (metadata, and strings and numbers stored inline), with upstream's saver too.
 2. **Deploy with `full_copies_only=True` everywhere.** In that mode every row the saver writes is
-   upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread.
+   upstream's, byte for byte, so replicas still on upstream's saver keep reading every thread. With
+   LangGraph's `EncryptedSerializer`, text, numbers and booleans are rows of their own, which upstream
+   reads as well ([ADR-0100](adr/0100-encrypt-every-channel-value.md)).
 3. **When no replica runs upstream's saver, drop `full_copies_only`.** From then on the saver
    stores changed values as patches, and a thread it writes is ours to read.
 4. **If you expire threads, run `opc seed-heads` once** (or `ext.aseed_thread_heads`). A thread
@@ -400,6 +402,24 @@ such check, and hangs under gevent on those later releases. A few partial patche
   `thread_id` of its own.
 - **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
   them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
+- **A call that repeats an earlier one.** When a task saves its writes again, the new resume value, interrupt or error
+  counts, also beside writes to other channels, and a checkpoint saved again under another parent moves there.
+  Upstream's saver keeps the first ones, without an error. A script that changes a stored checkpoint and saves it
+  under the config it read keeps the checkpoint's parent, as with upstream
+  ([ADR-0099](adr/0099-repeated-saves-follow-the-in-memory-saver.md)).
+- **A checkpoint whose ID is lower than its parent's**, as a host whose clock is behind leaves one. A `DeltaChannel`
+  keeps its whole history. Upstream's saver ends it there, without an error (the same ADR). A fork at such a
+  checkpoint does not go on past the parent: the `DeltaChannel` holds only the updates since.
+- **Encryption.** With LangGraph's `EncryptedSerializer`, every value of a channel is encrypted, but for `None`.
+  Upstream's saver leaves text, numbers and booleans readable in the `checkpoints` table, and so did this one up to
+  1.6.1. (From 1.6.0 on, most text of 1,024 characters or more was encrypted, but not with `full_copies_only=True` or
+  `base_cache_bytes=0`, nor a text larger than the cache or one that an older checkpoint already held.) **Rows stored
+  before stay readable until you delete or prune them.** Thread IDs, channel names and metadata are never encrypted. A
+  serializer of your own has to be a subclass of `EncryptedSerializer`, or an `EncryptedSerializer` with a cipher of
+  your own. A script that changes such a value in a stored checkpoint has to give the channel a new version, as
+  `graph.update_state` does. Without one the save is refused with a `CheckpointerError`. A long text that a script
+  changed that way under 1.6.x stays readable until the channel is set again. Run no such script while servers of an
+  earlier release still use the database ([ADR-0100](adr/0100-encrypt-every-channel-value.md)).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
   `subgraph.invoke()`, and `asyncio.to_thread(graph.get_state, config)` works, as with
   `AsyncPostgresSaver`. On the event loop's own thread every synchronous method raises
@@ -1374,11 +1394,14 @@ while True:
 
 Figures below come from the benchmark cases in
 [benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md)
-on PostgreSQL 16, run before the first release against upstream 3.2.0.
+on PostgreSQL 16, run before the first release against upstream 3.2.0, whose async saver held a saver-wide lock.
+3.2.1 dropped it on a pool. Where there is a figure against 3.3.0, the limit gives it too.
 
 - On a `DeltaChannel` graph, where upstream's `put` is already cheap, ours pays about 1–1.5 ms
   more per `put` on a new connection, planning its larger statement; on a pool that stays open it
-  is 0.72–1.16× upstream's. Keep the saver's pool open across runs, not one per request.
+  is 0.72–1.16× upstream's. Those figures are against 3.2.0. Against 3.3.0, with one thread and 100 turns, its `put`
+  p50 was 1.56–1.78× upstream's ([against upstream 3.3.0](design/upstream-3-3-0.md)). Keep the saver's pool open
+  across runs, not one per request.
 - **Long texts.** Upstream's saver stores a state field that is a plain `str` whole in every checkpoint. This one
   stores a text of 1,024 characters or more once, and as a patch when it grows
   ([ADR-0096](adr/0096-a-long-text-is-a-value-of-its-own.md)). SQL of your own that reads such a text from
@@ -1392,7 +1415,8 @@ on PostgreSQL 16, run before the first release against upstream 3.2.0.
   single-thread p50, below upstream 3.2.0's at the same concurrency. The time is spent
   waiting for the event loop of the process running the graphs, not in the saver
   ([concurrent-put-profile.md](design/concurrent-put-profile.md)); spreading the threads over more
-  processes should shorten it (not measured).
+  processes should shorten it (not measured). Against 3.3.0 on a pool, our `put` p50 at 8 threads is 0.90× upstream's
+  on this graph ([after ADR-0075](design/upstream-3-3-0.md#after-adr-0075)).
 - `TranscriptChannel`, in beta in `langgraph` 1.3.3, is not supported. A put that holds one raises
   `CheckpointerError` and stores nothing of that checkpoint. A graph compiles without an error,
   because LangGraph does not tell the saver which channels it has. A thread that already holds a

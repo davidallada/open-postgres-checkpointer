@@ -7,11 +7,13 @@ LangGraph saves a checkpoint after every step of a run. Upstream's saver
 each changed channel value again in full, so a list that grows by one item per step costs
 O(N²) bytes. This saver uses the same four tables, reads every row upstream wrote, and
 writes checkpoint rows and values under 256 bytes as upstream does, except that a text of
-1,024 characters or more is a value of its own and not in the row (ADR-0096), so a database
+1,024 characters or more is a value of its own and not in the row (ADR-0096), and so is every
+text, number and boolean when the serializer encrypts (ADR-0100). So a database
 upstream wrote is used as it is ("adopted in place"). A changed value of 1 KiB or more can
 be stored instead as a small zstd *patch* against an earlier copy of the same channel; other
 values and pending writes of 256 bytes or more are zstd-compressed when that is smaller.
-In full-copies mode (below) every row is written as upstream writes it.
+In full-copies mode (below) every row is written as upstream writes it, but for the encrypted
+ones.
 
 Terms
 -----
@@ -66,7 +68,8 @@ Rules a change must keep
    A base's ``text`` follows the same rule, and more hangs on it: ``aput`` leaves that text
    out of the checkpoint, so its row must be one this saver read or stored (ADR-0096). When
    the thread is deleted during a subgraph's run, whose puts no fence refuses, the run's later
-   checkpoints lack the text, as they lack an unchanged list.
+   checkpoints lack the text, as they lack an unchanged list. So do its ``scalars``, the texts,
+   numbers and booleans that an encrypting serializer keeps out of every checkpoint (ADR-0100).
 3. One put is one statement (``_sql.PUT_SQL``): blobs, patch rows, the checkpoint row and the
    head move commit together or not at all. A refused or failed put wrote nothing, and a
    retried one stores the same rows again.
@@ -105,6 +108,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from decimal import Decimal
 from functools import partial
 from math import isfinite
 from operator import itemgetter
@@ -120,6 +124,7 @@ from langgraph.checkpoint.base import (
     writes_sort_key,
 )
 from langgraph.checkpoint.serde import types as _serde_types
+from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.types import (
     TASKS,
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
@@ -192,6 +197,11 @@ _T = TypeVar("_T")
 _Row = TypeVar("_Row")
 _log = logging.getLogger(__name__)
 _checkpoint_key = itemgetter("checkpoint_ns", "checkpoint_id")
+
+_STORED_ONCE = (
+    "An encrypted value is stored once for each version, so give the channel a new one, as "
+    "`graph.update_state` does"
+)
 
 # Rows read per `alist` round trip; also bounds the values one page holds in memory.
 _LIST_PAGE_SIZE = 100
@@ -543,6 +553,20 @@ def _fits_jsonb(value: str | float) -> bool:
     return not isinstance(value, float) or isfinite(value)
 
 
+def _as_json(value: str | float) -> str | float:
+    """``value`` as the checkpoint's JSON gives it back: an enum as its text or number."""
+    return value if _patch.is_scalar(value) else json.loads(json.dumps(value))
+
+
+def _from_jsonb(value: str | float) -> str | float:
+    """``value`` as Postgres gives it back from the checkpoint's JSON, where a number is a
+    decimal: a large float comes back as an int, and ``-0.0`` as ``0.0``."""
+    value = _as_json(value)
+    if type(value) is not float or not isfinite(value):
+        return value
+    return json.loads(f"{Decimal(repr(value or 0.0)):f}")
+
+
 def _utf8_len(text: str) -> int:
     """The bytes of ``text``, or -1 if it has a lone surrogate. A save with one fails, as it
     does upstream: the serializer would store ``?`` (ADR-0086)."""
@@ -628,7 +652,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
     ([ADR-0101](adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)). Pending writes
     serialize on the event loop, and a call's small writes compress there
     too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)). The checkpoint's
-    inline JSON (numbers, booleans and short texts stay there, if JSON can hold them)
+    inline JSON (numbers, booleans and short texts stay there, if JSON can hold them and the
+    serializer is no `EncryptedSerializer`)
     and its metadata are encoded and decoded by psycopg on the event loop, as upstream's
     are. glibc may still keep freed buffers
     in the process; an operator who needs the resident size close to the cache bound can
@@ -898,6 +923,33 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         _patch.refuse_reserved_type(typ)
         return typ, bytes(raw)  # no copy when it is `bytes` already
 
+    @property
+    def _encrypts(self) -> bool:
+        return isinstance(self.serde, EncryptedSerializer)
+
+    def _inline_wins(self, stored: object, inline: object) -> bool:
+        """Whether a checkpoint whose JSON has ``inline`` was given that, and not ``stored``,
+        the value stored for the channel's version: a text (ADR-0096), or with an
+        ``EncryptedSerializer`` any that the JSON is no copy of (ADR-0100)."""
+        return type(stored) is str or (
+            self._encrypts
+            and isinstance(stored, (str, int, float, bool))
+            # `repr`: 5 and 5.0 are equal, and so are 1 and True
+            and repr(_from_jsonb(stored)) != repr(inline)
+        )
+
+    def _dump_scalar(self, value: str | float) -> tuple[str, bytes]:
+        """`_dump` for a text or number that an ``EncryptedSerializer`` encrypts. LangGraph's
+        serde takes no int of more than 64 bits, but reads one from the JSON it once wrote."""
+        if type(value) is not int or -(2**63) <= value < 2**64:
+            return self._dump(value)
+        cipher, raw = cast("EncryptedSerializer", self.serde).cipher.encrypt(
+            json.dumps(value).encode()
+        )
+        typ = f"json+{cipher}"
+        self.serde.loads_typed((typ, raw))  # raises for a serde that reads no JSON
+        return typ, raw
+
     async def _on_codec_thread(
         self, fn: Callable[[], _T], *, size: int = 0, large: bool = False
     ) -> _T:
@@ -1033,7 +1085,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             ThreadConflictError: the fence refused the put; nothing was written and the
                 saver does not retry it.
             CheckpointerError: a channel is a `TranscriptChannel`, which this saver does not
-                support; nothing was written.
+                support; nothing was written. With an `EncryptedSerializer` also: a text,
+                number or boolean has no version, or was changed under a version that is
+                stored. Nothing was written then either, unless `new_versions` names that
+                version: the checkpoint is stored, and the channel keeps the value it had.
         """
         configurable = config.get("configurable", {})
         thread_id = configurable["thread_id"]
@@ -1042,15 +1097,24 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # 1. Split the values. As upstream: primitives stay inline in the checkpoint
         # row, everything else goes to checkpoint_blobs, and a _DeltaSnapshot leaves a
         # `true` marker inline. Unlike upstream, a long text and a primitive that jsonb
-        # cannot hold are stored as blobs too. Copies, so the caller's checkpoint is never
-        # changed.
+        # cannot hold are stored as blobs too, and so is every primitive but None when the
+        # serde encrypts, since the checkpoint row is readable (ADR-0100). Copies, so the
+        # caller's checkpoint is never changed.
         inline_values: dict[str, Any] = {}
         blob_values: dict[str, Any] = {}
+        encrypts = self._encrypts
+        encrypted: dict[str, str | int | float] = {}
         for k, v in checkpoint["channel_values"].items():
             if isinstance(v, _DeltaSnapshot):
                 inline_values[k] = True
                 if k in new_versions:
                     blob_values[k] = v
+            elif (
+                encrypts
+                and isinstance(v, (str, int, float, bool))
+                and not (isinstance(v, str) and _utf8_len(v) < 0)
+            ):
+                encrypted[k] = blob_values[k] = _as_json(v)
             elif v is None or (
                 isinstance(v, (str, int, float, bool)) and _fits_jsonb(v)
             ):
@@ -1089,9 +1153,20 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
         # 2 & 3. Serialize and encode the blob values this put changed in one codec-thread
         # hop whenever their bases are already held in memory (the common warm-cache path).
-        # Unchanged channels are already stored under their current version.
-        changed = [k for k in new_versions if k in blob_values]
+        # Unchanged channels are already stored under their current version, but for encrypted
+        # ones that an earlier saver left in its checkpoints' JSON.
         parent_id: str | None = configurable.get("checkpoint_id")
+        scalars: dict[str, _patch.ScalarId] = {}
+        versions = new_versions
+        if encrypted:
+            scalars, unsent, readable = await self._encrypted_ids(
+                config, checkpoint, encrypted, new_versions
+            )
+            for k in readable:
+                inline_values[k] = encrypted[k]
+                del scalars[k]
+            versions = {**new_versions, **unsent}
+        changed = [k for k in versions if k in blob_values]
         values: list[_Value] = []
         pre_encoded: list[tuple[_Value, _patch.Encoded]] = []
         ready_bases: dict[str, _patch.Base] = {}
@@ -1105,6 +1180,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             patch_config = self.patch_config
             if not full_copies:
                 for k in changed:
+                    if k in encrypted:
+                        continue  # stored as it is
                     if (
                         base := self._base_cache.get((thread_id, checkpoint_ns, k))
                     ) is not None:
@@ -1126,9 +1203,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 # One value at a time: compressing a large one while the serialized bytes
                 # of all the others wait would raise the put's peak memory.
                 for k in changed:
-                    v = _Value(k, str(new_versions[k]), *self._dump(blob_values[k]))
+                    dump = self._dump_scalar if k in encrypted else self._dump
+                    v = _Value(k, str(versions[k]), *dump(blob_values[k]))
                     vals.append(v)
-                    if full_copies:
+                    if full_copies or k in encrypted:
                         continue
                     if (
                         k not in cached_bases
@@ -1176,8 +1254,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 done |= missing_done
                 ready_bases |= missing_bases
 
-            # A value with no entry is written plain: full-copies mode, or patching turned
-            # off concurrently during hop #1.
+            # A value with no entry is written plain: full-copies mode, patching turned off
+            # concurrently during hop #1, or an encrypted primitive.
             pre_encoded = [
                 (v, done.get(v.channel) or _patch.Encoded(v.typ, v.raw, None))
                 for v in values
@@ -1255,6 +1333,27 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     # An internal channel, or a value below patch_config.min_base_bytes or
                     # past the cache bound.
                     self._base_cache.drop(key)
+        if encrypts:
+            # A version that was stored before keeps its value. After a put that is sent again
+            # that is this one, unless the checkpoint was changed in between.
+            inserted = {v.channel for v, _ in stored}
+            kept = {
+                v.channel: v.version
+                for v in values
+                if v.channel in scalars and v.channel not in inserted
+            }
+            if kept:
+                found = await self._stored_scalars(thread_id, checkpoint_ns, kept)
+                for k, scalar in found.items():
+                    if scalar != scalars[k]:
+                        msg = (
+                            f"checkpoint {checkpoint['id']!r} was stored again, but channel "
+                            f"{k!r} keeps the value it had. {_STORED_ONCE}"
+                        )
+                        raise CheckpointerError(msg)
+            self._base_cache.note_scalars(
+                (thread_id, checkpoint_ns, checkpoint["id"]), scalars
+            )
         return {
             "configurable": {
                 "thread_id": thread_id,
@@ -1262,6 +1361,131 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 "checkpoint_id": checkpoint["id"],
             }
         }
+
+    async def _encrypted_ids(
+        self,
+        config: RunnableConfig,
+        checkpoint: Checkpoint,
+        values: Mapping[str, str | float],
+        new_versions: ChannelVersions,
+    ) -> tuple[dict[str, _patch.ScalarId], ChannelVersions, set[str]]:
+        """How to store ``values``, a checkpoint's texts, numbers and booleans to encrypt: their
+        ids, the versions of those to send beside the new ones, and the channels whose value
+        stays readable in the JSON, as it already is in a stored checkpoint.
+
+        Raises ``CheckpointerError`` for a value that no read would return: one without a
+        version, or one changed under a version that is stored with another value.
+        """
+        configurable = config.get("configurable", {})
+        scope: tuple[str, str] = (
+            configurable["thread_id"],
+            configurable["checkpoint_ns"],
+        )
+        parent_id: str | None = configurable.get("checkpoint_id")
+        channel_versions = checkpoint["channel_versions"]
+        ids: dict[str, _patch.ScalarId] = {}
+        for channel, value in values.items():
+            version = channel_versions.get(channel)
+            if version is None:
+                msg = (
+                    f"channel {channel!r} has a value but no version, so no read would find "
+                    "the encrypted value: nothing of this checkpoint was stored"
+                )
+                raise CheckpointerError(msg)
+            ids[channel] = _patch.scalar_id(str(version), value)
+
+        # 1. What is new is sent, and what the parent is known to have stored is not.
+        held = (parent_id and self._base_cache.scalars((*scope, parent_id))) or {}
+        unknown = {
+            channel: scalar[0]
+            for channel, scalar in ids.items()
+            if str(new_versions.get(channel)) != scalar[0]
+            and held.get(channel) != scalar
+        }
+        if not unknown:
+            return ids, {}, set()
+        # 2. The database tells for the others: the parent, or the checkpoint itself when it is
+        #    saved again, may be older than ADR-0100, or not have been read, or be changed.
+        stored = await self._stored_scalars(*scope, unknown)
+        unsent = {k: channel_versions[k] for k in unknown if k not in stored}
+        changed = {k for k, scalar in stored.items() if scalar != ids[k]}
+        if not changed:
+            return ids, unsent, set()
+        # 3. Another value is stored for the version. This one may be from the JSON of one of
+        #    those checkpoints, or of any other: a copy names the parent of what it copies.
+        readable: set[str] = set()
+        for statement in (_sql.INLINE_VALUES_OF_SQL, _sql.INLINE_VALUES_SQL):
+            rows = await self._fetch(
+                statement,
+                {
+                    "thread_id": scope[0],
+                    "checkpoint_ns": scope[1],
+                    "checkpoint_ids": [parent_id, checkpoint["id"]],
+                    "channels": list(changed),
+                    "versions": [ids[k][0] for k in changed],
+                },
+            )
+            readable |= {
+                r["channel"]
+                for r in rows
+                if stored[r["channel"]] is not None  # else a read takes what is stored
+                and _patch.is_scalar(r["value"])
+                and _patch.scalar_id(ids[r["channel"]][0], r["value"])
+                == ids[r["channel"]]
+            }
+            if readable == changed:
+                return ids, unsent, readable
+        msg = (
+            f"the value of channel {min(changed - readable)!r} changed, but its version did "
+            f"not. {_STORED_ONCE}: nothing of this checkpoint was stored"
+        )
+        raise CheckpointerError(msg)
+
+    async def _stored_scalars(
+        self, thread_id: str, checkpoint_ns: str, versions: Mapping[str, str]
+    ) -> dict[str, _patch.ScalarId | None]:
+        """The ids of what is stored under ``versions``, by channel: ``None`` for anything but
+        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.22, and stores an
+        ``empty`` row for a version without a value: its id is that of no value."""
+        rows = await self._fetch(
+            _sql.STORED_VALUES_SQL,
+            {
+                "thread_id": thread_id,
+                "checkpoint_ns": checkpoint_ns,
+                "channels": list(versions),
+                "versions": list(versions.values()),
+            },
+        )
+
+        if not rows:
+            return {}
+
+        def decode() -> dict[str, _patch.ScalarId | None]:
+            stored = _patch.Stored(
+                {
+                    (thread_id, checkpoint_ns, r["channel"], r["version"]): (
+                        _patch.Encoded(r["type"], r["blob"], r["base_version"])
+                    )
+                    for r in rows
+                }
+            )
+            ids: dict[str, _patch.ScalarId | None] = {}
+            for channel, version in versions.items():
+                key = (thread_id, checkpoint_ns, channel, version)
+                if (row := stored.rows.get(key)) is None:
+                    continue
+                if row.typ == "empty":  # a read skips it, and takes the JSON's value
+                    ids[channel] = _patch.scalar_id(version, None)
+                    continue
+                value = self.serde.loads_typed(stored.raw(key))
+                ids[channel] = (
+                    _patch.scalar_id(version, _as_json(value))
+                    if isinstance(value, (str, int, float, bool))
+                    else None
+                )
+            return ids
+
+        return await self._on_codec_thread(decode, size=_patch.rows_size(rows))
 
     def _encode_values(
         self, values: Sequence[_Value], bases: Mapping[str, _patch.Base]
@@ -1508,15 +1732,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """
         if not writes:
             return
-        upsert = all(channel in WRITES_IDX_MAP for channel, _ in writes)
-        # Upstream runs one statement per write, so a repeated index ends as the last
-        # write when it overwrites and the first when it does not; one statement may
-        # not touch a row twice, so the same choice is made here.
-        by_idx: dict[int, tuple[str, Any]] = {}
-        for position, (channel, value) in enumerate(writes):
-            idx = WRITES_IDX_MAP.get(channel, position)
-            if upsert or idx not in by_idx:
-                by_idx[idx] = (channel, value)
+        upsert = any(channel in WRITES_IDX_MAP for channel, _ in writes)
+        # A special channel has one index, so its last write counts. Upstream sends one
+        # statement per write; one statement may not touch a row twice.
+        by_idx = {
+            WRITES_IDX_MAP.get(channel, position): (channel, value)
+            for position, (channel, value) in enumerate(writes)
+        }
 
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).
@@ -2262,12 +2484,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     break
         large = _has_large_checkpoint(rows, cached_bases)
         self._codec_state.note_size((thread_id, checkpoint_ns), large=large)
+        scalars: dict[str, Any] = {}
         try:
             tuples, primed = await self._on_codec_thread(
                 lambda: self._load_page(
                     rows,
                     prime_bound=prime_bound,
                     cached_bases=cached_bases,
+                    scalars=scalars,
                 ),
                 large=large,
             )
@@ -2282,11 +2506,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             )
             if not rows:
                 return None
+            scalars.clear()
 
             def reload() -> tuple[
                 list[CheckpointTuple], list[tuple[_patch.ChannelKey, _patch.Base]]
             ]:
-                tuples, primed = self._load_page(rows, prime_bound=prime_bound)
+                tuples, primed = self._load_page(
+                    rows, prime_bound=prime_bound, scalars=scalars
+                )
                 for i, (key, base) in enumerate(primed):
                     held = cached_bases.get(key[2])
                     if held is not None and held.version == base.version:
@@ -2311,6 +2538,17 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     self._base_cache.put(channel_key, base)
                 else:
                     self._base_cache.note_text(channel_key, base.version, base.text)
+        if self._encrypts:
+            read = tuples[0].checkpoint
+            self._base_cache.note_scalars(
+                (thread_id, checkpoint_ns, read["id"]),
+                {
+                    channel: _patch.scalar_id(
+                        str(read["channel_versions"][channel]), value
+                    )
+                    for channel, value in scalars.items()
+                },
+            )
         return tuples[0]
 
     async def alist(
@@ -2460,9 +2698,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         *,
         prime_bound: int | None = None,
         cached_bases: Mapping[str, _patch.Base] | None = None,
+        scalars: dict[str, Any] | None = None,
     ) -> tuple[list[CheckpointTuple], list[tuple[_patch.ChannelKey, _patch.Base]]]:
         """Checkpoint tuples from one `_sql.select_sql` result, in the statement's order, and
         (when ``prime_bound`` is set for ``aget_tuple``) the bases to prime the cache with.
+        ``scalars`` gets the stored values that are texts, numbers or booleans.
 
         Each row is a 17-tuple matching ``_sql._read_sql``:
         ``(n, thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint,
@@ -2475,9 +2715,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         checkpoint_rows, stored, xids = self._index_page(
             rows, prime_bound=prime_bound, cached_bases=cached_bases
         )
-        texts: dict[str, str] = {}
+        scalars = {} if scalars is None else scalars
         tuples = [
-            self._load_tuple(row, stored, mint_claim=True, texts=texts)
+            self._load_tuple(row, stored, mint_claim=True, scalars=scalars)
             for row in checkpoint_rows
         ]
         primed: list[tuple[_patch.ChannelKey, _patch.Base]] = []
@@ -2494,7 +2734,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     continue
                 base_key = stored.base_key(key)
                 held_base = held.get(channel)
-                text = (version, hash(texts[channel])) if channel in texts else None
+                value = scalars.get(channel)
+                text = (version, hash(value)) if type(value) is str else None
                 if held_base is not None and held_base.version == base_key[3]:
                     if held_base.text != text:
                         primed.append(
@@ -2589,10 +2830,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         stored: _patch.Stored,
         *,
         mint_claim: bool = False,
-        texts: dict[str, str] | None = None,
+        scalars: dict[str, Any] | None = None,
     ) -> CheckpointTuple:
         """The tuple of one checkpoint row, its values decoded from the page's ``stored``.
-        ``texts`` gets the stored values that are texts."""
+        ``scalars`` gets the stored values that are texts, numbers or booleans."""
         thread_id: str = row[1]
         checkpoint_ns: str = row[2]
         checkpoint_id: str = row[3]
@@ -2605,8 +2846,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         row_pending_sends = row[10]
 
         # 1. Channel values: each stored value the checkpoint names, decoded. Where the row
-        #    has a value beside a stored text, that is what this checkpoint was given
-        #    (`aput` step 1).
+        #    has a value beside it, that can be what this checkpoint was given (`aput`
+        #    step 1).
         inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
         channel_values: dict[str, Any] = {}
         for channel, version in row_versions or ():
@@ -2615,11 +2856,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # "empty" is upstream's type for a channel with no value
             if value_row is not None and value_row.typ != "empty":
                 value = self.serde.loads_typed(stored.raw(key))
-                if type(value) is str:
-                    if texts is not None:
-                        texts[channel] = value
-                    if inline_values and channel in inline_values:
-                        continue
+                if scalars is not None and _patch.is_scalar(value):
+                    scalars[channel] = value
+                if (
+                    inline_values
+                    and channel in inline_values
+                    and self._inline_wins(value, inline_values[channel])
+                ):
+                    continue
                 channel_values[channel] = value
 
         # 2. Pending sends: set only on a checkpoint older than format v4, which kept
@@ -2821,8 +3065,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     row["base_type"], row["base_blob"], None
                 )
             seed = self.serde.loads_typed(_patch.Stored(seed_rows).raw(seed_key))
-            # as in `_load_tuple`, the row's own value beside a stored text wins
-            if type(seed) is str and row["inline"] is not None:
+            # as in `_load_tuple`
+            if row["inline"] is not None and self._inline_wins(seed, row["inline"]):
                 seed = row["inline"]
             history[channel]["seed"] = seed
         return history

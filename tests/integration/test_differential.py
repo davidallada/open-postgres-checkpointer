@@ -15,6 +15,10 @@ database.
 One call differs by design in both (ADR-0074): a root put that relies on a deleted parent,
 which upstream stores with values missing. Ours must refuse exactly those, so they go to
 ours alone.
+
+Upstream runs with its two statements for a repeated call corrected (ADR-0099), see
+``_corrected``. Its delta-channel history stops at a parent newer than the checkpoint asked for
+and ours does not, so ``test_delta_history.py`` checks those.
 """
 
 from __future__ import annotations
@@ -134,6 +138,12 @@ class _Sequence:
         if existing and rng.random() < 0.1:
             checkpoint_id = rng.choice(existing)
             self.shapes["overwrite"] += 1
+            if rng.random() < 0.8:
+                # under an older parent, under its own id (an edit) or under none; else
+                # under a newer one, mostly
+                older = [i for i in existing if i < checkpoint_id]
+                parent = rng.choice([*older[-2:], checkpoint_id, None])
+                self.shapes["overwrite_in_order"] += 1
         else:
             self.next_id += 1
             checkpoint_id = f"{self.next_id:06}"
@@ -221,17 +231,23 @@ class _Sequence:
         return _Op("writes", (config, writes, task_id, task_path))
 
     def _rewrite(self, op: _Op) -> _Op:
-        """The same keys as ``op`` with values no earlier write held.
+        """The same keys as ``op`` with values, and a task path, no earlier write held.
 
-        Upstream overwrites an existing (checkpoint, task, idx) only when every write is
-        a special channel, and keeps the first value otherwise; a retry's identical
-        bytes cannot tell the two apart.
+        An existing (checkpoint, task, idx) is overwritten when its channel is special and
+        keeps its first value otherwise; a retry's identical bytes cannot tell the two apart.
         """
-        config, writes, task_id, task_path = op.args
-        special = all(c in _SPECIAL for c, _ in writes)
-        self.shapes["special_rewrite" if special else "regular_rewrite"] += 1
+        config, writes, task_id, _ = op.args
+        special = {c in _SPECIAL for c, _ in writes}
+        kind = (
+            "mixed"
+            if len(special) == 2
+            else "special"
+            if True in special
+            else "regular"
+        )
+        self.shapes[f"{kind}_rewrite"] += 1
         fresh = [(c, f"rewrite-{i}") for i, (c, _) in enumerate(writes)]
-        return _Op("writes", (config, fresh, task_id, task_path))
+        return _Op("writes", (config, fresh, task_id, "~rewritten"))
 
     def ops(self) -> list[_Op]:
         out: list[_Op] = []
@@ -289,6 +305,34 @@ class _RootPuts:
         return False
 
 
+def _corrected(theirs: AsyncPostgresSaver) -> AsyncPostgresSaver:
+    """Upstream's saver, but a repeated call does as LangGraph's in-memory saver: a
+    checkpoint takes its new parent (langchain-ai/langgraph#10078), unless the put edits a
+    stored one under its own id or none; of a task's writes exactly those to special
+    channels are replaced, with their task path (#10077, #10078)."""
+    put = _sub(
+        theirs.UPSERT_CHECKPOINTS_SQL,
+        "metadata = EXCLUDED.metadata;",
+        """metadata = EXCLUDED.metadata,
+           parent_checkpoint_id = CASE
+               WHEN EXCLUDED.parent_checkpoint_id <> EXCLUDED.checkpoint_id
+               THEN EXCLUDED.parent_checkpoint_id
+               ELSE checkpoints.parent_checkpoint_id END;""",
+    )
+    writes = _sub(
+        theirs.INSERT_CHECKPOINT_WRITES_SQL,
+        "DO NOTHING",
+        """DO UPDATE SET task_path = EXCLUDED.task_path, channel = EXCLUDED.channel,
+           type = EXCLUDED.type, blob = EXCLUDED.blob WHERE EXCLUDED.idx < 0""",
+    )
+    vars(theirs).update(
+        UPSERT_CHECKPOINTS_SQL=put,
+        UPSERT_CHECKPOINT_WRITES_SQL=writes,
+        INSERT_CHECKPOINT_WRITES_SQL=writes,
+    )
+    return theirs
+
+
 async def _apply_both(
     theirs: BaseCheckpointSaver[Any],
     ours: BaseCheckpointSaver[Any],
@@ -344,7 +388,7 @@ async def _compare(uris: tuple[str, str], sequences: int) -> Counter[str]:
         await AsyncConnection.connect(theirs_uri, autocommit=True) as theirs_conn,
         await AsyncConnection.connect(ours_uri, autocommit=True) as ours_conn,
     ):
-        await theirs.setup()
+        await _corrected(theirs).setup()
         await ours.setup()
         for seed in range(sequences):
             sequence = _Sequence(seed)
@@ -363,12 +407,13 @@ async def _compare(uris: tuple[str, str], sequences: int) -> Counter[str]:
     return shapes
 
 
-def _cyclic(target: CheckpointTuple, listed: list[CheckpointTuple]) -> bool:
-    """Whether the parent chain from ``target``, through checkpoints no newer than it (the
-    ones upstream's walk can reach), comes back to a checkpoint it already passed.
+def _out_of_order(target: CheckpointTuple, listed: list[CheckpointTuple]) -> str | None:
+    """Why upstream's walk up the parent chain from ``target`` is no reference: the chain
+    comes back to a checkpoint it already passed (``cyclic``), or reaches one newer than
+    ``target``, where upstream's ends (``newer``).
 
-    Skips more than it must: upstream returns from a loop when every channel is seeded
-    before the walk closes it. Never less: a walk that hangs upstream passes a loop.
+    Skips more than it must: either walk ends before that when every channel is seeded.
+    Never less: a walk that hangs upstream passes a loop.
     """
     conf = target.config.get("configurable", {})
     parent_of = {
@@ -380,16 +425,14 @@ def _cyclic(target: CheckpointTuple, listed: list[CheckpointTuple]) -> bool:
     }
     seen: set[str] = set()
     current: str | None = conf["checkpoint_id"]
-    while (
-        current is not None
-        and current in parent_of
-        and current <= conf["checkpoint_id"]
-    ):
+    while current is not None and current in parent_of:
+        if current > conf["checkpoint_id"]:
+            return "newer"
         if current in seen:
-            return True
+            return "cyclic"
         seen.add(current)
         current = parent_of[current]
-    return False
+    return None
 
 
 async def _compare_values(uris: tuple[str, str], sequences: int) -> Counter[str]:
@@ -406,7 +449,7 @@ async def _compare_values(uris: tuple[str, str], sequences: int) -> Counter[str]
         AsyncOpenPostgresCheckpointer.from_conn_string(ours_uri) as ours,
         await AsyncConnection.connect(ours_uri, autocommit=True) as ours_conn,
     ):
-        await theirs.setup()
+        await _corrected(theirs).setup()
         await ours.setup()
         for seed in range(sequences):
             # one thread: its namespaces then see several puts each, and so patches
@@ -420,10 +463,8 @@ async def _compare_values(uris: tuple[str, str], sequences: int) -> Counter[str]
                     without_token(t) async for t in ours.alist(config)
                 ] == theirs_listed, f"seed {seed}"
                 for t in theirs_listed:
-                    if _cyclic(t, theirs_listed):
-                        # upstream's walk never returns on a loop (ours ends it), so
-                        # there is no answer to compare
-                        shapes["cyclic_walk_skipped"] += 1
+                    if why := _out_of_order(t, theirs_listed):
+                        shapes[f"{why}_walk_skipped"] += 1
                         continue
                     theirs_history = await theirs.aget_delta_channel_history(
                         config=t.config, channels=_CHANNELS
@@ -471,6 +512,7 @@ async def test_random_operation_sequences_write_the_same_rows_as_upstream(
             "all_special",
             "repeated_special",
             "special_rewrite",
+            "mixed_rewrite",
             "regular_rewrite",
             "retry",
             "delete_thread",
@@ -493,9 +535,10 @@ async def test_random_operation_sequences_read_back_as_upstreams_with_patches_on
     assert shapes["patches"] >= 100, shapes  # 145 measured at 200 sequences
     assert shapes["checkpoints_compared"] >= 1_000, shapes
     # the history comparison met writes and seeds (298 / 607 measured) and skipped few
-    # loops (25 measured)
+    # loops and newer parents
     assert min(shapes["history_writes"], shapes["history_seeds"]) >= 100, shapes
-    assert shapes["cyclic_walk_skipped"] <= shapes["histories_compared"] // 20, shapes
+    skipped = shapes["cyclic_walk_skipped"] + shapes["newer_walk_skipped"]
+    assert skipped <= shapes["histories_compared"] // 20, shapes
 
 
 def _flipped(blob: str) -> str:
@@ -506,10 +549,7 @@ def _flipped(blob: str) -> str:
     )
 
 
-_UPSERT = (
-    "DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type,"
-    " blob = EXCLUDED.blob"
-)
+_SPECIAL_ONLY = "WHERE EXCLUDED.idx < 0"
 
 
 def _sub(statement: str, old: str, new: str) -> str:
@@ -533,13 +573,44 @@ def _sub(statement: str, old: str, new: str) -> str:
             id="flip-a-write-blob-byte",
         ),
         pytest.param(
-            {"UPSERT_WRITES_SQL": (_UPSERT, "DO NOTHING")},
+            {"UPSERT_WRITES_SQL": (_SPECIAL_ONLY, "WHERE FALSE")},
             id="special-writes-keep-the-first-value",
         ),
         pytest.param(
+            {"UPSERT_WRITES_SQL": (_SPECIAL_ONLY, "")},
+            id="regular-writes-beside-a-special-one-take-the-last-value",
+        ),
+        pytest.param(
+            {"UPSERT_WRITES_SQL": (", task_path = EXCLUDED.task_path", "")},
+            id="special-writes-keep-the-first-task-path",
+        ),
+        pytest.param(
             # the writes' own conflict clause, not the head row's
-            {"INSERT_WRITES_SQL": ("idx)\n    DO NOTHING", "idx)\n    " + _UPSERT)},
+            {
+                "INSERT_WRITES_SQL": (
+                    "idx)\n    DO NOTHING",
+                    "idx)\n    DO UPDATE SET type = EXCLUDED.type, blob = EXCLUDED.blob",
+                )
+            },
             id="regular-writes-take-the-last-value",
+        ),
+        pytest.param(
+            {
+                "PUT_SQL": (
+                    "nullif(%(parent_checkpoint_id)s, %(checkpoint_id)s)",
+                    "NULL",
+                )
+            },
+            id="a-repeated-put-keeps-the-first-parent",
+        ),
+        pytest.param(
+            {
+                "PUT_SQL": (
+                    "nullif(%(parent_checkpoint_id)s, %(checkpoint_id)s)",
+                    "%(parent_checkpoint_id)s",
+                )
+            },
+            id="an-edited-checkpoint-becomes-its-own-parent",
         ),
     ],
 )
@@ -552,7 +623,7 @@ async def test_differential_reports_a_sabotaged_saver(
         monkeypatch.setattr(_sql, name, _sub(getattr(_sql, name), old, new))
 
     with pytest.raises(AssertionError, match=r"^seed \d+"):
-        await _compare(two_databases, 10)
+        await _compare(two_databases, 40)
 
 
 def _read_a_patch_as_its_base(monkeypatch: pytest.MonkeyPatch) -> None:

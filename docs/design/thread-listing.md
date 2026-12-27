@@ -376,7 +376,7 @@ messages = (await graph.aget_state(config)).values.get("messages", [])
 page = messages[-limit:][::-1]  # newest first; the next page slices before the last one shown
 ```
 
-### 8.3 Feature 13 — history of one channel (to build, an open follow-up)
+### 8.3 Feature 13 — history of one channel (shipped)
 
 **Analysis.** The proposal: the committed value at each checkpoint of the parent chain where the
 channel's version changed, newest first, by a recursive walk along `parent_checkpoint_id` that
@@ -384,9 +384,9 @@ fetches each distinct version once; for a `DeltaChannel`, one history walk to th
 forward replay emitting each version's value. Against `aget_state_history`, which re-replays each
 `DeltaChannel` from its snapshot once per checkpoint, the saving grows with the thread. Whether
 that is a real cost on a long `DeltaChannel` thread is what benchmark 3 measured: 26–27 minutes
-at 5,000 steps on both savers ([core-set-results.md](core-set-results.md), benchmark 3), so it is
-to be built ([ADR-0034](../adr/0034-channel-history-to-build.md)). Until then: `graph.aget_state_history(config)` and
-compare consecutive values.
+at 5,000 steps on both savers ([core-set-results.md](core-set-results.md), benchmark 3), so it was
+to be built ([ADR-0034](../adr/0034-channel-history-to-build.md)). It ships as
+`open_postgres_checkpointer.ext.aget_channel_history`.
 
 ### 8.4 Feature 14 — channels changed between two checkpoints (dropped)
 

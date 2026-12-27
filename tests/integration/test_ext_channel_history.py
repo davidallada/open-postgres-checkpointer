@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 import pytest
 from langgraph.channels.delta import DeltaChannel
+from langgraph.checkpoint.base import get_checkpoint_id
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph
 
@@ -27,6 +28,7 @@ from ._lifecycle import (
     big_graph,
     blob_rows,
     config,
+    flatten_writes,
     long_chain,
     new_checkpoint,
     put_values,
@@ -357,17 +359,150 @@ async def test_delta_channel_history_isolates_nested_in_place_mutations(
     assert [e.value["nested"]["count"] for e in entries] == [3, 2, 1]
 
 
-async def test_history_stops_at_an_ancestor_newer_than_the_target(
+async def test_history_goes_on_past_an_ancestor_newer_than_the_target(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    """The base lineage walk's rule: upstream pages downwards from the target, so a parent
-    id newer than the target (an overwritten checkpoint can name one) is never reached."""
+    """The base lineage walk's rule: ids of two hosts are in the order of their clocks, so a
+    parent can have the higher one."""
     await put_values(saver, "t", "03", {"tag": "c"}, versions={"tag": "3"})
     await put_values(saver, "t", "01", {"tag": "a"}, versions={"tag": "1"}, parent="03")
     await put_values(saver, "t", "02", {"tag": "b"}, versions={"tag": "2"}, parent="01")
 
     entries = [e async for e in aget_channel_history(saver, config("t", "02"), "tag")]
-    assert [e.value for e in entries] == ["b", "a"]
+    assert [e.value for e in entries] == ["b", "a", "c"]
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 4])
+@pytest.mark.parametrize("latest", [False, True], ids=["checkpoint", "thread"])
+async def test_pages_join_into_a_history_with_a_newer_ancestor(
+    saver: AsyncOpenPostgresCheckpointer, size: int, latest: bool
+) -> None:
+    """The next page starts after the last entry, whose id can be the higher one."""
+    parent = None
+    for i in ("01", "02", "06", "04", "05", "08", "07"):
+        await put_values(saver, "t", i, {"tag": i}, versions={"tag": i}, parent=parent)
+        parent = i
+    start = config("t") if latest else config("t", "07")
+    whole = [e.value async for e in aget_channel_history(saver, start, "tag")]
+
+    paged: list[Any] = []
+    before = None
+    for _ in range(10):
+        page = [
+            e
+            async for e in aget_channel_history(
+                saver, start, "tag", before=before, limit=size
+            )
+        ]
+        paged += [e.value for e in page]
+        if len(page) < size:
+            break
+        before = page[-1].config
+
+    chain = ["07", "08", "05", "04", "06", "02", "01"]
+    assert whole == (chain[1:] if latest else chain)
+    assert paged == whole
+
+
+@pytest.mark.parametrize(
+    ("before", "rest"),
+    [("055", ["05", "03", "06"]), ("04", ["03", "06"]), ("01", [])],
+)
+@pytest.mark.parametrize("limit", [None, 1, 3])
+async def test_a_place_the_history_does_not_pass_is_before_its_first_older_checkpoint(
+    saver: AsyncOpenPostgresCheckpointer,
+    before: str,
+    rest: list[str],
+    limit: int | None,
+) -> None:
+    parent = None
+    for i in ("06", "03", "05", "07"):
+        await put_values(saver, "t", i, {"tag": i}, versions={"tag": i}, parent=parent)
+        parent = i
+
+    entries = aget_channel_history(
+        saver, config("t", "07"), "tag", before=config("t", before), limit=limit
+    )
+    assert [e.value async for e in entries] == rest[:limit]
+
+
+async def _pages(
+    saver: AsyncOpenPostgresCheckpointer, size: int, spec: Any = None
+) -> list[tuple[str, Any]]:
+    """Each entry's checkpoint id and value, read in pages of ``size`` of the latest history."""
+    got: list[tuple[str, Any]] = []
+    before = None
+    for _ in range(10):
+        page = [
+            e
+            async for e in aget_channel_history(
+                saver,
+                config("t"),
+                "tag",
+                channel_spec=spec,
+                before=before,
+                limit=size,
+            )
+        ]
+        got += [(get_checkpoint_id(e.config) or "", e.value) for e in page]
+        if len(page) < size:
+            return got
+        before = page[-1].config
+    pytest.fail(f"no last page: {got}")
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 5])
+@pytest.mark.parametrize("delta", [False, True])
+async def test_pages_of_a_loop_join_and_end(
+    saver: AsyncOpenPostgresCheckpointer, size: int, delta: bool
+) -> None:
+    """A page starts at the last entry of the one before, so in a loop its walk comes back
+    to entries that were read. The last hop to replay from can be among them: it then gives
+    ``01`` the snapshot of its parent, which a walk that ends at ``01`` does not reach."""
+    ids = ["01", "02", "03", "04", "05"]
+    for i, parent in zip(ids, ["04", *ids], strict=False):
+        if not delta:
+            await put_values(
+                saver, "t", i, {"tag": i}, versions={"tag": i}, parent=parent
+            )
+            continue
+        values = {"tag": _DeltaSnapshot([i])} if i == "04" else {}
+        conf = await saver.aput(
+            config("t", parent),
+            new_checkpoint(i, values, {"tag": i}),
+            {**META, "counters_since_delta_snapshot": {"tag": (1, 1)}},
+            {"tag": i},
+        )
+        await saver.aput_writes(conf, [("tag", [f"after {i}"])], "task")
+    spec = cast("Any", DeltaChannel(flatten_writes, list) if delta else None)
+
+    whole = await _pages(saver, 100, spec)
+    assert [i for i, _ in whole] == ["05", "04", "03", "02", "01"]
+    paged = await _pages(saver, size, spec)
+    assert paged == whole if not delta else [i for i, _ in paged] == ids[::-1]
+
+
+@pytest.mark.parametrize("size", [1, 2, 3])
+async def test_pages_of_a_loop_in_any_order_come_to_an_end(
+    saver: AsyncOpenPostgresCheckpointer, size: int
+) -> None:
+    loop = ["05", "04", "06", "03"]
+    for i, parent in zip(loop, [loop[-1], *loop], strict=False):
+        await put_values(saver, "t", i, {"tag": i}, versions={"tag": i}, parent=parent)
+
+    await _pages(saver, size)
+
+
+async def test_an_entry_before_which_a_loop_ends_is_not_read(
+    saver: AsyncOpenPostgresCheckpointer,
+) -> None:
+    """``01`` holds no value, so its hop is not the last one the statement reads."""
+    for i, parent in (("01", "03"), ("02", "01"), ("03", "02")):
+        value = {} if i == "01" else {"tag": i}
+        await put_values(saver, "t", i, value, versions={"tag": i}, parent=parent)
+
+    got = aget_channel_history(saver, config("t"), "tag", before=config("t", "02"))
+    assert [e.value async for e in got] == []
 
 
 async def test_history_reads_each_checkpoint_of_a_loop_once(

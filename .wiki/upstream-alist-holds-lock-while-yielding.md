@@ -36,7 +36,7 @@ has no saver-wide asyncio lock in `src/open_postgres_checkpointer/aio.py`, so th
 
 Upstream's `_cursor` acquires `self.lock` for the whole context, and `alist` yields from inside that
 context[^s1]. A generator suspended at `yield` keeps the lock held, so any other saver method that needs
-`_cursor` waits on it. Observed with version 3.2.0 only. 3.3.0 takes the lock only when the saver is on
+`_cursor` waits on it. Observed with version 3.2.0 only. Since 3.2.1 upstream takes the lock only when the saver is on
 a single connection (`aio.py:430-433`); on a pool the suspended `alist` holds one pooled connection
 instead, so the nested call needs a second one.
 
