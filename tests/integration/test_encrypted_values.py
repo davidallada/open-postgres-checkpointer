@@ -444,7 +444,7 @@ class _Level(IntEnum):
 
 
 async def test_an_enum_that_an_older_upstream_stored_whole_goes_on(db: str) -> None:
-    """Up to 2.0.21 it kept no value in the JSON, so an enum reads back as one."""
+    """Up to 2.0.22 it kept no value in the JSON, so an enum reads back as one."""
     values: dict[str, Any] = {"mood": _Mood.GOOD, "level": _Level.HIGH, "n": 1}
     async with _saver(db) as saver:
         await _put(saver, "1", {"mood": "", "level": 0, "n": 1})

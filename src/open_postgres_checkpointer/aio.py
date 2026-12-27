@@ -1353,7 +1353,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self, thread_id: str, checkpoint_ns: str, versions: Mapping[str, str]
     ) -> dict[str, _patch.ScalarId | None]:
         """The ids of what is stored under ``versions``, by channel: ``None`` for anything but
-        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.21."""
+        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.22."""
         rows = await self._fetch(
             _sql.STORED_VALUES_SQL,
             {
