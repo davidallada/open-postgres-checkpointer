@@ -4,16 +4,26 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
+from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, aio
 from open_postgres_checkpointer.ext import aget_channel_values
 
-from ._lifecycle import collect, config, put_checkpoint
+from ._lifecycle import (
+    collect,
+    config,
+    execute,
+    flatten_writes,
+    put_checkpoint,
+    put_values,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine
@@ -59,9 +69,6 @@ class _Beside:
         large: RunnableConfig,
     ) -> None:
         self.saver, self.serde, self.large = saver, serde, large
-
-    def large_thread_started(self) -> bool:
-        return bool(self.saver._codec_state.large_lane.executor._threads)
 
 
 @pytest.fixture(
@@ -153,10 +160,138 @@ async def test_small_conversations_need_one_thread(
         last = await put_checkpoint(ours, last, f"{i:02}", ["x" * 100_000] * (i + 1))
         await ours.aput_writes(last, [("m", "x" * 100_000)], "task")
         assert await ours.aget_tuple(last) is not None
-        # many checkpoints on one page, none of them large
-        assert len(await collect(ours.alist(config("t")))) == i + 1
+        assert await aget_channel_values(ours, last, ["m"])
+    # many checkpoints on one page, 1.3 MB together and none of them large
+    for i in range(12):
+        await put_checkpoint(ours, config("u"), f"{i:02}", [str(i) * 110_000])
+    assert len(await collect(ours.alist(config("u")))) == 12
 
     assert not ours._codec_state.large_lane.executor._threads
+
+
+@pytest.fixture
+def went_to_large(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """For each codec job, whether it went to the thread for large conversations."""
+    seen: list[bool] = []
+    codec_job = AsyncOpenPostgresCheckpointer._codec_job
+
+    def noting(
+        self: AsyncOpenPostgresCheckpointer, fn: Callable[[], Any], *, large: bool
+    ) -> asyncio.Future[Any]:
+        seen.append(large)
+        return codec_job(self, fn, large=large)
+
+    monkeypatch.setattr(AsyncOpenPostgresCheckpointer, "_codec_job", noting)
+    return seen
+
+
+async def test_a_save_that_fetches_or_replaces_its_base_stays_with_the_large(
+    db: str, ours: AsyncOpenPostgresCheckpointer, went_to_large: list[bool]
+) -> None:
+    value = random.Random(1).randbytes(aio._LARGE_BYTES // 2).hex()  # worth a patch
+    await put_checkpoint(ours, config("t"), "01", [value])
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        went_to_large.clear()
+        # a saver that never saw the conversation learns its size from this save
+        await put_checkpoint(other, config("t", "01"), "02", [value, "2"])
+        assert went_to_large == [False, True]  # the second fetched the base
+        assert other.stats().patch_writes == 1
+
+        # its row was written again, with the same bytes: checked, and patched against
+        await execute(
+            db, "UPDATE checkpoint_blobs SET blob = blob WHERE version = '01'"
+        )
+        went_to_large.clear()
+        await put_checkpoint(other, config("t", "02"), "03", [value, "3"])
+        assert went_to_large == [True] * 2
+        assert other.stats().patch_writes == 2
+
+        # with others: checked, and stored whole
+        await execute(db, "UPDATE checkpoint_blobs SET blob = '' WHERE version = '01'")
+        went_to_large.clear()
+        await put_checkpoint(other, config("t", "03"), "04", [value, "4"])
+        assert went_to_large == [True] * 3
+        assert other.stats().full_copy_writes == 1
+
+
+async def test_large_pending_writes_go_by_their_own_size(
+    ours: AsyncOpenPostgresCheckpointer, went_to_large: list[bool]
+) -> None:
+    last = await put_checkpoint(ours, config("t"), "01", ["small"])
+    went_to_large.clear()
+    await ours.aput_writes(last, [("m", _LARGE)], "task")
+    assert went_to_large == [True]
+    assert not ours._codec_state.large
+
+
+async def test_a_checkpoint_of_many_channels_is_listed_as_a_large_one(
+    ours: AsyncOpenPostgresCheckpointer, beside: _Beside
+) -> None:
+    """None of its values is large. A page decodes it whole all the same."""
+    part = "x" * (aio._LARGE_BYTES // 4)
+    await put_values(ours, "t", "01", {f"c{i}": [i, part] for i in range(5)})
+    assert not ours._codec_state.large_lane.executor._threads
+
+    assert len(await collect(ours.alist(config("t")))) == 1
+    assert ours._codec_state.large_lane.executor._threads
+
+
+async def test_snapshots_of_a_large_delta_channel_go_to_the_large_thread(
+    db: str,
+) -> None:
+    """The checkpoint a run starts from holds none of the channel's value: only its history
+    tells the size of the next snapshot."""
+
+    class State(TypedDict):
+        log: Annotated[list[str], DeltaChannel(flatten_writes, snapshot_frequency=3)]
+
+    saved_on: list[str] = []
+    read_on: list[str] = []
+
+    class Serde(JsonPlusSerializer):
+        def dumps_typed(self, obj: Any) -> tuple[str, bytes]:
+            typ, data = super().dumps_typed(obj)
+            if len(data) >= aio._LARGE_BYTES:
+                saved_on.append(threading.current_thread().name)
+            return typ, data
+
+        def loads_typed(self, data: tuple[str, bytes]) -> Any:
+            if len(data[1]) >= aio._LARGE_BYTES:
+                read_on.append(threading.current_thread().name)
+            return super().loads_typed(data)
+
+    def step(_: State) -> dict[str, Any]:
+        return {"log": ["x" * 300_000]}
+
+    builder: Any = StateGraph(State)
+    builder.add_node("step", step)
+    builder.add_edge(START, "step")
+    builder.add_edge("step", END)
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, serde=Serde()
+    ) as saver:
+        graph = builder.compile(checkpointer=saver)
+        for _ in range(12):
+            await graph.ainvoke({"log": ["a turn"]}, config("t"))
+
+    for threads in (saved_on, read_on):
+        assert len(threads) > 2
+        assert {name.rsplit("_", 1)[0] for name in threads} == {"opc-codec-large"}
+
+
+@pytest.mark.parametrize("warm", [False, True])
+async def test_a_value_row_without_bytes_is_read_as_before(
+    db: str, ours: AsyncOpenPostgresCheckpointer, warm: bool
+) -> None:
+    """Upstream's column takes NULL. No release writes such a row."""
+    await put_checkpoint(ours, config("t"), "01", ["x" * 5_000])
+    await execute(db, "UPDATE checkpoint_blobs SET type = 'null', blob = NULL")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as fresh:
+        saver = ours if warm else fresh
+        got = await saver.aget_tuple(config("t"))
+        listed = await collect(saver.alist(config("t")))
+    assert got is not None
+    assert [t.checkpoint["channel_values"] for t in (got, *listed)] == [{"m": None}] * 2
 
 
 async def test_a_saver_remembers_a_bounded_number_of_large_conversations(

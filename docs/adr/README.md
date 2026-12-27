@@ -152,3 +152,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0096](0096-a-long-text-is-a-value-of-its-own.md) | A long text is stored as a value of its own | Accepted |
 | [0097](0097-refuse-a-saver-that-was-in-use-before-a-fork.md) | Refuse the async saver in a forked child when it was in use before the fork | Accepted |
 | [0098](0098-a-command-reports-lost-output-itself.md) | A command whose output cannot be written says so and exits with 1 | Accepted |
+| [0101](0101-large-conversations-have-a-codec-thread-of-their-own.md) | Large conversations have a codec thread of their own | Accepted |

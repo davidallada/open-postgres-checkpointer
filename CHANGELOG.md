@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A large conversation no longer holds up the others of its saver. Those of 1 MiB or more are serialized, compressed and
+  read on a second thread. Beside one conversation of 50 MB, the median `put` of a small one took 9.5 ms instead of 36,
+  and its `get_tuple` 3.6 ms instead of 69. A saver without a large conversation starts no second thread and works as
+  before ([ADR-0101](docs/adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)).
+
 ## [1.6.1] - 2026-12-27
 
 ### Changed

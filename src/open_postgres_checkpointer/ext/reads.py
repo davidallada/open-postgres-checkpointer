@@ -11,7 +11,7 @@ from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
-from open_postgres_checkpointer import PatchError, _patch
+from open_postgres_checkpointer import PatchError, _patch, aio
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -214,10 +214,12 @@ async def _read_channel_values(
     on_thread: Callable[
         [Callable[[], dict[str, dict[str, Any]]]],
         Awaitable[dict[str, dict[str, Any]]],
-    ],
+    ]
+    | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Run ``statement``, one of `_ext_sql.CHANNEL_VALUES_*_SQL`, and decode its rows
-    through ``on_thread``. ``params`` are its parameters that pick the checkpoints."""
+    through ``on_thread``, or on the saver's codec thread for a conversation of their size.
+    ``params`` are its parameters that pick the checkpoints."""
 
     async def read(
         held: Mapping[_patch.Key, _patch.Base],
@@ -235,8 +237,15 @@ async def _read_channel_values(
         )
         if not rows:
             return {}
-        return await on_thread(
-            lambda: _decode_channel_values(saver, checkpoint_ns, rows, held)
+        decode = partial(_decode_channel_values, saver, checkpoint_ns, rows, held)
+        if on_thread is not None:
+            return await on_thread(decode)
+        size = sum(base.raw_len for base in held.values()) + sum(
+            _patch.raw_len(r["type"], r["blob"]) for r in rows if r["blob"] is not None
+        )
+        return await saver._on_codec_thread(  # pyright: ignore[reportPrivateUsage]
+            decode,
+            large=size >= aio._LARGE_BYTES,  # pyright: ignore[reportPrivateUsage]
         )
 
     return await read_with_held_bases(saver, thread_ids, checkpoint_ns, channels, read)
@@ -282,8 +291,6 @@ async def aget_channel_values(
         [thread_id],
         configurable.get("checkpoint_ns", ""),
         unique,
-        # beside the puts and reads of small conversations, whatever its own size
-        partial(saver._on_codec_thread, large=True),  # pyright: ignore[reportPrivateUsage]
     )
     return by_thread.get(thread_id, {})
 

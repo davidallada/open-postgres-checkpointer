@@ -723,9 +723,10 @@ query plans:
   so network I/O and concurrent coroutines stay responsive, while confining zstd's short-lived large
   buffers to a **single glibc malloc arena** rather than fragmenting RSS across a multi-thread pool.
 - **A second one, `opc-codec-large`, for large conversations:** a 50 MB conversation keeps a thread busy
-  for tens of milliseconds, and all the others would wait for it. A save or read that handles 1 MiB or
-  more makes its conversation a large one, whose work then runs on this thread, until a read finds it
-  smaller. The thread starts with the first one ([ADR-0101](adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)).
+  for tens of milliseconds, and all the others would wait for it. A checkpoint or `DeltaChannel` history
+  of 1 MiB or more, saved or read, makes its conversation a large one, whose saves then run on this
+  thread, until a read finds the checkpoint smaller. Reads, listings and pending writes go by what they
+  handle themselves. The thread starts at the first job of that size ([ADR-0101](adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)).
 - **Bulk `ext/` reads decode on a worker thread:** `aexport_thread`, `aexport_thread_stream`,
   `aget_latest_tuples`, `aget_latest_channel_values`, `aget_channel_history` and
   `alist_interrupted_threads` decode with

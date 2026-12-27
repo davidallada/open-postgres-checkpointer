@@ -462,7 +462,7 @@ class _CodecState:
     lane: _Lane = field(default_factory=lambda: _Lane("opc-codec"))
     large_lane: _Lane = field(default_factory=lambda: _Lane("opc-codec-large"))
     #: The ``(thread_id, checkpoint_ns)`` of the large conversations, the latest last. A save
-    #: does not know how much it will serialize, but the one before it, or the read, did.
+    #: does not know how much it will serialize, but the one before it, or the run's read, did.
     large: OrderedDict[tuple[str, str], None] = field(default_factory=OrderedDict)
     closed: bool = False
     patching_off: bool = False
@@ -495,8 +495,27 @@ def _value_sizes(
                 yield _patch.raw_len(write[2].decode(), write[3])
         elif r[14] is not None:
             yield _patch.raw_len(r[13], r[14])
-        elif _came_without_bytes(r):
-            yield held[r[11]].raw_len
+        elif _came_without_bytes(r) and (base := held.get(r[11])) is not None:
+            yield base.raw_len
+
+
+def _has_large_checkpoint(rows: Sequence[tuple[Any, ...]]) -> bool:
+    """Whether a page of `alist` has a checkpoint of ``_LARGE_BYTES``: `_ListedPages` lets other
+    jobs go first between two of them, but decodes each one whole."""
+    if sum(_value_sizes(rows, {})) < _LARGE_BYTES:
+        return False
+    sizes = {
+        (r[1], r[2], r[11], r[12]): _patch.raw_len(r[13], r[14])
+        for r in rows
+        if r[0] is None and r[14] is not None
+    }
+    return any(
+        sum(sizes.get((r[1], r[2], *named), 0) for named in r[8] or ())
+        + sum(_patch.raw_len(w[2].decode(), w[3]) for w in r[9] or ())
+        >= _LARGE_BYTES
+        for r in rows
+        if r[0] is not None
+    )
 
 
 def _came_without_bytes(row: tuple[Any, ...]) -> bool:
@@ -2344,10 +2363,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 return []
             self._check_open(check_pool=True)
             page = self._iter_page(rows)
-            # One checkpoint always loads whole, so it counts how large one value is.
-            large = max(_value_sizes(rows, {}), default=0) >= _LARGE_BYTES
             state = self._codec_state
-            lane = state.large_lane if large else state.lane
+            lane = state.large_lane if _has_large_checkpoint(rows) else state.lane
             return await asyncio.wrap_future(lane.listed_pages.decode(page))
 
         def cursor(last_tuple: CheckpointTuple) -> dict[str, Any]:
@@ -2739,9 +2756,12 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             for typ, blob in (("type", "blob"), ("base_type", "base_blob"))
             if row[blob] is not None
         )
+        if large := size >= _LARGE_BYTES:
+            # `aget_tuple` saw none of this, and the run's next snapshot is as large
+            self._codec_state.note_large((thread_id, checkpoint_ns))
         return await self._on_codec_thread(
             lambda: self._load_delta_history(thread_id, checkpoint_ns, channels, rows),
-            large=size >= _LARGE_BYTES,
+            large=large,
         )
 
     def _load_delta_history(
