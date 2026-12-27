@@ -21,17 +21,22 @@ When the saver's serializer is an `EncryptedSerializer`, or a subclass of it, ev
 is stored as a list is: serialized, so encrypted, in `checkpoint_blobs` under the channel's version. The JSON names
 none of them. `None` stays there.
 
-- A save that does not change such a value sends it only when the parent does not have it stored: a parent written
+- A save that does not change such a value sends it only when nothing is stored for its version: a checkpoint written
   before may hold it only in its JSON. The saver remembers for the last 4,096 checkpoints it read or stored which
-  values are, by version, type and `hash`. It reads a parent it does not remember.
+  values are stored, by version, type and `hash`. For what it does not remember it asks the database.
 - They are stored as the serializer gives them, without compression or a patch, which encrypted data does not gain from.
 - An `int` of more than 64 bits, which LangGraph's serializer refuses, is encrypted as JSON text, under the type `json`
   that the serializer still reads. An enum is stored as its text or number, as in the JSON.
 - **A value that was changed under a version that is stored is refused** with a `CheckpointerError`, and nothing of the
   checkpoint is stored. So is a value whose channel has no version: no reader would find it. LangGraph gives every
-  value a version, and every change a new one.
+  value a version, and every change a new one. A put that names the version as new, though it is stored, is only found
+  out afterwards: the error then says that the checkpoint is stored and the channel keeps the value it had.
 - Where a checkpoint's JSON has a value beside a stored number or boolean, a read takes the JSON's, as ADR-0096 does
   for text. A thread's older checkpoints so keep the value they were given.
+- **A value that such a checkpoint has only in its JSON, while another is stored for the version, stays in the JSON** of
+  the checkpoints that follow it, until the channel changes. A version has one row, so the value could only be lost, or
+  the run be refused. It takes a thread from before this release, in which a script changed one checkpoint's value and
+  not its version: with this release, or a text of 1,024 characters or more with an earlier one.
 
 ## Alternatives considered
 
@@ -43,7 +48,8 @@ none of them. `None` stays there.
   to be an `EncryptedSerializer`, whose cipher you can write yourself.
 - **Send every value at each save**, and let the database skip those it has — rejected: it encrypts them all each time,
   and a value changed under its version is lost without an error.
-- **Keep a value changed under its version in the JSON**, as ADR-0096 does — rejected: it would be readable.
+- **Keep every value changed under its version in the JSON**, as ADR-0096 does — rejected: a value that was not
+  readable before would be.
 
 ## Consequences
 
@@ -52,14 +58,17 @@ none of them. `None` stays there.
 - Thread IDs, namespaces, channel names, versions and metadata stay readable. Put nothing private into them.
 - Upstream reads these values, from a full-copies saver or after `rehydrate`, and so does every release of ours. When
   one of them saves the thread again, it stores them readable again.
-- A save has one more row for each such channel that changed. The first save on a parent the saver has not read costs a
-  read; LangGraph reads the parent anyway.
+- A save has one more row for each such channel that changed. The first save on a parent the saver has not read, or that
+  an earlier release wrote, costs a query. So does one that sends a version again, as a retry does.
 - SQL that reads such a value from `checkpoint -> 'channel_values'` no longer finds it. `aget_channel_values` returns it.
 - **With such a serializer, a script that changes a text or number in a stored checkpoint has to give the channel a new
   version.** ADR-0096 lets it keep the version. A channel of your own that returns another value when it is loaded than
-  the one it saved is refused too. So is the next run on a thread whose text was changed that way under an earlier
-  release, until `graph.update_state` has set the text once. The change goes unnoticed only where the saver has neither
-  read nor stored the checkpoint that is saved again, and its parent has another version: the first value then stays.
+  the one it saved is refused too.
+- In a checkpoint of an earlier release such a change is accepted once, since nothing is stored for the version yet, and
+  is encrypted. The thread's other checkpoints keep theirs.
+- While servers of an earlier release still run, a number or short text that this one stored can be changed under its
+  version by a script on the earlier one, which puts it into the JSON. That release then reads the stored value, and
+  this one the changed one. Change such values only when every server runs the same release.
 
 ## References
 

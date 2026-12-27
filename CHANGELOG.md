@@ -22,7 +22,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the thread already held it. **Rows stored before stay readable until you delete or prune them.** SQL of your own that
   reads such a value from `checkpoint -> 'channel_values'` no longer finds it there; `aget_channel_values` returns it.
 - With that serializer, a save is refused with a `CheckpointerError` when such a value has no version, or was changed
-  without a new one, as a script may do in a stored checkpoint. `graph.update_state` gives it one
+  without a new one, as a script may do in a stored checkpoint. `graph.update_state` gives it one. A long text that a
+  script changed that way under 1.6.x stays readable until the channel is set again
   ([ADR-0100](docs/adr/0100-encrypt-every-channel-value.md)).
 
 ### Fixed
@@ -36,7 +37,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `DeltaChannel` keeps its whole history when a parent has a higher ID than its child, as a host whose clock is behind
   leaves one. The history ended there without an error, and a prune then deleted the rest
   ([langgraph#10250](https://github.com/langchain-ai/langgraph/issues/10250)). `ext.aget_channel_history` goes on there
-  too; a fork at such a checkpoint still ends there. `langgraph-checkpoint-postgres` still does all three
+  too, also in pages; a fork at such a checkpoint still ends there. `langgraph-checkpoint-postgres` still does all three
   ([ADR-0099](docs/adr/0099-repeated-saves-follow-the-in-memory-saver.md)).
 
 ## [1.6.1] - 2026-12-27

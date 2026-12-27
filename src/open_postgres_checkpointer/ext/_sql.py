@@ -557,8 +557,9 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
 
     ``needed`` holds what the wanted entries are read from: the hops from the newest of
     them back to the oldest, then on to the nearest hop that holds a value to replay from.
-    The wanted entries are the newest ``%(limit)s`` (all when NULL) whose checkpoint id is
-    below ``%(before)s`` (any when NULL), as ``alist``'s ``before`` reads.
+    The wanted entries are the first ``%(limit)s`` (all when NULL) that come after the
+    checkpoint ``%(before)s`` in the walk (any when NULL). When the walk does not pass it, they
+    are those whose checkpoint id is below it, as ``alist``'s ``before`` reads.
     """
     # Whether hop `s` holds a value a DeltaChannel can replay from. OFFSET 0: a primary-key
     # probe per hop, never a hash of the channel's blobs.
@@ -636,7 +637,11 @@ wanted AS MATERIALIZED (
         OFFSET 0
     ) s
     WHERE s.version IS NOT NULL AND s.version IS DISTINCT FROM s.parent_version
-      AND (%(before)s::text IS NULL OR s.checkpoint_id < %(before)s::text)
+      -- by place in the walk, which can pass a parent newer than its child
+      AND coalesce(
+          s.depth > (SELECT depth FROM chain WHERE checkpoint_id = %(before)s::text),
+          s.checkpoint_id < %(before)s::text,
+          TRUE)
       AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
            OR s.has_inline OR {has_value})
     LIMIT least(%(limit)s::numeric, 9223372036854775807)::bigint  -- takes any int, or NULL

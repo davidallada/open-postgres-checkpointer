@@ -648,6 +648,26 @@ wanted AS (
 )"""  # noqa: S608 -- interpolates only this function's fixed fragments
 
 
+# The values stored under the given versions of a namespace's channels, and their bases.
+STORED_VALUES_SQL: LiteralString = f"""
+WITH keys AS MATERIALIZED (
+    SELECT %(thread_id)s::text AS thread_id, %(checkpoint_ns)s::text AS checkpoint_ns,
+           k.channel, k.version
+    FROM unnest(%(channels)s::text[], %(versions)s::text[]) AS k(channel, version)
+),
+{_with_bases(skip=False)}
+SELECT bl.channel, bl.version, bl.type, bl.blob, k.base_version
+FROM wanted k
+-- a primary-key probe per key, as in `_read_sql`
+CROSS JOIN LATERAL (
+    SELECT channel, version, type, blob FROM checkpoint_blobs
+    WHERE thread_id = k.thread_id AND checkpoint_ns = k.checkpoint_ns
+      AND channel = k.channel AND version = k.version
+    LIMIT 1
+) bl
+"""  # noqa: S608 -- interpolates only this module's fixed fragments
+
+
 def _read_sql(page: LiteralString, *, skip: bool = False) -> LiteralString:
     """The statement `select_sql` describes, over the checkpoint rows ``page`` selects.
 

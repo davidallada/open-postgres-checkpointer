@@ -370,6 +370,38 @@ async def test_history_goes_on_past_an_ancestor_newer_than_the_target(
     assert [e.value for e in entries] == ["b", "a", "c"]
 
 
+@pytest.mark.parametrize("size", [1, 2, 3, 4])
+@pytest.mark.parametrize("latest", [False, True], ids=["checkpoint", "thread"])
+async def test_pages_join_into_a_history_with_a_newer_ancestor(
+    saver: AsyncOpenPostgresCheckpointer, size: int, latest: bool
+) -> None:
+    """The next page starts after the last entry, whose id can be the higher one."""
+    parent = None
+    for i in ("01", "02", "06", "04", "05", "08", "07"):
+        await put_values(saver, "t", i, {"tag": i}, versions={"tag": i}, parent=parent)
+        parent = i
+    start = config("t") if latest else config("t", "07")
+    whole = [e.value async for e in aget_channel_history(saver, start, "tag")]
+
+    paged: list[Any] = []
+    before = None
+    for _ in range(10):
+        page = [
+            e
+            async for e in aget_channel_history(
+                saver, start, "tag", before=before, limit=size
+            )
+        ]
+        paged += [e.value for e in page]
+        if len(page) < size:
+            break
+        before = page[-1].config
+
+    chain = ["07", "08", "05", "04", "06", "02", "01"]
+    assert whole == (chain[1:] if latest else chain)
+    assert paged == whole
+
+
 async def test_history_reads_each_checkpoint_of_a_loop_once(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:

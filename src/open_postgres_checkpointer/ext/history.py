@@ -310,8 +310,9 @@ async def aget_channel_history(
         channel: Name of the channel whose history to read.
         channel_spec: Optional channel prototype (`ChannelProtocol`, e.g.
             `graph.channels[channel]`), required when `channel` is a `DeltaChannel`.
-        before: Yield only entries whose checkpoint is older than this config's
-            `checkpoint_id`, as `alist`'s `before` does. When `config` names no
+        before: Yield only entries that come after this config's `checkpoint_id` in the
+            history. When the history does not pass it, those whose checkpoint is older, as
+            `alist`'s `before` does. When `config` names no
             `checkpoint_id` and this checkpoint exists, the walk starts at it and not at the
             latest one, so for a checkpoint on an abandoned branch you get that branch's
             older entries.

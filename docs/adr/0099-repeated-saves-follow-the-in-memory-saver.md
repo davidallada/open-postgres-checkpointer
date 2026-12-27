@@ -34,8 +34,11 @@ All four were open upstream on 2026-12-27.
 - A fork, with or without its history, and a rewind still end their walk at a parent newer than its start. A thread's
   latest checkpoint is the one with the highest ID: in a fork that would be this parent and not the fork point, and a
   rewind deletes it. So in a fork at such a checkpoint a `DeltaChannel` holds only the updates since that parent, where
-  its source now has them all. A rewind that would cut one off is refused with an error, as before. `acopy_thread`
-  copies the whole thread.
+  its source now has them all. A rewind that would cut off its own checkpoint is refused with an error, as before. One
+  on another branch, that is older than the rewind's but has a deleted parent, stays, and its history ends there.
+  `acopy_thread` copies the whole thread.
+- Pages of `ext.aget_channel_history` follow the walk: `before` names the entry that a page starts after. By ID, as
+  before, pages would repeat or leave out entries around a parent with the higher one.
 
 ## Alternatives considered
 

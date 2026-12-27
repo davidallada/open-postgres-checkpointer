@@ -21,7 +21,7 @@ import sys
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypeGuard, cast
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -530,14 +530,15 @@ ScalarId = tuple[str, type, int]
 _SCALARS_HELD: Final = 4096
 
 
-def is_scalar(value: object) -> bool:
+def is_scalar(value: object) -> TypeGuard[str | float]:
     """Whether ``value`` is a text, number or boolean, as JSON gives one back."""
     return type(value) in {str, int, float, bool}
 
 
 def scalar_id(version: str, value: str | float) -> ScalarId:
-    """``True``, ``1`` and ``1.0`` are equal and have one `hash`, so the type counts too."""
-    return version, type(value), hash(value)
+    """``True``, ``1`` and ``1.0`` are equal and have one `hash`, so the type counts too. So
+    have ``-1`` and ``-2``, but not their texts."""
+    return version, type(value), hash(value if isinstance(value, str) else repr(value))
 
 
 @dataclass(frozen=True, slots=True)
