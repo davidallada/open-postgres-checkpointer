@@ -9,7 +9,7 @@ import os
 import re
 import sys
 from contextlib import contextmanager, suppress
-from io import TextIOWrapper
+from io import RawIOBase, TextIOWrapper
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
@@ -177,11 +177,21 @@ def format_bytes(n: int) -> str:
     return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
 
 
-def escape_stdout() -> None:
+def prepare_stdout() -> None:
     """Print a character stdout's encoding lacks as an escape. The error would otherwise
     come after the command's work is committed, and exit as if it had failed."""
     if isinstance(sys.stdout, TextIOWrapper):
         stdout = cast("TextIOWrapper", sys.stdout)
+        if isinstance(stdout.buffer, RawIOBase):
+            # PYTHONUNBUFFERED. Python would not notice a write that a full disk cut short.
+            sys.stdout = stdout = open(  # noqa: SIM115 -- the descriptor, left open
+                stdout.fileno(),
+                "w",
+                buffering=1,
+                encoding=stdout.encoding,
+                errors=stdout.errors,
+                closefd=False,
+            )
         if stdout.errors == "strict":
             stdout.reconfigure(errors="backslashreplace")
 
@@ -194,14 +204,27 @@ def is_closed_pipe(e: OSError) -> bool:
     )
 
 
+def _give_up(e: OSError) -> None:
+    """Report the output that ``e`` lost, such as to a full disk, and drop what is left of it.
+    Python would try again at exit, and exit with 120. Nobody reads a closed pipe."""
+    if not is_closed_pipe(e):
+        with suppress(OSError):
+            sys.stderr.write(f"the output could not be written: {e}\n")
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            stream.flush()
+        except OSError:
+            with suppress(OSError), Path(os.devnull).open("wb") as null:
+                os.dup2(null.fileno(), stream.fileno())
+
+
 @contextmanager
-def ignore_closed_pipe() -> Generator[None]:
+def keep_exit_code() -> Generator[None]:
     """For a message whose loss must not change the exit code."""
     try:
         yield
     except OSError as e:
-        if not is_closed_pipe(e):
-            raise
+        _give_up(e)
 
 
 @contextmanager
@@ -238,27 +261,26 @@ def exit_on_error(command: str, *, interrupted: str = "interrupted") -> Generato
 @contextmanager
 def quiet_on_closed_pipe() -> Generator[None]:
     """End a command whose reader has gone, as with ``| head -1``, without a traceback, and
-    with ``CLOSED_PIPE`` in place of 0. An exit code of its own stays."""
+    with ``CLOSED_PIPE`` in place of 0. One whose output is lost for another reason, such as
+    a full disk, says so and ends with 1. An exit code of its own stays."""
     code: str | int | None = None
     try:
         yield
     except SystemExit as e:
         code = e.code
     except OSError as e:
-        if not is_closed_pipe(e):
-            raise
-        # with a context, it was reporting that error
-        interrupted = isinstance(e.__context__, KeyboardInterrupt)
-        code = 130 if interrupted else 1 if e.__context__ else CLOSED_PIPE
+        # from a write: `exit_on_error` has ended the command on any other
+        _give_up(e)
+        if e.__context__:  # it was reporting that error
+            code = 130 if isinstance(e.__context__, KeyboardInterrupt) else 1
+        else:
+            code = CLOSED_PIPE if is_closed_pipe(e) else 1
     for stream in filter(None, (sys.stdout, sys.stderr)):
         try:
             stream.flush()
         except OSError as e:
-            if not is_closed_pipe(e):
-                continue  # such as a full disk: Python's to report at exit
-            code = code or CLOSED_PIPE
-            # else Python tries again at exit, reports the error and exits with 120
-            with suppress(OSError), Path(os.devnull).open("wb") as null:
-                os.dup2(null.fileno(), stream.fileno())
+            _give_up(e)
+            # said here, as this flush may have dropped the text: Python would exit with 0
+            code = code or (CLOSED_PIPE if is_closed_pipe(e) else 1)
     if code is not None:
         sys.exit(code)

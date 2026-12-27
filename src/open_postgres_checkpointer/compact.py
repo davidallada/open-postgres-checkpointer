@@ -824,7 +824,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         except ValueError as e:
             parser.error(str(e))
 
-    _console.escape_stdout()
+    _console.prepare_stdout()
     with _console.exit_on_error(
         "compact",
         interrupted="interrupted; every committed batch stays readable, "

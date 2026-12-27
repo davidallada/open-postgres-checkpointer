@@ -1526,7 +1526,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args, parser, "max_threads", "max_bytes", "active_threads"
     )
 
-    _console.escape_stdout()
+    _console.prepare_stdout()
     with _console.exit_on_error("calibrate"):
         _console.check_conninfo(args.conninfo)
         report = calibrate_sync(
