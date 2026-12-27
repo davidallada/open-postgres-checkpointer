@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import gzip
 import json
 import struct
@@ -20,7 +19,7 @@ from collections.abc import AsyncIterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from itertools import groupby
 from typing import (
     TYPE_CHECKING,
@@ -119,19 +118,21 @@ def _b64_decode(data: Any, field: str) -> bytes:
         raise ValueError(msg)
     try:
         return base64.b64decode(data.encode("ascii"), validate=True)
-    except (ValueError, binascii.Error) as e:
+    except ValueError as e:
         msg = f"export bundle field {field!r} is not valid base64"
         raise ValueError(msg) from e
 
 
-def _require_str(value: Any, field: str) -> str:
+def _require_str(d: Mapping[str, Any], field: str) -> str:
+    value = d.get(field)
     if not isinstance(value, str):
         msg = f"export bundle field {field!r} must be a string"
         raise ValueError(msg)
     return value
 
 
-def _require_opt_str(value: Any, field: str) -> str | None:
+def _require_opt_str(d: Mapping[str, Any], field: str) -> str | None:
+    value = d.get(field)
     if value is None or isinstance(value, str):
         return value
     msg = f"export bundle field {field!r} must be a string or null"
@@ -149,46 +150,16 @@ def _require_dict(value: Any, field: str) -> dict[str, Any]:
 # holds them as base64, version 2 beside the fields.
 
 
-def _checkpoint_fields(c: ExportedCheckpoint) -> dict[str, Any]:
-    return {
-        "checkpoint_ns": c.checkpoint_ns,
-        "checkpoint_id": c.checkpoint_id,
-        "parent_checkpoint_id": c.parent_checkpoint_id,
-        "type": c.type,
-        "checkpoint": c.checkpoint,
-        "metadata": c.metadata,
-    }
-
-
-def _blob_fields(b: ExportedBlob) -> dict[str, Any]:
-    return {
-        "checkpoint_ns": b.checkpoint_ns,
-        "channel": b.channel,
-        "version": b.version,
-        "type": b.type,
-    }
-
-
-def _write_fields(w: ExportedWrite) -> dict[str, Any]:
-    return {
-        "checkpoint_ns": w.checkpoint_ns,
-        "checkpoint_id": w.checkpoint_id,
-        "task_id": w.task_id,
-        "task_path": w.task_path,
-        "idx": w.idx,
-        "channel": w.channel,
-        "type": w.type,
-    }
+def _fields(row: _ExportedRow) -> dict[str, Any]:
+    return {f.name: getattr(row, f.name) for f in fields(row) if f.name != "blob"}
 
 
 def _parse_checkpoint(d: Mapping[str, Any]) -> ExportedCheckpoint:
     return ExportedCheckpoint(
-        checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
-        checkpoint_id=_require_str(d.get("checkpoint_id"), "checkpoint_id"),
-        parent_checkpoint_id=_require_opt_str(
-            d.get("parent_checkpoint_id"), "parent_checkpoint_id"
-        ),
-        type=_require_opt_str(d.get("type"), "type"),
+        checkpoint_ns=_require_str(d, "checkpoint_ns"),
+        checkpoint_id=_require_str(d, "checkpoint_id"),
+        parent_checkpoint_id=_require_opt_str(d, "parent_checkpoint_id"),
+        type=_require_opt_str(d, "type"),
         checkpoint=_require_dict(d.get("checkpoint"), "checkpoint"),
         metadata=_require_dict(d.get("metadata"), "metadata"),
     )
@@ -196,10 +167,10 @@ def _parse_checkpoint(d: Mapping[str, Any]) -> ExportedCheckpoint:
 
 def _parse_blob(d: Mapping[str, Any], blob: bytes | None) -> ExportedBlob:
     return ExportedBlob(
-        checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
-        channel=_require_str(d.get("channel"), "channel"),
-        version=_require_str(d.get("version"), "version"),
-        type=_require_str(d.get("type"), "type"),
+        checkpoint_ns=_require_str(d, "checkpoint_ns"),
+        channel=_require_str(d, "channel"),
+        version=_require_str(d, "version"),
+        type=_require_str(d, "type"),
         blob=blob,
     )
 
@@ -210,13 +181,13 @@ def _parse_write(d: Mapping[str, Any], blob: bytes) -> ExportedWrite:
         msg = "export bundle field 'writes[].idx' must be an int"
         raise ValueError(msg)
     return ExportedWrite(
-        checkpoint_ns=_require_str(d.get("checkpoint_ns"), "checkpoint_ns"),
-        checkpoint_id=_require_str(d.get("checkpoint_id"), "checkpoint_id"),
-        task_id=_require_str(d.get("task_id"), "task_id"),
-        task_path=_require_str(d.get("task_path"), "task_path"),
+        checkpoint_ns=_require_str(d, "checkpoint_ns"),
+        checkpoint_id=_require_str(d, "checkpoint_id"),
+        task_id=_require_str(d, "task_id"),
+        task_path=_require_str(d, "task_path"),
         idx=idx,
-        channel=_require_str(d.get("channel"), "channel"),
-        type=_require_opt_str(d.get("type"), "type"),
+        channel=_require_str(d, "channel"),
+        type=_require_opt_str(d, "type"),
         blob=blob,
     )
 
@@ -247,12 +218,10 @@ class ThreadExport:
         payload = {
             "format_version": self.format_version,
             "thread_id": self.thread_id,
-            "checkpoints": [_checkpoint_fields(c) for c in self.checkpoints],
-            "blobs": [
-                {**_blob_fields(b), "blob": _b64_encode(b.blob)} for b in self.blobs
-            ],
+            "checkpoints": [_fields(c) for c in self.checkpoints],
+            "blobs": [{**_fields(b), "blob": _b64_encode(b.blob)} for b in self.blobs],
             "writes": [
-                {**_write_fields(w), "blob": _b64_encode(w.blob)} for w in self.writes
+                {**_fields(w), "blob": _b64_encode(w.blob)} for w in self.writes
             ],
         }
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -283,7 +252,7 @@ class ThreadExport:
                 + f"expected {EXPORT_FORMAT_VERSION}"
             )
             raise ValueError(msg)
-        thread_id = _require_str(obj.get("thread_id"), "thread_id")
+        thread_id = _require_str(obj, "thread_id")
         raw_cps = obj.get("checkpoints")
         raw_blobs = obj.get("blobs")
         raw_writes = obj.get("writes")
@@ -323,21 +292,9 @@ class ThreadExport:
         )
 
 
-def _checkpoint_row(row: DictRow) -> ExportedCheckpoint:
-    return ExportedCheckpoint(
-        checkpoint_ns=row["checkpoint_ns"],
-        checkpoint_id=row["checkpoint_id"],
-        parent_checkpoint_id=row["parent_checkpoint_id"],
-        type=row["type"],
-        checkpoint=row["checkpoint"],
-        metadata=row["metadata"],
-    )
-
-
 def _write_row(thread_id: str, row: DictRow) -> ExportedWrite:
     """One pending write, decompressed when this saver stored it compressed."""
     typ: str | None = row["type"]
-    blob: bytes = row["blob"]
     if typ is not None and typ.startswith(_patch.OUR_PREFIX):
         where = (
             f"pending write (thread_id={thread_id!r}, "
@@ -345,17 +302,9 @@ def _write_row(thread_id: str, row: DictRow) -> ExportedWrite:
             + f"checkpoint_id={row['checkpoint_id']!r}, "
             + f"task_id={row['task_id']!r}, idx={row['idx']!r})"
         )
-        typ, blob = _patch.decode(typ, blob, None, where)
-    return ExportedWrite(
-        checkpoint_ns=row["checkpoint_ns"],
-        checkpoint_id=row["checkpoint_id"],
-        task_id=row["task_id"],
-        task_path=row["task_path"],
-        idx=row["idx"],
-        channel=row["channel"],
-        type=typ,
-        blob=blob,
-    )
+        typ, blob = _patch.decode(typ, row["blob"], None, where)
+        row = {**row, "type": typ, "blob": blob}
+    return ExportedWrite(**row)
 
 
 def _plain_blobs(
@@ -426,7 +375,7 @@ def _build_export(
     return ThreadExport(
         format_version=EXPORT_FORMAT_VERSION,
         thread_id=thread_id,
-        checkpoints=tuple(map(_checkpoint_row, cp_rows)),
+        checkpoints=tuple(ExportedCheckpoint(**r) for r in cp_rows),
         blobs=tuple(_plain_blobs(thread_id, blob_rows, stored)),
         writes=tuple(_write_row(thread_id, r) for r in write_rows),
     )
@@ -790,15 +739,15 @@ class _StreamWriter:
     def _row(self, row: _ExportedRow) -> bytes:
         if isinstance(row, ExportedCheckpoint):
             self._counts["checkpoints"] += 1
-            return self._record({"kind": "checkpoint", **_checkpoint_fields(row)})
+            return self._record({"kind": "checkpoint", **_fields(row)})
         if isinstance(row, ExportedBlob):
             self._counts["blobs"] += 1
-            fields = {"kind": "blob", **_blob_fields(row)}
+            kind = "blob"
         else:
             self._counts["writes"] += 1
-            fields = {"kind": "write", **_write_fields(row)}
+            kind = "write"
         size = None if row.blob is None else len(row.blob)
-        return self._record({**fields, "size": size}, row.blob)
+        return self._record({"kind": kind, **_fields(row), "size": size}, row.blob)
 
     def feed(self, rows: Iterator[_ExportedRow]) -> tuple[bytes, bool]:
         """The next batch of ``rows``, compressed, and whether ``rows`` may hold more. A
@@ -861,7 +810,7 @@ def _plain_checkpoints(
     _batch: Sequence[DictRow],
     rows: Mapping[tuple[Any, ...], DictRow],
 ) -> Iterator[ExportedCheckpoint]:
-    return map(_checkpoint_row, rows.values())
+    return (ExportedCheckpoint(**r) for r in rows.values())
 
 
 def _plain_writes(
@@ -1178,7 +1127,7 @@ class _StreamReader:
                     + f"expected {_STREAM_FORMAT_VERSION}"
                 )
                 raise ValueError(msg)
-            self._thread_id = _require_str(header.get("thread_id"), "thread_id")
+            self._thread_id = _require_str(header, "thread_id")
         elif kind == "checkpoint":
             checkpoint = _parse_checkpoint(header)
             _check_checkpoint(checkpoint)
