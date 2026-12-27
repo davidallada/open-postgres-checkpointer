@@ -1204,7 +1204,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="delete idle threads older than a duration",
         description=(
             "Delete whole threads untouched for at least --older-than on the "
-            + "database's clock, in bounded batches."
+            + "database's clock, in bounded batches. A thread that the application gave a "
+            + "period of its own (ext.aset_expiry) goes by that one instead."
         ),
     )
     _add_common_args(sweep_parser, json_help="emit the sweep summary as JSON")
@@ -1416,7 +1417,8 @@ def _add_archive_parser(subparsers: _Subparsers) -> None:
             "Write every thread untouched for at least --older-than on the database's "
             + "clock to its own bundle (format version 2) in --output-dir, then delete the "
             + "thread, once the file is on disk and only if nothing was written to the "
-            + "thread since. 'opc sweep --dry-run' counts the idle threads first."
+            + "thread since. A thread with a period of its own goes by that one, as for "
+            + "'opc sweep', whose --dry-run counts the idle threads first."
         ),
     )
     _add_common_args(archive_parser, json_help="emit the archive summary as JSON")
@@ -1454,8 +1456,8 @@ def _add_thin_parser(subparsers: _Subparsers) -> None:
         description=(
             "Prune every thread untouched for at least --older-than on the database's "
             + "clock down to its latest --keep-last checkpoints per namespace, the latest "
-            + "of each run, and what those read. There is no dry run: the command deletes "
-            + "history as soon as it runs."
+            + "of each run, and what those read. A thread's own expiry period plays no part. "
+            + "There is no dry run: the command deletes history as soon as it runs."
         ),
     )
     _add_common_args(thin_parser, json_help="emit the thinning summary as JSON")

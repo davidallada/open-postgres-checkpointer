@@ -3,7 +3,7 @@
 All functions here take an existing
 [`AsyncOpenPostgresCheckpointer`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer]
 or [`OpenPostgresCheckpointer`][open_postgres_checkpointer.OpenPostgresCheckpointer] and
-run on the saver's existing tables and indexes with no additional schema changes
+run on the tables and indexes the saver's `setup()` makes
 ([ADR-0044](adr/0044-ext-module.md)).
 """
 
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
         get_checkpoint_at,
     )
     from open_postgres_checkpointer.ext.digest import athread_digest, thread_digest
+    from open_postgres_checkpointer.ext.expiry import aset_expiry, set_expiry
     from open_postgres_checkpointer.ext.fork import afork_thread, fork_thread
     from open_postgres_checkpointer.ext.heads import (
         SeedReport,
@@ -175,6 +176,7 @@ _EXPORTS: dict[str, str] = {
     "alist_checkpoints": "timeline",
     "alist_steps": "steps",
     "aseed_thread_heads": "heads",
+    "aset_expiry": "expiry",
     "arewind_thread": "rewind",
     "alist_interrupted_threads": "interrupts",
     "AgeSweepReport": "age",
@@ -204,6 +206,7 @@ _EXPORTS: dict[str, str] = {
     "list_checkpoints": "timeline",
     "list_steps": "steps",
     "seed_thread_heads": "heads",
+    "set_expiry": "expiry",
     "rewind_thread": "rewind",
     "list_interrupted_threads": "interrupts",
     "prune_older_than": "age",
@@ -266,6 +269,7 @@ __all__ = [
     "archive_expired",
     "arewind_thread",
     "aseed_thread_heads",
+    "aset_expiry",
     "asweep_older_than",
     "asweep_thin",
     "athread_digest",
@@ -292,6 +296,7 @@ __all__ = [
     "prune_older_than",
     "rewind_thread",
     "seed_thread_heads",
+    "set_expiry",
     "sweep_older_than",
     "sweep_thin",
     "thread_digest",

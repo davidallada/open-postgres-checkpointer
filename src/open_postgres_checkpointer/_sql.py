@@ -407,7 +407,7 @@ copied_patches AS (
     FROM {patches} WHERE {where} AND (SELECT go FROM go)
 ),
 -- a new generation, so no token read from an earlier thread of this id matches; replaces
--- a row upstream's delete_thread left behind
+-- a row upstream's delete_thread left behind, with that thread's own expiry period
 copied_head AS (
     INSERT INTO opc_thread_head (thread_id, head_id, seq)
     SELECT %(target)s,
@@ -417,7 +417,7 @@ copied_head AS (
        OR EXISTS (SELECT 1 FROM copied_writes)
     ON CONFLICT (thread_id) DO UPDATE
     SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq,
-        claim_id = NULL, claim_seq = NULL, touched_at = now()
+        claim_id = NULL, claim_seq = NULL, touched_at = now(), idle_for = NULL
 )"""  # noqa: S608 -- interpolates only callers' fixed fragments
 
 
@@ -1139,17 +1139,20 @@ def one_more(max_threads: int) -> int:
 # The time elapsed is compared, as `now() - idle_for` counts a day as a calendar day of the
 # session's time zone, which has 23 or 25 hours when its clocks change. A thread pinned by
 # hand at `infinity` is never idle; without the nullif, Postgres 16 cannot subtract it.
+# The column `idle_for` is the thread's own period (`ext.aset_expiry`), which goes before the
+# call's.
 # `left_alone`: threads an earlier pass of the same run could not delete, so none is tried
 # twice. Empty from `asweep_expired`.
 _IDLE_THREADS: LiteralString = """SELECT thread_id, seq, head_id, touched_at FROM opc_thread_head
-    WHERE now() - nullif(touched_at, 'infinity') > %(idle_for)s
+    WHERE now() - nullif(touched_at, 'infinity') > coalesce(idle_for, %(idle_for)s)
       AND thread_id <> ALL (%(left_alone)s::text[])
     ORDER BY touched_at"""
 
 
 def _sweep_candidates_sql(idle: LiteralString) -> LiteralString:
-    """The threads no root put or fenced root write of ours touched for `idle_for`, oldest
-    first, one more than a pass takes so the caller learns whether more are waiting.
+    """The threads no root put or fenced root write of ours touched for their own period, or
+    else `idle_for`, oldest first, one more than a pass takes so the caller learns whether more
+    are waiting.
 
     `has_newer_root` is computed only when `%(dry_run)s` is true (CASE guarantees
     short-circuiting so real sweeps pay no extra `checkpoints` probes and still decide in
@@ -1192,11 +1195,12 @@ SWEEP_CANDIDATES_MATCHING_SQL = _sweep_candidates_sql(f"""SELECT i.* FROM (
 # re-created by writes can come back at the candidate's generation. Its new row's touch
 # time is never the old one's. Returns a row if it locked one. Every writer of ours
 # needs this row (a put's head move, a write's or subgraph put's FOR KEY SHARE), so none
-# commits until the transaction ends.
+# commits until the transaction ends. A period of its own that the thread got or lost since
+# the pick changes neither of the two, so the row is judged by the one it has now.
 SWEEP_LOCK_SQL: LiteralString = """
 SELECT 1 FROM opc_thread_head
 WHERE thread_id = %(thread_id)s AND seq = %(seq)s AND touched_at = %(touched_at)s
-  AND now() - touched_at > %(idle_for)s
+  AND now() - touched_at > coalesce(idle_for, %(idle_for)s)
 FOR UPDATE SKIP LOCKED
 """
 

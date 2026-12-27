@@ -12,6 +12,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transaction of yours, `adelete_thread`, `acopy_thread`, `ext.afork_thread` and saves commit or roll back with your own
   rows. Such a saver shares the first one's threads and base cache, so one for each run or request costs next to nothing
   ([ADR-0102](docs/adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
+- `ext.aset_expiry(saver, thread_ids, idle_for)` (sync: `set_expiry`) gives threads an expiry period of their own.
+  `asweep_expired`, `ext.aarchive_expired`, `opc sweep` and `opc archive` go by it instead of the one they are called
+  with. `timedelta.max` keeps a thread for good, and `None` takes its period away. **This release adds a migration**
+  (10, a column of `opc_thread_head`): run `setup()` once before you replace the replicas. Earlier releases then refuse
+  the database when they start; [Going back to an earlier release](docs/rollback.md#going-back-to-an-earlier-release)
+  has the steps. Set the first period once every process of the application and every sweep job runs this release
+  ([ADR-0106](docs/adr/0106-a-thread-with-its-own-expiry-period.md)).
 
 ### Changed
 

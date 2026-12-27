@@ -57,7 +57,8 @@ CREATE TABLE opc_thread_head (
     seq        bigint NOT NULL,     -- generation: nextval on every head move or write claim; 0 = not ours yet
     touched_at timestamptz NOT NULL DEFAULT now(),
     claim_id   text,                -- read_id of the run holding the claim (ADR-0047, migration 9)
-    claim_seq  bigint               -- the claim's generation: negative from a write, positive from a put
+    claim_seq  bigint,              -- the claim's generation: negative from a write, positive from a put
+    idle_for   interval             -- the thread's own expiry period, NULL for the sweep call's (ADR-0106, migration 10)
 ) WITH (fillfactor = 70);
 ```
 
@@ -254,6 +255,11 @@ A thread expires as a whole when no root namespace put or fenced root write of o
 checkpoint ids are client uuid6 and `copy_thread` keeps them, so a fresh copy would look old (U8,
 premortem item 3). Expiry has a writer by construction (every put), which an earlier design lacked. An explicit per-thread `expires_at` is the alternative (decision D3).
 
+Since 2026-12-27 a thread can have a period of its own in the column `idle_for`, which goes before the
+call's wherever this section says `idle_for`
+([ADR-0106](../adr/0106-a-thread-with-its-own-expiry-period.md)). Setting it changes neither
+`touched_at` nor `seq`; `acopy_thread`, a fork and an import clear it on a row they replace.
+
 Who writes `touched_at`:
 
 | Writer | How |
@@ -281,7 +287,7 @@ The application calls it (on a schedule of its choosing); the saver starts no ta
    and returns counts from that flag, and a real sweep ignores it and decides in step 2.
 2. For each candidate, one transaction of two statements (the E2 `SWEEP_ONE` prototype, split
    2026-11-18, below): lock the row `FOR UPDATE SKIP LOCKED` where `seq` is still the chosen one
-   and it is still idle; then, in a snapshot taken after the lock, **confirm against `checkpoints`
+   and it is still idle by the period it has now; then, in a snapshot taken after the lock, **confirm against `checkpoints`
    that no root checkpoint newer than `head_id` exists** and delete the row and every row of the
    thread in all four upstream tables (patch side rows cascade). The thread goes whole, in one
    statement, as `adelete_thread` deletes it. When a newer root checkpoint does exist, that
@@ -547,6 +553,9 @@ under `async` durability documented, `durability="sync"` named as the way to sto
 - (b) Explicit `expires_at` per thread with a setter. Pro: per-thread or per-tenant retention. Con:
   dead without a caller; a second column and API.
 - (c) Both, `expires_at` overriding inactivity. Con: both costs; add when a caller asks.
+
+Added on 2026-12-27 as a period instead of a date, so that a put need not move it
+([ADR-0106](../adr/0106-a-thread-with-its-own-expiry-period.md)).
 
 **D4 — Threads with no head row (written only by upstream).**
 

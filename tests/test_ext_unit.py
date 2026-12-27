@@ -110,6 +110,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "alist_checkpoints",
         "alist_steps",
         "aseed_thread_heads",
+        "aset_expiry",
         "archive_expired",
         "arewind_thread",
         "alist_interrupted_threads",
@@ -137,6 +138,7 @@ def test_ext_exports_every_name_and_none_from_top_level() -> None:
         "list_checkpoints",
         "list_steps",
         "seed_thread_heads",
+        "set_expiry",
         "rewind_thread",
         "list_interrupted_threads",
         "prune_older_than",
@@ -208,8 +210,9 @@ async def test_aget_latest_channel_values_validates_and_short_circuits_empty() -
 
 def test_the_default_fork_statement_is_the_one_released_in_1_4_0() -> None:
     """`include_history=False` sends a statement of its own; the default sends the same
-    text as before it existed, but for its comments."""
+    text as before it existed, but for its comments and the expiry period it clears."""
     sql = re.sub(r" *--[^\n]*\n", "", ext_sql.FORK_THREAD_SQL)
+    sql = sql.replace(", idle_for = NULL", "")
     digest = hashlib.sha256(sql.encode()).hexdigest()
     assert digest == "77ae9f1d898a0bc8e7aa3c641850fcaf9a21a4bb9a624524d5cbc1ad5c624255"
 

@@ -624,7 +624,8 @@ async def aimport_thread(
     turned patching off) in one transaction under the same target lock `acopy_thread`
     uses, and creates a fresh `opc_thread_head` row at the newest root checkpoint under a
     new generation. The rows go in about 8 MiB at a time, so the thread may be larger than
-    the 1 GiB Postgres takes in one statement. Returns the imported thread ID.
+    the 1 GiB Postgres takes in one statement. The thread starts without an expiry period of
+    its own, since a bundle does not hold it. Returns the imported thread ID.
 
     Import the bundle only from a trusted source. Each checkpoint's own `id` is checked
     against its row, and nothing else about the bundle's content is: the blob and write

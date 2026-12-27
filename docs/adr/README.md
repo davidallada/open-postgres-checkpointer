@@ -74,7 +74,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0016](0016-no-run-id-index.md) | No index on the run id | Accepted |
 | [0017](0017-fence-scope.md) | Fence scope and what the loser sees | Accepted (amended by [ADR-0074](0074-fence-by-what-the-run-saw.md)) |
 | [0018](0018-fence-token.md) | The fence token | Accepted |
-| [0019](0019-expiry-model.md) | Expiry by inactivity on the database clock | Accepted |
+| [0019](0019-expiry-model.md) | Expiry by inactivity on the database clock | Accepted (amended by [ADR-0106](0106-a-thread-with-its-own-expiry-period.md)) |
 | [0020](0020-head-rows-for-upstream-threads.md) | Head rows for threads only upstream wrote | Accepted |
 | [0021](0021-rehydrate-keeps-head-rows.md) | `rehydrate` leaves head rows in place | Accepted |
 | [0022](0022-head-rows-every-mode.md) | Head rows are written in every mode | Accepted |
@@ -106,7 +106,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
 | [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Accepted (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
-| [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Accepted |
+| [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Accepted (amended by [ADR-0106](0106-a-thread-with-its-own-expiry-period.md)) |
 | [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Accepted |
 | [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
 | [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Accepted |
@@ -156,3 +156,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0100](0100-encrypt-every-channel-value.md) | With an encrypting serializer, every channel value is encrypted | Accepted |
 | [0101](0101-large-conversations-have-a-codec-thread-of-their-own.md) | Large conversations have a codec thread of their own | Accepted |
 | [0102](0102-a-saver-on-a-connection-the-caller-holds.md) | A saver on a connection the caller holds | Accepted |
+| [0106](0106-a-thread-with-its-own-expiry-period.md) | A thread can have an expiry period of its own | Accepted |

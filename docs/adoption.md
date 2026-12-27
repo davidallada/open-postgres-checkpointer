@@ -512,8 +512,8 @@ such check, and hangs under gevent on those later releases. A few partial patche
 
   **A period per tenant.** Pass `filter` to sweep only threads whose latest root checkpoint's
   metadata contains it, as `alist_threads` matches. The key must be in config `metadata` on every
-  run. A sweep without `filter` takes every idle thread, so once one tenant needs a longer period,
-  filter every sweep:
+  run. A sweep without `filter` takes the idle threads of every tenant, so once one tenant needs a
+  longer period, filter every sweep:
 
   ```python
   from datetime import timedelta
@@ -522,6 +522,37 @@ such check, and hangs under gevent on those later releases. A few partial patche
       while (await saver.asweep_expired(idle_for, filter={"plan": plan})).more:
           pass
   ```
+
+  **A period for one thread.** `ext.aset_expiry(saver, thread_ids, idle_for)` (or `set_expiry` for the
+  sync saver) gives threads a period of their own. Every sweep, with or without `filter`, and
+  `ext.aarchive_expired` then go by that one instead of the one they are called with, whether it is
+  shorter or longer. `timedelta.max` keeps a thread for good, and `None` takes its period away:
+
+  ```python
+  from datetime import timedelta
+
+  from open_postgres_checkpointer.ext import aset_expiry
+
+  await graph.ainvoke(inputs, {"configurable": {"thread_id": thread_id}})
+  await aset_expiry(saver, [thread_id], timedelta.max)  # after its first run
+  ```
+
+  It returns the threads it reached. One without a row in `opc_thread_head` cannot have a period: it was
+  not saved yet or was deleted, or `langgraph-checkpoint-postgres` created it after `setup()`
+  (`opc seed-heads` gives it a row). Setting a period does not count as activity, and does not disturb
+  a run. A copy, a fork or an import starts without one. A thread that upstream's `delete_thread` deleted
+  and a run starts again under the same ID still has the old one, since that delete leaves the row. Thinning and pruning go on as before, also on a
+  thread that is kept for good. To see which threads have a period:
+
+  ```sql
+  SELECT thread_id, idle_for FROM opc_thread_head WHERE idle_for IS NOT NULL;
+  ```
+
+  To delete only threads with a period of their own, sweep with `asweep_expired(timedelta.max)`. During
+  a rolling deploy, set the first period once every process runs the new release: an earlier one that is
+  still running does not know the periods, neither when it sweeps nor when it copies or imports onto a row
+  that upstream's `delete_thread` left
+  ([ADR-0106](adr/0106-a-thread-with-its-own-expiry-period.md)).
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
@@ -845,7 +876,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
-  `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
+  `M` is refused: write six months as `180d`. A thread with a period of its own
+  (`ext.aset_expiry`) goes by that one, also in `opc archive`. `--filter '{"tenant": "a"}'` sweeps only threads
   whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
   and a key given twice are refused: put every key in one object. So are `NaN`, `Infinity` and more
   than 100 levels of nesting, for every command that takes `--filter`.
@@ -1027,7 +1059,7 @@ Preview what a schedule would delete without mutating anything using
 is omitted); `more=true` means additional idle threads remain beyond those.
 
 For a period per tenant or plan, run one job for each, every one with its own `--filter`: a sweep
-without it takes every idle thread.
+without it takes the idle threads of all of them.
 
 ```yaml
 command: ["opc", "sweep", "--older-than", "30d", "--filter", '{"plan": "free"}', "--json"]
@@ -1189,7 +1221,8 @@ opc export "$DB_URI" --thread-id t1 --output - | opc import "$DB_URI" --input - 
 - **The bundle** is format version 2 ([ADR-0052](adr/0052-streamed-export-bundle.md)): plain upstream
   rows as one zstd stream, written and read in memory that does not grow with the thread. `opc import`
   and `opc inspect` also read version 1 files, written by `ThreadExport.to_bytes()`, which they hold
-  in memory whole.
+  in memory whole. A bundle does not hold the thread's own expiry period: set it again after an import
+  with `ext.aset_expiry`.
 - **Export** writes to a temporary file beside `FILE` and renames it once the bundle is complete, so a
   failed export leaves nothing under that name. An existing file is replaced only with `--force`. The
   file is readable by its owner only (mode `0600`), since it holds the thread's messages in the clear.
@@ -1574,10 +1607,10 @@ What the saver stores beside upstream's rows:
 - **Tables.** `opc_blob_patch` names each patch's base, which is always a full copy, so a read
   applies at most one patch (index `opc_blob_patch_base`). `opc_patching_off` holds `rehydrate`'s
   switch. `opc_thread_head` and the sequence `opc_head_seq` hold each thread's head and
-  generation, for `ThreadConflictError` and expiry. The partial index
+  generation, for `ThreadConflictError` and expiry, and its own expiry period if it has one. The partial index
   `opc_checkpoints_root_latest` on `checkpoints` serves thread listing.
 - **Migration ledger.** Our tables come from our own migrations, recorded in `opc_migrations`
-  (version 9 in this release). Upstream's ledger, `checkpoint_migrations`, records only
+  (version 10 in this release). Upstream's ledger, `checkpoint_migrations`, records only
   upstream's migrations.
 
 **What a version promises.** From 1.0.0 on, the stored format (the type tags, the frames and
@@ -1609,7 +1642,8 @@ operation and raises `MigrationError` when either records a version newer than i
 earlier release refuses a database that a later release's `setup()` has migrated instead of
 writing into tables it does not know. It also raises when the database is behind, until
 `setup()` brings it to its head. A saver checks once, so a process already running when the
-ledger moves keeps running.
+ledger moves keeps running. To go back, see
+[Going back to an earlier release](rollback.md#going-back-to-an-earlier-release).
 
 **Mixed versions during a rolling deploy.** A release that adds a migration: run its `setup()`
 once, from one process, then replace the replicas; until a replica is replaced, a restart of it
