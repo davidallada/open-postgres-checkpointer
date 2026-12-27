@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `opc setup --print-sql` prints the SQL that `setup()` runs on an empty database, for a migration tool of your own or
+  a review before it runs. It connects to nothing, may be run again, and `setup()` finds nothing to do afterwards
+  ([ADR-0103](docs/adr/0103-print-the-setup-sql.md)).
 - `saver.on_connection(conn)` lends the async saver a connection you hold, for as long as a block lasts. In a
   transaction of yours, `adelete_thread`, `acopy_thread`, `ext.afork_thread` and saves commit or roll back with your own
   rows. Such a saver shares the first one's threads and base cache, so one for each run or request costs next to nothing

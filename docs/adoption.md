@@ -137,6 +137,66 @@ Without the grant on `opc_head_seq`, `setup()` and reads work, and the first sav
 the application's role: if the role may write some of the tables, it names each privilege that saving
 and loading need and the role lacks.
 
+### Applying the SQL yourself
+
+For a migration tool of your own, or a team that reviews SQL before it runs, `opc setup --print-sql`
+prints what `setup()` runs on an empty database: upstream's migrations, then ours, each followed by
+its ledger row. It connects to nothing.
+
+```sh
+opc setup --print-sql > checkpointer.sql
+psql -X -v ON_ERROR_STOP=1 -f checkpointer.sql "$DB_URI"
+```
+
+Afterwards `setup()` finds nothing to do, also as a role that may not create anything; grant that role
+[what an application needs](#an-application-role-beside-the-owner). The script may be run again, and
+on a database that upstream's `setup()` made. Each run gives a head row to every thread that has
+none, as `opc seed-heads` does. Whatever runs the script has to:
+
+- send one statement at a time, outside a transaction block, since `CREATE INDEX CONCURRENTLY` cannot
+  run in one;
+- stop at the first error, or a version that failed is recorded as applied;
+- have the schema meant for the tables first in its `search_path`;
+- not run it while a `setup()` runs, ours or upstream's: the script does not take the migration lock.
+
+With Alembic, leave its transaction and split the script after each statement, which is where a `;`
+is followed by a blank line:
+
+```python
+from pathlib import Path
+
+from alembic import op
+
+
+def upgrade() -> None:
+    script = Path(__file__).with_name("checkpointer.sql").read_text()
+    with op.get_context().autocommit_block():
+        for statement in script.split(";\n\n"):
+            op.execute(statement)
+```
+
+With Flyway, save the script as a versioned migration and set `flyway.mixed=true`, which runs it
+without a transaction, and `flyway.postgresql.transactional.lock=false`, without which
+`CREATE INDEX CONCURRENTLY` can wait on Flyway's own lock.
+
+The script checks nothing about the database. Call `setup()` instead when:
+
+- **Savers are using the database.** `setup()` waits at most a second for a table lock, then tries
+  again. The script waits as long as the server lets it, and reads and writes queue behind it, also
+  for a statement that changes nothing.
+- **A run stopped while building an index.** That leaves an invalid index, which `setup()` drops and
+  builds again. The script keeps it and records its version, after which `setup()` leaves it too;
+  [`opc status`](#checking-a-database-opc-status) reports it.
+- **`opc_migrations` records version 7,** from an earlier release. Version 8 replaces an index of the
+  same name, which the script keeps in its old shape.
+- **You partitioned `checkpoints`.** Postgres refuses `CREATE INDEX CONCURRENTLY` there.
+- **The `search_path` finds the tables in a later schema, or in several.** The script would make new,
+  empty tables in the first one, which hide the threads
+  ([Which schema `setup()` uses](#which-schema-setup-uses)).
+
+It also does not refuse what `setup()` refuses: the tables of `ShallowPostgresSaver`, or a database a
+newer release has migrated. Use the script of the release you run.
+
 ### Which schema `setup()` uses
 
 The saver finds its tables through the connection's `search_path`, as upstream's does. `setup()`
@@ -837,7 +897,8 @@ The package installs a unified `opc` CLI (also runnable as `python -m open_postg
 for schema setup, scheduled thread expiry, calibration, rollback, and moving one thread:
 
 - `opc setup [CONNINFO]` — applies upstream and OPC schema migrations idempotently (`--json`,
-  `--prepare-threshold {N|none}`).
+  `--prepare-threshold {N|none}`). `opc setup --print-sql` prints that SQL instead
+  ([Applying the SQL yourself](#applying-the-sql-yourself)).
 - `opc status [CONNINFO]` — says whether the database is ready for the installed release, without
   changing it (`--json`, `--prepare-threshold {N|none}`; see
   [below](#checking-a-database-opc-status)).

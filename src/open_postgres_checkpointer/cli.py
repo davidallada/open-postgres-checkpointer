@@ -3,6 +3,7 @@
 Subcommands:
 
 - ``opc setup [CONNINFO]`` — apply upstream and OPC schema migrations (idempotent).
+- ``opc setup --print-sql`` — print that SQL, to apply with another tool.
 - ``opc status [CONNINFO]`` — say whether the database is ready for this version, read-only.
 - ``opc sweep [CONNINFO] --older-than DURATION`` — delete idle threads in batches.
 - ``opc archive [CONNINFO] --older-than DURATION --output-dir DIR`` — write each idle thread
@@ -1197,6 +1198,14 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_common_args(setup_parser, json_help="emit structured JSON output")
+    setup_parser.add_argument(
+        "--print-sql",
+        action="store_true",
+        help=(
+            "print the SQL that setup runs on an empty database, to apply yourself; "
+            + "connects to nothing and takes no other argument"
+        ),
+    )
     setup_parser.set_defaults(run=_run_setup, parser=setup_parser)
 
     sweep_parser = subparsers.add_parser(
@@ -1663,6 +1672,15 @@ def _forward(subcommand: str, rest: list[str]) -> None:
 
 
 def _run_setup(args: argparse.Namespace) -> None:
+    if args.print_sql:
+        # one given anyway would read as "this is the database the script is for"
+        if args.conninfo or args.prepare_threshold is not None or args.as_json:
+            args.parser.error(
+                "--print-sql connects to nothing and prints SQL: give it no connection "
+                + "string, --prepare-threshold or --json"
+            )
+        sys.stdout.write(_migrations.setup_script())
+        return
     conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
     result = _run_async(args, _setup(args.conninfo, conn_kwargs=conn_kwargs))
     _print(
