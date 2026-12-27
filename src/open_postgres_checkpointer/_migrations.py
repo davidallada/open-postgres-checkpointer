@@ -507,10 +507,13 @@ async def _build_our_index(
                        FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
                        WHERE x.indrelid = c.oid AND i.relname = %s)
                    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                   WHERE c.oid = to_regclass('checkpoints')""",
+                   WHERE c.oid = to_regclass('checkpoints') AND c.relkind = 'p'""",
                 (required, index),
             )
-            home, built = await cur.fetchone() or ("", None)
+            row = await cur.fetchone()
+        if row is None:
+            raise  # the index is there, on another table that is partitioned
+        home, built = row
         if built:
             return
         create = create_index(

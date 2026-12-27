@@ -15,7 +15,12 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.postgres.shallow import AsyncShallowPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import DeadlockDetected, InternalError_, UniqueViolation
+from psycopg.errors import (
+    DeadlockDetected,
+    FeatureNotSupported,
+    InternalError_,
+    UniqueViolation,
+)
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -683,6 +688,22 @@ async def test_setup_on_a_partitioned_table_does_not_take_the_index_of_another_t
     )
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
         with pytest.raises(MigrationError, match="checkpoints is partitioned"):
+            await saver.setup()
+
+
+async def test_setup_does_not_call_an_ordinary_table_partitioned(fresh_db: str) -> None:
+    """The kept table is the partitioned one here, with our index half built on it."""
+    await _migrate_to(fresh_db, len(_migrations.MIGRATIONS), 0)
+    await execute(
+        fresh_db,
+        """CREATE TABLE before (LIKE checkpoints) PARTITION BY HASH (thread_id);
+           CREATE TABLE before_0 PARTITION OF before
+           FOR VALUES WITH (MODULUS 1, REMAINDER 0);
+           CREATE INDEX opc_checkpoints_root_latest
+           ON ONLY before (checkpoint_id DESC, thread_id DESC)""",
+    )
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        with pytest.raises(FeatureNotSupported, match="partitioned index"):
             await saver.setup()
 
 

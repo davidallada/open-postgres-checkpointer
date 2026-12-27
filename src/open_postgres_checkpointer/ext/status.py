@@ -351,6 +351,12 @@ def _object_findings(
             )
         elif e.version > recorded[e.ledger]:
             continue  # setup() rebuilds it, and the ledger finding says to run that
+        elif key[0] in partitioned:
+            advice = (
+                "the table is partitioned, and not every partition has its index attached "
+                + "to this one. Build the missing ones and run ALTER INDEX "
+                + f"{index['qualified']} ATTACH PARTITION for each"
+            )
         else:
             advice = f"run REINDEX INDEX CONCURRENTLY {index['qualified']}"
         yield (

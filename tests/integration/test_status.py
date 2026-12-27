@@ -647,6 +647,27 @@ async def test_the_statement_for_a_partitioned_tables_index_works_there(
     assert (await _status(db)).ok
 
 
+async def test_an_index_that_a_partition_lacks_is_built_there_and_attached(
+    db: str,
+) -> None:
+    """``REINDEX`` succeeds on it and leaves it invalid."""
+    await partition(db, "checkpoints")
+    columns = "(checkpoint_id DESC, thread_id DESC) WHERE checkpoint_ns = ''"
+    await execute(
+        db,
+        f"CREATE INDEX opc_checkpoints_root_latest ON ONLY checkpoints {columns}",
+    )
+    for i in ("0", "1", "2", "3"):
+        (finding,) = (await _status(db)).failures
+        assert finding.code == "index_invalid"
+        _, _, attach = finding.message.partition("and run ")
+        await execute(
+            db, f"CREATE INDEX CONCURRENTLY latest_{i} ON checkpoints_{i} {columns}"
+        )
+        await execute(db, attach.replace(" for each", f" latest_{i}"))  # pyright: ignore[reportArgumentType]
+    assert (await _status(db)).ok
+
+
 async def test_a_dict_row_pool_and_one_without_autocommit(db: str) -> None:
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
         db, kwargs={"autocommit": True, "row_factory": dict_row}, open=False
