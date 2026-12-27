@@ -328,6 +328,12 @@ def _open_saver(
     )
 
 
+def _batch(size: int, max_threads: int | None, done: int) -> int:
+    """The threads to ask for next: ``size``, or fewer when ``--max-threads`` leaves fewer
+    after ``done``."""
+    return size if max_threads is None else min(size, max_threads - done)
+
+
 async def _setup(
     conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -421,9 +427,10 @@ async def _sweep(
     metadata_filter: dict[str, Any] | None = None,
     conn_kwargs: Mapping[str, Any] | None = None,
 ) -> SweepSummary:
+    if dry_run:
+        # previews --max-threads at once, or one batch without it; a sweep takes them all
+        batch_size = max_threads = max_threads or batch_size
     async with _open_saver(conn_string, conn_kwargs) as saver:
-        # without --max-threads, a dry run previews one batch and a sweep takes them all
-        bound = batch_size if dry_run and max_threads is None else max_threads
         total_swept = 0
         total_skipped = 0
         total_failed = 0
@@ -434,11 +441,10 @@ async def _sweep(
         left_alone: set[str] = set()
 
         while True:
-            # one left alone does not count: it would take the same place in every run
-            left = batch_size if bound is None else bound - total_swept
             report = await saver._sweep_expired(  # pyright: ignore[reportPrivateUsage]
                 older_than,
-                max_threads=left if dry_run else min(batch_size, left),
+                # one left alone does not count: it would take the same place in every run
+                max_threads=_batch(batch_size, max_threads, total_swept),
                 dry_run=dry_run,
                 filter=metadata_filter,
                 left_alone=left_alone,
@@ -449,7 +455,7 @@ async def _sweep(
             batches += 1
             more = report.more
 
-            if not more or total_swept == bound:
+            if not more or total_swept == max_threads:
                 break
 
         return SweepSummary(
@@ -478,18 +484,15 @@ async def _thin(
     last_thread_id = None  # a thread id may be empty, so never tested as a boolean
     async with _open_saver(conn_string, conn_kwargs) as saver:
         while True:
-            left = (
-                DEFAULT_SWEEP_BATCH_SIZE
-                if max_threads is None
-                else max_threads - thinned - failed
-            )
             # the cursor passes every thread once, also one whose prune failed
             report = await asweep_thin(
                 saver,
                 older_than,
                 keep_last=keep_last,
                 filter=metadata_filter,
-                max_threads=min(DEFAULT_SWEEP_BATCH_SIZE, left),
+                max_threads=_batch(
+                    DEFAULT_SWEEP_BATCH_SIZE, max_threads, thinned + failed
+                ),
                 after_thread=after_thread if last_thread_id is None else last_thread_id,
             )
             thinned += len(report.thread_ids)
@@ -532,17 +535,14 @@ async def _prune(
                     keep_last=keep_last,
                 )
             else:
-                left = (
-                    DEFAULT_SWEEP_BATCH_SIZE
-                    if max_threads is None
-                    else max_threads - threads - failed
-                )
                 report = await age.asweep_older_than(
                     saver,
                     older_than,
                     keep_last=keep_last,
                     filter=metadata_filter,
-                    max_threads=min(DEFAULT_SWEEP_BATCH_SIZE, left),
+                    max_threads=_batch(
+                        DEFAULT_SWEEP_BATCH_SIZE, max_threads, threads + failed
+                    ),
                     after_thread=last_thread_id,
                 )
             threads += report.threads
@@ -743,9 +743,9 @@ async def _archive(
                 bundles.write,
                 discard=bundles.discard,
                 filter=metadata_filter,
-                max_threads=DEFAULT_SWEEP_BATCH_SIZE
-                if max_threads is None
-                else min(DEFAULT_SWEEP_BATCH_SIZE, max_threads - len(archived)),
+                max_threads=_batch(
+                    DEFAULT_SWEEP_BATCH_SIZE, max_threads, len(archived)
+                ),
                 left_alone=left_alone,
             )
             archived += [
@@ -1005,12 +1005,11 @@ async def _verify(
     problems: list[dict[str, Any]] = []
     async with _open_saver(conn_string, conn_kwargs) as saver:
         while True:
-            left = _VERIFY_PAGE if max_threads is None else max_threads - threads
             report = await integrity.averify(
                 saver,
                 thread_ids=thread_ids,
                 after_thread=after_thread,
-                max_threads=min(_VERIFY_PAGE, left),
+                max_threads=_batch(_VERIFY_PAGE, max_threads, threads),
             )
             threads += report.threads
             values += report.values
@@ -1084,7 +1083,7 @@ async def _digest(
             if thread_ids is not None:
                 page, more = list(dict.fromkeys(thread_ids)), False
             else:
-                size = min(_DIGEST_PAGE, (max_threads or sys.maxsize) - done)
+                size = _batch(_DIGEST_PAGE, max_threads, done)
                 # one extra tells whether more wait
                 page = await digest.threads_page(saver, after_thread, size + 1)
                 more = len(page) > size
@@ -1727,13 +1726,14 @@ async def _seed_heads(
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import aseed_thread_heads
 
-    seeded = 0
+    seeded = asked = 0
     more = True
     async with _open_saver(conn_string, conn_kwargs) as saver:
-        while more and (max_threads is None or max_threads > 0):
+        while more and asked != max_threads:
+            size = _batch(_SEED_BATCH, max_threads, asked)
             report = await aseed_thread_heads(
                 saver,
-                max_threads=min(max_threads or _SEED_BATCH, _SEED_BATCH),
+                max_threads=size,
                 after_thread=after_thread,
                 dry_run=dry_run,
             )
@@ -1741,8 +1741,8 @@ async def _seed_heads(
             more = report.more
             if report.last_thread_id is not None:
                 after_thread = report.last_thread_id
-            if max_threads is not None:
-                max_threads -= _SEED_BATCH
+            # not those seeded: another process can have seeded some of them since
+            asked += size
     return {
         "seeded": seeded,
         "more": more,
