@@ -12,9 +12,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transaction of yours, `adelete_thread`, `acopy_thread`, `ext.afork_thread` and saves commit or roll back with your own
   rows. Such a saver shares the first one's threads and base cache, so one for each run or request costs next to nothing
   ([ADR-0102](docs/adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
+- `opc thin --dry-run` and `opc prune --dry-run`, and `dry_run=True` on `ext.asweep_thin`, `ext.asweep_older_than` and
+  their sync twins, report how many checkpoints a run would delete, and delete nothing. They take the steps of the real
+  run up to its delete and lock no row. `ThinReport.deleted` and the output of `opc thin` give that number for real runs
+  too ([ADR-0104](docs/adr/0104-dry-run-for-thin-and-prune.md)).
 
 ### Changed
 
+- `opc prune --max-threads N` ends once it has deleted something from `N` threads. It counted every thread it visited, so
+  a scheduled job with a limit pruned the same first threads each time and never reached the last ones. A run with a
+  limit can now visit every thread, so the limit no longer bounds how long it takes. `max_threads` of
+  `ext.asweep_older_than` still counts the threads visited
+  ([ADR-0104](docs/adr/0104-dry-run-for-thin-and-prune.md)).
 - A large conversation no longer holds up the others of its saver. Those of 1 MiB or more are serialized, compressed and
   read on a second thread. While one of 50 MB was saved, a graph step of a small one took 43 ms at the median instead of
   212, and 42 instead of 124 with a `DeltaChannel`. Disk, client CPU and memory were the same. A saver without a large

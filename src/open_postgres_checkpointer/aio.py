@@ -577,6 +577,31 @@ def _utf8_len(text: str) -> int:
         return -1
 
 
+def keep_latest(
+    rows: Sequence[DictRow], *, keep_last: int | None
+) -> set[tuple[str, str]]:
+    """The policy of ``aprune``'s ``"keep_latest"`` and of ``ext.asweep_thin``, for ``_retain``:
+    each namespace's latest checkpoint or, with ``keep_last``, its latest ``keep_last`` and the
+    latest of each run."""
+    keep_per_ns = keep_last or 1
+    kept: set[tuple[str, str]] = set()
+    rank_in_ns: dict[str, int] = {}
+    runs_seen: set[tuple[str, str]] = set()  # (checkpoint_ns, run_id)
+    for r in rows:  # newest first per namespace
+        ns = r["checkpoint_ns"]
+        key = _checkpoint_key(r)
+        rank_in_ns[ns] = rank_in_ns.get(ns, 0) + 1
+        if rank_in_ns[ns] <= keep_per_ns:
+            kept.add(key)
+        # Thinning also keeps each run's first row in the namespace: its newest.
+        run_id = r["run_id"]
+        if keep_last is not None and run_id is not None:
+            if (ns, run_id) not in runs_seen:
+                kept.add(key)
+            runs_seen.add((ns, run_id))
+    return kept
+
+
 def _is_cacheable_channel(channel: str) -> bool:
     """Whether a channel's full copy should be cached as a patch base.
 
@@ -2060,28 +2085,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 await conn.execute(_sql.DELETE_LOCK_SQL, params)
                 await conn.execute(_sql.DELETE_THREADS_SQL, params)
             return
-        keep_per_ns = keep_last or 1
-
-        def policy(rows: Sequence[DictRow]) -> set[tuple[str, str]]:
-            kept: set[tuple[str, str]] = set()
-            rank_in_ns: dict[str, int] = {}
-            runs_seen: set[tuple[str, str]] = set()  # (checkpoint_ns, run_id)
-            for r in rows:  # newest first per namespace
-                ns = r["checkpoint_ns"]
-                key = _checkpoint_key(r)
-                rank_in_ns[ns] = rank_in_ns.get(ns, 0) + 1
-                if rank_in_ns[ns] <= keep_per_ns:
-                    kept.add(key)
-                # Thinning also keeps each run's first row in the namespace: its newest.
-                run_id = r["run_id"]
-                if keep_last is not None and run_id is not None:
-                    if (ns, run_id) not in runs_seen:
-                        kept.add(key)
-                    runs_seen.add((ns, run_id))
-            return kept
-
         for thread_id in threads:
-            await self._retain(thread_id, policy)
+            await self._retain(thread_id, partial(keep_latest, keep_last=keep_last))
 
     async def adelete_for_runs(self, run_ids: Sequence[str]) -> None:
         """Delete the checkpoints of the given runs, in every thread and namespace, with
@@ -2177,12 +2182,16 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self,
         thread_id: str,
         policy: Callable[[Sequence[DictRow]], set[tuple[str, str]]],
+        *,
+        dry_run: bool = False,
     ) -> int:
         """Delete the checkpoints of ``thread_id`` that neither ``policy`` keeps nor a kept
         one reads, in one snapshot; returns how many were deleted.
 
         ``policy`` picks ``(checkpoint_ns, checkpoint_id)`` keys from the thread's
         checkpoints (``_sql.RETAIN_CHECKPOINTS_SQL`` rows, newest first per namespace).
+        With ``dry_run`` it stops before its first write, so it locks no row, and returns how
+        many it would have deleted.
         """
         async with (
             self._connection() as conn,
@@ -2235,10 +2244,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             }
             kept = {(ns, i) for ns, i in kept if ns not in dropped_calls}
 
-            # 5. Delete the rest, unless every checkpoint is kept. A subset test, not a
-            # count: kept can hold a sends parent that has writes but no checkpoint row.
-            if set(map(_checkpoint_key, rows)) <= kept:
-                return 0
+            # 5. Delete the rest, unless every checkpoint is kept. A set difference, not two
+            # counts: kept can hold a sends parent that has writes but no checkpoint row.
+            gone = set(map(_checkpoint_key, rows)) - kept
+            if dry_run or not gone:
+                return len(gone)
             # When the newest root checkpoint goes, a run going on from it is refused.
             newest_left = next((i for i in roots if ("", i) in kept), None)
             if roots and newest_left != roots[0]:

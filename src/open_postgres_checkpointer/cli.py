@@ -40,7 +40,7 @@ import signal
 import sys
 import tempfile
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -149,23 +149,33 @@ class _ThinSummary:
     """Number of ``asweep_thin`` calls executed."""
     last_thread_id: str | None
     """The last thread reached, for ``--after-thread``; None when there was none."""
+    deleted: int
+    """Checkpoints deleted from the threads pruned."""
+    dry_run: bool
+    """Whether nothing was deleted: the counts are what a run would do."""
 
     def format_text(self) -> str:
         """Render the summary, with how to go on when more threads wait."""
+        did = (
+            f"Dry run: would thin {self.thinned} thread(s) and delete "
+            if self.dry_run
+            else f"Thinned {self.thinned} thread(s) in {self.batches} batch(es), deleting "
+        )
         return (
-            f"Thinned {self.thinned} thread(s) in {self.batches} batch(es) "
+            f"{did}{self.deleted} checkpoint(s) "
             + f"(failed={self.failed}, more={str(self.more).lower()})."
-            + _more_hint(self.more, self.last_thread_id)
+            + _more_hint(self.more, self.last_thread_id, dry_run=self.dry_run)
         )
 
 
-def _more_hint(more: bool, last_thread_id: str | None) -> str:
-    """The line that says how to go on, empty when there is nothing to go on with."""
+def _more_hint(more: bool, last_thread_id: str | None, *, dry_run: bool = False) -> str:
+    """The line that says how to go on, empty when there is nothing to go on with. After a
+    dry run it is no way to start the real one, which would pass over what was counted."""
     if not more or last_thread_id is None:
         return ""
     return (
         f"\nMore threads remain; pass --after-thread={shlex.quote(last_thread_id)} "
-        + "to continue."
+        + ("to continue the dry run." if dry_run else "to continue.")
     )
 
 
@@ -179,13 +189,19 @@ class _PruneSummary:
     more: bool
     batches: int
     last_thread_id: str | None
+    dry_run: bool
 
     def format_text(self) -> str:
         """Render the summary, with how to go on when more threads wait."""
+        did, batches = (
+            ("Dry run: would delete", "")
+            if self.dry_run
+            else ("Deleted", f"in {self.batches} batch(es) ")
+        )
         return (
-            f"Deleted {self.deleted} checkpoint(s), checking {self.threads} thread(s) in "
-            + f"{self.batches} batch(es) (failed={self.failed}, more={str(self.more).lower()})."
-            + _more_hint(self.more, self.last_thread_id)
+            f"{did} {self.deleted} checkpoint(s), checking {self.threads} thread(s) "
+            + f"{batches}(failed={self.failed}, more={str(self.more).lower()})."
+            + _more_hint(self.more, self.last_thread_id, dry_run=self.dry_run)
         )
 
 
@@ -476,11 +492,12 @@ async def _thin(
     metadata_filter: dict[str, Any] | None,
     max_threads: int | None,
     after_thread: str | None,
+    dry_run: bool,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> _ThinSummary:
     from open_postgres_checkpointer.ext import asweep_thin
 
-    thinned = failed = batches = 0
+    thinned = deleted = failed = batches = 0
     last_thread_id = None  # a thread id may be empty, so never tested as a boolean
     async with _open_saver(conn_string, conn_kwargs) as saver:
         while True:
@@ -494,8 +511,10 @@ async def _thin(
                     DEFAULT_SWEEP_BATCH_SIZE, max_threads, thinned + failed
                 ),
                 after_thread=after_thread if last_thread_id is None else last_thread_id,
+                dry_run=dry_run,
             )
             thinned += len(report.thread_ids)
+            deleted += report.deleted
             failed += report.failed
             batches += 1
             if report.last_thread_id is not None:
@@ -507,6 +526,8 @@ async def _thin(
                     more=report.more,
                     batches=batches,
                     last_thread_id=last_thread_id,
+                    deleted=deleted,
+                    dry_run=dry_run,
                 )
 
 
@@ -519,47 +540,52 @@ async def _prune(
     metadata_filter: dict[str, Any] | None,
     max_threads: int | None,
     after_thread: str | None,
+    dry_run: bool,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> _PruneSummary:
     from open_postgres_checkpointer.ext import age
 
-    threads = deleted = failed = batches = 0
-    last_thread_id = after_thread
+    threads = pruned = deleted = failed = 0
+    last_thread_id = None  # a thread id may be empty, so never tested as a boolean
+    # picked and not yet visited; the threads that are named are one batch
+    waiting = deque(dict.fromkeys(thread_ids or ()))
+    more = thread_ids is None
+    batches = 0 if more else 1
     async with _open_saver(conn_string, conn_kwargs) as saver:
-        while True:
-            if thread_ids is not None:
-                report = await age.sweep_threads(
+        # Only a thread that lost something counts: every run starts from the first thread,
+        # and those an earlier run pruned would use up the limit before it got further.
+        while (waiting or more) and pruned != max_threads:
+            if not waiting:
+                page, more = await age.pick_page(
                     saver,
-                    list(dict.fromkeys(thread_ids)),
-                    older_than,
-                    keep_last=keep_last,
+                    metadata_filter,
+                    DEFAULT_SWEEP_BATCH_SIZE,
+                    after_thread if last_thread_id is None else last_thread_id,
                 )
-            else:
-                report = await age.asweep_older_than(
-                    saver,
-                    older_than,
-                    keep_last=keep_last,
-                    filter=metadata_filter,
-                    max_threads=_batch(
-                        DEFAULT_SWEEP_BATCH_SIZE, max_threads, threads + failed
-                    ),
-                    after_thread=last_thread_id,
-                )
+                waiting.extend(page)
+                batches += 1
+                continue
+            last_thread_id = waiting.popleft()
+            report = await age.sweep_threads(
+                saver,
+                [last_thread_id],
+                older_than,
+                keep_last=keep_last,
+                dry_run=dry_run,
+            )
             threads += report.threads
             deleted += report.deleted
             failed += report.failed
-            batches += 1
-            if report.last_thread_id is not None:  # "" is a thread ID too
-                last_thread_id = report.last_thread_id
-            if not report.more or threads + failed == max_threads:
-                return _PruneSummary(
-                    threads=threads,
-                    deleted=deleted,
-                    failed=failed,
-                    more=report.more,
-                    batches=batches,
-                    last_thread_id=last_thread_id if threads + failed else None,
-                )
+            pruned += report.deleted > 0
+    return _PruneSummary(
+        threads=threads,
+        deleted=deleted,
+        failed=failed,
+        more=more or bool(waiting),
+        batches=batches,
+        last_thread_id=last_thread_id,
+        dry_run=dry_run,
+    )
 
 
 _DELETE_PAGE: Final = 1000
@@ -1138,6 +1164,15 @@ def _add_page_args(
     parser.add_argument("--after-thread", default=None, metavar="ID", help=after_thread)
 
 
+def _add_dry_run(parser: argparse.ArgumentParser) -> None:
+    """``--dry-run`` of a command that deletes checkpoints."""
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="count the checkpoints this command would delete, and delete nothing",
+    )
+
+
 def _add_thread_ids(parser: _Options, help_text: str) -> None:
     parser.add_argument(
         "--thread-id",
@@ -1454,8 +1489,8 @@ def _add_thin_parser(subparsers: _Subparsers) -> None:
         description=(
             "Prune every thread untouched for at least --older-than on the database's "
             + "clock down to its latest --keep-last checkpoints per namespace, the latest "
-            + "of each run, and what those read. There is no dry run: the command deletes "
-            + "history as soon as it runs."
+            + "of each run, and what those read. The command deletes history as soon as it "
+            + "runs; --dry-run shows how much first."
         ),
     )
     _add_common_args(thin_parser, json_help="emit the thinning summary as JSON")
@@ -1472,6 +1507,7 @@ def _add_thin_parser(subparsers: _Subparsers) -> None:
     )
     _add_filter(thin_parser, _FILTER_HELP)
     _add_page_args(thin_parser)
+    _add_dry_run(thin_parser)
     thin_parser.set_defaults(run=_run_thin, parser=thin_parser)
 
 
@@ -1483,8 +1519,8 @@ def _add_prune_parser(subparsers: _Subparsers) -> None:
             "Delete the checkpoints older than --older-than of every thread, idle or in "
             + "use, except the latest --keep-last per namespace and what the kept ones "
             + "need. No thread is deleted whole. A thread with no head row, one upstream's "
-            + "saver created after 'opc setup', is skipped until 'opc seed-heads' runs. There "
-            + "is no dry run: the command deletes history as soon as it runs."
+            + "saver created after 'opc setup', is skipped until 'opc seed-heads' runs. The "
+            + "command deletes history as soon as it runs; --dry-run shows how much first."
         ),
     )
     _add_common_args(prune_parser, json_help="emit the pruning summary as JSON")
@@ -1507,7 +1543,12 @@ def _add_prune_parser(subparsers: _Subparsers) -> None:
         which,
         "prune only this thread (repeatable; not with --max-threads or --after-thread)",
     )
-    _add_page_args(prune_parser)
+    _add_page_args(
+        prune_parser,
+        max_threads="maximum threads to delete checkpoints from in this invocation; one with "
+        + "nothing to delete, or that fails, does not count (default: unlimited)",
+    )
+    _add_dry_run(prune_parser)
     prune_parser.set_defaults(run=_run_prune, parser=prune_parser)
 
 
@@ -1887,6 +1928,7 @@ def _run_thin(args: argparse.Namespace) -> None:
         metadata_filter=_filter_from_args(args, parser),
         max_threads=args.max_threads,
         after_thread=args.after_thread,
+        dry_run=args.dry_run,
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     summary = _run_async(args, coro)
@@ -1911,6 +1953,7 @@ def _run_prune(args: argparse.Namespace) -> None:
         metadata_filter=_filter_from_args(args, parser),
         max_threads=args.max_threads,
         after_thread=args.after_thread,
+        dry_run=args.dry_run,
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     summary = _run_async(args, coro)

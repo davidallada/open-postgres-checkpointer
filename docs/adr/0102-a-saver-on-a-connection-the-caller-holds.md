@@ -47,7 +47,7 @@ run on `conn`. It shares the first saver's codec threads, base cache and counter
 - **Everything that needs several transactions is refused** there, before it does anything: `setup`, the other prune
   strategies, `adelete_for_runs`, the sweeps, and in `ext` import, export, rewind, verify, digest and status.
   `ext.adelete_threads_matching` is not, since it deletes each thread as `adelete_thread` does. Nor are
-  `ext.aseed_thread_heads` and a sweep's `dry_run=True`, which send single statements.
+  `ext.aseed_thread_heads` and the `dry_run=True` of `asweep_expired`, which send single statements.
 - A serialization failure is raised and not repeated: it has failed the caller's transaction.
 
 ## Alternatives considered

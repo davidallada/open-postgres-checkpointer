@@ -114,7 +114,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0056](0056-verify-stored-values.md) | A read-only check of every stored value (`opc verify`) | Accepted |
 | [0057](0057-database-status.md) | A read-only database status, and what makes it fail | Accepted |
 | [0058](0058-thread-usage.md) | Rows and stored bytes per thread and channel | Accepted |
-| [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Accepted |
+| [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Accepted (superseded in part by [ADR-0104](0104-dry-run-for-thin-and-prune.md)) |
 | [0060](0060-interrupt-inbox.md) | Interrupted threads and thread statuses follow LangGraph's task rule | Accepted |
 | [0061](0061-checkpoint-timeline.md) | Listing a thread's checkpoints without their values | Accepted |
 | [0062](0062-rewind-thread.md) | Rewind a thread in place by deleting what came after | Accepted |
@@ -124,7 +124,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Accepted |
 | [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Accepted |
 | [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Accepted |
-| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Accepted (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md)) |
+| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Accepted (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md), superseded in part by [ADR-0104](0104-dry-run-for-thin-and-prune.md)) |
 | [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Accepted |
 | [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Accepted |
 | [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Accepted (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
@@ -156,3 +156,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0100](0100-encrypt-every-channel-value.md) | With an encrypting serializer, every channel value is encrypted | Accepted |
 | [0101](0101-large-conversations-have-a-codec-thread-of-their-own.md) | Large conversations have a codec thread of their own | Accepted |
 | [0102](0102-a-saver-on-a-connection-the-caller-holds.md) | A saver on a connection the caller holds | Accepted |
+| [0104](0104-dry-run-for-thin-and-prune.md) | A dry run for thinning and pruning by age, and a limit that reaches every thread | Accepted |

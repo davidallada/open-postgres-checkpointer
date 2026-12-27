@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, LiteralString
+from functools import partial
+from typing import TYPE_CHECKING, Any, LiteralString, TypeVar
 
 from psycopg import DataError, Error
 from psycopg.types.json import Jsonb
@@ -12,6 +13,7 @@ from psycopg.types.json import Jsonb
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import CONFLICTS, REFERENCED, timed_out
 from open_postgres_checkpointer._twins import run_twin
+from open_postgres_checkpointer.aio import keep_latest
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import at_least_one, non_negative
 
@@ -19,9 +21,12 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from datetime import timedelta
 
+    from psycopg.rows import DictRow
+
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
+_T = TypeVar("_T")
 _log = logging.getLogger(__name__)
 
 
@@ -39,38 +44,51 @@ async def pick_threads(
     return [row["thread_id"] for row in rows[:max_threads]], len(rows) > max_threads
 
 
+async def retain(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread_id: str,
+    policy: Callable[[Sequence[DictRow]], set[tuple[str, str]]],
+    *,
+    dry_run: bool,
+) -> int:
+    """``saver._retain``, after dropping the thread's cached bases, whose rows it can delete.
+    With ``dry_run`` it deletes none, so they stay."""
+    if not dry_run:
+        saver._shared_cache.drop_threads({thread_id})  # pyright: ignore[reportPrivateUsage]
+    return await saver._retain(thread_id, policy, dry_run=dry_run)  # pyright: ignore[reportPrivateUsage]
+
+
 async def prune_each(
     thread_ids: Sequence[str],
-    prune: Callable[[str], Awaitable[object]],
+    prune: Callable[[str], Awaitable[_T]],
     warn: Callable[[str, Error], None],
-) -> list[str]:
+) -> dict[str, _T]:
     """``prune`` (or delete) each thread, going on past one that fails for a reason of its own.
-    Returns the threads that did not. One per call: a prune of several stops at the first that
-    fails.
+    Returns what ``prune`` returned for each that did not. One per call: a prune of several
+    stops at the first that fails.
 
     ``warn`` is called for one that can fail on every pass, unlike one that another
     transaction changed meanwhile: a stored value Postgres cannot read, a statement or lock
     timeout that a long history or a held row runs into, and a foreign key. That is a key of
     the application's own table, or now and then ours, when a put meanwhile stored a patch
     against a value the prune deletes: the error names the constraint."""
-    pruned: list[str] = []
+    pruned: dict[str, _T] = {}
     for thread_id in thread_ids:
         try:
-            await prune(thread_id)
+            pruned[thread_id] = await prune(thread_id)
         except CONFLICTS:
             continue
         except Error as e:
             if not (isinstance(e, (DataError, *REFERENCED)) or timed_out(e)):
                 raise
             warn(thread_id, e)
-            continue
-        pruned.append(thread_id)
     return pruned
 
 
 @dataclass(frozen=True, slots=True)
 class ThinReport:
-    """What one [`asweep_thin`][open_postgres_checkpointer.ext.asweep_thin] call did."""
+    """What one [`asweep_thin`][open_postgres_checkpointer.ext.asweep_thin] call did, or with
+    `dry_run=True` would do."""
 
     thread_ids: tuple[str, ...]
     """Threads pruned, in `thread_id` order. One whose every checkpoint is the latest of a
@@ -87,6 +105,8 @@ class ThinReport:
     last_thread_id: str | None
     """The last thread this call reached, pruned or failed; pass it as `after_thread` to go
     on while `more` is true. `None` when it found none."""
+    deleted: int = 0
+    """Checkpoints deleted from the threads in `thread_ids`."""
 
 
 async def asweep_thin(
@@ -97,6 +117,7 @@ async def asweep_thin(
     filter: dict[str, Any] | None = None,  # noqa: A002 -- alist's name
     max_threads: int = 100,
     after_thread: str | None = None,
+    dry_run: bool = False,
 ) -> ThinReport:
     """Prune each thread that `asweep_expired` counts as idle for `idle_for`, on the
     database's clock, down to its latest `keep_last` checkpoints.
@@ -130,6 +151,10 @@ async def asweep_thin(
         )
     ```
 
+    With `dry_run=True` the call changes nothing and locks no row, and reports what it would
+    delete at that moment. As in `asweep_older_than`, it does not see what only the delete runs
+    into.
+
     Args:
         saver: Checkpointer whose database to thin.
         idle_for: How long a thread must have gone without a put.
@@ -138,6 +163,7 @@ async def asweep_thin(
             as `alist_threads` matches.
         max_threads: Most threads to prune in this call.
         after_thread: Start after this thread: the last call's `last_thread_id`.
+        dry_run: Report what the call would delete, and delete nothing.
 
     Raises:
         ValueError: `idle_for` is negative, or `keep_last` or `max_threads` is below 1.
@@ -158,12 +184,16 @@ async def asweep_thin(
         },
         max_threads,
     )
-    # 2. Prune them.
+    # 2. Prune them, as `aprune` does.
+    policy = partial(keep_latest, keep_last=keep_last)
     pruned = await prune_each(
         picked,
-        lambda thread_id: saver.aprune([thread_id], keep_last=keep_last),
+        lambda thread_id: retain(saver, thread_id, policy, dry_run=dry_run),
         lambda thread_id, e: _log.warning(
-            "thread %r was not thinned: %s", thread_id, e
+            "thread %r %s thinned: %s",
+            thread_id,
+            "would not be" if dry_run else "was not",
+            e,
         ),
     )
     return ThinReport(
@@ -171,6 +201,7 @@ async def asweep_thin(
         failed=len(picked) - len(pruned),
         more=more,
         last_thread_id=picked[-1] if picked else None,
+        deleted=sum(pruned.values()),
     )
 
 
@@ -182,6 +213,7 @@ def sweep_thin(
     filter: dict[str, Any] | None = None,  # noqa: A002 -- list's name
     max_threads: int = 100,
     after_thread: str | None = None,
+    dry_run: bool = False,
 ) -> ThinReport:
     """[`asweep_thin`][open_postgres_checkpointer.ext.asweep_thin] for the sync saver."""
     return run_twin(
@@ -192,4 +224,5 @@ def sweep_thin(
         filter=filter,
         max_threads=max_threads,
         after_thread=after_thread,
+        dry_run=dry_run,
     )

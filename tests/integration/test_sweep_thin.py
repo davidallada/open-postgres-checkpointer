@@ -52,7 +52,7 @@ async def test_only_idle_threads_are_thinned_and_what_stays_reads_back(
     report = await asweep_thin(ours, timedelta(hours=1), keep_last=2)
 
     assert report == ThinReport(
-        thread_ids=("idle",), failed=0, more=False, last_thread_id="idle"
+        thread_ids=("idle",), failed=0, more=False, last_thread_id="idle", deleted=3
     )
     assert await all_read_back(ours, "idle") == 2
     assert await all_read_back(ours, "busy") == 5
@@ -131,7 +131,9 @@ async def test_a_thread_whose_id_is_empty_is_thinned(
         ours, timedelta(0), keep_last=1, after_thread=first.last_thread_id
     )
 
-    assert first == ThinReport(thread_ids=("",), failed=0, more=True, last_thread_id="")
+    assert first == ThinReport(
+        thread_ids=("",), failed=0, more=True, last_thread_id="", deleted=2
+    )
     assert rest.thread_ids == ("a",)
     assert await all_read_back(ours, "") == 1
 
@@ -207,7 +209,7 @@ async def test_a_thread_whose_prune_fails_is_counted_and_the_pass_goes_on(
     report = await asweep_thin(ours, timedelta(0), keep_last=1)
 
     assert report == ThinReport(
-        thread_ids=("good",), failed=1, more=False, last_thread_id="good"
+        thread_ids=("good",), failed=1, more=False, last_thread_id="good", deleted=2
     )
     assert await all_read_back(ours, "bad") == 3
     assert await all_read_back(ours, "good") == 1
@@ -237,7 +239,7 @@ async def test_a_thread_whose_prune_deadlocks_is_counted_and_the_pass_goes_on(
             report = await thin
 
         assert report == ThinReport(
-            thread_ids=("good",), failed=1, more=False, last_thread_id="good"
+            thread_ids=("good",), failed=1, more=False, last_thread_id="good", deleted=2
         )
         assert await all_read_back(saver, "bad") == 3
         assert await all_read_back(saver, "good") == 1
@@ -266,7 +268,7 @@ async def test_a_thread_whose_prune_times_out_is_named_and_the_pass_goes_on(
             report = await asweep_thin(saver, timedelta(0), keep_last=1)
 
     assert report == ThinReport(
-        thread_ids=("a", "c"), failed=1, more=False, last_thread_id="c"
+        thread_ids=("a", "c"), failed=1, more=False, last_thread_id="c", deleted=4
     )
     assert await all_read_back(ours, "bad") == 3
     (record,) = caplog.records
@@ -315,20 +317,25 @@ async def test_the_sync_twin_passes_every_argument_on(
         for checkpoint_id in ("01", "02", "03"):
             await put_checkpoint(ours, conf, checkpoint_id)
 
-    def thin() -> ThinReport:
+    def thin() -> list[ThinReport]:
         with OpenPostgresCheckpointer.from_conn_string(db) as sync_saver:
-            return sweep_thin(
-                sync_saver,
-                timedelta(0),
-                keep_last=2,
-                filter={"tenant": "y"},
-                max_threads=1,
-                after_thread="a",
-            )
+            return [
+                sweep_thin(
+                    sync_saver,
+                    timedelta(0),
+                    keep_last=2,
+                    filter={"tenant": "y"},
+                    max_threads=1,
+                    after_thread="a",
+                    dry_run=dry_run,
+                )
+                for dry_run in (True, False)
+            ]
 
-    report = await asyncio.to_thread(thin)
+    planned, report = await asyncio.to_thread(thin)
 
     assert report == ThinReport(
-        thread_ids=("c",), failed=0, more=True, last_thread_id="c"
+        thread_ids=("c",), failed=0, more=True, last_thread_id="c", deleted=1
     )
+    assert planned == report
     assert await root_ids(db, "c") == ["02", "03"]
