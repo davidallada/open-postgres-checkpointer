@@ -134,7 +134,7 @@ def test_a_saver_whose_loop_ended_says_so(name: str, *, closed: bool) -> None:
     saver = loop.run_until_complete(_build_saver())
     if closed:
         loop.close()
-    with pytest.raises(CheckpointerError, match="closed, not running"):
+    with pytest.raises(CheckpointerError, match="closed or not running"):
         _CALLS[name](saver)
     loop.close()
     asyncio.run(saver.aclose())
@@ -200,38 +200,80 @@ async def test_an_allowlist_clone_made_before_the_first_async_call_has_the_loop(
     assert served_by == [clone]
 
 
-#: A child forked from an async application has the loop object, which still says it runs.
+#: A child forked from an async application has the loop object, which still says it runs,
+#: and the pool, whose connections are the parent's.
 _FORKED = """
-import asyncio, os, signal
+import asyncio, os, signal, sys
+from langgraph.checkpoint.base import empty_checkpoint
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, CheckpointerError
+
+CONFIG = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
 
 class Pool:
     closed = False
     name = "stub"
+    def connection(self):
+        print("asked the parent's pool for a connection", flush=True)
+        os._exit(5)
+
+async def enter(saver):
+    async with saver:
+        pass
+
+CALLS = {
+    "get_tuple": lambda s: s.get_tuple(CONFIG),
+    "aget_tuple": lambda s: asyncio.run(s.aget_tuple(CONFIG)),
+    "alist": lambda s: asyncio.run(anext(s.alist(CONFIG))),
+    "aput": lambda s: asyncio.run(
+        s.aput(CONFIG, empty_checkpoint() | {"channel_values": {"c": [1]}}, {}, {"c": "1"})
+    ),
+    "aput_writes": lambda s: asyncio.run(
+        s.aput_writes(
+            {"configurable": CONFIG["configurable"] | {"checkpoint_id": "1"}}, [("c", 1)], "task"
+        )
+    ),
+    "setup": lambda s: asyncio.run(s.setup()),
+    "async with": lambda s: asyncio.run(enter(s)),
+}
 
 def in_child(saver):
     pid = os.fork()
     if pid == 0:
         signal.alarm(10)  # ends a child that hangs
         try:
-            saver.get_tuple({"configurable": {"thread_id": "t"}})
+            CALLS[sys.argv[1]](saver)
         except CheckpointerError as e:
-            os._exit(0 if "forked" in str(e) else 3)
+            os._exit(0 if "before a fork" in str(e) else 3)
         os._exit(4)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 
-async def main():
+async def use(fork_here):
     async with AsyncOpenPostgresCheckpointer(Pool()) as saver:
-        print(await asyncio.to_thread(in_child, saver), flush=True)
+        if fork_here:
+            print(await asyncio.to_thread(in_child, saver), flush=True)
+            return None
+    return AsyncOpenPostgresCheckpointer(Pool())
 
-asyncio.run(main())
+if sys.argv[2] == "loop runs":
+    asyncio.run(use(True))
+else:  # it had a loop, which has ended
+    print(in_child(asyncio.run(use(False))), flush=True)
 """
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork required")
-def test_a_forked_child_gets_an_error_instead_of_hanging() -> None:
+@pytest.mark.parametrize("parent", ["loop runs", "loop ended"])
+@pytest.mark.parametrize(
+    "call",
+    ["get_tuple", "aget_tuple", "alist", "aput", "aput_writes", "setup", "async with"],
+)
+def test_a_forked_child_gets_an_error_and_leaves_the_parents_pool_alone(
+    call: str, parent: str
+) -> None:
+    """On a connection of the parent's, each process could read the other's rows. A put would
+    first wait forever for the codec thread, which the fork left behind."""
     child = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
-        [sys.executable, "-W", "ignore", "-c", _FORKED],
+        [sys.executable, "-W", "ignore", "-c", _FORKED, call, parent],
         capture_output=True,
         text=True,
         timeout=30,

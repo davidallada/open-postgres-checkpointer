@@ -638,7 +638,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         return clone
 
     def _check_open(self, *, check_pool: bool = False) -> None:
-        """Raise PoolClosed or CheckpointerError if this saver (or its pool) is closed."""
+        """Raise PoolClosed or CheckpointerError if this saver (or its pool) is closed, or
+        belongs to the process this one was forked from."""
+        self._saver_loop.refuse_forked()
         if check_pool and self.pool.closed:
             msg = f"the pool {self.pool.name!r} is already closed"
             raise PoolClosed(msg)
@@ -647,6 +649,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             raise CheckpointerError(msg)
 
     async def __aenter__(self) -> Self:
+        self._saver_loop.refuse_forked()
         if self._codec_state.closed:
             msg = "this AsyncOpenPostgresCheckpointer is closed"
             raise CheckpointerError(msg)

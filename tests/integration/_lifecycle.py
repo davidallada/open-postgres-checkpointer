@@ -16,10 +16,13 @@ import functools
 import itertools
 import logging
 import operator
+import os
 import random
+import signal
 import subprocess
 import sys
 import uuid
+import warnings
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import (
@@ -46,7 +49,13 @@ from open_postgres_checkpointer import _sql
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Sequence
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterable,
+        Callable,
+        Coroutine,
+        Sequence,
+    )
 
     import pytest
     from langchain_core.runnables import RunnableConfig
@@ -1104,3 +1113,22 @@ def run_opc(
         env=env,
         timeout=timeout,
     )
+
+
+def exit_code_in_fork(child: Callable[[], object]) -> int:
+    """The exit code of a forked child that calls ``child``: 0 once that returns, 3 if it
+    raises, and a negative SIGALRM if it hangs."""
+    with warnings.catch_warnings():
+        # Python 3.12+ warns that forking a process with threads may deadlock the child
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:  # the child: never return into pytest
+        code = 3
+        try:
+            signal.alarm(10)  # its default action kills the child
+            child()
+            code = 0
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status)

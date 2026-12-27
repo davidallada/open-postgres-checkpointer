@@ -46,6 +46,7 @@ from ._lifecycle import (
     config,
     counts,
     execute,
+    exit_code_in_fork,
     fetch,
     read_back,
     wait_for_lock,
@@ -785,25 +786,6 @@ def test_an_interrupted_call_cancels_its_work_on_the_loop(
     assert cancelled.wait(timeout=10)
 
 
-def _exit_code_in_fork(child: Callable[[], object]) -> int:
-    """The exit code of a forked child that calls ``child``: 0 once that returns, 3 if it
-    raises, and a negative SIGALRM if it hangs."""
-    with warnings.catch_warnings():
-        # Python 3.12+ warns that forking a process with threads may deadlock the child
-        warnings.simplefilter("ignore", DeprecationWarning)
-        pid = os.fork()
-    if pid == 0:  # the child: never return into pytest
-        code = 3
-        try:
-            signal.alarm(10)  # its default action kills the child
-            child()
-            code = 0
-        finally:
-            os._exit(code)
-    _, status = os.waitpid(pid, 0)
-    return os.waitstatus_to_exitcode(status)
-
-
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
 def test_a_forked_child_gets_an_error_instead_of_hanging(fresh_db: str) -> None:
     """The loop's thread does not survive fork (gunicorn --preload, celery prefork). The
@@ -822,7 +804,7 @@ def test_a_forked_child_gets_an_error_instead_of_hanging(fresh_db: str) -> None:
                 with pytest.raises(CheckpointerError, match="fork"):
                     target.get_tuple(config("t"))
 
-        code = _exit_code_in_fork(child)
+        code = exit_code_in_fork(child)
 
     assert code == 0
 
@@ -834,7 +816,7 @@ def test_a_forked_child_leaving_the_block_does_not_hang(fresh_db: str) -> None:
     cm = OpenPostgresCheckpointer.from_conn_string(fresh_db)
     saver = cm.__enter__()
     saver.setup()
-    code = _exit_code_in_fork(lambda: cm.__exit__(None, None, None))
+    code = exit_code_in_fork(lambda: cm.__exit__(None, None, None))
     try:
         assert code == 0
         assert saver.get_tuple(config("t")) is None

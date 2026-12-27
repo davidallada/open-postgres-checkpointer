@@ -124,6 +124,16 @@ class SaverLoop:
             self._loop = asyncio.get_running_loop()
             self._pid = os.getpid()
 
+    def refuse_forked(self) -> None:
+        """Raise in a child forked after the saver had its loop. The child has the parent's
+        pool, whose connections both would use at once: each could read the other's rows."""
+        if self._loop is not None and self._pid != os.getpid():
+            msg = (
+                "this AsyncOpenPostgresCheckpointer was created before a fork: create it, and "
+                "its pool, after the fork"
+            )
+            raise CheckpointerError(msg)
+
     def run(
         self,
         method: Callable[_P, Coroutine[Any, Any, _T]],
@@ -132,6 +142,7 @@ class SaverLoop:
     ) -> _T:
         """Run ``method``, an async method of the saver or ``next_page`` of its ``alist``, on
         the loop, and wait for its result."""
+        self.refuse_forked()  # there the loop still looks as if it ran, without its thread
         loop = self._loop
         try:
             here = asyncio.get_running_loop()
@@ -158,13 +169,12 @@ class SaverLoop:
                 "OpenPostgresCheckpointer.from_conn_string()"
             )
             raise CheckpointerError(msg)
-        # in a forked child the loop still looks as if it ran, but its thread is not there
-        if not loop.is_running() or self._pid != os.getpid():
+        if not loop.is_running():
             msg = (
                 "a synchronous call to the async saver runs on the event loop of its async "
-                "calls, and that loop is closed, not running, or in the process this one was "
-                "forked from: await setup() on the loop that runs now. Code without an event "
-                "loop uses OpenPostgresCheckpointer.from_conn_string()"
+                "calls, and that loop is closed or not running: await setup() on the loop that "
+                "runs now. Code without an event loop uses "
+                "OpenPostgresCheckpointer.from_conn_string()"
             )
             raise CheckpointerError(msg)
         work = _contained(method, *args, **kwargs)
