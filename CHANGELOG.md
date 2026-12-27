@@ -27,6 +27,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   invalid for good, while ours returned without an error. A database already in that state, or one whose `setup()`
   was killed in the middle of such a race, is not repaired by the next `setup()`: `opc status` names the index and the
   statement that repairs it.
+- The async saver refuses every call in a process forked after the saver was created or used in a running event
+  loop, with a `CheckpointerError`, as the sync saver and its own synchronous methods did. The child used the
+  parent's connections: the parent could then read another thread's checkpoint without an error, and the child
+  hung. `langgraph-checkpoint-postgres` still does this. Create the saver and its pool in the child.
+- A listing keeps the `filter` it was started with when the caller changes the dict in the loop. From the second
+  page on, `alist` with a `checkpoint_ns`, the thread listings and `ext.alist_checkpoints` listed rows of the
+  changed filter.
+- A put or a pending write that the fence refuses raises `ThreadConflictError` also when no connection is free to
+  look up the thread's head for the message. It raised `PoolTimeout`, and `SaverStats.thread_conflicts` did not
+  count it.
+- A put on a pool that was never opened no longer says that the pool "is already closed".
 
 ## [1.6.0] - 2026-12-25
 

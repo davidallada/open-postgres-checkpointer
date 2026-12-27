@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import weakref
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, LiteralString
@@ -44,12 +45,14 @@ from ._lifecycle import (
     config,
     counts,
     execute,
+    exit_code_in_fork,
     fetch,
     install_barrier,
     listing_index_valid,
     messages,
     new_checkpoint,
     opc_ledger,
+    put_checkpoint,
     put_on_empty,
     run_turns,
     wait_for_lock,
@@ -113,6 +116,36 @@ async def test_writes_after_from_conn_string_exits_raise_pool_closed(db: str) ->
 
     with pytest.raises(PoolClosed):
         await saver.aput_writes(config, [("channel", 1)], "task")
+
+
+async def test_a_put_on_a_pool_nobody_opened_does_not_call_it_closed(db: str) -> None:
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db, kwargs={"autocommit": True}, open=False
+    )
+    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+        with pytest.raises(PoolClosed, match="or never opened"):
+            await put_checkpoint(saver, config("t"), "01", [1])
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
+def test_a_saver_built_before_any_event_loop_works_in_a_forked_child(db: str) -> None:
+    """As ``gunicorn --preload`` does: the module makes the saver and its pool, and each
+    worker opens the pool on its own loop."""
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
+        db, min_size=1, kwargs={"autocommit": True}, open=False
+    )
+    saver = AsyncOpenPostgresCheckpointer(pool)
+
+    async def in_worker() -> None:
+        async with pool, saver:
+            await saver.setup()
+            await put_checkpoint(saver, config("t"), "01")
+            read = await saver.aget_tuple(config("t"))
+            assert read is not None
+            assert read.checkpoint["id"] == "01"
+
+    assert exit_code_in_fork(lambda: asyncio.run(in_worker())) == 0
+    asyncio.run(saver.aclose())
 
 
 async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps_pool_open(

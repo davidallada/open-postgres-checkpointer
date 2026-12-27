@@ -643,7 +643,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         belongs to the process this one was forked from."""
         self._saver_loop.refuse_forked()
         if check_pool and self.pool.closed:
-            msg = f"the pool {self.pool.name!r} is already closed"
+            msg = f"the pool {self.pool.name!r} is not open: it was closed, or never opened"
             raise PoolClosed(msg)
         if self._codec_state.closed and (check_pool or not self.pool.closed):
             msg = "this AsyncOpenPostgresCheckpointer is closed"
@@ -1494,11 +1494,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """Why the fence refused a run's put or write, and what to do, for its error. It names
         every cause: the head row does not tell a delete from another run, since a subgraph's
         save makes the row anew and upstream's delete leaves it."""
-        head = await self._fetch(_sql.HEAD_SQL, {"thread_id": thread_id})
+        try:
+            head = await self._fetch(_sql.HEAD_SQL, {"thread_id": thread_id})
+            now = f" (its head is now {head[0]['head_id'] if head else None!r})"
+        except Error:  # no connection free, say: the caller has to know of the refusal
+            now = ""
         return (
             "since the thread was read for this run, another run saved to it or it was "
-            "deleted, in whole or in part (its head is now "
-            f"{head[0]['head_id'] if head else None!r}). Read it again with a config that "
+            f"deleted, in whole or in part{now}. Read it again with a config that "
             "holds only the thread_id and go on from there; a config kept from before a "
             "delete is refused every time. A node that calls a graph on its own run's "
             "thread_id must pass it the node's config, or the two runs refuse each other."

@@ -19,6 +19,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 from psycopg import AsyncCursor
+from psycopg_pool import PoolTimeout
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -487,6 +488,32 @@ async def test_a_refused_put_names_its_parent_and_the_head_and_points_to_sync_du
     assert "'01'" in message
     assert "'02'" in message
     assert 'durability="sync"' in message
+
+
+async def test_a_refusal_is_a_thread_conflict_even_when_the_head_cannot_be_read(
+    racing: Racing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal's message names the head, with one more query. Its failure must not take
+    the place of the error that callers catch."""
+    await put_checkpoint(racing, config("t"), "01")
+    read = await read_config(racing, "t")
+    await put_checkpoint(racing, await read_config(racing, "t"), "02")  # another run
+    fetch = racing._fetch
+
+    async def no_connection_left(query: Any, params: Any) -> Any:
+        if query == _sql.HEAD_SQL:
+            raise PoolTimeout
+        return await fetch(query, params)
+
+    monkeypatch.setattr(racing, "_fetch", no_connection_left)
+    before = racing.stats().thread_conflicts
+
+    with pytest.raises(ThreadConflictError, match="Read it again with a config"):
+        await put_checkpoint(racing, read, "03")
+    with pytest.raises(ThreadConflictError, match="Read it again with a config"):
+        await racing.aput_writes(read, [("c", 1)], "task")
+
+    assert racing.stats().thread_conflicts == before + 2
 
 
 @pytest.mark.parametrize(
