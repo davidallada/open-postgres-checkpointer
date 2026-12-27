@@ -2,21 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import gc
 import os
 import signal
 import sys
 import threading
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+from open_postgres_checkpointer import (
+    AsyncOpenPostgresCheckpointer,
+    OpenPostgresCheckpointer,
+    _connection,
+)
 from open_postgres_checkpointer._connection import new_event_loop
+from open_postgres_checkpointer.sync import _LoopGate
 
 if TYPE_CHECKING:
-    import asyncio
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        Callable,
+        Coroutine,
+        Generator,
+        Iterable,
+        Mapping,
+    )
 
 if sys.platform == "win32":
 
@@ -51,6 +67,95 @@ def no_collector() -> Generator[None]:
     gc.disable()
     yield
     gc.enable()
+
+
+_FROM_CONN_STRING = (
+    "open_postgres_checkpointer.aio.AsyncOpenPostgresCheckpointer.from_conn_string"
+)
+
+
+def opens(
+    monkeypatch: pytest.MonkeyPatch,
+    saver: object = None,
+    *,
+    error: BaseException | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Make ``from_conn_string`` yield ``saver``, or raise ``error``, without connecting.
+    Returns the connection string and keywords of each call."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    @asynccontextmanager
+    async def from_conn_string(
+        conn_string: str, **kwargs: Any
+    ) -> AsyncGenerator[object]:
+        calls.append((conn_string, kwargs))
+        if error is not None:
+            raise error
+        yield saver
+
+    monkeypatch.setattr(_FROM_CONN_STRING, from_conn_string)
+    return calls
+
+
+@pytest.fixture
+def no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test when the CLI goes as far as opening the database."""
+
+    def refuse(*_a: Any, **_kw: Any) -> None:
+        pytest.fail("the CLI opened a connection")
+
+    monkeypatch.setattr(_FROM_CONN_STRING, refuse)
+
+
+def exit_code(
+    main: Callable[[list[str]], object], argv: Iterable[str]
+) -> int | str | None:
+    """The exit code of a command line that must end with ``SystemExit``."""
+    with pytest.raises(SystemExit) as exited:
+        main(list(argv))
+    return exited.value.code
+
+
+def fails_with(error: BaseException) -> Callable[..., Coroutine[Any, Any, None]]:
+    """A coroutine function, in place of a command's own, that raises ``error``."""
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    return fail
+
+
+@pytest.fixture
+def loops_made(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.AbstractEventLoop]:
+    """Put a factory in place of the one the command lines take their event loop from,
+    and return the loops it has made."""
+    made: list[asyncio.AbstractEventLoop] = []
+
+    def factory() -> asyncio.AbstractEventLoop:
+        made.append(asyncio.new_event_loop())
+        return made[-1]
+
+    monkeypatch.setattr(_connection, "new_event_loop", factory)
+    return made
+
+
+@contextmanager
+def sync_saver_on_a_loop() -> Generator[OpenPostgresCheckpointer]:
+    """A sync saver without a database, on a loop running in its own daemon thread. Leaving
+    the block never waits for good: a test may have blocked that thread. A test that passed
+    all the same fails when the thread does not end."""
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)
+    runner.start()
+    no_database = cast("AsyncOpenPostgresCheckpointer", SimpleNamespace(serde=None))
+    try:
+        yield OpenPostgresCheckpointer(no_database, loop, _LoopGate())
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        runner.join(timeout=10)  # a hang guard, not a latency claim
+        if not runner.is_alive():
+            loop.close()
+    assert not runner.is_alive(), "the saver's loop did not end"
 
 
 def _waits_for_a_call(thread_id: int) -> bool:
@@ -94,9 +199,28 @@ def press_ctrl_c() -> Generator[Callable[[], None]]:
     signal.signal(signal.SIGINT, previous)
 
 
+@dataclasses.dataclass
+class Item:
+    """A type of the tests' own, for a serializer's msgpack allowlist."""
+
+    value: int
+
+
+ITEM_ALLOWLIST = {(Item.__module__, Item.__qualname__)}
+
+
 class OpenPool:
     """A stand-in for an open pool that holds no connections: a saver built on it answers
     only what it can without the database."""
 
     closed = False
     name = "stub-pool"
+
+    def connection(self) -> Any:
+        msg = "no statement may be sent"
+        raise AssertionError(msg)
+
+
+def stub_saver(**kwargs: Any) -> AsyncOpenPostgresCheckpointer:
+    """A saver on an ``OpenPool``: a call that would send a statement fails."""
+    return AsyncOpenPostgresCheckpointer(cast("Any", OpenPool()), **kwargs)

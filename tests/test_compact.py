@@ -21,15 +21,10 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer import compact as compact_module
 
+from .conftest import exit_code, fails_with
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-
-
-def _fails_with(error: BaseException) -> object:
-    async def compact(*_args: object, **_kwargs: object) -> None:
-        raise error
-
-    return compact
 
 
 def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
@@ -145,9 +140,7 @@ def test_cli_rejects_invalid_flags() -> None:
         ["--min-patch-bytes", "1024"],
         ["--patch-fraction", "0.3"],
     ):
-        with pytest.raises(SystemExit) as exited:
-            compact_module.main(argv)
-        assert exited.value.code == 2
+        assert exit_code(compact_module.main, argv) == 2
 
 
 def test_cli_forwards_arguments_and_supports_json(
@@ -227,33 +220,25 @@ def test_cli_reports_errors_without_traceback(
         psycopg.OperationalError("boom"),
         CheckpointerError("opc_patching_off is set"),
     ):
-        monkeypatch.setattr(compact_module, "compact", _fails_with(err))
-        with pytest.raises(SystemExit) as raised:
-            compact_module.main(["dbname=x"])
-        assert raised.value.code == 1
+        monkeypatch.setattr(compact_module, "compact", fails_with(err))
+        assert exit_code(compact_module.main, ["dbname=x"]) == 1
         assert capsys.readouterr().err.startswith(f"compact: {err}")
 
 
 def test_cli_interrupted_exits_130_with_resume_note(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(compact_module, "compact", _fails_with(KeyboardInterrupt()))
+    monkeypatch.setattr(compact_module, "compact", fails_with(KeyboardInterrupt()))
 
-    with pytest.raises(SystemExit) as raised:
-        compact_module.main(["dbname=x"])
-
-    assert raised.value.code == 130
+    assert exit_code(compact_module.main, ["dbname=x"]) == 130
     assert "running compact again" in capsys.readouterr().err
 
 
-def test_cli_runs_on_the_loop_psycopg_needs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_runs_on_the_loop_psycopg_needs(
+    monkeypatch: pytest.MonkeyPatch, loops_made: list[asyncio.AbstractEventLoop]
+) -> None:
     """On Windows the default loop is one psycopg's async connections refuse."""
-    made: list[asyncio.AbstractEventLoop] = []
     ran_on: list[asyncio.AbstractEventLoop] = []
-
-    def factory() -> asyncio.AbstractEventLoop:
-        made.append(asyncio.new_event_loop())
-        return made[-1]
 
     async def records_its_loop(
         *_args: object, **_kwargs: object
@@ -261,70 +246,38 @@ def test_cli_runs_on_the_loop_psycopg_needs(monkeypatch: pytest.MonkeyPatch) -> 
         ran_on.append(asyncio.get_running_loop())
         return compact_module.CompactReport()
 
-    monkeypatch.setattr(compact_module._connection, "new_event_loop", factory)
     monkeypatch.setattr(compact_module, "compact", records_its_loop)
 
     compact_module.main(["dbname=x"])
 
-    assert ran_on == made
+    assert ran_on == loops_made
 
 
 def test_compact_sync_forwards_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple[Any, ...]] = []
+    seen: list[tuple[str, dict[str, Any]]] = []
     expected = compact_module.CompactReport(threads_scanned=1, threads_compacted=1)
 
     async def fake_compact(
-        conn_string: str,
-        *,
-        patch_config: PatchConfig | None,
-        batch_bytes: int,
-        max_threads: int | None,
-        after_thread: str | None,
-        thread_ids: Any,
-        dry_run: bool,
-        conn_kwargs: Any,
+        conn_string: str, **kwargs: Any
     ) -> compact_module.CompactReport:
-        seen.append(
-            (
-                conn_string,
-                patch_config,
-                batch_bytes,
-                max_threads,
-                after_thread,
-                thread_ids,
-                dry_run,
-                conn_kwargs,
-            )
-        )
+        seen.append((conn_string, kwargs))
         return expected
 
     monkeypatch.setattr(compact_module, "compact", fake_compact)
+    arguments: dict[str, Any] = {
+        "patch_config": PatchConfig(512, 2048, 0.25),
+        "batch_bytes": 4096,
+        "max_threads": 10,
+        "after_thread": "t0",
+        "thread_ids": None,
+        "dry_run": True,
+        "conn_kwargs": {"application_name": "sync-compact"},
+    }
 
-    cfg = PatchConfig(512, 2048, 0.25)
-    report = compact_module.compact_sync(
-        "postgresql://fake",
-        patch_config=cfg,
-        batch_bytes=4096,
-        max_threads=10,
-        after_thread="t0",
-        thread_ids=None,
-        dry_run=True,
-        conn_kwargs={"application_name": "sync-compact"},
-    )
+    report = compact_module.compact_sync("postgresql://fake", **arguments)
 
     assert report == expected
-    assert seen == [
-        (
-            "postgresql://fake",
-            cfg,
-            4096,
-            10,
-            "t0",
-            None,
-            True,
-            {"application_name": "sync-compact"},
-        )
-    ]
+    assert seen == [("postgresql://fake", arguments)]
 
 
 async def test_compact_sync_refuses_running_event_loop() -> None:

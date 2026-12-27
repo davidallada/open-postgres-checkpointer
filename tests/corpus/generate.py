@@ -409,6 +409,13 @@ async def _dump(
         await conn.close()
 
 
+def write_provenance(path: Path, provenance: dict[str, Any]) -> None:
+    """Write a corpus directory's ``provenance.json``."""
+    with path.open("w", encoding="utf-8") as fh:
+        json.dump(provenance, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
 async def main() -> None:
 
     with PostgresContainer("postgres:16") as pg:
@@ -441,9 +448,7 @@ async def main() -> None:
             },
         }
         path = _THIS_DIR / "provenance.json"
-        with path.open("w", encoding="utf-8") as fh:
-            json.dump(provenance, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+        write_provenance(path, provenance)
         print(f"wrote {path}", flush=True)  # noqa: T201 — CLI progress
 
         files = await _dump(uri, _SCENARIOS, _LEDGERS, _TABLES)

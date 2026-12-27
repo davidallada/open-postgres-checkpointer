@@ -11,12 +11,13 @@ import gzip
 import json
 import struct
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 from open_postgres_checkpointer.ext import aimport_thread_stream, portability
+
+from .conftest import stub_saver
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -25,20 +26,6 @@ else:
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Iterator
-
-    from psycopg import AsyncConnection
-    from psycopg_pool import AsyncConnectionPool
-
-
-class _TrapPool:
-    """A pool no refused bundle may reach."""
-
-    closed = False
-    name = "trap"
-
-    def connection(self) -> Any:
-        msg = "a small bad bundle must be refused before a connection is taken"
-        raise AssertionError(msg)
 
 
 def record(header: dict[str, Any], payload: bytes = b"") -> bytes:
@@ -101,8 +88,7 @@ def _corrupt_content() -> bytes:
 
 
 async def _import(chunks: Iterable[bytes] | AsyncIterator[bytes]) -> str:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _TrapPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         return await aimport_thread_stream(saver, chunks)
 
 

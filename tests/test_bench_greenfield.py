@@ -54,21 +54,33 @@ def _ignore(*_: object) -> None:
     """A stand-in for a reporter or cell writer that the test does not read."""
 
 
+_CELL_SIZE = gf.Measurement(1, 0, 0, "pglz", (), ())
+
+
+def _record_cells(
+    monkeypatch: pytest.MonkeyPatch, harness: Any
+) -> list[tuple[int, str]]:
+    """Run no cell and write none: return the (repeat, arm) of each cell *harness* asks
+    for, in order."""
+    order: list[tuple[int, str]] = []
+
+    async def run_cell(_uri: str, wl: str, arm: Any, n: int, rep: int) -> Any:
+        order.append((rep, arm.name))
+        return dataclasses.replace(
+            _result(), workload=wl, arm=arm.name, n=n, rep=rep, m=_CELL_SIZE
+        )
+
+    monkeypatch.setattr(gf, "run_cell", run_cell)
+    monkeypatch.setattr(harness, "_lat", _ignore)
+    monkeypatch.setattr(harness, "_cell", _ignore)
+    return order
+
+
 def test_s1_sequential_rotates_the_arms_per_repeat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     s1 = importlib.import_module("four_arm")
-    order: list[tuple[int, str]] = []
-    m = gf.Measurement(1, 0, 0, "pglz", (), ())
-
-    async def run_cell(_uri: str, wl: str, arm: Any, n: int, rep: int) -> Any:
-        order.append((rep, arm.name))
-        r = _result()
-        return dataclasses.replace(r, workload=wl, arm=arm.name, n=n, rep=rep, m=m)
-
-    monkeypatch.setattr(gf, "run_cell", run_cell)
-    monkeypatch.setattr(s1, "_lat", _ignore)
-    monkeypatch.setattr(s1, "_cell", _ignore)
+    order = _record_cells(monkeypatch, s1)
     arms = ("upstream", "ours", "ours-core")
     asyncio.run(
         s1.sequential(
@@ -76,7 +88,7 @@ def test_s1_sequential_rotates_the_arms_per_repeat(
             {"W-graph": arms},
             1,
             3,
-            dict.fromkeys(arms, dataclasses.replace(m, total_bytes=0)),
+            dict.fromkeys(arms, dataclasses.replace(_CELL_SIZE, total_bytes=0)),
         )
     )
     assert [name for rep, name in order if rep == 1] == [
@@ -176,23 +188,16 @@ def test_s6_sequential_rotates_the_arms_per_repeat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     s6 = importlib.import_module("list_index")
-    order: list[tuple[int, str]] = []
-    m = gf.Measurement(1, 0, 0, "pglz", (), ())
-
-    async def run_cell(_uri: str, wl: str, arm: Any, n: int, rep: int) -> Any:
-        order.append((rep, arm.name))
-        r = _result()
-        return dataclasses.replace(r, workload=wl, arm=arm.name, n=n, rep=rep, m=m)
-
+    order = _record_cells(monkeypatch, s6)
     arms = ("upstream", "upstream+root_idx", "ours")
-    monkeypatch.setattr(gf, "run_cell", run_cell)
     monkeypatch.setattr(s6, "GRAPH_ARMS", {"W-graph": arms})
     monkeypatch.setattr(s6, "_BASE", {"W-graph": ("upstream",)})
-    monkeypatch.setattr(s6, "_lat", _ignore)
-    monkeypatch.setattr(s6, "_cell", _ignore)
     asyncio.run(
         s6.sequential(
-            "uri", 1, 3, dict.fromkeys(arms, dataclasses.replace(m, total_bytes=0))
+            "uri",
+            1,
+            3,
+            dict.fromkeys(arms, dataclasses.replace(_CELL_SIZE, total_bytes=0)),
         )
     )
     assert next(name for rep, name in order if rep == 1) == "upstream+root_idx"

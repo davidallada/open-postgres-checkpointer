@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -55,6 +56,27 @@ def _context() -> dict[str, Any]:
 def _run_context() -> dict[str, Any]:
     """What ``main`` hands ``_run_one``: the facts plus the suite-start host sample."""
     return {**_context(), "_samples": {"start": _facts.host_sample()}}
+
+
+def _run(
+    tmp_path: Path,
+    source: str = "",
+    args: tuple[str, ...] = (),
+    timeout: int = 60,
+    **kwargs: Any,
+) -> Any:
+    """The record of ``_run_one`` on a harness ``h.py`` with *source* as its code."""
+    harness = tmp_path / "h.py"
+    harness.write_text(source, encoding="utf-8")
+    return run_all._run_one(
+        harness,
+        list(args),
+        timeout,
+        tmp_path,
+        _run_context(),
+        run_all.load_schema(),
+        **kwargs,
+    )
 
 
 @pytest.fixture
@@ -138,11 +160,7 @@ def test_tag_must_be_a_plain_directory_suffix(
 
 def test_cmd_quotes_harness_arguments(tmp_path: Path) -> None:
     """The recorded command must re-run as recorded: an argument with a space stays one."""
-    harness = tmp_path / "h.py"
-    harness.write_text("", encoding="utf-8")
-    record = run_all._run_one(
-        harness, ["--note", "a b"], 60, tmp_path, _run_context(), run_all.load_schema()
-    )
+    record = _run(tmp_path, args=("--note", "a b"))
     assert record["cmd"] == "uv run python benchmarks/h.py --note 'a b'"
 
 
@@ -270,21 +288,33 @@ def test_suite_warning_prints_a_zero_io_peak_as_zero(
 def test_a_cell_is_a_valid_record_without_stats_state() -> None:
     """Planner statistics were read from the server's base database, never from the
     opc_bench_* database a harness measures, so cells no longer carry them."""
-    cell = _stats.value_cell(
-        harness="h.py",
-        arm="upstream",
-        workload="w",
-        n=1,
-        metric="total_bytes",
-        value=1,
-        unit="bytes",
-        context={**_context(), "host": _facts.host_facts(_sample(0.0))},
-    )
+    cell = _value_cell()
     run_all.validate_record(cell, run_all.load_schema())
 
 
 def _host() -> dict[str, Any]:
     return _facts.host_facts(_sample(0.0))
+
+
+def _value_cell(**overrides: Any) -> Any:
+    """A valid ``value_cell`` of an idle host; *overrides* replaces its arguments."""
+    fields: dict[str, Any] = {
+        "harness": "h.py",
+        "arm": "upstream",
+        "workload": "w",
+        "n": 1,
+        "metric": "total_bytes",
+        "value": 1,
+        "unit": "bytes",
+        "context": {**_context(), "host": _host()},
+    }
+    return _stats.value_cell(**{**fields, **overrides})
+
+
+def _write_cells(path: Path, cells: list[Any]) -> None:
+    path.write_text(
+        "".join(json.dumps(cell) + "\n" for cell in cells), encoding="utf-8"
+    )
 
 
 def test_a_latency_cell_without_p95_is_rejected() -> None:
@@ -309,16 +339,7 @@ def test_a_host_without_io_full_peak_is_rejected() -> None:
     """The IO-pressure input to `contended` must be recorded, not silently absent."""
     host = _host()
     del host["io_full_peak"]
-    cell = _stats.value_cell(
-        harness="h.py",
-        arm="upstream",
-        workload="w",
-        n=1,
-        metric="total_bytes",
-        value=1,
-        unit="bytes",
-        context={**_context(), "host": host},
-    )
+    cell = _value_cell(context={**_context(), "host": host})
     with pytest.raises(run_all.SchemaViolation, match="io_full_peak"):
         run_all.validate_record(dict(cell), run_all.load_schema())
 
@@ -326,27 +347,14 @@ def test_a_host_without_io_full_peak_is_rejected() -> None:
 @pytest.mark.parametrize("unit", ["parsecs", ""])
 def test_a_single_value_cell_needs_a_known_unit(unit: str) -> None:
     """The unit says whether the value is an exact count or one observation."""
-    cell = _stats.value_cell(
-        harness="h.py",
-        arm="upstream",
-        workload="w",
-        n=1,
-        metric="m",
-        value=1,
-        unit=unit,
-        context={**_context(), "host": _host()},
-    )
+    cell = _value_cell(metric="m", unit=unit)
     with pytest.raises(run_all.SchemaViolation, match="is not one of"):
         run_all.validate_record(dict(cell), run_all.load_schema())
 
 
 def test_a_run_record_has_no_skip_or_expected_exit_fields(tmp_path: Path) -> None:
     """No harness skips or has an expected non-zero exit; the record must not say so."""
-    harness = tmp_path / "h.py"
-    harness.write_text("", encoding="utf-8")
-    record = run_all._run_one(
-        harness, [], 60, tmp_path, _run_context(), run_all.load_schema()
-    )
+    record = _run(tmp_path)
     assert not {"expected_exit", "skipped", "skip_reason"} & set(record)
     verdicts = run_all.load_schema()["$defs"]["run"]["properties"]["verdict"]["enum"]
     assert sorted(verdicts) == ["FAIL", "PASS", "TIMEOUT"]
@@ -357,11 +365,7 @@ def test_a_run_without_a_server_records_no_checkpoint_count(
 ) -> None:
     """``null`` is "not read"; a zero would claim no checkpoint fell in the run."""
     monkeypatch.delenv("DATABASE_URI", raising=False)
-    harness = tmp_path / "h.py"
-    harness.write_text("", encoding="utf-8")
-    record = run_all._run_one(
-        harness, [], 60, tmp_path, _run_context(), run_all.load_schema()
-    )
+    record = _run(tmp_path)
     assert record["checkpoints"] is None
 
 
@@ -370,11 +374,7 @@ def test_a_run_record_counts_the_checkpoints_started_while_its_harness_ran(
 ) -> None:
     counters = iter([{"timed": 3, "requested": 10}, {"timed": 4, "requested": 12}])
     monkeypatch.setattr(run_all, "_checkpoints", lambda: next(counters))
-    harness = tmp_path / "h.py"
-    harness.write_text("", encoding="utf-8")
-    record = run_all._run_one(
-        harness, [], 60, tmp_path, _run_context(), run_all.load_schema()
-    )
+    record = _run(tmp_path)
     assert record["checkpoints"] == {"timed": 1, "requested": 2}
 
 
@@ -384,11 +384,7 @@ def test_a_reset_checkpoint_counter_records_no_count(
     """A crash recovery resets the server's counters; a negative delta is not a count."""
     counters = iter([{"timed": 5, "requested": 9}, {"timed": 0, "requested": 1}])
     monkeypatch.setattr(run_all, "_checkpoints", lambda: next(counters))
-    harness = tmp_path / "h.py"
-    harness.write_text("", encoding="utf-8")
-    record = run_all._run_one(
-        harness, [], 60, tmp_path, _run_context(), run_all.load_schema()
-    )
+    record = _run(tmp_path)
     assert record["checkpoints"] is None
 
 
@@ -420,31 +416,18 @@ def test_a_bare_run_records_the_four_arm_case(
 def test_summary_disk_leaves_out_free_space(tmp_path: Path) -> None:
     """A busy server leaves more free pages for the same rows; the summary's disk
     column must be the used figure where the harness recorded one, not the raw total."""
-    ctx = {**_context(), "host": _host()}
     cells = tmp_path / "h.py.cells.jsonl"
     rows = [
         ("upstream", "total_bytes", 1000),
         ("upstream", "used_bytes", 600),
         ("ours", "total_bytes", 900),
     ]
-    cells.write_text(
-        "".join(
-            json.dumps(
-                _stats.value_cell(
-                    harness="h.py",
-                    arm=arm,
-                    workload="w",
-                    n=1,
-                    metric=metric,
-                    value=value,
-                    unit="bytes",
-                    context=ctx,
-                )
-            )
-            + "\n"
+    _write_cells(
+        cells,
+        [
+            _value_cell(arm=arm, metric=metric, value=value)
             for arm, metric, value in rows
-        ),
-        encoding="utf-8",
+        ],
     )
     lines = run_all.summary(cells)
     upstream = next(line for line in lines if line.strip().startswith("upstream"))
@@ -465,24 +448,21 @@ def test_summary_tables_the_sync_savers_against_upstream_sync(tmp_path: Path) ->
         ("ours sync", "put_ms:rep0", 2.0),
         ("ours sync", "get_tuple_ms:rep0", 2.0),
     ]
-    cells.write_text(
-        "".join(
-            json.dumps(
-                _stats.latency_cell(
-                    harness="h.py",
-                    arm=arm,
-                    workload="W-graph-sync",
-                    n=1,
-                    metric=metric,
-                    unit="ms",
-                    samples=[ms] * 10,
-                    context=ctx,
-                )
+    _write_cells(
+        cells,
+        [
+            _stats.latency_cell(
+                harness="h.py",
+                arm=arm,
+                workload="W-graph-sync",
+                n=1,
+                metric=metric,
+                unit="ms",
+                samples=[ms] * 10,
+                context=ctx,
             )
-            + "\n"
             for arm, metric, ms in rows
-        ),
-        encoding="utf-8",
+        ],
     )
     lines = run_all.summary(cells)
     ours = next(line for line in lines if line.strip().startswith("ours sync"))
@@ -790,9 +770,7 @@ def test_check_baseline_judges_the_latest_run_of_a_case(
         )
     )
     rerun = dirs[0]
-    rerun.mkdir()
-    for f in old.iterdir():
-        (rerun / f.name).write_text(f.read_text())
+    shutil.copytree(old, rerun)
     (rerun / "x.py.json").write_text(json.dumps(record))
     assert run_all.check_baseline([rerun, *dirs[1:], old]) == 0
     assert (
@@ -807,9 +785,7 @@ def test_check_baseline_keeps_a_good_run_over_a_later_contended_one(
     """A later contended run of a case (an A/B with its own command, say) does not displace it."""
     dirs = _baseline_ledger(tmp_path)
     late = dirs[0].with_name("2026-12-14-abc1234-ab1")
-    late.mkdir()
-    for f in dirs[0].iterdir():
-        late.joinpath(f.name).write_text(f.read_text())
+    shutil.copytree(dirs[0], late)
     record = json.loads((dirs[0] / "x.py.json").read_text())
     (late / "x.py.json").write_text(
         json.dumps(
