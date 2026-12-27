@@ -274,8 +274,8 @@ async def aget_channel_history(
     checkpoints to the thread in between, from the latest checkpoint or an older one.
 
     If saving a checkpoint again made a loop of parents, each read ends where the loop closes.
-    Pages with a `config` without `checkpoint_id` may then leave entries out, and an entry of
-    a `DeltaChannel` lacks what only a checkpoint past that place holds.
+    Pages with a `config` without `checkpoint_id` may then leave entries out or repeat one, and
+    an entry of a `DeltaChannel` lacks what only a checkpoint past that place holds.
 
     For a plain channel, only checkpoints where `channel`'s version changed are yielded.
     For a `DeltaChannel`, pass `channel_spec` (such as `graph.channels[channel]`); the
