@@ -15,7 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import ProgrammingError
 from psycopg.pq import TransactionStatus
 from psycopg.rows import tuple_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from open_postgres_checkpointer._errors import CheckpointerError, PoolConfigError
 
@@ -161,11 +161,13 @@ class HeldConnection:
 
     The saver's calls take it one after the other, as from a pool of one connection. It can be
     in the caller's transaction, which only the calls that say so (``joins``) become part of
-    (ADR-0102).
+    (ADR-0102). ``timeout`` is the longest a call waits for it, in seconds: one made while an
+    export of the same saver is being read would wait for ever.
     """
 
-    def __init__(self, conn: AsyncConnection[Any]) -> None:
+    def __init__(self, conn: AsyncConnection[Any], timeout: float) -> None:
         self.closed = False
+        self.timeout = timeout
         self._conn = conn
         self._lock = asyncio.Lock()
         # What `in_transaction` was when the call that has the connection took it: that
@@ -184,7 +186,16 @@ class HeldConnection:
         self, *, joins: bool = False
     ) -> AsyncGenerator[AsyncConnection[Any]]:
         """The connection, once the calls before have given it back."""
-        async with self._lock:
+        try:
+            async with asyncio.timeout(self.timeout):
+                await self._lock.acquire()
+        except TimeoutError:
+            msg = (
+                f"another call of this saver has had the connection for {self.timeout} s: "
+                "calls on a connection you lent take turns"
+            )
+            raise PoolTimeout(msg) from None
+        try:
             if self.closed:
                 raise CheckpointerError(GIVEN_BACK)
             in_transaction = _has_transaction(self._conn)
@@ -200,6 +211,8 @@ class HeldConnection:
                 yield self._conn
             finally:
                 self._taken_in_transaction = None
+        finally:
+            self._lock.release()
 
     def get_stats(self) -> dict[str, int]:
         """What a sweep asks of a pool, to give a connection back that others wait for."""

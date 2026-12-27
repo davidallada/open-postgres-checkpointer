@@ -21,7 +21,8 @@ conversation needs more, and had to use private parts of this package to get it:
 `saver.on_connection(conn)` is an async context manager that gives a saver of the same class and settings, whose calls
 run on `conn`. It shares the first saver's codec threads, base cache and counters. No constructor changes.
 
-- **Its calls take turns** on the connection, as on a pool of one.
+- **Its calls take turns** on the connection, as on a pool of one, and wait no longer than the first saver's pool would
+  let them (30 s by default, then `PoolTimeout`).
 - **Leaving the block** waits for the call that runs and refuses every later one with a `CheckpointerError`: a late
   task of a cancelled run must not use a connection that someone else has by then.
 - **Outside a transaction** it behaves as on a pool.

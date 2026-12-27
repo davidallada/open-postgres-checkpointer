@@ -736,7 +736,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
         It shares this saver's codec threads, base cache and counters, so making one for each
         run or request costs next to nothing. Its calls take the connection one after the
-        other. Leaving the block waits for the call that runs, and refuses every later one,
+        other, and wait for it as long as for one of the saver's pool. Leaving the block waits for the call that runs, and refuses every later one,
         so that a run's late task cannot use a connection that somebody else has by then.
 
         **In a transaction of the caller** (one is open on ``conn``, or it is not in autocommit
@@ -770,7 +770,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             msg = f"conn must be a psycopg.AsyncConnection, not {type(given).__name__}"
             raise TypeError(msg)
         self._check_open()
-        held = _connection.HeldConnection(conn)
+        held = _connection.HeldConnection(conn, self.pool.timeout)
         saver = copy(self)
         saver.pool = cast("Any", held)
         saver._owner = self._owner or self

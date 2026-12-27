@@ -15,7 +15,7 @@ from psycopg import AsyncConnection, Connection, IsolationLevel
 from psycopg.errors import InFailedSqlTransaction, SerializationFailure
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -45,7 +45,7 @@ from .conftest import assert_conformance
 from .test_encrypted_values import _Cipher
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Coroutine
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 
 pytestmark = pytest.mark.integration
 
@@ -331,18 +331,48 @@ async def test_a_delete_or_copy_is_refused_at_another_isolation_level(
     assert await _values(ours, "t") is None
 
 
-_OWN_TRANSACTIONS: dict[str, Callable[[Any], Coroutine[Any, Any, Any]]] = {
-    "setup": lambda s: s.setup(),
-    "prune": lambda s: s.aprune(["t"]),
-    "thin": lambda s: s.aprune(["t"], keep_last=1),
-    "delete_for_runs": lambda s: s.adelete_for_runs(["run-0"]),
-    "sweep": lambda s: s.asweep_expired(timedelta(0)),
-    "sweep_thin": lambda s: ext.asweep_thin(s, timedelta(0), keep_last=1),
-    "export": lambda s: ext.aexport_thread(s, "t"),
-    "rewind": lambda s: ext.arewind_thread(s, config("t", "x")),
-    "digest": lambda s: ext.athread_digest(s, "t"),
-    "verify": lambda s: ext.averify(s, thread_ids=["t"]),
-    "status": ext.aget_status,
+async def _import(
+    saver: AsyncOpenPostgresCheckpointer, other: AsyncOpenPostgresCheckpointer
+) -> None:
+    bundle = await ext.aexport_thread(other, "t")
+    assert bundle is not None
+    await ext.aimport_thread(saver, bundle, target_thread_id="imported")
+
+
+async def _archive(saver: AsyncOpenPostgresCheckpointer, _: Any) -> None:
+    async def write(_: str, chunks: AsyncIterator[bytes]) -> None:
+        await collect(chunks)
+
+    async def discard(_: str) -> None:
+        pytest.fail("the thread was changed meanwhile")
+
+    report = await ext.aarchive_expired(saver, timedelta(0), write, discard=discard)
+    assert report.thread_ids == ("t",)
+
+
+async def _rewind(
+    saver: AsyncOpenPostgresCheckpointer, other: AsyncOpenPostgresCheckpointer
+) -> None:
+    before = await collect(other.alist(config("t")))
+    report = await ext.arewind_thread(saver, before[1].config)
+    assert len(report.checkpoint_ids) == 1
+
+
+#: Each takes the saver on the connection, and one on a pool
+_OWN_TRANSACTIONS: dict[str, Callable[[Any, Any], Coroutine[Any, Any, Any]]] = {
+    "setup": lambda s, _: s.setup(),
+    "prune": lambda s, _: s.aprune(["t"]),
+    "thin": lambda s, _: s.aprune(["t"], keep_last=1),
+    "delete_for_runs": lambda s, _: s.adelete_for_runs(["run-0"]),
+    "sweep": lambda s, _: s.asweep_expired(timedelta(0)),
+    "sweep_thin": lambda s, _: ext.asweep_thin(s, timedelta(0), keep_last=1),
+    "export": lambda s, _: ext.aexport_thread(s, "t"),
+    "import": _import,
+    "archive": _archive,
+    "rewind": _rewind,
+    "digest": lambda s, _: ext.athread_digest(s, "t"),
+    "verify": lambda s, _: ext.averify(s, thread_ids=["t"]),
+    "status": lambda s, _: ext.aget_status(s),
 }
 
 
@@ -356,12 +386,12 @@ async def test_what_needs_its_own_transactions_is_refused(
     before = await counts(db, "t")
     async with _lent(ours, db) as (conn, lent), conn.transaction():
         with pytest.raises(CheckpointerError, match="transactions of its own"):
-            await _OWN_TRANSACTIONS[name](lent)
+            await _OWN_TRANSACTIONS[name](lent, ours)
         assert await _values(lent, "t")  # the transaction goes on
     assert await counts(db, "t") == before
 
 
-@pytest.mark.parametrize("name", set(_OWN_TRANSACTIONS) - {"rewind"})
+@pytest.mark.parametrize("name", _OWN_TRANSACTIONS)
 async def test_it_does_all_of_that_outside_a_transaction(
     db: str, ours: AsyncOpenPostgresCheckpointer, name: str
 ) -> None:
@@ -369,8 +399,29 @@ async def test_it_does_all_of_that_outside_a_transaction(
         big_graph(delta=False).compile(checkpointer=ours), "t", 2, run_id="run"
     )
     async with asyncio.timeout(30), _lent(ours, db) as (conn, lent):
-        await _OWN_TRANSACTIONS[name](lent)
+        await _OWN_TRANSACTIONS[name](lent, ours)
         assert conn.info.transaction_status == TransactionStatus.IDLE
+
+
+async def test_a_call_waits_for_the_connection_as_long_as_for_the_pools(
+    db: str,
+) -> None:
+    """One made between two chunks of an export on the same connection would wait for ever."""
+    await install_barrier(db, "checkpoints", "t")
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, pool_kwargs={"timeout": 0.5}
+        ) as saver,
+        _lent(saver, db) as (_, lent),
+        barrier(db) as held,
+    ):
+        running = asyncio.create_task(grow(lent, "t", 1))
+        await held.reached()
+        with pytest.raises(PoolTimeout, match="take turns"):
+            await lent.aget_tuple(config("t"))
+        await held.release()
+        await running
+        assert await _values(lent, "t")
 
 
 async def test_a_refused_save_leaves_the_transaction_usable(
