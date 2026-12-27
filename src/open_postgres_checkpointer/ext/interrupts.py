@@ -14,7 +14,10 @@ from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import distinct
-from open_postgres_checkpointer.listing import ThreadInfo
+from open_postgres_checkpointer.listing import (
+    ThreadInfo,
+    _thread_fields,  # pyright: ignore[reportPrivateUsage]
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -53,21 +56,6 @@ class ThreadStatus(ThreadInfo):
     `graph.aget_state(thread).tasks` has an `error`. A failed `@task` whose caller caught the
     error does not count. It stays true while the task is retried, until the thread's next
     checkpoint. Can be true together with `interrupted`."""
-
-
-def _thread_fields(row: DictRow) -> dict[str, Any]:
-    """The `ThreadInfo` fields of ``row``."""
-    return {
-        "config": {
-            "configurable": {
-                "thread_id": row["thread_id"],
-                "checkpoint_ns": "",
-                "checkpoint_id": row["checkpoint_id"],
-            }
-        },
-        "metadata": row["metadata"],
-        "created_at": row["created_at"],
-    }
 
 
 def _interrupts(value: object) -> tuple[Any, ...]:

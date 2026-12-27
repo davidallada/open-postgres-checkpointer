@@ -39,6 +39,21 @@ class ThreadInfo:
     """That checkpoint's `ts`."""
 
 
+def _thread_fields(row: DictRow) -> dict[str, Any]:
+    """The `ThreadInfo` fields of ``row``."""
+    return {
+        "config": {
+            "configurable": {
+                "thread_id": row["thread_id"],
+                "checkpoint_ns": "",
+                "checkpoint_id": row["checkpoint_id"],
+            }
+        },
+        "metadata": row["metadata"],
+        "created_at": row["created_at"],
+    }
+
+
 async def alist_threads(
     saver: AsyncOpenPostgresCheckpointer,
     *,
@@ -113,20 +128,7 @@ async def alist_threads(
     # 3. Read page by page. ``load`` is async only because the pager awaits it: alist's
     # load decodes values on the codec thread, but a thread's entry holds no value.
     async def load(rows: list[DictRow]) -> list[ThreadInfo]:
-        return [
-            ThreadInfo(
-                config={
-                    "configurable": {
-                        "thread_id": row["thread_id"],
-                        "checkpoint_ns": "",
-                        "checkpoint_id": row["checkpoint_id"],
-                    }
-                },
-                metadata=row["metadata"],
-                created_at=row["created_at"],
-            )
-            for row in rows
-        ]
+        return [ThreadInfo(**_thread_fields(row)) for row in rows]
 
     def after(info: ThreadInfo) -> dict[str, Any]:
         """The next page's cursor: the page's last thread."""
