@@ -150,3 +150,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Accepted |
 | [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Accepted |
 | [0096](0096-a-long-text-is-a-value-of-its-own.md) | A long text is stored as a value of its own | Accepted |
+| [0097](0097-refuse-a-saver-that-was-in-use-before-a-fork.md) | Refuse the async saver in a forked child when it was in use before the fork | Accepted |

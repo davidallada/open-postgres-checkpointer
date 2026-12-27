@@ -128,24 +128,44 @@ async def test_a_put_on_a_pool_nobody_opened_does_not_call_it_closed(db: str) ->
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
-def test_a_saver_built_before_any_event_loop_works_in_a_forked_child(db: str) -> None:
-    """As ``gunicorn --preload`` does: the module makes the saver and its pool, and each
-    worker opens the pool on its own loop."""
-    pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
-        db, min_size=1, kwargs={"autocommit": True}, open=False
-    )
-    saver = AsyncOpenPostgresCheckpointer(pool)
+@pytest.mark.parametrize(
+    "parent", ["builds the saver", "builds it on a loop", "ran setup() on a null pool"]
+)
+def test_a_forked_child_can_use_a_saver_that_shares_no_connection(
+    db: str, parent: str
+) -> None:
+    """``gunicorn --preload`` makes the saver and its pool once, and each worker opens the
+    pool on its own loop. A null pool keeps no connection, so it can be open already."""
+    null = parent == "ran setup() on a null pool"
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = (
+        AsyncNullConnectionPool if null else AsyncConnectionPool
+    )(db, kwargs={"autocommit": True}, open=False)
+
+    async def build() -> AsyncOpenPostgresCheckpointer:
+        saver = AsyncOpenPostgresCheckpointer(pool)
+        if null:
+            await pool.open()
+            await saver.setup()
+        return saver
 
     async def in_worker() -> None:
-        async with pool, saver:
-            await saver.setup()
-            await put_checkpoint(saver, config("t"), "01")
-            read = await saver.aget_tuple(config("t"))
-            assert read is not None
-            assert read.checkpoint["id"] == "01"
+        if not null:
+            await pool.open()
+        await put_checkpoint(saver, config("t"), "01", ["x" * 5000])
+        read = await asyncio.to_thread(saver.get_tuple, config("t"))  # on this loop
+        assert read is not None
+        assert read.checkpoint["channel_values"] == {"m": ["x" * 5000]}
+        await pool.close()
+
+    if parent == "builds the saver":
+        saver = AsyncOpenPostgresCheckpointer(pool)
+    else:
+        saver = asyncio.run(build())
 
     assert exit_code_in_fork(lambda: asyncio.run(in_worker())) == 0
+
     asyncio.run(saver.aclose())
+    asyncio.run(pool.close())
 
 
 async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps_pool_open(

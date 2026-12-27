@@ -92,7 +92,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
+import sys
 import time
 import uuid
 import warnings
@@ -107,6 +109,7 @@ from functools import partial
 from math import isfinite
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
+from weakref import WeakSet
 
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
@@ -617,6 +620,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # Set on a with_allowlist() clone: the saver that owns the codec thread, kept alive
         # as long as the clone is, because its __del__ shuts that thread.
         self._owner: AsyncOpenPostgresCheckpointer | None = None
+        _savers.add(self)
 
     def __del__(self) -> None:
         # no _owner: __init__ failed before it made the codec thread
@@ -639,8 +643,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         return clone
 
     def _check_open(self, *, check_pool: bool = False) -> None:
-        """Raise PoolClosed or CheckpointerError if this saver (or its pool) is closed, or
-        belongs to the process this one was forked from."""
+        """Raise PoolClosed or CheckpointerError if this saver (or its pool) is closed, or was
+        in use in the process this one was forked from (`_after_fork_in_child`)."""
         self._saver_loop.refuse_forked()
         if check_pool and self.pool.closed:
             msg = f"the pool {self.pool.name!r} is not open: it was closed, or never opened"
@@ -2738,3 +2742,27 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         next_v = current_v + 1
         next_h = random.random()  # noqa: S311 -- a tie-breaker, not a secret
         return f"{next_v:032}.{next_h:016}"
+
+
+#: The savers of this process, for `_after_fork_in_child`; clones share their owner's state.
+_savers: Final[WeakSet[AsyncOpenPostgresCheckpointer]] = WeakSet()
+
+
+def _after_fork_in_child() -> None:
+    """Refuse the savers whose pool holds connections of the parent, or whose codec thread
+    ran there (ADR-0097).
+
+    On one connection each process could read the other's rows, and a job for a thread that
+    is not here waits forever. Asked at the fork: later, a pool the child has opened looks
+    the same.
+    """
+    for saver in list(_savers):
+        pool = saver.pool
+        saver._saver_loop.forked(  # pyright: ignore[reportPrivateUsage]
+            refuse=(not pool.closed and pool.get_stats()["pool_size"] > 0)
+            or bool(saver._codec_state.executor._threads)  # pyright: ignore[reportPrivateUsage]
+        )
+
+
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_after_fork_in_child)

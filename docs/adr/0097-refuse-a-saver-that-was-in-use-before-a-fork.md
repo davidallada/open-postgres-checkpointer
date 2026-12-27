@@ -1,0 +1,41 @@
+# ADR-0097 — Refuse the async saver in a forked child when it was in use before the fork
+
+- **Status:** Accepted
+- **Date:** 2026-12-27
+- **Supersedes:** _none_ (extends the refusal of [ADR-0083](0083-sync-calls-on-the-async-saver.md) from the
+  synchronous methods to every call)
+- **Authors:** project maintainers
+
+## Context
+
+A forked child has a copy of the saver, and of its pool: the same sockets, to the same server processes. When
+both processes use one, each can read the other's rows. A parent that read one thread 2,400 times while six
+children read another got the other thread twice, without an error, and the children waited forever (`measured`,
+Postgres 16, a pool of one connection). The codec thread is not in the child at all, so a put there waits
+forever before it reaches a connection. `multiprocessing` forks by default on Linux up to Python 3.13.
+
+The sync saver refuses such a child. The async saver refused only in its synchronous methods.
+
+Not every saver made before a fork is shared. An application can make its saver and pool when it is loaded, as
+`gunicorn --preload` does, and open the pool in each worker. A null pool keeps no connection.
+
+## Decision
+
+At the fork, in the child, look at each saver (`os.register_at_fork`). Where its pool is open and holds
+connections, or its codec thread has started, every later call raises `CheckpointerError`. Any other saver goes
+on, and takes the child's event loop at its first async call.
+
+## Alternatives considered
+
+- **Compare the process id at each call** — rejected: it also refuses the savers that share nothing, and a call
+  cannot tell whether the parent or the child opened the pool. It costs each call a system call.
+- **Give the child a new codec thread and empty its pool** — rejected: a pool cannot let go of its connections
+  without ending the parent's sessions, and the caller's pool is not the saver's to change.
+- **Document it only** — rejected: the wrong answer comes without an error.
+
+## Consequences
+
+- The error comes at once and says to create the saver, and its pool, after the fork.
+- A null pool with a statement running at the moment of the fork counts as holding a connection.
+- A pool shared without the saver, in the application's own queries, is still the application's to avoid.
+- Calls check one more flag. Nothing about what is stored or read changes.

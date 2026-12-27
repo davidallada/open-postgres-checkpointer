@@ -21,6 +21,7 @@ import random
 import signal
 import subprocess
 import sys
+import traceback
 import uuid
 import warnings
 from contextlib import asynccontextmanager
@@ -1128,6 +1129,8 @@ def exit_code_in_fork(child: Callable[[], object]) -> int:
             signal.alarm(10)  # its default action kills the child
             child()
             code = 0
+        except BaseException:
+            traceback.print_exc()
         finally:
             os._exit(code)
     _, status = os.waitpid(pid, 0)

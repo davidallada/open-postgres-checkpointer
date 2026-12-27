@@ -11,7 +11,6 @@ what runs on it. The sync saver owns its loop, so it has a way in of its own (``
 from __future__ import annotations
 
 import asyncio
-import os
 from concurrent.futures import CancelledError, wait
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Final, ParamSpec, TypeVar, cast
@@ -110,11 +109,11 @@ class SaverLoop:
     """The event loop a saver's async calls run on, and the way onto it from other threads.
     A saver shares it with its ``with_allowlist()`` clones."""
 
-    __slots__ = ("_loop", "_pid")
+    __slots__ = ("_loop", "_refused")
 
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._pid = 0
+        self._refused = False
         with suppress(RuntimeError):  # no loop runs here: the first async call has it
             self.remember()
 
@@ -122,14 +121,18 @@ class SaverLoop:
         """Take the running loop as the saver's, unless the one it has still runs."""
         if self._loop is None or not self._loop.is_running():
             self._loop = asyncio.get_running_loop()
-            self._pid = os.getpid()
+
+    def forked(self, *, refuse: bool) -> None:
+        """Called in a forked child: the loop runs only in the parent, though it looks as if
+        it ran here. With ``refuse``, every later call of the saver raises."""
+        self._loop = None
+        self._refused = self._refused or refuse
 
     def refuse_forked(self) -> None:
-        """Raise in a child forked after the saver had its loop. The child has the parent's
-        pool, whose connections both would use at once: each could read the other's rows."""
-        if self._loop is not None and self._pid != os.getpid():
+        """Raise where `forked` was told to ``refuse``."""
+        if self._refused:
             msg = (
-                "this AsyncOpenPostgresCheckpointer was created before a fork: create it, and "
+                "this AsyncOpenPostgresCheckpointer was in use before a fork: create it, and "
                 "its pool, after the fork"
             )
             raise CheckpointerError(msg)
@@ -142,7 +145,7 @@ class SaverLoop:
     ) -> _T:
         """Run ``method``, an async method of the saver or ``next_page`` of its ``alist``, on
         the loop, and wait for its result."""
-        self.refuse_forked()  # there the loop still looks as if it ran, without its thread
+        self.refuse_forked()
         loop = self._loop
         try:
             here = asyncio.get_running_loop()

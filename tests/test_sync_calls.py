@@ -212,6 +212,8 @@ CONFIG = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
 class Pool:
     closed = False
     name = "stub"
+    def get_stats(self):
+        return {"pool_size": 1}
     def connection(self):
         print("asked the parent's pool for a connection", flush=True)
         os._exit(5)
@@ -247,22 +249,22 @@ def in_child(saver):
         os._exit(4)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 
-async def use(fork_here):
-    async with AsyncOpenPostgresCheckpointer(Pool()) as saver:
-        if fork_here:
-            print(await asyncio.to_thread(in_child, saver), flush=True)
-            return None
-    return AsyncOpenPostgresCheckpointer(Pool())
+async def on_a_loop(fork_here):
+    saver = AsyncOpenPostgresCheckpointer(Pool())
+    return await asyncio.to_thread(in_child, saver) if fork_here else saver
 
 if sys.argv[2] == "loop runs":
-    asyncio.run(use(True))
-else:  # it had a loop, which has ended
-    print(in_child(asyncio.run(use(False))), flush=True)
+    code = asyncio.run(on_a_loop(True))
+elif sys.argv[2] == "loop ended":
+    code = in_child(asyncio.run(on_a_loop(False)))
+else:
+    code = in_child(AsyncOpenPostgresCheckpointer(Pool()))
+print(code, flush=True)
 """
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork required")
-@pytest.mark.parametrize("parent", ["loop runs", "loop ended"])
+@pytest.mark.parametrize("parent", ["loop runs", "loop ended", "saver not used yet"])
 @pytest.mark.parametrize(
     "call",
     ["get_tuple", "aget_tuple", "alist", "aput", "aput_writes", "setup", "async with"],
