@@ -6,6 +6,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, LiteralString
 
+from open_postgres_checkpointer._twins import run_twin
+from open_postgres_checkpointer.ext.retention import pick_threads
+
 if TYPE_CHECKING:
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
@@ -126,27 +129,25 @@ async def aseed_thread_heads(
     Raises:
         ValueError: `max_threads` is below 1.
     """
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
-    # 1. Find the threads. One extra tells whether more wait.
-    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+    # 1. Find the threads.
+    found, more = await pick_threads(
+        saver,
         MISSING_HEADS_FIRST_SQL if after_thread is None else MISSING_HEADS_AFTER_SQL,
-        {"after_thread": after_thread, "limit": max_threads + 1},
+        {"after_thread": after_thread},
+        max_threads,
     )
-    found = [row["thread_id"] for row in rows[:max_threads]]
     # 2. Seed one per statement: a seed that waits for a put then holds no other thread's
     # row, which a put on that thread would have to wait for.
-    seeded = found if dry_run else []
+    seeded = found
     if not dry_run:
-        for thread_id in found:
-            if await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-                SEED_HEAD_SQL, {"thread_id": thread_id}
-            ):
-                seeded.append(thread_id)
+        seeded = [
+            thread_id
+            for thread_id in found
+            if await saver._fetch(SEED_HEAD_SQL, {"thread_id": thread_id})  # pyright: ignore[reportPrivateUsage]
+        ]
     return SeedReport(
         thread_ids=tuple(seeded),
-        more=len(rows) > max_threads,
+        more=more,
         last_thread_id=found[-1] if found else None,
     )
 
@@ -160,11 +161,10 @@ def seed_thread_heads(
 ) -> SeedReport:
     """[`aseed_thread_heads`][open_postgres_checkpointer.ext.aseed_thread_heads] for the sync
     saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aseed_thread_heads(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            max_threads=max_threads,
-            after_thread=after_thread,
-            dry_run=dry_run,
-        )
+    return run_twin(
+        saver,
+        aseed_thread_heads,
+        max_threads=max_threads,
+        after_thread=after_thread,
+        dry_run=dry_run,
     )

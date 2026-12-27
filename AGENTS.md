@@ -100,7 +100,8 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
 ## Where things live
 
 - `src/open_postgres_checkpointer/` — package source: the async saver (`aio.py`), the sync saver
-  that drives it on its own loop (`sync.py`), the async saver's synchronous methods for worker
+  that drives it on its own loop (`sync.py`), the two helpers every sync twin of a function runs
+  through (`_twins.py`), the async saver's synchronous methods for worker
   threads (`_bridge.py`), pool setup and connection defaults (`_connection.py`),
   thread listing (`listing.py`), every SQL
   statement it and `rehydrate` send (`_sql.py`), the patch codec and base cache (`_patch.py`),

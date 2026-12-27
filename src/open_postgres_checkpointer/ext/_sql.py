@@ -33,6 +33,19 @@ LATEST_TUPLES_SQL: LiteralString = _core_sql._read_sql(  # pyright: ignore[repor
 # ── aget_channel_values / aget_latest_channel_values ────────────────────────────────────
 
 
+def _channel_columns(ch: LiteralString) -> LiteralString:
+    """What checkpoint ``c`` says of the channel ``ch``: its version, a value kept inside the
+    checkpoint, and whether LangGraph replays it as a ``DeltaChannel``."""
+    return f"""c.checkpoint -> 'channel_versions' ->> {ch} AS version,
+           c.checkpoint -> 'channel_values' -> {ch} AS inline,
+           coalesce((c.checkpoint -> 'channel_values') ? {ch}, FALSE) AS has_inline,
+           coalesce(
+               jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
+               AND (c.metadata -> 'counters_since_delta_snapshot') ? {ch},
+               FALSE
+           ) AS is_delta"""
+
+
 def _channel_values_sql(page: LiteralString) -> LiteralString:
     """Single-statement fetch of only the requested channels' inline values and blobs
     (plus any patch bases) for the checkpoints ``page`` selects, at most one per thread.
@@ -50,14 +63,7 @@ wanted_ch AS (
 ),
 vers AS MATERIALIZED (
     SELECT c.thread_id, c.checkpoint_ns, w.ch AS channel,
-           c.checkpoint -> 'channel_versions' ->> w.ch AS version,
-           c.checkpoint -> 'channel_values' -> w.ch AS inline,
-           coalesce((c.checkpoint -> 'channel_values') ? w.ch, FALSE) AS has_inline,
-           coalesce(
-               jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
-               AND (c.metadata -> 'counters_since_delta_snapshot') ? w.ch,
-               FALSE
-           ) AS is_delta
+           {_channel_columns("w.ch")}
     FROM cp c
     CROSS JOIN wanted_ch w
 ),
@@ -595,14 +601,7 @@ hop AS MATERIALIZED (
 ),
 chain AS MATERIALIZED (
     SELECT h.depth, c.checkpoint_id, c.parent_checkpoint_id,
-           c.checkpoint -> 'channel_versions' ->> %(channel)s AS version,
-           c.checkpoint -> 'channel_values' -> %(channel)s AS inline,
-           coalesce((c.checkpoint -> 'channel_values') ? %(channel)s, FALSE) AS has_inline,
-           coalesce(
-               jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'
-               AND (c.metadata -> 'counters_since_delta_snapshot') ? %(channel)s,
-               FALSE
-           ) AS is_delta,
+           {_channel_columns("%(channel)s")},
            c.metadata,
            coalesce(c.checkpoint ->> 'ts', '') AS created_at
     FROM hop h
@@ -998,21 +997,29 @@ def _threads_walk(name: LiteralString, table: LiteralString) -> LiteralString:
 )"""  # noqa: S608 -- interpolates only the fixed names below
 
 
+def _threads_sql(*walks: tuple[LiteralString, LiteralString]) -> LiteralString:
+    """The first ``%(limit)s`` threads of the ``_threads_walk`` of each name and table."""
+    ctes = ",\n".join(_threads_walk(name, table) for name, table in walks)
+    pages = "\n    UNION ".join(
+        f"(SELECT thread_id FROM {name} LIMIT %(limit)s)"  # noqa: S608 -- the fixed names below
+        for name, _ in walks
+    )
+    return f"""
+WITH RECURSIVE {ctes}
+SELECT thread_id FROM (
+    {pages}
+) t
+ORDER BY thread_id LIMIT %(limit)s
+"""  # noqa: S608 -- interpolates only the fixed walks above
+
+
 # The next threads with a stored value, a pending write or a side row: `{after}` is TRUE at
 # first (a thread id may be empty), then `VERIFY_THREADS_AFTER`. `{patches}`, here
 # and in VERIFY_BLOB_KEYS_SQL, is `opc_blob_patch`, or `VERIFY_NO_PATCHES` in a database
 # without that table.
-VERIFY_THREADS_SQL: LiteralString = f"""
-WITH RECURSIVE {_threads_walk("b", "checkpoint_blobs")},
-{_threads_walk("w", "checkpoint_writes")},
-{_threads_walk("p", "{patches}")}
-SELECT thread_id FROM (
-    (SELECT thread_id FROM b LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM p LIMIT %(limit)s)
-) t
-ORDER BY thread_id LIMIT %(limit)s
-"""  # noqa: S608 -- interpolates only the fixed walks above
+VERIFY_THREADS_SQL: LiteralString = _threads_sql(
+    ("b", "checkpoint_blobs"), ("w", "checkpoint_writes"), ("p", "{patches}")
+)
 # Asked of the table, not of our ledger: a restore can lose either one alone.
 VERIFY_HAS_PATCHES_SQL: LiteralString = (
     "SELECT to_regclass('opc_blob_patch') IS NOT NULL"
@@ -1071,17 +1078,9 @@ ORDER BY checkpoint_ns, checkpoint_id, task_id, idx
 
 # VERIFY_THREADS_SQL for the tables a digest covers: it leaves out ``checkpoints``, and a
 # thread can have rows there alone, when its values are all kept inside the checkpoint.
-DIGEST_THREADS_SQL: LiteralString = f"""
-WITH RECURSIVE {_threads_walk("c", "checkpoints")},
-{_threads_walk("b", "checkpoint_blobs")},
-{_threads_walk("w", "checkpoint_writes")}
-SELECT thread_id FROM (
-    (SELECT thread_id FROM c LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM b LIMIT %(limit)s)
-    UNION (SELECT thread_id FROM w LIMIT %(limit)s)
-) t
-ORDER BY thread_id LIMIT %(limit)s
-"""  # noqa: S608 -- interpolates only the fixed walks above
+DIGEST_THREADS_SQL: LiteralString = _threads_sql(
+    ("c", "checkpoints"), ("b", "checkpoint_blobs"), ("w", "checkpoint_writes")
+)
 
 
 # ── aget_checkpoint_at ──────────────────────────────────────────────────────────────────
@@ -1121,25 +1120,8 @@ SELECT string_agg(r.x, ',' ORDER BY r.x) FROM (
 # to compare and roll back. A check before the delete would not do: upstream's saver does
 # not take the head row's lock, so it can commit between the two, and a delete that waited
 # on its update deletes the updated row. RETURNING reports the version really deleted.
-ARCHIVE_DELETE_SQL: LiteralString = """
-WITH candidate AS (
-    SELECT h.thread_id,
-           (SELECT max(k.checkpoint_id) FROM checkpoints k
-            WHERE k.thread_id = h.thread_id AND k.checkpoint_ns = ''
-              AND k.checkpoint_id > coalesce(h.head_id, '')) AS newer_root
-    FROM opc_thread_head h
-    WHERE h.thread_id = %(thread_id)s
-),
-refreshed AS (
-    UPDATE opc_thread_head h
-    SET touched_at = now(), head_id = c.newer_root
-    FROM candidate c WHERE h.thread_id = c.thread_id AND c.newer_root IS NOT NULL
-),
-gone AS (
-    DELETE FROM opc_thread_head h USING candidate c
-    WHERE h.thread_id = c.thread_id AND c.newer_root IS NULL
-    RETURNING h.thread_id
-),
+ARCHIVE_DELETE_SQL: LiteralString = f"""
+WITH {_core_sql.SWEEP_DECISION},
 del_checkpoints AS (
     DELETE FROM checkpoints WHERE thread_id IN (SELECT thread_id FROM gone)
     RETURNING xmin::text AS x
@@ -1157,7 +1139,7 @@ SELECT EXISTS (SELECT 1 FROM gone),
             SELECT x FROM del_checkpoints
             UNION ALL SELECT x FROM del_blobs
             UNION ALL SELECT x FROM del_writes) r)
-"""
+"""  # noqa: S608 -- interpolates only the core's fixed CTEs
 
 
 # ── alist_interrupted_threads / aget_thread_statuses ────────────────────────────────────

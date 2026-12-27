@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any
 from psycopg import DataError
 from psycopg.types.json import Jsonb
 
-from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.retention import prune_each
+from open_postgres_checkpointer.ext.retention import pick_threads, prune_each
 
 if TYPE_CHECKING:
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
@@ -115,23 +115,17 @@ async def adelete_threads_matching(
     if not filter:
         msg = "filter must not be empty: every thread would match it"
         raise ValueError(msg)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
-    # 1. Pick the threads. One extra tells whether more wait.
+    # 1. Pick the threads.
     try:
-        rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+        picked, more = await pick_threads(
+            saver,
             _ext_sql.MATCHING_THREADS_SQL,
-            {
-                "filter": Jsonb(filter),
-                "after_thread": after_thread,
-                "limit": _core_sql.one_more(max_threads),
-            },
+            {"filter": Jsonb(filter), "after_thread": after_thread},
+            max_threads,
         )
     except DataError as e:
         msg = f"filter or after_thread holds a value Postgres cannot store: {e}"
         raise ValueError(msg) from e
-    picked: list[str] = [row["thread_id"] for row in rows[:max_threads]]
     # 2. Delete each on its own, so one that fails does not keep the others.
     deleted = picked
     if not dry_run:
@@ -146,7 +140,7 @@ async def adelete_threads_matching(
     return DeleteReport(
         thread_ids=tuple(deleted),
         failed=tuple(t for t in picked if t not in gone),
-        more=len(rows) > max_threads,
+        more=more,
         last_thread_id=picked[-1] if picked else None,
     )
 
@@ -161,12 +155,11 @@ def delete_threads_matching(
 ) -> DeleteReport:
     """[`adelete_threads_matching`][open_postgres_checkpointer.ext.adelete_threads_matching]
     for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        adelete_threads_matching(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            filter,
-            dry_run=dry_run,
-            max_threads=max_threads,
-            after_thread=after_thread,
-        )
+    return run_twin(
+        saver,
+        adelete_threads_matching,
+        filter,
+        dry_run=dry_run,
+        max_threads=max_threads,
+        after_thread=after_thread,
     )
