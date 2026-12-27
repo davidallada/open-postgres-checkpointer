@@ -31,8 +31,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CheckpointerError`, as the sync saver and its own synchronous methods did. The child used the parent's
   connections: the parent could then read another thread's checkpoint without an error, and the child hung.
   `langgraph-checkpoint-postgres` still does this. Create the saver and its pool in the child. A saver whose pool
-  each worker opens itself (`gunicorn --preload`), or on a null pool used only for `setup()`, works as before, and
-  its synchronous methods now work there too
+  each worker opens itself (`gunicorn --preload`), or on a null pool used only for `setup()`, works as before. By
+  default uWSGI does not tell Python that it forks, so async calls are not refused there
   ([ADR-0097](docs/adr/0097-refuse-a-saver-that-was-in-use-before-a-fork.md)).
 - A listing keeps the `filter` it was started with when the caller changes the dict in the loop. From the second
   page on, `alist` with a `checkpoint_ns`, the thread listings and `ext.alist_checkpoints` listed rows of the

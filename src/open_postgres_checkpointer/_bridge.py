@@ -11,6 +11,7 @@ what runs on it. The sync saver owns its loop, so it has a way in of its own (``
 from __future__ import annotations
 
 import asyncio
+import os
 from concurrent.futures import CancelledError, wait
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Final, ParamSpec, TypeVar, cast
@@ -105,14 +106,21 @@ def drain(
                 del error  # its traceback holds this frame, which has the error
 
 
+_FORKED: Final = (
+    "this AsyncOpenPostgresCheckpointer was in use before a fork: create it, and its pool, "
+    "after the fork"
+)
+
+
 class SaverLoop:
     """The event loop a saver's async calls run on, and the way onto it from other threads.
     A saver shares it with its ``with_allowlist()`` clones."""
 
-    __slots__ = ("_loop", "_refused")
+    __slots__ = ("_loop", "_pid", "_refused")
 
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._pid = 0
         self._refused = False
         with suppress(RuntimeError):  # no loop runs here: the first async call has it
             self.remember()
@@ -121,6 +129,7 @@ class SaverLoop:
         """Take the running loop as the saver's, unless the one it has still runs."""
         if self._loop is None or not self._loop.is_running():
             self._loop = asyncio.get_running_loop()
+            self._pid = os.getpid()
 
     def forked(self, *, refuse: bool) -> None:
         """Called in a forked child: the loop runs only in the parent, though it looks as if
@@ -131,11 +140,7 @@ class SaverLoop:
     def refuse_forked(self) -> None:
         """Raise where `forked` was told to ``refuse``."""
         if self._refused:
-            msg = (
-                "this AsyncOpenPostgresCheckpointer was in use before a fork: create it, and "
-                "its pool, after the fork"
-            )
-            raise CheckpointerError(msg)
+            raise CheckpointerError(_FORKED)
 
     def run(
         self,
@@ -147,6 +152,10 @@ class SaverLoop:
         the loop, and wait for its result."""
         self.refuse_forked()
         loop = self._loop
+        # A fork that skips Python's hooks, as uWSGI's does, leaves the parent's loop here. It
+        # still looks as if it ran, but its thread is not there.
+        if loop is not None and self._pid != os.getpid():
+            raise CheckpointerError(_FORKED)
         try:
             here = asyncio.get_running_loop()
         except RuntimeError:

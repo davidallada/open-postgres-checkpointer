@@ -21,14 +21,18 @@ Not every saver made before a fork is shared. An application can make its saver 
 
 ## Decision
 
-At the fork, in the child, look at each saver (`os.register_at_fork`). Where its pool is open and holds
-connections, or its codec thread has started, every later call raises `CheckpointerError`. Any other saver goes
-on, and takes the child's event loop at its first async call.
+At the fork, in the child, look at each saver (`os.register_at_fork`). Where its pool is open, or its codec
+thread has started, every later call raises `CheckpointerError`. A null pool that holds no connection may be
+open. Any other saver goes on, and takes the child's event loop at its first async call.
+
+The synchronous methods also compare the process id, as they did, for a fork that skips Python's hooks.
 
 ## Alternatives considered
 
-- **Compare the process id at each call** — rejected: it also refuses the savers that share nothing, and a call
-  cannot tell whether the parent or the child opened the pool. It costs each call a system call.
+- **Only compare the process id, at every call** — rejected: it also refuses the savers that share nothing, and a
+  call cannot tell whether the parent or the child opened the pool.
+- **Refuse an open pool only when it holds a connection** — rejected: the tasks that open the first one are on
+  the parent's loop. Each call in the child would wait for the pool's whole timeout, and then fail.
 - **Give the child a new codec thread and empty its pool** — rejected: a pool cannot let go of its connections
   without ending the parent's sessions, and the caller's pool is not the saver's to change.
 - **Document it only** — rejected: the wrong answer comes without an error.
@@ -36,6 +40,9 @@ on, and takes the child's event loop at its first async call.
 ## Consequences
 
 - The error comes at once and says to create the saver, and its pool, after the fork.
-- A null pool with a statement running at the moment of the fork counts as holding a connection.
+- A null pool with a statement running at the moment of the fork counts as holding a connection. One that is
+  still opening a connection does not, and a call in the child can then wait forever.
+- By default uWSGI forks without Python's hooks, as other C code can. There the synchronous methods raise, and an
+  async call on a pool the parent opened uses the parent's connections, as before.
 - A pool shared without the saver, in the application's own queries, is still the application's to avoid.
-- Calls check one more flag. Nothing about what is stored or read changes.
+- Each call checks one more flag. Nothing about what is stored or read changes.

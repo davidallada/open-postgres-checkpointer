@@ -134,7 +134,12 @@ from psycopg.errors import (
 from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4, Int8
-from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
+from psycopg_pool import (
+    AsyncConnectionPool,
+    AsyncNullConnectionPool,
+    ConnectionPool,
+    PoolClosed,
+)
 
 from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._bridge import SyncMethods
@@ -2758,18 +2763,22 @@ _savers: Final[WeakSet[AsyncOpenPostgresCheckpointer]] = WeakSet()
 
 
 def _after_fork_in_child() -> None:
-    """Refuse the savers whose pool holds connections of the parent, or whose codec thread
-    ran there (ADR-0097).
+    """Refuse the savers whose pool is open in the parent, or whose codec thread ran there
+    (ADR-0097).
 
-    On one connection each process could read the other's rows, and a job for a thread that
-    is not here waits forever. Asked at the fork: later, a pool the child has opened looks
-    the same.
+    On one connection each process could read the other's rows, and what waits for a thread
+    or a task that is not here waits forever. A null pool without a connection has neither.
+    Asked at the fork: later, a pool the child has opened looks the same.
     """
     for saver in list(_savers):
         pool = saver.pool
+        shares_nothing = pool.closed or (
+            isinstance(pool, AsyncNullConnectionPool)
+            and not pool.get_stats()["pool_size"]
+        )
+        codec_threads = saver._codec_state.executor._threads  # pyright: ignore[reportPrivateUsage]
         saver._saver_loop.forked(  # pyright: ignore[reportPrivateUsage]
-            refuse=(not pool.closed and pool.get_stats()["pool_size"] > 0)
-            or bool(saver._codec_state.executor._threads)  # pyright: ignore[reportPrivateUsage]
+            refuse=not shares_nothing or bool(codec_threads)
         )
 
 

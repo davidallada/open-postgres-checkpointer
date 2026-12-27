@@ -129,14 +129,20 @@ async def test_a_put_on_a_pool_nobody_opened_does_not_call_it_closed(db: str) ->
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
 @pytest.mark.parametrize(
-    "parent", ["builds the saver", "builds it on a loop", "ran setup() on a null pool"]
+    "parent",
+    [
+        "builds the saver",
+        "builds it on a loop",
+        "ran setup() on a null pool",
+        "ran setup() on a null pool, and its loop runs",
+    ],
 )
 def test_a_forked_child_can_use_a_saver_that_shares_no_connection(
     db: str, parent: str
 ) -> None:
     """``gunicorn --preload`` makes the saver and its pool once, and each worker opens the
     pool on its own loop. A null pool keeps no connection, so it can be open already."""
-    null = parent == "ran setup() on a null pool"
+    null = "null pool" in parent
     pool: AsyncConnectionPool[AsyncConnection[Any]] = (
         AsyncNullConnectionPool if null else AsyncConnectionPool
     )(db, kwargs={"autocommit": True}, open=False)
@@ -158,6 +164,9 @@ def test_a_forked_child_can_use_a_saver_that_shares_no_connection(
         if not null:  # the null pool's worker tasks are on the parent's loop
             await pool.close()
 
+    async def fork() -> int:
+        return exit_code_in_fork(lambda: asyncio.run(in_worker()))
+
     with asyncio.Runner() as parents:
         if parent == "builds the saver":
             saver = AsyncOpenPostgresCheckpointer(pool)
@@ -165,10 +174,40 @@ def test_a_forked_child_can_use_a_saver_that_shares_no_connection(
             saver = parents.run(build())
 
         try:
-            assert exit_code_in_fork(lambda: asyncio.run(in_worker())) == 0
+            if parent.endswith("its loop runs"):
+                assert parents.run(fork()) == 0
+            else:
+                assert exit_code_in_fork(lambda: asyncio.run(in_worker())) == 0
         finally:
             parents.run(saver.aclose())
             parents.run(pool.close())
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
+@pytest.mark.parametrize("parent", ["codec thread runs", "pool is open and empty"])
+async def test_a_forked_child_is_refused_a_saver_it_would_wait_for(
+    db: str, parent: str
+) -> None:
+    """No connection is shared in either, but the codec thread, and the tasks with which a
+    pool opens connections, are only in the parent."""
+    stored = parent == "codec thread runs"
+    pool: AsyncConnectionPool[AsyncConnection[Any]] = (
+        AsyncNullConnectionPool(db, kwargs={"autocommit": True}, open=False)
+        if stored
+        else AsyncConnectionPool(
+            db, min_size=0, max_size=1, kwargs={"autocommit": True}, open=False
+        )
+    )
+
+    async def in_child() -> None:
+        with pytest.raises(CheckpointerError, match="before a fork"):
+            await put_checkpoint(saver, config("t"), "02", ["y" * 5000])
+
+    async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
+        if stored:
+            await put_checkpoint(saver, config("t"), "01", ["x" * 5000])
+        assert pool.get_stats()["pool_size"] == 0
+        assert exit_code_in_fork(lambda: asyncio.run(in_child())) == 0
 
 
 async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps_pool_open(

@@ -14,6 +14,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import product
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -203,7 +204,7 @@ async def test_an_allowlist_clone_made_before_the_first_async_call_has_the_loop(
 #: A child forked from an async application has the loop object, which still says it runs,
 #: and the pool, whose connections are the parent's.
 _FORKED = """
-import asyncio, os, signal, sys
+import asyncio, ctypes, os, signal, sys
 from langgraph.checkpoint.base import empty_checkpoint
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, CheckpointerError
 
@@ -212,8 +213,6 @@ CONFIG = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
 class Pool:
     closed = False
     name = "stub"
-    def get_stats(self):
-        return {"pool_size": 1}
     def connection(self):
         print("asked the parent's pool for a connection", flush=True)
         os._exit(5)
@@ -238,8 +237,8 @@ CALLS = {
     "async with": lambda s: asyncio.run(enter(s)),
 }
 
-def in_child(saver):
-    pid = os.fork()
+def in_child(saver, fork=os.fork):
+    pid = fork()
     if pid == 0:
         signal.alarm(10)  # ends a child that hangs
         try:
@@ -249,14 +248,16 @@ def in_child(saver):
         os._exit(4)
     return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
 
-async def on_a_loop(fork_here):
+async def on_a_loop(*fork):
     saver = AsyncOpenPostgresCheckpointer(Pool())
-    return await asyncio.to_thread(in_child, saver) if fork_here else saver
+    return await asyncio.to_thread(in_child, saver, *fork) if fork else saver
 
 if sys.argv[2] == "loop runs":
-    code = asyncio.run(on_a_loop(True))
+    code = asyncio.run(on_a_loop(os.fork))
+elif sys.argv[2] == "loop runs, fork without hooks":
+    code = asyncio.run(on_a_loop(ctypes.PyDLL(None).fork))
 elif sys.argv[2] == "loop ended":
-    code = in_child(asyncio.run(on_a_loop(False)))
+    code = in_child(asyncio.run(on_a_loop()))
 else:
     code = in_child(AsyncOpenPostgresCheckpointer(Pool()))
 print(code, flush=True)
@@ -264,10 +265,24 @@ print(code, flush=True)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork required")
-@pytest.mark.parametrize("parent", ["loop runs", "loop ended", "saver not used yet"])
 @pytest.mark.parametrize(
-    "call",
-    ["get_tuple", "aget_tuple", "alist", "aput", "aput_writes", "setup", "async with"],
+    ("call", "parent"),
+    [
+        *product(
+            (
+                "get_tuple",
+                "aget_tuple",
+                "alist",
+                "aput",
+                "aput_writes",
+                "setup",
+                "async with",
+            ),
+            ("loop runs", "loop ended", "saver not used yet"),
+        ),
+        # as uWSGI forks
+        ("get_tuple", "loop runs, fork without hooks"),
+    ],
 )
 def test_a_forked_child_gets_an_error_and_leaves_the_parents_pool_alone(
     call: str, parent: str
