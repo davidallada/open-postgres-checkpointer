@@ -156,6 +156,11 @@ async def counted_saver(
         yield saver, statements
 
 
+# `TranscriptChannel` is not supported (docs/compatibility.md). A saver that detects it
+# fails the equality below until it is taken out of this set.
+_UNSUPPORTED = frozenset({Capability.TRANSCRIPT})
+
+
 async def assert_conformance(
     name: str,
     factory: Callable[[], AsyncIterator[BaseCheckpointSaver[Any]]],
@@ -163,7 +168,8 @@ async def assert_conformance(
     base_only: bool = False,
 ) -> None:
     """Upstream's conformance suite passes on the saver ``factory`` yields: only the base
-    capabilities with ``base_only``, else every capability, each detected."""
+    capabilities with ``base_only``, else every capability but ``_UNSUPPORTED``, each
+    detected."""
     report = await validate(checkpointer_test(name=name)(factory))
     report.print_report()
     if base_only:
@@ -171,7 +177,7 @@ async def assert_conformance(
         return
     # passed_all() skips a capability it did not detect: a lost override would pass
     assert {c for c, r in report.results.items() if r.detected} == {
-        c.value for c in Capability
+        c.value for c in Capability if c not in _UNSUPPORTED
     }
     assert report.passed_all()
 

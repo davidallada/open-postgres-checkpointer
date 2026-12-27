@@ -13,7 +13,7 @@ sources:
   - {id: s1, resource: benchmarks/README.md, title: "Disk cells: used bytes subtract free space; concurrent writers fill their own pages"}
   - {id: s2, resource: benchmarks/_greenfield.py, title: SIZE_SQL reads pg_freespace into free_bytes}
   - {id: s3, resource: benchmarks/_greenfield.py, title: emits used_bytes_above_empty_schema}
-  - {id: s4, resource: "langgraph/checkpoint/postgres/aio.py (langgraph-checkpoint-postgres 3.3.0, around line 431)", title: "takes the saver lock only for a shared connection, not a pool"}
+  - {id: s4, resource: "langgraph/checkpoint/postgres/aio.py (langgraph-checkpoint-postgres 3.2.1 and 3.3.0, around line 431)", title: "takes the saver lock only for a shared connection, not a pool"}
 ---
 
 # Core-set disk looks bigger than upstream from half-empty heap pages
@@ -32,7 +32,7 @@ Compare used bytes: above-empty size minus free space, which `_greenfield.py` em
 
 ## Why
 
-Up to langgraph-checkpoint-postgres 3.2.0, which was current at that run, upstream's saver took one lock around every call, on a pool too, so it used one connection at a time and one backend filled one page [^s3]. Since 3.3.0 it takes no lock on a pool [^s4]; inferred: its pages then spread as ours do. Ours spreads the same rows over more pages, and the harness now reads free space from `pg_freespace` in `SIZE_SQL` [^s2]. Inferred: the excess shrinks with many concurrent threads; confirm with a core-set run at one thread and at many.
+Up to langgraph-checkpoint-postgres 3.2.0, which was current at that run, upstream's saver took one lock around every call, on a pool too, so it used one connection at a time and one backend filled one page [^s3]. Since 3.2.1 it takes no lock on a pool [^s4]; inferred: its pages then spread as ours do. Ours spreads the same rows over more pages, and the harness now reads free space from `pg_freespace` in `SIZE_SQL` [^s2]. Inferred: the excess shrinks with many concurrent threads; confirm with a core-set run at one thread and at many.
 
 ## Verify
 

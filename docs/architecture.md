@@ -141,7 +141,7 @@ Pending writes of `MIN_COMPRESS_BYTES` and up are compressed when that makes the
 
 ## 6. Concurrency
 
-Upstream's savers hold one lock for the whole saver, except its async saver on a pool since 3.3.0.
+Upstream's savers hold one lock for the whole saver, except its async saver on a pool since 3.2.1.
 `AsyncPostgresSaver.from_conn_string` opens a single connection, so it still locks. We hold none
 across threads, and no per-thread gate either: a trace ([write ordering without a lock](design/write-ordering.md)) showed that within one run
 LangGraph already submits checkpoint writes in order, and that two concurrent runs on one thread
@@ -264,7 +264,8 @@ on that loop's own thread and stop waiting when the loop stops
 2. **Upstream changes its storage between minor releases.** 3.2.0 changed write ordering and added
    `prune`. The migration-head check and the weekly `upstream-drift` workflow are the guards.
 3. **Against `DeltaChannel`, we roughly tie on disk.** On a 400-step `DeltaChannel` graph this
-   saver uses ~0.95× upstream 3.2.0's disk (and ~0.83× at 10 MB). The main gain on `DeltaChannel`
+   saver uses ~0.95× upstream 3.2.0's disk (and ~0.83× at 10 MB). Against 3.3.0 only a 100-turn thread
+   was measured, at 1.16× ([against upstream 3.3.0](design/upstream-3-3-0.md)). The main gain on `DeltaChannel`
    threads is that `prune` and deletion work.
 4. **Memory in workers that hold many large threads.** The base cache bounds the bytes it accounts
    for, not the process's RSS; the allocator may keep freed buffers
