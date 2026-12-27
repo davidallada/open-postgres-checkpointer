@@ -6,8 +6,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-27
+
 ### Changed
 
+- The async saver refuses every call in a forked process when it was in use before the fork, with a
+  `CheckpointerError`, as the sync saver and its own synchronous methods did. The child used the parent's
+  connections: the parent could then read another thread's checkpoint without an error, and the child hung.
+  `langgraph-checkpoint-postgres` still does this. Create the saver and its pool in the child. A saver whose pool
+  each worker opens itself (`gunicorn --preload`), or on a null pool used only for `setup()`, works as before. By
+  default uWSGI does not tell Python that it forks, so async calls are not refused there
+  ([ADR-0097](docs/adr/0097-refuse-a-saver-that-was-in-use-before-a-fork.md)).
+- An `opc` command whose output cannot be written, as on a full disk, says so in one line and exits with 1, or with
+  its own exit code when it failed. On Python 3.11 to 3.13 it lost some 4 to 8 KB of output without an error and
+  exited with 0: two runs of `opc digest > file` then compared as equal, whatever had changed between them. With
+  `PYTHONUNBUFFERED=1` a report could be cut short in the same way.
+- `opc archive --output-dir ""` is refused, as a directory that does not exist is. It wrote the bundles to the current
+  directory and deleted the threads, which a script does whose variable for the directory is not set.
 - `alist`, `list` and the thread listings free a page of checkpoints before they load the next one, so reading a
   long history holds one page of values in memory instead of two. For 400 checkpoints with 100 KB values, the peak
   fell from 19.8 to 10.1 MiB.
@@ -27,12 +42,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   invalid for good, while ours returned without an error. A database already in that state, or one whose `setup()`
   was killed in the middle of such a race, is not repaired by the next `setup()`: `opc status` names the index and the
   statement that repairs it.
-- An `opc` command whose output cannot be written, as on a full disk, says so in one line and exits with 1, or with
-  its own exit code when it failed. On Python 3.11 to 3.13 it lost some 4 to 8 KB of output without an error and
-  exited with 0: two runs of `opc digest > file` then compared as equal, whatever had changed between them. With
-  `PYTHONUNBUFFERED=1` a report could be cut short in the same way.
-- `opc archive --output-dir ""` is refused, as a directory that does not exist is. It wrote the bundles to the current
-  directory and deleted the threads, which a script does whose variable for the directory is not set.
 - Two threads that import from the package for the first time at the same moment no longer get an `ImportError`
   about `psycopg`, as could happen with imports inside request handlers. `import open_postgres_checkpointer` now
   loads `psycopg` at once.
@@ -41,13 +50,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the index in place. The statement `opc status` gives for a missing index of such a table works now, too.
 - `setup()` refuses a database of `langgraph-checkpoint-postgres`'s deprecated `ShallowPostgresSaver` before it
   changes anything. It failed halfway with an error about a foreign key.
-- The async saver refuses every call in a forked process when it was in use before the fork, with a
-  `CheckpointerError`, as the sync saver and its own synchronous methods did. The child used the parent's
-  connections: the parent could then read another thread's checkpoint without an error, and the child hung.
-  `langgraph-checkpoint-postgres` still does this. Create the saver and its pool in the child. A saver whose pool
-  each worker opens itself (`gunicorn --preload`), or on a null pool used only for `setup()`, works as before. By
-  default uWSGI does not tell Python that it forks, so async calls are not refused there
-  ([ADR-0097](docs/adr/0097-refuse-a-saver-that-was-in-use-before-a-fork.md)).
 - A listing keeps the `filter` it was started with when the caller changes the dict in the loop. From the second
   page on, `alist` with a `checkpoint_ns`, the thread listings and `ext.alist_checkpoints` listed rows of the
   changed filter.
@@ -989,7 +991,8 @@ Found by review before the first release; no published version had them.
   transaction that locks the thread's head row first and deletes in a snapshot taken after the
   lock, at one more round trip per thread.
 
-[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.1...v1.5.2
