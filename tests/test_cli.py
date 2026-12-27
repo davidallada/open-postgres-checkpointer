@@ -15,6 +15,7 @@ from contextlib import (
     redirect_stdout,
 )
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -819,6 +820,35 @@ def test_a_result_nobody_reads_is_no_success_and_hides_no_failure(
     with _unread_stdout():
         exited = exit_code(cli_module.main, ["delete", "--thread-id=t", *arguments])
     assert (exited, capsys.readouterr().err) == (code, said)
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="/dev/full required")
+@pytest.mark.parametrize(
+    ("size", "failed", "code"),
+    [(1, False, 1), (6000, False, 1), (6000, True, 2)],
+)
+def test_output_a_full_disk_takes_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    size: int,
+    code: int,
+    *,
+    failed: bool,
+) -> None:
+    """Python reports it at exit by itself, but not when the last flush has dropped the text,
+    as it does for some 4 to 8 KB: `opc digest > before.txt` then left an empty file and
+    exited with 0."""
+
+    def status(_args: object) -> None:
+        sys.stdout.write("x" * size)
+        if failed:
+            sys.exit(2)
+
+    monkeypatch.setattr(cli_module, "_run_status", status)
+    with Path("/dev/full").open("w") as stdout, redirect_stdout(stdout):
+        exited = exit_code(cli_module.main, ["status"])
+    assert exited == code
+    assert "No space left on device" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("error", "code"), [(KeyboardInterrupt, 130), (ValueError, 1)])

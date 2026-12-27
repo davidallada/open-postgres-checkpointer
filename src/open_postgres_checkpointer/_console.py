@@ -238,7 +238,8 @@ def exit_on_error(command: str, *, interrupted: str = "interrupted") -> Generato
 @contextmanager
 def quiet_on_closed_pipe() -> Generator[None]:
     """End a command whose reader has gone, as with ``| head -1``, without a traceback, and
-    with ``CLOSED_PIPE`` in place of 0. An exit code of its own stays."""
+    with ``CLOSED_PIPE`` in place of 0. One whose output is lost for another reason, such as
+    a full disk, says so and ends with 1. An exit code of its own stays."""
     code: str | int | None = None
     try:
         yield
@@ -254,10 +255,14 @@ def quiet_on_closed_pipe() -> Generator[None]:
         try:
             stream.flush()
         except OSError as e:
-            if not is_closed_pipe(e):
-                continue  # such as a full disk: Python's to report at exit
-            code = code or CLOSED_PIPE
-            # else Python tries again at exit, reports the error and exits with 120
+            if is_closed_pipe(e):
+                code = code or CLOSED_PIPE
+            else:
+                code = code or 1
+                with suppress(OSError):
+                    sys.stderr.write(f"the output could not be written: {e}\n")
+            # Python tries again at exit: it exits with 120, or with 0 when this flush has
+            # dropped the text
             with suppress(OSError), Path(os.devnull).open("wb") as null:
                 os.dup2(null.fileno(), stream.fileno())
     if code is not None:
