@@ -435,6 +435,34 @@ async def test_a_copy_of_an_edited_checkpoint_keeps_its_value(db: str) -> None:
     assert got == [s.values for s in named]
 
 
+async def test_each_value_that_a_version_has_in_the_json_can_be_copied(db: str) -> None:
+    """For jsonb ``5`` and ``5.0`` are equal."""
+    async with _saver(db, encrypted=False) as old:
+        for i, n in enumerate((5, 5.0, 7)):
+            await _put(old, str(i), {"n": n}, new=("n",) if i == 0 else (), since="0")
+    async with _saver(db) as saver:
+        await _put(saver, "3", {"n": 7}, parent="2", new=(), since="0")
+        for i, n in (("4", 5), ("5", 5.0)):
+            # as LangGraph's copy: the parent named is not the checkpoint that is copied
+            await _put(saver, i, {"n": n}, parent="3", new=(), since="0")
+            assert repr(await _values(saver)) == repr({"n": n})
+
+
+async def test_a_text_that_no_read_would_return_is_refused(db: str) -> None:
+    """A list is stored for the version, and a read takes it, whatever the JSON has."""
+    async with _saver(db) as saver:
+        await _put(saver, "1", {"v": ["readable-item"]})
+    await execute(
+        db,
+        """UPDATE checkpoints SET checkpoint =
+               jsonb_set(checkpoint, '{channel_values}', '{"v": "readable-1"}')""",
+    )
+    async with _saver(db) as saver:
+        with pytest.raises(CheckpointerError, match="'v' changed, but its version did"):
+            await _put(saver, "2", {"v": "readable-1"}, parent="1", new=(), since="1")
+        assert await _values(saver) == {"v": ["readable-item"]}
+
+
 class _Mood(StrEnum):
     GOOD = "readable-good"
 
@@ -467,12 +495,17 @@ async def test_an_enum_that_an_older_upstream_stored_whole_goes_on(db: str) -> N
 
 
 @pytest.mark.parametrize(
-    ("encrypted", "inline"),
-    [(False, "1e16"), (True, "1e16"), (False, "7")],
-    ids=["plain", "encrypted", "plain-changed"],
+    ("encrypted", "number", "inline"),
+    [(False, 1e16, "7")]
+    + [
+        (encrypted, number, repr(number))
+        for encrypted in (False, True)
+        # most large floats are not equal to the int that jsonb makes of them
+        for number in (1e16, 1766812345678901248.0, 1e23, 1e300, -1e17, -0.0, 5.0, 1e-7)
+    ],
 )
 async def test_a_number_an_older_upstream_stored_whole_reads_as_before(
-    db: str, encrypted: bool, inline: str
+    db: str, encrypted: bool, number: float, inline: str
 ) -> None:
     """Later releases keep a copy of it in the JSON, which gives a large float back as an int.
     Without encryption the stored number counts, also when that copy was changed."""
@@ -480,7 +513,7 @@ async def test_a_number_an_older_upstream_stored_whole_reads_as_before(
         await _put(saver, "1", {"n": 0.5})
         await _put(saver, "2", {}, parent="1")
     serde = _SERDE if encrypted else _SERDE.serde
-    typ, blob = serde.dumps_typed(1e16)
+    typ, blob = serde.dumps_typed(number)
     await execute(db, "UPDATE checkpoint_blobs SET type = %s, blob = %s", (typ, blob))
     await execute(
         db,
@@ -500,7 +533,7 @@ async def test_a_number_an_older_upstream_stored_whole_reads_as_before(
             delta["n"].get("seed"),
         ]
 
-    assert [(type(v), v) for v in got] == [(float, 1e16)] * 4
+    assert [repr(v) for v in got] == [repr(number)] * 4
 
 
 async def test_a_run_goes_on_from_a_text_changed_under_its_version(db: str) -> None:
@@ -601,13 +634,18 @@ async def test_a_sum_grows_past_64_bits(db: str) -> None:
     assert out == {"total": 21 * 10**18}
 
 
-async def test_an_older_checkpoint_keeps_the_number_in_its_row(db: str) -> None:
+@pytest.mark.parametrize(
+    ("first", "second"), [(1, 2), (1, True), (5, 5.0), (0.0, False)]
+)
+async def test_an_older_checkpoint_keeps_the_number_in_its_row(
+    db: str, first: float, second: float
+) -> None:
     """Its version is stored later, with the value that a later checkpoint had for it."""
     async with _saver(db, encrypted=False) as old:
-        await _put(old, "1", {"n": 1, "text": "readable-1"})
+        await _put(old, "1", {"n": first, "text": "readable-1"})
     async with _saver(db) as saver:
         # as a channel that turns its value into another one when it is loaded
-        later = {"n": 2, "text": "readable-2"}
+        later = {"n": second, "text": "readable-2"}
         await _put(saver, "2", later, parent="1", new=())
     async with _saver(db) as fresh:
         got = [await _values(fresh, i) for i in ("1", "2")]
@@ -619,9 +657,9 @@ async def test_an_older_checkpoint_keeps_the_number_in_its_row(db: str) -> None:
             )
         ]
 
-    assert got == [{"n": 1, "text": "readable-1"}, later]
-    assert some == got[0]
-    assert history == [1]
+    assert repr(got) == repr([{"n": first, "text": "readable-1"}, later])
+    assert repr(some) == repr(got[0])
+    assert repr(history) == repr([first])
 
 
 async def test_an_unchanged_value_is_encrypted_once(
