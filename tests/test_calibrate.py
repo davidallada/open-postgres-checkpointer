@@ -32,7 +32,7 @@ from open_postgres_checkpointer.calibrate import (
     calibrate,
 )
 
-from .conftest import exit_code
+from .conftest import exit_code, fails_with
 
 
 def _make_thread(
@@ -953,23 +953,19 @@ def test_cli_text_and_json_output_and_arg_forwarding(
     )
 
 
-def test_cli_uses_psycopg_event_loop_factory(monkeypatch: pytest.MonkeyPatch) -> None:
-    made: list[asyncio.AbstractEventLoop] = []
+def test_cli_uses_psycopg_event_loop_factory(
+    monkeypatch: pytest.MonkeyPatch, loops_made: list[asyncio.AbstractEventLoop]
+) -> None:
     ran_on: list[asyncio.AbstractEventLoop] = []
-
-    def factory() -> asyncio.AbstractEventLoop:
-        made.append(asyncio.new_event_loop())
-        return made[-1]
 
     async def records_loop(*_args: object, **_kwargs: object) -> CalibrationReport:
         ran_on.append(asyncio.get_running_loop())
         return _dummy_report()
 
-    monkeypatch.setattr(calibrate_module._connection, "new_event_loop", factory)
     monkeypatch.setattr(calibrate_module, "calibrate", records_loop)
 
     calibrate_module.main(["dbname=x"])
-    assert ran_on == made
+    assert ran_on == loops_made
 
 
 def test_a_report_the_console_cannot_encode_is_printed_with_escapes(
@@ -1022,17 +1018,15 @@ async def test_calibrate_sync_refuses_running_event_loop() -> None:
 def test_cli_errors_and_interrupt(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    async def fail_db(*_a: object, **_kw: object) -> CalibrationReport:
-        raise psycopg.OperationalError("connection refused")
-
-    monkeypatch.setattr(calibrate_module, "calibrate", fail_db)
+    monkeypatch.setattr(
+        calibrate_module,
+        "calibrate",
+        fails_with(psycopg.OperationalError("connection refused")),
+    )
     assert exit_code(calibrate_module.main, ["dbname=x"]) == 1
     assert capsys.readouterr().err.startswith("calibrate: connection refused")
 
-    async def fail_interrupt(*_a: object, **_kw: object) -> CalibrationReport:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(calibrate_module, "calibrate", fail_interrupt)
+    monkeypatch.setattr(calibrate_module, "calibrate", fails_with(KeyboardInterrupt()))
     assert exit_code(calibrate_module.main, ["dbname=x"]) == 130
     assert "interrupted" in capsys.readouterr().err
 

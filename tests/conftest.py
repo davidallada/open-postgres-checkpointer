@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import os
 import signal
@@ -13,12 +14,18 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _connection
 from open_postgres_checkpointer._connection import new_event_loop
 
 if TYPE_CHECKING:
-    import asyncio
-    from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        Callable,
+        Coroutine,
+        Generator,
+        Iterable,
+        Mapping,
+    )
 
 if sys.platform == "win32":
 
@@ -100,6 +107,29 @@ def exit_code(
     with pytest.raises(SystemExit) as exited:
         main(list(argv))
     return exited.value.code
+
+
+def fails_with(error: BaseException) -> Callable[..., Coroutine[Any, Any, None]]:
+    """A coroutine function, in place of a command's own, that raises ``error``."""
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    return fail
+
+
+@pytest.fixture
+def loops_made(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.AbstractEventLoop]:
+    """Put a factory in place of the one the command lines take their event loop from,
+    and return the loops it has made."""
+    made: list[asyncio.AbstractEventLoop] = []
+
+    def factory() -> asyncio.AbstractEventLoop:
+        made.append(asyncio.new_event_loop())
+        return made[-1]
+
+    monkeypatch.setattr(_connection, "new_event_loop", factory)
+    return made
 
 
 def _waits_for_a_call(thread_id: int) -> bool:
