@@ -38,7 +38,8 @@ from open_postgres_checkpointer.ext import SeedReport
 from .conftest import exit_code, opens
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
+    from contextlib import AbstractContextManager
 
 
 # ── Duration parsing ────────────────────────────────────────────────────────────────────
@@ -822,16 +823,35 @@ def test_a_result_nobody_reads_is_no_success_and_hides_no_failure(
     assert (exited, capsys.readouterr().err) == (code, said)
 
 
-@pytest.mark.skipif(not Path("/dev/full").exists(), reason="/dev/full required")
-@pytest.mark.parametrize(
-    ("size", "failed", "code"),
-    [(1, False, 1), (6000, False, 1), (6000, True, 2)],
+_needs_dev_full = pytest.mark.skipif(
+    not Path("/dev/full").exists(), reason="/dev/full required"
 )
-def test_output_a_full_disk_takes_is_an_error(
+
+
+@contextmanager
+def _full_stdout() -> Generator[io.TextIOWrapper]:
+    with Path("/dev/full").open("w") as stdout, redirect_stdout(stdout):
+        yield stdout
+
+
+@_needs_dev_full
+@pytest.mark.parametrize("threads", [1, 200, 20_000], ids=["short", "6 KB", "600 KB"])
+@pytest.mark.parametrize(
+    ("arguments", "failed", "code", "said"),
+    [
+        (["--yes"], False, 1, ""),
+        (["--yes"], True, 1, "not deleted: 'kept'"),
+        ([], False, 2, "nothing was deleted"),
+    ],
+    ids=["deleted", "failed", "refused"],
+)
+def test_a_result_a_full_disk_does_not_take_is_an_error_and_hides_no_failure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    size: int,
+    arguments: list[str],
+    threads: int,
     code: int,
+    said: str,
     *,
     failed: bool,
 ) -> None:
@@ -839,21 +859,28 @@ def test_output_a_full_disk_takes_is_an_error(
     as it does for some 4 to 8 KB: `opc digest > before.txt` then left an empty file and
     exited with 0."""
 
-    def status(_args: object) -> None:
-        sys.stdout.write("x" * size)
-        if failed:
-            sys.exit(2)
+    async def delete(_conninfo: str, **_kwargs: Any) -> dict[str, Any]:
+        rows = [{"thread_id": f"t{i}", "rows": 1} for i in range(threads)]
+        return {"threads": rows, "failed": ["kept"] if failed else []}
 
-    monkeypatch.setattr(cli_module, "_run_status", status)
-    with Path("/dev/full").open("w") as stdout, redirect_stdout(stdout):
-        exited = exit_code(cli_module.main, ["status"])
+    monkeypatch.setattr(cli_module, "_delete", delete)
+    with _full_stdout():
+        exited = exit_code(cli_module.main, ["delete", "--thread-id=t", *arguments])
+    err = capsys.readouterr().err
     assert exited == code
-    assert "No space left on device" in capsys.readouterr().err
+    assert "could not be written: [Errno 28] No space left on device" in err
+    assert said in err
 
 
+@pytest.mark.parametrize(
+    "unwritable", [_unread_stdout, pytest.param(_full_stdout, marks=_needs_dev_full)]
+)
 @pytest.mark.parametrize(("error", "code"), [(KeyboardInterrupt, 130), (ValueError, 1)])
 def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
-    monkeypatch: pytest.MonkeyPatch, error: type[BaseException], code: int
+    monkeypatch: pytest.MonkeyPatch,
+    unwritable: Callable[[], AbstractContextManager[io.TextIOWrapper]],
+    error: type[BaseException],
+    code: int,
 ) -> None:
     """Ctrl-C also ends the ``tee`` in ``opc threads 2>&1 | tee log``."""
 
@@ -861,10 +888,30 @@ def test_a_command_whose_error_nobody_reads_keeps_its_exit_code(
         raise error
 
     monkeypatch.setattr(cli_module, "_threads", threads)
-    with _unread_stdout() as pipe, redirect_stderr(pipe):
-        pipe.reconfigure(line_buffering=True)  # as stderr is
+    with unwritable() as output, redirect_stderr(output):
+        output.reconfigure(line_buffering=True)  # as stderr is
         exited = exit_code(cli_module.main, ["threads"])
     assert exited == code
+
+
+def test_output_to_a_pipe_that_is_full_for_now_is_left_to_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its reader may be only slow, and Python writes the rest when it closes stdout."""
+    flushed: list[BlockingIOError] = []
+
+    class Slow(io.StringIO):
+        def flush(self) -> None:
+            flushed.append(BlockingIOError(11, "write could not complete"))
+            raise flushed[-1]
+
+    def status(_args: object) -> None:
+        pass
+
+    monkeypatch.setattr(cli_module, "_run_status", status)
+    monkeypatch.setattr(sys, "stdout", Slow())
+    cli_module.main(["status"])
+    assert flushed
 
 
 @pytest.mark.parametrize("command", ["status", "verify"])

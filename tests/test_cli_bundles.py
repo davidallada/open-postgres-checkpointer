@@ -417,7 +417,6 @@ def test_help_lists_the_commands_and_import_warns_about_trust(
 
 
 @pytest.mark.usefixtures("no_connection")
-@pytest.mark.usefixtures("no_connection")
 def test_archive_does_not_take_an_empty_directory_for_the_current_one(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -427,6 +426,7 @@ def test_archive_does_not_take_an_empty_directory_for_the_current_one(
     assert "'' is not an existing directory" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("no_connection")
 @pytest.mark.parametrize(
     "bad",
     [

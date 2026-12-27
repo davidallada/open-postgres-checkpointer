@@ -135,7 +135,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0078](0078-first-put-and-delete-meet-at-the-parent.md) | Our first run on upstream's thread and its delete meet at the parent | Accepted |
 | [0079](0079-thinning-goes-on-after-a-timeout.md) | Thinning, archiving and expiry go on after a thread times out | Accepted (extended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md), amended by [ADR-0092](0092-kept-threads-do-not-count.md)) |
 | [0080](0080-a-patch-names-the-row-it-was-made-against.md) | A patch is stored only on the row it was made against | Accepted |
-| [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Accepted |
+| [0082](0082-exit-code-141-on-a-closed-pipe.md) | A command whose output nobody reads exits with 141 | Accepted (amended by [ADR-0098](0098-a-command-reports-lost-output-itself.md)) |
 | [0083](0083-sync-calls-on-the-async-saver.md) | The async saver answers synchronous calls from other threads | Accepted |
 | [0084](0084-tcp-user-timeout-default.md) | `tcp_user_timeout` bounds a host that vanishes before a statement is sent | Accepted |
 | [0085](0085-resend-once-at-read-committed.md) | A statement that loses to another transaction is sent once more at READ COMMITTED | Accepted |
@@ -150,3 +150,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0094](0094-refuse-the-sync-saver-where-gevent-hangs-it.md) | The sync saver refuses to run where it would hang under gevent | Accepted |
 | [0095](0095-codec-work-on-the-loop-at-exit.md) | After Python has ended its threads, the event loop does the codec's work | Accepted |
 | [0096](0096-a-long-text-is-a-value-of-its-own.md) | A long text is stored as a value of its own | Accepted |
+| [0098](0098-a-command-reports-lost-output-itself.md) | A command whose output cannot be written says so and exits with 1 | Accepted |

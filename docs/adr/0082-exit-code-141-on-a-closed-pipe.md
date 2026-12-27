@@ -1,7 +1,7 @@
 # ADR-0082 — A command whose output nobody reads exits with 141
 
-- **Status:** Accepted (one point later amended: a command reports another error on stdout, such as a full
-  disk, itself and exits with 1, since Python does not when its last flush has dropped the text)
+- **Status:** Accepted (one point later amended: a command reports other errors on stdout itself, by
+  [ADR-0098](0098-a-command-reports-lost-output-itself.md))
 - **Date:** 2026-12-24
 - **Supersedes:** _none_
 - **Authors:** project maintainers

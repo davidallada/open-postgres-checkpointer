@@ -818,7 +818,8 @@ a message and with exit code 141 in place of 0, the code a shell gives a program
 command that changes data has done all its work by then, and only its result was not read; `opc digest`
 stops early. A command that failed keeps its own exit code, and `opc export --output -` exits with 1,
 since the bundle is incomplete ([ADR-0082](adr/0082-exit-code-141-on-a-closed-pipe.md)). Output that
-cannot be written for another reason, such as a full disk, is an error on stderr and exit code 1.
+cannot be written for another reason, such as a full disk, is an error on stderr and exit code 1
+([ADR-0098](adr/0098-a-command-reports-lost-output-itself.md)).
 
 ### Checking a database (`opc status`)
 

@@ -194,14 +194,20 @@ def is_closed_pipe(e: OSError) -> bool:
     )
 
 
+def _say_lost(e: OSError) -> None:
+    """Report output that ``e`` lost, such as to a full disk. Nobody reads a closed pipe."""
+    if not is_closed_pipe(e):
+        with suppress(OSError):
+            sys.stderr.write(f"the output could not be written: {e}\n")
+
+
 @contextmanager
-def ignore_closed_pipe() -> Generator[None]:
+def keep_exit_code() -> Generator[None]:
     """For a message whose loss must not change the exit code."""
     try:
         yield
     except OSError as e:
-        if not is_closed_pipe(e):
-            raise
+        _say_lost(e)
 
 
 @contextmanager
@@ -246,21 +252,20 @@ def quiet_on_closed_pipe() -> Generator[None]:
     except SystemExit as e:
         code = e.code
     except OSError as e:
-        if not is_closed_pipe(e):
-            raise
-        # with a context, it was reporting that error
-        interrupted = isinstance(e.__context__, KeyboardInterrupt)
-        code = 130 if interrupted else 1 if e.__context__ else CLOSED_PIPE
+        # from a write: `exit_on_error` has ended the command on any other
+        _say_lost(e)
+        if e.__context__:  # it was reporting that error
+            code = 130 if isinstance(e.__context__, KeyboardInterrupt) else 1
+        else:
+            code = CLOSED_PIPE if is_closed_pipe(e) else 1
     for stream in filter(None, (sys.stdout, sys.stderr)):
         try:
             stream.flush()
+        except BlockingIOError:
+            continue  # a pipe that is full for now: Python tries again at exit
         except OSError as e:
-            if is_closed_pipe(e):
-                code = code or CLOSED_PIPE
-            else:
-                code = code or 1
-                with suppress(OSError):
-                    sys.stderr.write(f"the output could not be written: {e}\n")
+            _say_lost(e)
+            code = code or (CLOSED_PIPE if is_closed_pipe(e) else 1)
             # Python tries again at exit: it exits with 120, or with 0 when this flush has
             # dropped the text
             with suppress(OSError), Path(os.devnull).open("wb") as null:

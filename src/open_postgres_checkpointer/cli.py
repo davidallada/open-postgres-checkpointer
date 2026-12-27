@@ -1648,7 +1648,7 @@ def _print(
     """Write the result of a command: ``data`` with ``--json``, else ``text``. One that
     ``failed`` still says so in its exit code when nobody reads the result."""
     out = json.dumps(data, indent=2) if args.as_json else text()
-    with _console.ignore_closed_pipe() if failed else nullcontext():
+    with _console.keep_exit_code() if failed else nullcontext():
         sys.stdout.write(f"{out}\n")
 
 
@@ -1954,14 +1954,14 @@ def _run_delete(args: argparse.Namespace) -> None:
     )
     if failed:
         names = ", ".join(map(repr, failed))
-        with _console.ignore_closed_pipe():
+        with _console.keep_exit_code():
             sys.stderr.write(
                 f"opc delete: not deleted: {names}. "
                 + "Run it again, after removing any cause named above.\n"
             )
         sys.exit(1)
     if refused:
-        with _console.ignore_closed_pipe():
+        with _console.keep_exit_code():
             sys.stderr.write("opc delete: nothing was deleted; pass --yes to delete\n")
         sys.exit(2)
 
