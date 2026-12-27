@@ -610,7 +610,7 @@ class Call:
     pool_ms: float = 0.0  # waiting for a pool connection
     stmt_ms: float = 0.0  # statements, the pool wait included
     codec_ms: float = 0.0  # awaiting the codec thread, start to resume
-    codec_wait_ms: float = 0.0  # submitted until the codec thread started the work
+    codec_wait_ms: float = 0.0  # submitted until a codec thread started the work
     codec_run_ms: float = 0.0  # the codec thread running this put's work
 
 
@@ -747,10 +747,12 @@ class CoreSaver(_Timed, AsyncOpenPostgresCheckpointer):
                 call.stmt_ms += (time.perf_counter() - t0) * 1e3
 
     @override
-    async def _on_codec_thread(self, fn: Callable[[], _T]) -> _T:
+    async def _on_codec_thread(
+        self, fn: Callable[[], _T], *, size: int = 0, large: bool = False
+    ) -> _T:
         call = _CALL.get()
         if call is None:
-            return await super()._on_codec_thread(fn)
+            return await super()._on_codec_thread(fn, size=size, large=large)
         started, ran = [0.0], [0.0]
 
         def timed() -> _T:
@@ -762,7 +764,7 @@ class CoreSaver(_Timed, AsyncOpenPostgresCheckpointer):
 
         t0 = time.perf_counter()
         try:
-            return await super()._on_codec_thread(timed)
+            return await super()._on_codec_thread(timed, size=size, large=large)
         finally:
             call.codec_ms += (time.perf_counter() - t0) * 1e3
             call.codec_wait_ms += (started[0] - t0) * 1e3

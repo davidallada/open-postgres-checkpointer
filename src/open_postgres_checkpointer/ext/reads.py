@@ -134,8 +134,8 @@ async def aget_latest_tuples(
     )
     if not rows:
         return {}
-    # Not the saver's single codec thread: decoding many threads would hold up every
-    # concurrent put and read; unprimed, _load_page touches no saver state.
+    # Not a codec thread of the saver: decoding many threads would hold up the puts and
+    # reads that share it; unprimed, _load_page touches no saver state.
     tuples, _ = await asyncio.to_thread(
         without_stop_iteration,
         lambda: saver._load_page(rows),  # pyright: ignore[reportPrivateUsage]
@@ -216,10 +216,12 @@ async def _read_channel_values(
     on_thread: Callable[
         [Callable[[], dict[str, dict[str, Any]]]],
         Awaitable[dict[str, dict[str, Any]]],
-    ],
+    ]
+    | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Run ``statement``, one of `_ext_sql.CHANNEL_VALUES_*_SQL`, and decode its rows
-    through ``on_thread``. ``params`` are its parameters that pick the checkpoints."""
+    through ``on_thread``, or on the saver's codec thread for a conversation of their size.
+    ``params`` are its parameters that pick the checkpoints."""
 
     async def read(
         held: Mapping[_patch.Key, _patch.Base],
@@ -237,9 +239,14 @@ async def _read_channel_values(
         )
         if not rows:
             return {}
-        return await on_thread(
-            lambda: _decode_channel_values(saver, checkpoint_ns, rows, held)
+        decode = partial(_decode_channel_values, saver, checkpoint_ns, rows, held)
+        if on_thread is not None:
+            return await on_thread(decode)
+        named = {(r["channel"], r["version"]) for r in rows if r["kind"] == "c"}
+        size = _patch.rows_size(
+            r for r in rows if (r["channel"], r["version"]) in named
         )
+        return await saver._on_codec_thread(decode, size=size)  # pyright: ignore[reportPrivateUsage]
 
     return await read_with_held_bases(saver, thread_ids, checkpoint_ns, channels, read)
 
@@ -284,7 +291,6 @@ async def aget_channel_values(
         [thread_id],
         configurable.get("checkpoint_ns", ""),
         unique,
-        saver._on_codec_thread,  # pyright: ignore[reportPrivateUsage]
     )
     return by_thread.get(thread_id, {})
 

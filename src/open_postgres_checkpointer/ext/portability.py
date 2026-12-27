@@ -390,7 +390,7 @@ async def aexport_thread(
 
     Reads one `REPEATABLE READ` snapshot of `thread_id` and resolves all `opc:*` patches,
     compressed blobs, and compressed pending writes back to plain serde bytes on a worker
-    thread, not the saver's codec thread, so concurrent puts are not held up (never
+    thread, not a codec thread of the saver, so concurrent puts are not held up (never
     deserializing user Python objects, so no serde allowlist is required).
     Returns `None` when `thread_id` has no rows in `checkpoints`, `checkpoint_blobs`, or
     `checkpoint_writes`.
@@ -418,8 +418,8 @@ async def aexport_thread(
         write_rows = await cur.fetchall()
     if not (cp_rows or blob_rows or write_rows):
         return None
-    # Not the saver's single codec thread: a whole thread's decode would hold up every
-    # concurrent put and read.
+    # Not a codec thread of the saver: a whole thread's decode would hold up the puts and
+    # reads that share it.
     return await asyncio.to_thread(
         lambda: _build_export(tid, cp_rows, blob_keys, blob_rows, write_rows)
     )

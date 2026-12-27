@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A large conversation no longer holds up the others of its saver. Those of 1 MiB or more are serialized, compressed and
+  read on a second thread. While one of 50 MB was saved, a graph step of a small one took 43 ms at the median instead of
+  212, and 42 instead of 124 with a `DeltaChannel`. Disk, client CPU and memory were the same. A saver without a large
+  conversation starts no second thread and works as before. A serializer of your own can now be asked to load or save two
+  values at the same time
+  ([ADR-0101](docs/adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)).
 - The docs say that `langgraph-checkpoint-postgres` 3.2.1, not 3.3.0, was the first release whose async saver
   holds no saver-wide lock on a pool. The known limits say which figures were measured against 3.2.0.
 

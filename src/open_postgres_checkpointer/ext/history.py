@@ -336,8 +336,8 @@ async def aget_channel_history(
                 "held_version": next((key[3] for key in held), None),
             },
         )
-        # Not the saver's single codec thread: a long replay (and the caller's reducer)
-        # would hold up every concurrent put and read on this saver.
+        # Not a codec thread of the saver: a long replay (and the caller's reducer) would
+        # hold up the puts and reads that share it.
         return await asyncio.to_thread(
             without_stop_iteration,
             _decode_channel_history,
