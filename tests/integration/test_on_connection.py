@@ -26,6 +26,7 @@ from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
     CheckpointerError,
     ThreadConflictError,
+    aio,
     ext,
 )
 
@@ -321,6 +322,59 @@ async def test_a_call_that_ends_after_the_rollback_remembers_nothing(
         assert not saver._base_cache.scalars(("t", "", "02"))
 
 
+@pytest.mark.parametrize("encrypts", [False, True])
+async def test_calls_that_a_transaction_begins_under_remember_nothing(
+    db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypts: bool,
+) -> None:
+    """A graph saves in the background while a node of its own uses the connection. The
+    rollback takes that save along, and a later one must store the values again. (In a
+    subgraph; at the root the fence refuses it.)"""
+    sub = config("t", checkpoint_ns="sub:1")
+    values = {"text": _LONG, "number": 41}
+    versions: Any = {"text": "1", "number": "1"}
+    serde = EncryptedSerializer(_Cipher()) if encrypts else None
+    has_the_connection, go_on = asyncio.Event(), asyncio.Event()
+
+    async def held(_: Any) -> None:  # what a saver's first call sends before its own
+        has_the_connection.set()
+        await go_on.wait()
+
+    async with (
+        AsyncOpenPostgresCheckpointer.from_conn_string(db, serde=serde) as saver,
+        _lent(saver, db) as (conn, lent),
+    ):
+        monkeypatch.setattr(aio, "check_head", held)
+        save = asyncio.create_task(
+            put_values(lent, "t", "01", values, versions=versions, ns="sub:1")
+        )
+        await has_the_connection.wait()
+        read = asyncio.create_task(lent.aget_tuple(sub))
+        await asyncio.sleep(0)  # it waits behind the save
+        async with conn.transaction(force_rollback=True):
+            go_on.set()
+            await save
+            found = await read
+            assert found is not None
+            assert found.checkpoint["id"] == "01"
+
+        # as the run's next save, which names nothing as new
+        await put_values(
+            saver,
+            "t",
+            "02",
+            values,
+            versions=versions,
+            new_versions={},
+            parent="01",
+            ns="sub:1",
+        )
+        found = await saver.aget_tuple(sub)
+        assert found is not None
+        assert found.checkpoint["channel_values"] == values
+
+
 async def test_it_stores_no_patch_in_a_transaction(
     db: str, ours: AsyncOpenPostgresCheckpointer
 ) -> None:
@@ -410,7 +464,10 @@ async def test_what_writes_is_refused_at_another_isolation_level(
                 with pytest.raises(CheckpointerError, match="READ COMMITTED"):
                     await call
             assert await _values(lent, "t")  # the transaction goes on
-        # outside a transaction it works as on a pool
+        # outside a transaction it works as on a pool, in a pipeline too
+        async with conn.pipeline():
+            await lent.acopy_thread("t", "copy")
+            await lent.adelete_thread("copy")
         last = await put_step(lent, first, 2, step_value(2))
         await lent.aput_writes(last, [("m", "write")], "task")
         await lent.adelete_thread("t")
@@ -546,6 +603,38 @@ async def test_a_sweep_lets_a_waiting_call_go_first(
         monkeypatch.setattr(lent, "_sweep_thread", note)
         await asyncio.gather(lent.asweep_expired(timedelta(0)), read())
     assert order == ["thread", "read", *["thread"] * 11]
+
+
+@pytest.mark.parametrize("ends", ["connection", "block"])
+async def test_a_sweep_that_stops_early_forgets_what_it_deleted(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    monkeypatch: pytest.MonkeyPatch,
+    ends: str,
+) -> None:
+    for i in range(3):
+        await grow(ours, f"t{i}", 1)
+    async with _lent(ours, db) as (conn, lent):
+        sweep_thread = lent._sweep_thread
+
+        async def then_end(*args: Any) -> bool:
+            deleted = await sweep_thread(*args)
+            if ends == "connection":
+                await conn.close()
+            else:
+                assert lent._held is not None
+                lent._held.closed = True
+            return deleted
+
+        monkeypatch.setattr(lent, "_sweep_thread", then_end)
+        with (
+            nullcontext() if ends == "connection" else pytest.raises(CheckpointerError)
+        ):
+            await lent.asweep_expired(timedelta(0))
+
+    assert await _values(ours, "t0") is None
+    assert not ours._shared_cache.scope_bases("t0", "")
+    assert ours._shared_cache.scope_bases("t1", "")
 
 
 async def test_a_lost_connection_is_told_as_psycopg_does(

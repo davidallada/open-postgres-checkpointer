@@ -28,6 +28,7 @@ from open_postgres_checkpointer.ext._arguments import at_least_one, non_negative
 from open_postgres_checkpointer.ext.portability import (
     _StreamReader,  # pyright: ignore[reportPrivateUsage]
     aexport_thread_stream,
+    refuse_lent,
 )
 
 if TYPE_CHECKING:
@@ -159,7 +160,9 @@ async def aarchive_expired(
     Raises:
         ValueError: `idle_for` is negative, `max_threads` is below 1, or `write` returned
             before it had read the whole bundle (that thread is not deleted).
+        CheckpointerError: `saver` runs on a connection you lent it (`on_connection`).
     """
+    refuse_lent(saver)
     archived: tuple[str, ...] = ()
     kept: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
@@ -367,7 +370,7 @@ async def _delete_unchanged(
                     raise PatchError(msg)
             deleted = gone
     if deleted:
-        saver._base_cache.drop_threads({candidate["thread_id"]})  # pyright: ignore[reportPrivateUsage]
+        saver._shared_cache.drop_threads({candidate["thread_id"]})  # pyright: ignore[reportPrivateUsage]
     return deleted
 
 

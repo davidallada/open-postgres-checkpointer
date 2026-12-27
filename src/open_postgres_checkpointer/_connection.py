@@ -182,6 +182,7 @@ class HeldConnection:
         self._conn = conn
         self._lock = asyncio.Lock()
         self._waiting = 0  # calls that wait for the connection
+        self.joined = 0  # how many statements were part of the caller's transaction
         # What `in_transaction` was when the call that has the connection took it: that
         # call's own statement or transaction shows on the connection too.
         self._taken_in_transaction: bool | None = None
@@ -229,6 +230,11 @@ class HeldConnection:
             try:
                 yield self._conn
             finally:
+                # Asked now: the caller can have begun one since the call took the connection.
+                # A transaction of the call's own has ended, and one of theirs still shows,
+                # since a single statement's call waits for nothing after it.
+                if _has_transaction(self._conn):
+                    self.joined += 1
                 self._taken_in_transaction = None
         finally:
             self._lock.release()
@@ -304,10 +310,12 @@ async def read_committed(
     its own, and the connection, which can be from the application's pool, gets its own back.
 
     In the caller's transaction (`HeldConnection`) it is a savepoint, and refused at any other
-    level: that is the caller's to choose.
+    level: that is the caller's to choose. In a pipeline without one it is a transaction, whose
+    commit takes along what the pipeline was sent before.
     """
     if _has_transaction(conn):
         await require_read_committed(conn)
+    if conn.info.transaction_status != TransactionStatus.IDLE:
         async with conn.transaction(force_rollback=force_rollback):
             yield
         return

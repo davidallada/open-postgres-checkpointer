@@ -915,6 +915,19 @@ async def _whole_batches(
             yield batch, rows
 
 
+def refuse_lent(saver: AsyncOpenPostgresCheckpointer) -> None:
+    """Raise ``CheckpointerError`` when ``saver`` runs on a connection the caller lent it:
+    an export in pieces keeps the connection while its reader takes them, and with a reader
+    that stopped early the ``on_connection`` block would never end."""
+    if saver._held is not None:  # pyright: ignore[reportPrivateUsage]
+        msg = (
+            "an export in pieces keeps its connection while its reader takes them, so it does "
+            "not run on one you lent (on_connection). Nothing was done: call it on a saver "
+            "with a pool, or use aexport_thread"
+        )
+        raise CheckpointerError(msg)
+
+
 async def aexport_thread_stream(
     saver: AsyncOpenPostgresCheckpointer,
     thread_id: str,
@@ -951,13 +964,7 @@ async def aexport_thread_stream(
             from both reads is left out without an error.
         CheckpointerError: `saver` runs on a connection you lent it (`on_connection`).
     """
-    if saver._held is not None:  # pyright: ignore[reportPrivateUsage]
-        msg = (
-            "an export in pieces keeps its connection while its reader takes them, so it does "
-            "not run on one you lent (on_connection): call it on a saver with a pool, or use "
-            "aexport_thread"
-        )
-        raise CheckpointerError(msg)
+    refuse_lent(saver)
     tid = str(thread_id)
     writer = _StreamWriter(tid)
     async with (

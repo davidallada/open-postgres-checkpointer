@@ -32,15 +32,18 @@ run on `conn`. It shares the first saver's codec threads, base cache and counter
   `acopy_thread` and `ext.afork_thread` are part of it. What takes more than one statement runs in a savepoint. The
   connection counts as in a transaction when one is open, when it is not in autocommit mode, since its next statement
   opens one (that is what SQLAlchemy hands out), or when it is in pipeline mode, whose statements commit together at the
-  next sync.
+  next sync. In a pipeline without a transaction the savepoint is a transaction of its own: a delete, copy or fork
+  commits by itself, and with it what the pipeline was sent before.
 - **There a save stores full copies and no patches, and nothing is remembered.** Postgres checks at the commit that a
   patch's full copy is there. The saver cannot store the value whole at that point, as it otherwise does, and the
   caller's commit would fail. What the transaction read or stored may be rolled back, so a later patch must not rest on
-  it. A call settles this before it first waits: the transaction can end under the late call of a cancelled run.
-- **What writes there is refused above READ COMMITTED.** A delete or copy locks the thread and then needs to see what
-  was committed until then. A save could go on from a checkpoint that was pruned since the snapshot, and would lack the
-  values it did not change. Outside, the saver sets the level itself where it needs it. The check is one more round
-  trip for each save in a transaction.
+  it. The transaction can also begin or end while a call runs: a graph saves in the background while its nodes run, and
+  a cancelled run leaves calls behind. So the connection counts the calls whose statement was part of one, and a call
+  remembers nothing once that count has grown since it began.
+- **Saves, deletes, copies and forks are refused there above READ COMMITTED.** A delete or copy locks the thread and
+  then needs to see what was committed until then. A save could go on from a checkpoint that was pruned since the
+  snapshot, and would lack the values it did not change. Outside, the saver sets the level itself where it needs it.
+  The check is one more round trip for each save in a transaction.
 - **Everything that needs several transactions is refused** there, before it does anything: `setup`, the other prune
   strategies, `adelete_for_runs`, the sweeps, and in `ext` import, export, rewind, verify, digest and status.
   `ext.adelete_threads_matching` is not, since it deletes each thread as `adelete_thread` does. Nor are
@@ -70,7 +73,9 @@ run on `conn`. It shares the first saver's codec threads, base cache and counter
 - `adelete_for_runs` with no matching thread does nothing in a transaction, instead of being refused.
 - The caller must not use the connection while one of the calls runs. psycopg serializes statements, but a statement or
   transaction of the caller's could come between two of ours. So could a call of a second saver the same connection is
-  lent to: each takes turns only with its own calls.
+  lent to: each takes turns only with its own calls. This holds for the nodes of a graph that runs on it, since they run
+  beside its saves: a save that becomes part of a node's transaction is lost with its rollback. The fence refuses the
+  next save to the thread's root namespace then; a subgraph's checkpoints have no fence.
 - `with_allowlist()` of such a saver runs on the same connection and ends with it.
 
 ## References

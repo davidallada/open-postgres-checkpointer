@@ -47,6 +47,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ([langgraph#10250](https://github.com/langchain-ai/langgraph/issues/10250)). `ext.aget_channel_history` goes on there
   too, also in pages; a fork at such a checkpoint still ends there. `langgraph-checkpoint-postgres` still does all three
   ([ADR-0099](docs/adr/0099-repeated-saves-follow-the-in-memory-saver.md)).
+- A sweep that is cancelled part way forgets the threads it has deleted by then, as one that ends does. A subgraph's
+  run still going on one of them could store checkpoints without their long texts.
 
 ## [1.6.1] - 2026-12-27
 

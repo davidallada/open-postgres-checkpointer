@@ -151,7 +151,7 @@ async def aprune_older_than(
         if not rows:
             continue
         old = {(r["checkpoint_ns"], r["checkpoint_id"]) for r in rows}
-        saver._base_cache.drop_threads({thread_id})  # pyright: ignore[reportPrivateUsage]
+        saver._shared_cache.drop_threads({thread_id})  # pyright: ignore[reportPrivateUsage]
         deleted += await saver._retain(  # pyright: ignore[reportPrivateUsage]
             thread_id, partial(_keep, old=old, keep_last=keep_last)
         )
