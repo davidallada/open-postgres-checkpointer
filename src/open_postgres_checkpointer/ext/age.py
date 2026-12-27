@@ -6,18 +6,23 @@ from __future__ import annotations
 import logging
 from bisect import bisect_left
 from dataclasses import dataclass, replace
-from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from psycopg.types.json import Jsonb
 
-from open_postgres_checkpointer import _sql as _core_sql
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.retention import prune_each
+from open_postgres_checkpointer.ext._arguments import (
+    at_least_one,
+    distinct,
+    non_negative,
+)
+from open_postgres_checkpointer.ext.retention import pick_threads, prune_each
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import timedelta
 
     from psycopg.rows import DictRow
 
@@ -48,15 +53,6 @@ class AgeSweepReport:
     last_thread_id: str | None
     """The last thread this call reached, pruned or failed; pass it as `after_thread` to go
     on while `more` is true. `None` when it found none."""
-
-
-def _check(age: timedelta, keep_last: int) -> None:
-    if age < timedelta(0):
-        msg = f"age must be non-negative; got {age!r}"
-        raise ValueError(msg)
-    if keep_last < 1:
-        msg = f"keep_last must be at least 1; got {keep_last!r}"
-        raise ValueError(msg)
 
 
 def _keep(
@@ -144,12 +140,11 @@ async def aprune_older_than(
         TypeError: `thread_ids` is a single string.
         ValueError: `age` is negative, or `keep_last` is below 1.
     """
-    if isinstance(thread_ids, str):
-        msg = "thread_ids must be a sequence of thread IDs, not a str"
-        raise TypeError(msg)
-    _check(age, keep_last)
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
+    non_negative("age", age)
+    at_least_one("keep_last", keep_last)
     deleted = 0
-    for thread_id in dict.fromkeys(str(t) for t in thread_ids):
+    for thread_id in unique:
         rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
             _ext_sql.OLD_CHECKPOINTS_SQL, {"thread_id": thread_id, "age": age}
         )
@@ -171,14 +166,7 @@ def prune_older_than(
     keep_last: int = 1,
 ) -> int:
     """[`aprune_older_than`][open_postgres_checkpointer.ext.aprune_older_than] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aprune_older_than(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-            age,
-            keep_last=keep_last,
-        )
-    )
+    return run_twin(saver, aprune_older_than, thread_ids, age, keep_last=keep_last)
 
 
 async def sweep_threads(
@@ -259,22 +247,19 @@ async def asweep_older_than(
     Raises:
         ValueError: `age` is negative, or `keep_last` or `max_threads` is below 1.
     """
-    _check(age, keep_last)
-    if max_threads < 1:
-        msg = f"max_threads must be at least 1; got {max_threads!r}"
-        raise ValueError(msg)
-    # One extra tells whether more wait.
-    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+    non_negative("age", age)
+    at_least_one("keep_last", keep_last)
+    picked, more = await pick_threads(
+        saver,
         _ext_sql.AGE_SWEEP_THREADS_SQL,
         {
             "after_thread": after_thread,
             "filter": Jsonb(filter or {}),  # every metadata object contains {}
-            "limit": _core_sql.one_more(max_threads),
         },
+        max_threads,
     )
-    picked = [row["thread_id"] for row in rows[:max_threads]]
     report = await sweep_threads(saver, picked, age, keep_last=keep_last)
-    return replace(report, more=len(rows) > max_threads)
+    return replace(report, more=more)
 
 
 def sweep_older_than(
@@ -287,13 +272,12 @@ def sweep_older_than(
     after_thread: str | None = None,
 ) -> AgeSweepReport:
     """[`asweep_older_than`][open_postgres_checkpointer.ext.asweep_older_than] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        asweep_older_than(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            age,
-            keep_last=keep_last,
-            filter=filter,
-            max_threads=max_threads,
-            after_thread=after_thread,
-        )
+    return run_twin(
+        saver,
+        asweep_older_than,
+        age,
+        keep_last=keep_last,
+        filter=filter,
+        max_threads=max_threads,
+        after_thread=after_thread,
     )

@@ -31,6 +31,7 @@ from ._lifecycle import (
     fetch,
     grow,
     listing_index_valid,
+    login_role,
     opc_ledger,
     schema_of,
     wait_for_lock,
@@ -320,37 +321,30 @@ async def test_a_setup_that_waited_for_another_builds_no_index_again(
 async def test_setup_on_a_current_database_needs_no_create_privilege(db: str) -> None:
     """An app role with only USAGE and DML grants calls setup() at boot, as LangGraph's
     examples do: on a current database that must change nothing, so it needs no DDL."""
-    role = f"app_{uuid.uuid4().hex[:12]}"
-    async with await AsyncConnection.connect(db, autocommit=True) as owner:
-        await owner.execute(
-            sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(sql.Identifier(role))
+    async with (
+        login_role(db, "app") as role,
+        await AsyncConnection.connect(db, autocommit=True) as owner,
+    ):
+        # PG 15+ withholds it from PUBLIC already; revoked so the test holds on any server
+        await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        for grant in (
+            "GRANT USAGE ON SCHEMA public TO {}",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}",
+            "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
+        ):
+            await owner.execute(sql.SQL(grant).format(sql.Identifier(role)))
+        cur = await owner.execute(
+            "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (role,)
         )
-        try:
-            # PG 15+ withholds it from PUBLIC already; revoked so the test holds on any server
-            await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-            for grant in (
-                "GRANT USAGE ON SCHEMA public TO {}",
-                "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}",
-                "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
-            ):
-                await owner.execute(sql.SQL(grant).format(sql.Identifier(role)))
-            cur = await owner.execute(
-                "SELECT has_schema_privilege(%s, 'public', 'CREATE')", (role,)
-            )
-            assert await cur.fetchone() == (False,)
-            before = await schema_of(db)
+        assert await cur.fetchone() == (False,)
+        before = await schema_of(db)
 
-            app_uri = make_conninfo(db, user=role, password="pw")
-            async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
-                await saver.setup()
-                await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
+        app_uri = make_conninfo(db, user=role, password="pw")
+        async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as saver:
+            await saver.setup()
+            await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
 
-            assert await schema_of(db) == before
-        finally:
-            await owner.execute(
-                sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role))
-            )
-            await owner.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+        assert await schema_of(db) == before
 
 
 # Two rows of one thread in each of upstream's tables, so a unique index on thread_id fails.
@@ -523,23 +517,28 @@ async def test_setup_rebuilds_an_index_whose_build_died_in_a_race_with_upstream(
         assert await schema_of(fresh_db) == await schema_of(reference)
 
 
-class _FailUnlockAndBody(AsyncCursor[Any]):
-    """Fails the first migration statement after taking the lock, then fails unlock too."""
+def _failing(errors: dict[str, str]) -> type[AsyncCursor[Any]]:
+    """Raises a ``RuntimeError`` instead of sending a statement that contains a key of
+    ``errors``, with that key's message."""
 
-    async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-        text = str(query)
-        if "CREATE TABLE" in text:
-            raise RuntimeError("boom-in-migration")
-        if "pg_advisory_unlock" in text:
-            raise RuntimeError("boom-in-unlock")
-        return await super().execute(query, *args, **kwargs)
+    class Failing(AsyncCursor[Any]):
+        async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
+            for text, message in errors.items():
+                if text in str(query):
+                    raise RuntimeError(message)
+            return await super().execute(query, *args, **kwargs)
+
+    return Failing
 
 
 async def test_setup_terminates_connection_if_unlock_fails_without_masking_error(
     fresh_db: str,
 ) -> None:
+    cursor = _failing(
+        {"CREATE TABLE": "boom-in-migration", "pg_advisory_unlock": "boom-in-unlock"}
+    )
     async with await AsyncConnection.connect(
-        fresh_db, autocommit=True, cursor_factory=_FailUnlockAndBody
+        fresh_db, autocommit=True, cursor_factory=cursor
     ) as conn:
         with pytest.raises(RuntimeError, match="boom-in-migration"):
             await _migrations.migrate(conn)
@@ -553,15 +552,6 @@ async def test_setup_terminates_connection_if_unlock_fails_without_masking_error
     )
 
 
-class _FailUnlock(AsyncCursor[Any]):
-    """Fails only ``pg_advisory_unlock``: every migration statement runs."""
-
-    async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-        if "pg_advisory_unlock" in str(query):
-            raise RuntimeError("boom-in-unlock")
-        return await super().execute(query, *args, **kwargs)
-
-
 async def test_setup_kills_the_session_when_unlock_fails_after_migrating(
     fresh_db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -569,8 +559,9 @@ async def test_setup_kills_the_session_when_unlock_fails_after_migrating(
     and ends the session, so the next setup() finds the lock free while the failed
     connection object is still open, as a pooled one would be."""
     monkeypatch.setattr(_migrations, "_LOCK_WAIT_S", 2.0)
+    cursor = _failing({"pg_advisory_unlock": "boom-in-unlock"})
     async with await AsyncConnection.connect(
-        fresh_db, autocommit=True, cursor_factory=_FailUnlock
+        fresh_db, autocommit=True, cursor_factory=cursor
     ) as conn:
         with pytest.raises(RuntimeError, match="boom-in-unlock"):
             await _migrations.migrate(conn)
@@ -588,25 +579,18 @@ async def test_setup_kills_the_session_when_unlock_fails_after_migrating(
     assert await opc_ledger(fresh_db) == list(range(_migrations.OPC_HEAD + 1))
 
 
-class _FailRestoreTimeout(AsyncCursor[Any]):
-    """Fails only the restore ``set_config(%s, %s, ...)`` call in finally."""
-
-    async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-        if "set_config(%s, %s" in str(query):
-            raise RuntimeError("boom-in-restore-timeout")
-        return await super().execute(query, *args, **kwargs)
-
-
 async def test_setup_kills_the_session_when_statement_timeout_restore_fails(
     fresh_db: str,
 ) -> None:
     """If restoring statement_timeout fails after migrating, migrate() closes the libpq
     session so a pooled connection never returns with statement_timeout = 0."""
+    # the set_config that restores it in migrate()'s finally
+    cursor = _failing({"set_config(%s, %s": "boom-in-restore-timeout"})
     async with await AsyncConnection.connect(
         fresh_db,
         autocommit=True,
         options="-c statement_timeout=200",
-        cursor_factory=_FailRestoreTimeout,
+        cursor_factory=cursor,
     ) as conn:
         with pytest.raises(RuntimeError, match="boom-in-restore-timeout"):
             await _migrations.migrate(conn)
@@ -696,10 +680,13 @@ async def test_first_operation_refuses_a_database_never_set_up(fresh_db: str) ->
             await saver.adelete_thread("t")
 
 
-async def test_first_operation_refuses_a_head_behind_ours(db: str) -> None:
+@pytest.mark.parametrize("ledger", ["checkpoint_migrations", "opc_migrations"])
+async def test_first_operation_refuses_a_ledger_behind_ours(
+    db: str, ledger: LiteralString
+) -> None:
     await execute(
         db,
-        "DELETE FROM checkpoint_migrations WHERE v = (SELECT max(v) FROM checkpoint_migrations)",
+        f"DELETE FROM {ledger} WHERE v = (SELECT max(v) FROM {ledger})",  # noqa: S608
     )
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
@@ -739,19 +726,6 @@ async def test_setup_refuses_a_newer_upstream_head_before_creating_our_ledger(
             await saver.setup()
 
     assert await schema_of(fresh_db) == before
-
-
-async def test_first_operation_refuses_our_own_ledger_behind_ours(
-    db: str,
-) -> None:
-    await execute(
-        db,
-        "DELETE FROM opc_migrations WHERE v = (SELECT max(v) FROM opc_migrations)",
-    )
-
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        with pytest.raises(MigrationError, match="behind"):
-            await saver.adelete_thread("t")
 
 
 async def test_first_operation_and_setup_refuse_our_own_ledger_newer_than_ours(

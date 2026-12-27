@@ -8,8 +8,6 @@ import asyncio
 import gc
 import json
 import random
-import subprocess
-import sys
 import tracemalloc
 import uuid
 from decimal import Decimal
@@ -42,12 +40,15 @@ from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
     big_graph,
+    drop_foreign_keys,
     execute,
     fetch,
     grow,
     messages,
+    ours_in,
     put_step,
     put_values,
+    run_opc,
     run_turns,
     step_value,
 )
@@ -75,16 +76,6 @@ async def _digests(
     return found
 
 
-async def _ours(uri: str) -> int:
-    """How many values and pending writes are stored in our own encoding."""
-    ((count,),) = await fetch(
-        uri,
-        """SELECT (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%')
-                + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%')""",
-    )
-    return count
-
-
 # ── what does not change a digest ────────────────────────────────────────────
 
 
@@ -104,11 +95,11 @@ async def test_setup_compact_and_rehydrate_change_no_digest(
         assert await _digests(saver, uri) == written
 
         await compact(uri)
-        assert await _ours(uri) > 0
+        assert sum(await ours_in(uri)) > 0
         assert await _digests(saver, uri) == written
 
         await rehydrate(uri)
-        assert await _ours(uri) == 0
+        assert sum(await ours_in(uri)) == 0
         assert await _digests(saver, uri) == written
 
 
@@ -127,7 +118,7 @@ async def test_a_thread_of_ours_keeps_its_digest_when_copied_moved_or_rehydrated
     )
     before = await _digests(ours, db)
     assert len(set(before.values())) == 3
-    assert await _ours(db) > 0
+    assert sum(await ours_in(db)) > 0
     assert await fetch(db, "SELECT count(*) > 0 FROM opc_blob_patch") == [(True,)]
 
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as other:
@@ -148,7 +139,7 @@ async def test_a_thread_of_ours_keeps_its_digest_when_copied_moved_or_rehydrated
             assert await athread_digest(other, f"{thread} v1") == digest
 
     await rehydrate(db)
-    assert await _ours(db) == 0
+    assert sum(await ours_in(db)) == 0
     after = await _digests(ours, db)
     assert {t: after[t] for t in before} == before
 
@@ -297,17 +288,7 @@ async def test_a_side_row_that_outlived_its_value_does_not_count(
 ) -> None:
     """As a restore without the foreign keys leaves it. The value itself is missed."""
     await grow(ours, "t", 3)
-    for (name,) in await fetch(
-        db,
-        """SELECT conname FROM pg_constraint
-           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'""",
-    ):
-        await execute(
-            db,
-            sql.SQL("ALTER TABLE opc_blob_patch DROP CONSTRAINT {}").format(
-                sql.Identifier(name)
-            ),
-        )
+    await drop_foreign_keys(db)
     await execute(db, "DELETE FROM checkpoint_blobs WHERE version = '03'")
     lost = await athread_digest(ours, "t")
     await execute(db, "DELETE FROM opc_blob_patch WHERE version = '03'")
@@ -373,16 +354,6 @@ async def test_the_sync_saver_digests(
 # ── opc digest ───────────────────────────────────────────────────────────────
 
 
-def _opc(uri: str, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", "digest", uri, *args],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-
-
 async def test_opc_digest_prints_a_line_per_thread(
     ours: AsyncOpenPostgresCheckpointer, db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -402,19 +373,21 @@ async def test_opc_digest_prints_a_line_per_thread(
     ids = ["a b", "it's", "only checkpoints", "only values", "only writes", "z\nz"]
     lines = [f"{await athread_digest(ours, t)}  {t!r}\n" for t in ids]
 
-    everything = _opc(db)
+    everything = run_opc("digest", db)
     assert (everything.returncode, everything.stderr) == (0, "")
     assert everything.stdout == "".join(lines)
 
-    first = _opc(db, "--max-threads=2")
+    first = run_opc("digest", db, "--max-threads=2")
     assert (first.returncode, first.stdout) == (0, "".join(lines[:2]))
     assert first.stderr == (
         """More threads remain; pass '--after-thread=it'"'"'s' to continue.\n"""
     )
-    rest = _opc(db, "--after-thread=it's", "--max-threads=4")
+    rest = run_opc("digest", db, "--after-thread=it's", "--max-threads=4")
     assert (rest.returncode, rest.stdout, rest.stderr) == (0, "".join(lines[2:]), "")
 
-    named = _opc(db, "--thread-id=z\nz", "--thread-id=a b", "--thread-id=a b")
+    named = run_opc(
+        "digest", db, "--thread-id=z\nz", "--thread-id=a b", "--thread-id=a b"
+    )
     assert (named.returncode, named.stdout) == (0, lines[-1] + lines[0])
 
 
@@ -431,7 +404,7 @@ async def test_a_line_does_not_depend_on_the_terminals_encoding(
         await grow(ours, thread, 1)
     monkeypatch.setenv("PYTHONIOENCODING", encoding)
 
-    done = _opc(db, *(f"--thread-id={t}" for t in ids))
+    done = run_opc("digest", db, *(f"--thread-id={t}" for t in ids))
 
     assert (done.returncode, done.stderr) == (0, "")
     quoted = [r"'\xe9'", r"'\u65e5'", r"'\U0001fae8'"]
@@ -448,12 +421,12 @@ async def test_opc_digest_goes_on_past_a_thread_it_cannot_read(
         await athread_digest(ours, "b")
     good = [f"{await athread_digest(ours, t)}  {t!r}\n" for t in ("a", "c")]
 
-    done = _opc(db)
+    done = run_opc("digest", db)
     assert (done.returncode, done.stdout) == (1, "".join(good))
     assert done.stderr.startswith("opc digest: thread 'b': ")
     assert "names no base" in done.stderr
 
-    named = _opc(db, "--thread-id=nope", "--thread-id=c")
+    named = run_opc("digest", db, "--thread-id=nope", "--thread-id=c")
     assert (named.returncode, named.stdout) == (1, good[1])
     assert named.stderr == "opc digest: thread 'nope': it has no rows\n"
 
@@ -464,4 +437,4 @@ async def test_opc_digest_goes_on_past_a_thread_it_cannot_read(
     ids=["no-threads", "id-and-page"],
 )
 def test_opc_digest_refuses_arguments_before_connecting(args: list[str]) -> None:
-    assert _opc("host=nowhere.invalid", *args).returncode == 2
+    assert run_opc("digest", "host=nowhere.invalid", *args).returncode == 2

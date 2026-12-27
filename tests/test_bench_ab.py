@@ -32,6 +32,31 @@ def _conc(rep: int, arm: str, turns_per_s: float) -> str:
     )
 
 
+def _ledger_dir(
+    root: Path,
+    name: str,
+    sha: str,
+    harness: str,
+    text: str,
+    args: str,
+    ts: str = "2026-01-01T00:00:00+00:00",
+) -> Path:
+    """A ledger directory of one passed run of ``harness``: its output and its record."""
+    d = root / name
+    d.mkdir()
+    (d / f"{harness}.out").write_text(text, encoding="utf-8")
+    record = {
+        "commit": {"sha": sha, "short_sha": sha[:7], "dirty": False},
+        "verdict": "PASS",
+        "host": {"contended": False, "io_full_peak": 0.0},
+        "cmd": f"uv run python benchmarks/{harness} {args}",
+        "stdout_path": f"{harness}.out",
+        "ts": ts,
+    }
+    (d / f"{harness}.json").write_text(json.dumps(record), encoding="utf-8")
+    return d
+
+
 def _run_dir(
     root: Path,
     name: str,
@@ -41,24 +66,13 @@ def _run_dir(
 ) -> Path:
     """A ledger directory of one run: ours's K=1 turns/s per repetition, plus lines the
     table must skip (an aggregate, a lag run)."""
-    d = root / name
-    d.mkdir()
     lines = [_conc(rep, "ours", t) for rep, t in enumerate(turns)]
     lines += [
         "CONC-MEDIAN W-delta  K=1   ours               aput p50 per rep=1.97ms median=1.97ms",
         "LAG  W-delta  K=1   ours               loop lag p50/p95=0.19/1.46ms",
     ]
-    (d / "four_arm.py.out").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    record = {
-        "commit": {"sha": sha, "short_sha": sha[:7], "dirty": False},
-        "verdict": "PASS",
-        "host": {"contended": False, "io_full_peak": 0.0},
-        "cmd": "uv run python benchmarks/four_arm.py --ks 1",
-        "stdout_path": "four_arm.py.out",
-        "ts": ts,
-    }
-    (d / "four_arm.py.json").write_text(json.dumps(record), encoding="utf-8")
-    return d
+    text = "\n".join(lines) + "\n"
+    return _ledger_dir(root, name, sha, "four_arm.py", text, "--ks 1", ts)
 
 
 def test_summarize_writes_the_table_beside_the_last_run_and_keeps_it(
@@ -269,20 +283,8 @@ b9-plain-edge            upstream steps=400   total=     2,727,936 above-empty= 
 
 def _core_set_dir(root: Path, name: str, sha: str, get_p50: float) -> Path:
     """A ledger directory of one ``core_set.py --benches 9`` run, with its sidecars."""
-    d = root / name
-    d.mkdir()
-    (d / "core_set.py.out").write_text(
-        _B9_LINES.replace("{get}", f"{get_p50:.2f}"), encoding="utf-8"
-    )
-    record = {
-        "commit": {"sha": sha, "short_sha": sha[:7], "dirty": False},
-        "verdict": "PASS",
-        "host": {"contended": False, "io_full_peak": 0.0},
-        "cmd": "uv run python benchmarks/core_set.py --benches 9",
-        "stdout_path": "core_set.py.out",
-        "ts": "2026-01-01T00:00:00+00:00",
-    }
-    (d / "core_set.py.json").write_text(json.dumps(record), encoding="utf-8")
+    text = _B9_LINES.replace("{get}", f"{get_p50:.2f}")
+    d = _ledger_dir(root, name, sha, "core_set.py", text, "--benches 9")
     for sidecar in ("core_set.py.context.json", "_context.json", "_env.json"):
         (d / sidecar).write_text("{}", encoding="utf-8")
     return d
@@ -323,15 +325,25 @@ sys.exit(1)
 """
 
 
-def test_a_failed_run_is_kept_outside_the_ledger(
+@pytest.fixture
+def run_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+) -> tuple[Path, Path, Path]:
+    """What ``_ab._run`` works on: a checkout to put a runner in, the temporary directory
+    and the ledger."""
     tree, scratch, results = tmp_path / "tree", tmp_path / "tmp", tmp_path / "results"
     (tree / "benchmarks").mkdir(parents=True)
-    (tree / "benchmarks" / "run_all.py").write_text(_FAILING_RUNNER, encoding="utf-8")
     scratch.mkdir()
     monkeypatch.setattr(_ab, "RESULTS", results)
     monkeypatch.setattr(_ab.tempfile, "tempdir", str(scratch))
+    return tree, scratch, results
+
+
+def test_a_failed_run_is_kept_outside_the_ledger(
+    run_dirs: tuple[Path, Path, Path],
+) -> None:
+    tree, scratch, results = run_dirs
+    (tree / "benchmarks" / "run_all.py").write_text(_FAILING_RUNNER, encoding="utf-8")
 
     with pytest.raises(SystemExit, match="kept at"):
         _ab._run(tree, "ab1", [])
@@ -345,24 +357,13 @@ def _arm_run_dir(
     root: Path, name: str, sha: str, arm_turns: dict[str, list[float]]
 ) -> Path:
     """A ledger directory with multiple arms' K=1 turns/s repetitions."""
-    d = root / name
-    d.mkdir()
     lines = [
         _conc(rep, arm, t)
         for arm, turns in arm_turns.items()
         for rep, t in enumerate(turns)
     ]
-    (d / "four_arm.py.out").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    record = {
-        "commit": {"sha": sha, "short_sha": sha[:7], "dirty": False},
-        "verdict": "PASS",
-        "host": {"contended": False, "io_full_peak": 0.0},
-        "cmd": "uv run python benchmarks/four_arm.py --ks 1",
-        "stdout_path": "four_arm.py.out",
-        "ts": "2026-01-01T00:00:00+00:00",
-    }
-    (d / "four_arm.py.json").write_text(json.dumps(record), encoding="utf-8")
-    return d
+    text = "\n".join(lines) + "\n"
+    return _ledger_dir(root, name, sha, "four_arm.py", text, "--ks 1")
 
 
 def test_summarize_flags_noise_dominated_and_passes_clear_signal(
@@ -542,19 +543,15 @@ def test_a_tag_names_the_run_directories(
 
 
 def test_a_passed_run_never_replaces_a_ledger_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    run_dirs: tuple[Path, Path, Path],
 ) -> None:
-    tree, scratch, results = tmp_path / "tree", tmp_path / "tmp", tmp_path / "results"
-    (tree / "benchmarks").mkdir(parents=True)
+    tree, scratch, results = run_dirs
     (tree / "benchmarks" / "run_all.py").write_text(
         _FAILING_RUNNER.replace("sys.exit(1)", "sys.exit(0)"), encoding="utf-8"
     )
     earlier = results / "2026-01-01-abc1234-ab1"
     earlier.mkdir(parents=True)
     (earlier / "four_arm.py.out").write_text("first", encoding="utf-8")
-    scratch.mkdir()
-    monkeypatch.setattr(_ab, "RESULTS", results)
-    monkeypatch.setattr(_ab.tempfile, "tempdir", str(scratch))
 
     with pytest.raises(SystemExit, match="already exists"):
         _ab._run(tree, "ab1", [])

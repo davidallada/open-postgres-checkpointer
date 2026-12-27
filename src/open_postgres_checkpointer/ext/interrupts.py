@@ -12,11 +12,13 @@ from psycopg.types.json import Jsonb
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import without_stop_iteration
+from open_postgres_checkpointer._twins import iterate_twin, run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.reads import (
-    _unique,  # pyright: ignore[reportPrivateUsage]
+from open_postgres_checkpointer.ext._arguments import distinct
+from open_postgres_checkpointer.listing import (
+    ThreadInfo,
+    _thread_fields,  # pyright: ignore[reportPrivateUsage]
 )
-from open_postgres_checkpointer.listing import ThreadInfo
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -57,19 +59,11 @@ class ThreadStatus(ThreadInfo):
     checkpoint. Can be true together with `interrupted`."""
 
 
-def _thread_fields(row: DictRow) -> dict[str, Any]:
-    """The `ThreadInfo` fields of ``row``."""
-    return {
-        "config": {
-            "configurable": {
-                "thread_id": row["thread_id"],
-                "checkpoint_ns": "",
-                "checkpoint_id": row["checkpoint_id"],
-            }
-        },
-        "metadata": row["metadata"],
-        "created_at": row["created_at"],
-    }
+def _interrupts(value: object) -> tuple[Any, ...]:
+    # LangGraph stores a list, and reads a single one too
+    if isinstance(value, Sequence):
+        return tuple(cast("Sequence[Any]", value))
+    return (value,)
 
 
 def _cursor(config: RunnableConfig) -> dict[str, Any]:
@@ -153,11 +147,7 @@ async def alist_interrupted_threads(
                 value: Any = saver.serde.loads_typed(
                     _patch.decode(typ.decode(), blob, None, "interrupt")
                 )
-                interrupts.extend(
-                    cast("Sequence[Any]", value)
-                    if isinstance(value, Sequence)
-                    else [value]
-                )
+                interrupts.extend(_interrupts(value))
             threads.append(
                 InterruptedThread(**_thread_fields(row), interrupts=tuple(interrupts))
             )
@@ -188,13 +178,8 @@ def list_interrupted_threads(
 ) -> Iterator[InterruptedThread]:
     """[`alist_interrupted_threads`][open_postgres_checkpointer.ext.alist_interrupted_threads]
     for the sync saver."""
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage] -- runs on the saver's loop
-        alist_interrupted_threads(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            filter=filter,
-            before=before,
-            limit=limit,
-        )
+    return iterate_twin(
+        saver, alist_interrupted_threads, filter=filter, before=before, limit=limit
     )
 
 
@@ -216,7 +201,7 @@ async def aget_thread_statuses(
     Raises:
         TypeError: `thread_ids` is a bare string.
     """
-    unique = _unique(thread_ids, "thread_ids", "thread IDs")
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
     if not unique:
         return {}
     rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
@@ -238,9 +223,4 @@ def get_thread_statuses(
 ) -> dict[str, ThreadStatus]:
     """[`aget_thread_statuses`][open_postgres_checkpointer.ext.aget_thread_statuses] for the
     sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_thread_statuses(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-        )
-    )
+    return run_twin(saver, aget_thread_statuses, thread_ids)

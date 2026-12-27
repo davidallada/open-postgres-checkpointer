@@ -33,12 +33,12 @@ from open_postgres_checkpointer.ext import (
     steps,
 )
 
-from ._lifecycle import config, execute, rows_read
+from ._lifecycle import collect, config, execute, flatten_writes, plan_of, rows_read
 from .conftest import _subgraph_graph
 from .test_ext_interrupts import _SCENARIOS, _TASK_SCENARIOS, _graph, _Log
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.types import StateSnapshot
@@ -46,12 +46,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-def _join(state: list[str], writes: Sequence[list[str]]) -> list[str]:
-    return [*state, *(line for w in writes for line in w)]
-
-
 class _DeltaLog(TypedDict):
-    log: Annotated[list[str], DeltaChannel(_join)]
+    log: Annotated[list[str], DeltaChannel(flatten_writes)]
 
 
 @task
@@ -130,10 +126,6 @@ def _asks_below(schema: type[Any]) -> Any:
     return g
 
 
-async def _all(entries: AsyncIterator[Step]) -> list[Step]:
-    return [e async for e in entries]
-
-
 def _id(conf: RunnableConfig | None) -> str | None:
     return None if conf is None else conf.get("configurable", {}).get("checkpoint_id")
 
@@ -197,7 +189,7 @@ async def _check(app: Any, reader: AsyncOpenPostgresCheckpointer, thread: str) -
         graph = app
         for part in filter(None, ns.split("|")):
             graph = dict(graph.get_subgraphs()).get(part.partition(":")[0], graph)
-        compared += _same(graph, states, await _all(alist_steps(reader, conf)))
+        compared += _same(graph, states, await collect(alist_steps(reader, conf)))
     return compared
 
 
@@ -273,7 +265,7 @@ async def test_what_each_kind_of_task_looks_like(
     app = _every_kind(_Log).compile(checkpointer=ours)
     await app.ainvoke(_INPUT, config("t"))
     await app.aupdate_state(config("t"), {"log": ["edited"]}, as_node="call, then end")
-    listed = await _all(alist_steps(ours, config("t")))
+    listed = await collect(alist_steps(ours, config("t")))
 
     def shape(step: Step) -> list[tuple[Any, ...]]:
         return [(t.node, t.writes, t.error, t.interrupts) for t in step.tasks]
@@ -311,7 +303,7 @@ async def test_a_task_that_failed_and_then_succeeded_keeps_its_error(
     await _drive(app, "t", _INPUT, "sync")
     await _drive(app, "t", None, "sync")
     assert await _check(app, ours, "t") == 2
-    (_, ran, _) = await _all(alist_steps(ours, config("t")))
+    (_, ran, _) = await collect(alist_steps(ours, config("t")))
     ((node, writes, error),) = [(t.node, t.writes, t.error) for t in ran.tasks]
     assert (node, writes, error) == ("n0", (("log", ["ok"]),), "ValueError('boom')")
 
@@ -335,7 +327,7 @@ async def test_an_edit_as_a_waiting_node_is_not_its_write(
     await app.ainvoke(_INPUT, config("t"))
     await app.aupdate_state(config("t"), {"log": ["edit"]}, as_node="ask")
     (_, theirs, *_) = [s async for s in app.aget_state_history(config("t"))]
-    (edit, step, *_) = await _all(alist_steps(ours, config("t")))
+    (edit, step, *_) = await collect(alist_steps(ours, config("t")))
     assert (edit.metadata.get("source"), edit.tasks) == ("update", ())
     ((their_task,), (task_,)) = theirs.tasks, step.tasks
     assert (task_.id, task_.node) == (their_task.id, "ask")
@@ -354,7 +346,7 @@ async def test_a_commands_update_is_in_no_step(
     command: Any = Command(update={"log": ["update"]}, **{how: "plan"})
     await app.ainvoke(command, {**config("t"), "metadata": {"run_id": "went on"}})
     assert "update" in (await app.aget_state(config("t"))).values["log"]
-    listed = await _all(alist_steps(ours, config("t")))
+    listed = await collect(alist_steps(ours, config("t")))
     written = [v for s in listed for t in s.tasks for _, v in t.writes]
     assert ["update"] not in written
     assert [s.metadata.get("source") for s in listed].count("input") == 1
@@ -372,13 +364,13 @@ async def test_exit_runs_leave_no_step_that_looks_like_a_real_one(
     The first of them keeps its real path, also below a checkpoint `sync` wrote."""
     app = _every_kind(_DeltaLog).compile(checkpointer=ours)
     await app.ainvoke(_INPUT, config("t"), durability="sync")
-    before = await _all(alist_steps(ours, config("t")))
+    before = await collect(alist_steps(ours, config("t")))
     for _ in range(2):
         await app.ainvoke(_INPUT, config("t"), durability="exit")
     tip = await ours.aget_tuple(before[0].config)
     assert tip is not None
     assert tip.pending_writes, "the case this test is about"
-    after = await _all(alist_steps(ours, config("t")))
+    after = await collect(alist_steps(ours, config("t")))
     assert [s.tasks for s in after] == [(), ()] + [s.tasks for s in before]
     assert before[0].tasks == ()
 
@@ -396,8 +388,8 @@ async def test_the_arguments_and_configs_are_alist_checkpoints(
             await app.ainvoke({"messages": [("user", str(turn))]}, config(thread))
     monkeypatch.setattr(aio, "_LIST_PAGE_SIZE", page_size)
     everywhere: RunnableConfig = {"configurable": {"thread_id": "t"}}
-    whole = {str(s.config): s.tasks for s in await _all(alist_steps(ours, None))}
-    middle = (await _all(alist_steps(ours, config("t"))))[3].config
+    whole = {str(s.config): s.tasks for s in await collect(alist_steps(ours, None))}
+    middle = (await collect(alist_steps(ours, config("t"))))[3].config
     with OpenPostgresCheckpointer.from_conn_string(db) as sync_saver:
         for conf in (None, config("t"), everywhere, middle, config("nobody")):
             arguments: list[dict[str, Any]] = [
@@ -409,7 +401,7 @@ async def test_the_arguments_and_configs_are_alist_checkpoints(
             ]
             for args in arguments:
                 want = [c async for c in alist_checkpoints(ours, conf, **args)]
-                got = await _all(alist_steps(ours, conf, **args))
+                got = await collect(alist_steps(ours, conf, **args))
                 assert [
                     (s.config, s.parent_config, s.metadata, s.created_at) for s in got
                 ] == [
@@ -434,9 +426,9 @@ async def test_no_channel_value_is_read(
 ) -> None:
     app = _every_kind(_Log).compile(checkpointer=ours)
     await app.ainvoke(_INPUT, config("t"))
-    want = await _all(alist_steps(ours, config("t")))
+    want = await collect(alist_steps(ours, config("t")))
     await execute(db, "DROP TABLE checkpoint_blobs, opc_blob_patch CASCADE")
-    assert await _all(alist_steps(ours, config("t"))) == want
+    assert await collect(alist_steps(ours, config("t"))) == want
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
@@ -480,8 +472,6 @@ async def test_a_page_reads_only_its_own_writes(
                        string_to_array({}, ','))"""
             ).format(sql.Literal(ids))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
     assert plan["Actual Rows"] == 300
     assert rows_read(plan, "checkpoint_writes") == 300, plan

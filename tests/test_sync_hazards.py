@@ -8,37 +8,16 @@ import sys
 import threading
 import weakref
 from concurrent.futures import CancelledError, Future, wait
-from contextlib import contextmanager
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from open_postgres_checkpointer import OpenPostgresCheckpointer
 from open_postgres_checkpointer.ext import import_thread_stream
-from open_postgres_checkpointer.sync import _LoopGate
+
+from .conftest import sync_saver_on_a_loop
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator
-
-    from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
-
-
-@contextmanager
-def _saver_on_a_loop() -> Generator[OpenPostgresCheckpointer]:
-    """A sync saver without a database, on a loop running in its own daemon thread. Leaving
-    the block never waits for that thread: a test here may have blocked it for good."""
-    loop = asyncio.new_event_loop()
-    runner = threading.Thread(target=loop.run_forever, daemon=True)
-    runner.start()
-    no_database = cast("AsyncOpenPostgresCheckpointer", SimpleNamespace(serde=None))
-    try:
-        yield OpenPostgresCheckpointer(no_database, loop, _LoopGate())
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        runner.join(timeout=5)
-        if not runner.is_alive():
-            loop.close()
+    from collections.abc import Callable, Iterator
 
 
 def _in_thread(call: Callable[[], object]) -> Future[object]:
@@ -66,7 +45,7 @@ def test_system_exit_in_the_callers_iterator_reaches_the_caller() -> None:
         yield b""
         sys.exit(3)
 
-    with _saver_on_a_loop() as saver:
+    with sync_saver_on_a_loop() as saver:
         importing = _in_thread(lambda: import_thread_stream(saver, chunks()))
         assert _ended(importing), "the call never returned"
         with pytest.raises(SystemExit):
@@ -80,7 +59,7 @@ def test_stop_iteration_from_the_callers_iterable_ends_the_call() -> None:
         def __iter__(self) -> Iterator[bytes]:
             return next(iter(()))
 
-    with _saver_on_a_loop() as saver:
+    with sync_saver_on_a_loop() as saver:
         importing = _in_thread(lambda: import_thread_stream(saver, Chunks()))
         assert _ended(importing), "the call never returned"
         with pytest.raises(RuntimeError, match="raised StopIteration"):
@@ -106,7 +85,7 @@ def test_a_failed_call_is_freed_at_once(*, cancelled: bool) -> None:
             await asyncio.sleep(60)
         raise ValueError
 
-    with _saver_on_a_loop() as saver:
+    with sync_saver_on_a_loop() as saver:
         with pytest.raises((ValueError, CancelledError)):
             saver._run(save())
         saver._run(asyncio.sleep(0))  # after it, the loop is done with the call

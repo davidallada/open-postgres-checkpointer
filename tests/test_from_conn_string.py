@@ -7,7 +7,6 @@ page load keeps for the base cache."""
 
 from __future__ import annotations
 
-import dataclasses
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -22,7 +21,7 @@ from open_postgres_checkpointer import (
     PoolConfigError,
 )
 
-from .conftest import OpenPool
+from .conftest import ITEM_ALLOWLIST, OpenPool, stub_saver
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -88,18 +87,13 @@ async def test_from_conn_string_rejects_autocommit_false_in_conn_kwargs(
             pass
 
 
-@dataclasses.dataclass
-class _Item:
-    value: int
-
-
 async def test_aclose_is_idempotent_and_safe_with_allowlist_clones() -> None:
     pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
     saver = AsyncOpenPostgresCheckpointer(pool, serde=strict)
     clone = cast(
         "AsyncOpenPostgresCheckpointer",
-        saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
+        saver.with_allowlist(ITEM_ALLOWLIST),
     )
     assert clone is not saver
 
@@ -123,16 +117,15 @@ async def test_aclose_is_idempotent_and_safe_with_allowlist_clones() -> None:
 async def test_with_allowlist_clones_share_patching_off_and_migrations_checked() -> (
     None
 ):
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
-    async with AsyncOpenPostgresCheckpointer(pool, serde=strict) as saver:
+    async with stub_saver(serde=strict) as saver:
         clone_a = cast(
             "AsyncOpenPostgresCheckpointer",
-            saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
+            saver.with_allowlist(ITEM_ALLOWLIST),
         )
         clone_b = cast(
             "AsyncOpenPostgresCheckpointer",
-            saver.with_allowlist({(_Item.__module__, _Item.__qualname__)}),
+            saver.with_allowlist(ITEM_ALLOWLIST),
         )
         assert not saver._codec_state.patching_off
         assert not clone_a._codec_state.patching_off
@@ -152,14 +145,13 @@ async def test_with_allowlist_clones_share_patching_off_and_migrations_checked()
 async def test_aprune_deduplicates_thread_ids_preserving_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     seen: list[str] = []
 
     async def fake_retain(thread_id: str, _policy: object) -> int:
         seen.append(thread_id)
         return 0
 
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         monkeypatch.setattr(saver, "_retain", fake_retain)
         await saver.aprune(["t1", "t2", "t1", "t3", "t2"])
 
@@ -171,8 +163,7 @@ async def test_load_page_keeps_only_uncached_cacheable_full_copies_for_priming(
 ) -> None:
     from open_postgres_checkpointer import _patch
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
-    async with AsyncOpenPostgresCheckpointer(pool) as saver:
+    async with stub_saver() as saver:
         serde = saver.serde
         base_items = [f"turn-{i}: payload-{i * 7919}" for i in range(200)]
         base_typ, base_raw = serde.dumps_typed(base_items)
@@ -468,25 +459,36 @@ async def test_check_connection_fast_skips_network_on_healthy_idle_socket(
         right.close()
 
 
-async def test_from_conn_string_default_check_and_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _dummy_pools(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Put a pool that opens no connection in place of psycopg's. Returns the keywords
+    that each one was built with."""
     from open_postgres_checkpointer import _connection
 
-    recorded_checks: list[Any] = []
+    built_with: list[dict[str, Any]] = []
 
     class _DummyPool:
         closed = False
         name = "dummy"
 
         def __init__(self, *_args: Any, **kwargs: Any) -> None:
-            recorded_checks.append(kwargs.get("check"))
+            built_with.append(kwargs)
 
         async def __aenter__(self) -> _DummyPool:
             return self
 
         async def __aexit__(self, *_exc: Any) -> None:
             self.closed = True
+
+    monkeypatch.setattr(_connection, "AsyncConnectionPool", _DummyPool)
+    return built_with
+
+
+async def test_from_conn_string_default_check_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from open_postgres_checkpointer import _connection
+
+    built_with = _dummy_pools(monkeypatch)
 
     class _DummyConn:
         async def __aenter__(self) -> _DummyConn:
@@ -498,7 +500,6 @@ async def test_from_conn_string_default_check_and_override(
     async def _fake_connect(*_args: Any, **_kwargs: Any) -> _DummyConn:
         return _DummyConn()
 
-    monkeypatch.setattr(_connection, "AsyncConnectionPool", _DummyPool)
     monkeypatch.setattr(
         _connection.AsyncConnection, "connect", staticmethod(_fake_connect)
     )
@@ -517,6 +518,7 @@ async def test_from_conn_string_default_check_and_override(
     ):
         pass
 
+    recorded_checks = [kwargs.get("check") for kwargs in built_with]
     assert callable(recorded_checks[0])
     assert recorded_checks[1] is None
     assert recorded_checks[2] is _custom_check
@@ -609,19 +611,6 @@ async def test_open_pool_probe_uses_custom_connection_class(
 
     probe_calls: list[str] = []
 
-    class _DummyPool:
-        closed = False
-        name = "dummy"
-
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            pass
-
-        async def __aenter__(self) -> _DummyPool:
-            return self
-
-        async def __aexit__(self, *_exc: Any) -> None:
-            self.closed = True
-
     class _CustomConn:
         @classmethod
         async def connect(cls, conninfo: str, **_kwargs: Any) -> _CustomConn:
@@ -638,7 +627,7 @@ async def test_open_pool_probe_uses_custom_connection_class(
         msg = "default AsyncConnection.connect should not be called"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(_connection, "AsyncConnectionPool", _DummyPool)
+    _dummy_pools(monkeypatch)
     monkeypatch.setattr(
         _connection.AsyncConnection, "connect", staticmethod(_fail_default_connect)
     )
@@ -674,11 +663,9 @@ def test_a_bare_connection_is_refused_at_construction() -> None:
 async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None:
     import gc
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
-
     # An owning saver dropped without closing emits ResourceWarning.
     def _drop_unclosed() -> None:
-        saver = AsyncOpenPostgresCheckpointer(pool)
+        saver = stub_saver()
         del saver
         gc.collect()
 
@@ -687,26 +674,26 @@ async def test_unclosed_saver_emits_resource_warning_and_clones_do_not() -> None
 
     # A closed saver and its with_allowlist() clones emit no ResourceWarning.
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
-    async with AsyncOpenPostgresCheckpointer(pool, serde=strict) as owned:
-        clone = owned.with_allowlist({(_Item.__module__, _Item.__qualname__)})
+    async with stub_saver(serde=strict) as owned:
+        clone = owned.with_allowlist(ITEM_ALLOWLIST)
         assert clone is not owned
         del clone
         gc.collect()
     gc.collect()
 
 
+@pytest.mark.usefixtures("no_collector")
 @pytest.mark.parametrize("depth", [1, 2], ids=["clone", "clone-of-a-clone"])
 async def test_a_clone_keeps_its_owner_until_both_are_gone(depth: int) -> None:
     import gc
     import warnings
     import weakref
 
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", OpenPool())
     strict = JsonPlusSerializer(allowed_msgpack_modules=None)
-    allow = [{(_Item.__module__, _Item.__qualname__)}, {("builtins", "complex")}]
+    allow = [ITEM_ALLOWLIST, {("builtins", "complex")}]
 
     def only_the_clone() -> tuple[Any, weakref.ref[Any]]:
-        owner = AsyncOpenPostgresCheckpointer(pool, serde=strict)
+        owner = stub_saver(serde=strict)
         clone: Any = owner
         for extra in allow[:depth]:
             previous, clone = clone, clone.with_allowlist(extra)
@@ -721,12 +708,6 @@ async def test_a_clone_keeps_its_owner_until_both_are_gone(depth: int) -> None:
         assert await clone._on_codec_thread(lambda: "ran") == "ran"
 
     # no reference cycle: the owner goes with the last clone, without the collector
-    gc.disable()
-    try:
-        with pytest.warns(
-            ResourceWarning, match="unclosed AsyncOpenPostgresCheckpointer"
-        ):
-            del clone
-        assert owner() is None
-    finally:
-        gc.enable()
+    with pytest.warns(ResourceWarning, match="unclosed AsyncOpenPostgresCheckpointer"):
+        del clone
+    assert owner() is None

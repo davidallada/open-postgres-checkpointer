@@ -6,14 +6,16 @@ import asyncio
 from functools import partial
 from typing import TYPE_CHECKING, Any, LiteralString, TypeVar
 
-from langgraph.checkpoint.base import get_checkpoint_id
+from langgraph.checkpoint.base import get_checkpoint_id, writes_sort_key
 from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
 from open_postgres_checkpointer import PatchError, _patch
 from open_postgres_checkpointer._errors import without_stop_iteration
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
+from open_postgres_checkpointer.ext._arguments import distinct
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -88,12 +90,18 @@ def stored_values(
     return stored
 
 
-def _unique(names: Sequence[str], argument: str, items: str) -> list[str]:
-    """``names`` once each, in order; a bare string is refused."""
-    if isinstance(names, str):
-        msg = f"{argument} must be a sequence of {items}, not a str"
-        raise TypeError(msg)
-    return list(dict.fromkeys(map(str, names)))
+def write_order(row: DictRow) -> Any:
+    """The sort key of a pending write: LangGraph applies a step's writes in this order."""
+    return writes_sort_key(
+        task_path=row["task_path"], task_id=row["task_id"], idx=row["idx"]
+    )
+
+
+def load_write(saver: AsyncOpenPostgresCheckpointer, row: DictRow) -> Any:
+    """The value of a pending write."""
+    return saver.serde.loads_typed(
+        _patch.decode(row["type"], row["blob"], None, "pending write")
+    )
 
 
 async def aget_latest_tuples(
@@ -117,7 +125,7 @@ async def aget_latest_tuples(
     Raises:
         TypeError: `thread_ids` is a bare string.
     """
-    unique = _unique(thread_ids, "thread_ids", "thread IDs")
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
     if not unique:
         return {}
     rows = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
@@ -143,13 +151,7 @@ def get_latest_tuples(
     checkpoint_ns: str = "",
 ) -> dict[str, CheckpointTuple]:
     """[`aget_latest_tuples`][open_postgres_checkpointer.ext.aget_latest_tuples] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_latest_tuples(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-            checkpoint_ns=checkpoint_ns,
-        )
-    )
+    return run_twin(saver, aget_latest_tuples, thread_ids, checkpoint_ns=checkpoint_ns)
 
 
 def _delta_channel_error(thread_id: str, channel: str) -> ValueError:
@@ -265,7 +267,7 @@ async def aget_channel_values(
         ValueError: A requested channel is a `DeltaChannel`, whose state requires
             replaying pending writes through its reducer.
     """
-    unique = _unique(channels, "channels", "channel names")
+    unique = distinct(channels, "channels", "channel names")
     if not unique:
         return {}
     configurable = config.get("configurable", {})
@@ -291,13 +293,7 @@ def get_channel_values(
     channels: Sequence[str],
 ) -> dict[str, Any]:
     """[`aget_channel_values`][open_postgres_checkpointer.ext.aget_channel_values] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_channel_values(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            config,
-            channels,
-        )
-    )
+    return run_twin(saver, aget_channel_values, config, channels)
 
 
 async def aget_latest_channel_values(
@@ -328,8 +324,8 @@ async def aget_latest_channel_values(
         ValueError: A requested channel is a `DeltaChannel` in one of the threads, whose
             state requires replaying pending writes through its reducer.
     """
-    unique_threads = _unique(thread_ids, "thread_ids", "thread IDs")
-    unique_channels = _unique(channels, "channels", "channel names")
+    unique_threads = distinct(thread_ids, "thread_ids", "thread IDs")
+    unique_channels = distinct(channels, "channels", "channel names")
     if not unique_threads or not unique_channels:
         return {}
     by_thread = await _read_channel_values(
@@ -354,11 +350,10 @@ def get_latest_channel_values(
 ) -> dict[str, dict[str, Any]]:
     """[`aget_latest_channel_values`][open_postgres_checkpointer.ext.aget_latest_channel_values]
     for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_latest_channel_values(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-            channels,
-            checkpoint_ns=checkpoint_ns,
-        )
+    return run_twin(
+        saver,
+        aget_latest_channel_values,
+        thread_ids,
+        channels,
+        checkpoint_ns=checkpoint_ns,
     )

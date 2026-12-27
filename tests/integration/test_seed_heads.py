@@ -5,6 +5,7 @@ get the head row a sweep finds them by, and the fence decides as it did without 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, LiteralString, cast
@@ -45,15 +46,18 @@ from ._lifecycle import (
     id_versioned_checkpoint,
     install_barrier,
     newest_root_id,
+    plan_of,
     put_checkpoint,
     read_config,
     root_ids,
     rows_read,
+    run_opc,
     run_turns,
+    second_behind_first,
+    upstream_put,
     user_message,
 )
 from .conftest import _Chat, _chat_graph, _interrupt_graph, _subgraph_graph
-from .test_cli import _run_opc
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -65,13 +69,7 @@ pytestmark = pytest.mark.integration
 _HANG = 30  # a hang guard, not a latency claim
 
 
-async def _upstream_puts(db: str, thread: str, *ids: str, value: Any = "v") -> None:
-    """Upstream's saver writes a chain of root checkpoints ``ids`` to ``thread``."""
-    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
-        conf: RunnableConfig = config(thread)
-        for checkpoint_id in ids:
-            cp = id_versioned_checkpoint(checkpoint_id, value)
-            conf = await upstream.aput(conf, cp, META, dict(cp["channel_versions"]))
+_upstream_puts = functools.partial(upstream_put, value="v")
 
 
 async def _seeded(saver: AsyncOpenPostgresCheckpointer) -> tuple[str, ...]:
@@ -308,14 +306,11 @@ async def test_a_seed_behind_an_uncommitted_put_leaves_the_puts_row(
     await _upstream_puts(db, "t", "01")
     read = await read_config(ours, "t")
     await install_barrier(db, "checkpoints", "t")
-    async with barrier(db) as held:
-        put = asyncio.create_task(put_checkpoint(ours, read, "02"))
-        await held.reached()
-        seed = asyncio.create_task(aseed_thread_heads(ours))
-        await held.reached(2)  # it waits for the put's row
-        await held.release()
-        await put
-        report = await seed
+    put, seed = await second_behind_first(  # the seed waits for the put's row
+        db, put_checkpoint(ours, read, "02"), aseed_thread_heads(ours)
+    )
+    await put
+    report = await seed
     assert report == SeedReport((), more=False, last_thread_id="t")
     row = await head_row(db, "t")
     assert row is not None
@@ -330,21 +325,14 @@ async def test_a_put_behind_an_uncommitted_seed_is_admitted(
     await _upstream_puts(db, "t", "01")
     read = await read_config(ours, "t")
     await install_barrier(db, "opc_thread_head", "t")
-    async with barrier(db) as held:
-        seed = asyncio.create_task(aseed_thread_heads(ours))
-        await held.reached()
-        call: Any = (
-            ours.aput_writes(read, [("m", 1)], "task")
-            if write == "writes"
-            else put_checkpoint(
-                ours, read if write == "put" else config("t", "01"), "02"
-            )
-        )
-        waiting = asyncio.create_task(call)
-        await held.reached(2)
-        await held.release()
-        assert (await seed).thread_ids == ("t",)
-        await waiting
+    call: Any = (
+        ours.aput_writes(read, [("m", 1)], "task")
+        if write == "writes"
+        else put_checkpoint(ours, read if write == "put" else config("t", "01"), "02")
+    )
+    seed, waiting = await second_behind_first(db, aseed_thread_heads(ours), call)
+    assert (await seed).thread_ids == ("t",)
+    await waiting
     row = await head_row(db, "t")
     assert row is not None
     assert row[0] == ("01" if write == "writes" else "02")
@@ -594,9 +582,7 @@ async def test_a_pass_probes_an_index_per_thread(
             explain: LiteralString = (
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE " + call
             )
-            row = await (await conn.execute(explain)).fetchone()
-            assert row is not None
-            plan = row[0][0]["Plan"]
+            plan = await plan_of(await conn.execute(explain))
             assert rows_read(plan, "checkpoints") <= most, (name, plan)
             assert rows_read(plan, "opc_thread_head") <= threads, (name, plan)
 
@@ -623,7 +609,7 @@ async def test_opc_seed_heads(ours: AsyncOpenPostgresCheckpointer, db: str) -> N
         await _upstream_puts(db, name, "01")
 
     def run(*arguments: str) -> str:
-        done = _run_opc("seed-heads", db, *arguments)
+        done = run_opc("seed-heads", db, *arguments)
         assert done.returncode == 0, done.stderr
         return done.stdout
 

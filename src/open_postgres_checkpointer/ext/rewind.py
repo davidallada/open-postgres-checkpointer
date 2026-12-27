@@ -12,6 +12,7 @@ from psycopg.rows import tuple_row
 from open_postgres_checkpointer import _connection
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -161,10 +162,4 @@ def rewind_thread(
     dry_run: bool = False,
 ) -> RewindReport:
     """[`arewind_thread`][open_postgres_checkpointer.ext.arewind_thread] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        arewind_thread(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            config,
-            dry_run=dry_run,
-        )
-    )
+    return run_twin(saver, arewind_thread, config, dry_run=dry_run)

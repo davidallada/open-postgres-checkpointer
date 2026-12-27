@@ -33,6 +33,8 @@ from ._lifecycle import (
     big_graph,
     config,
     new_checkpoint,
+    plan_nodes,
+    plan_of,
     rows_read,
     run_turns,
     user_message,
@@ -245,10 +247,6 @@ async def test_get_checkpoint_at_sync_parity(db: str) -> None:
         assert get_checkpoint_at(saver, config("t"), first - _TICK) is None
 
 
-def _nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    return [plan, *(n for p in plan.get("Plans", []) for n in _nodes(p))]
-
-
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
 @pytest.mark.parametrize("analysed", [True, False], ids=["analysed", "never-analysed"])
 @pytest.mark.parametrize("thread", ["long", "t7"])
@@ -291,10 +289,8 @@ async def test_reads_the_primary_key_backwards_down_to_the_match(
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE at_time ({}, '', {})"
             ).format(sql.Literal(thread), sql.Literal(at))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
-    nodes = _nodes(plan)
+        plan = await plan_of(cur)
+    nodes = plan_nodes(plan)
     tables = {n["Relation Name"] for n in nodes if "Relation Name" in n}
     assert tables == {"checkpoints", "opc_thread_head"}, plan
     (scan,) = [n for n in nodes if n.get("Relation Name") == "checkpoints"]

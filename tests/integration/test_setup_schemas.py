@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +28,7 @@ from ._lifecycle import (
     execute,
     fetch,
     grow,
+    login_role,
     opc_ledger,
     put_step,
     put_values,
@@ -370,26 +370,23 @@ async def role_uri(fresh_db: str, app_uri: str) -> AsyncIterator[str]:
     """``app_uri`` as a role that may use both schemas and create in neither, and owns
     upstream's tables, which are in ``public``."""
     await _upstream_database(fresh_db)
-    role = f"app_{uuid.uuid4().hex[:12]}"
-    name = sql.Identifier(role)
-    async with await AsyncConnection.connect(fresh_db, autocommit=True) as owner:
-        await owner.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(name))
-        try:
-            # PG 15+ withholds it from PUBLIC already
-            await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+    async with (
+        login_role(fresh_db, "app") as role,
+        await AsyncConnection.connect(fresh_db, autocommit=True) as owner,
+    ):
+        name = sql.Identifier(role)
+        # PG 15+ withholds it from PUBLIC already
+        await owner.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        await owner.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA app, public TO {}").format(name)
+        )
+        for table in sorted(_UPSTREAMS):
             await owner.execute(
-                sql.SQL("GRANT USAGE ON SCHEMA app, public TO {}").format(name)
-            )
-            for table in sorted(_UPSTREAMS):
-                await owner.execute(
-                    sql.SQL("ALTER TABLE {} OWNER TO {}").format(
-                        sql.Identifier(table), name
-                    )
+                sql.SQL("ALTER TABLE {} OWNER TO {}").format(
+                    sql.Identifier(table), name
                 )
-            yield make_conninfo(app_uri, user=role, password="pw")
-        finally:
-            await owner.execute(sql.SQL("DROP OWNED BY {}").format(name))
-            await owner.execute(sql.SQL("DROP ROLE {}").format(name))
+            )
+        yield make_conninfo(app_uri, user=role, password="pw")
 
 
 async def _grant_create(uri: str, schema: str, role_uri: str) -> None:

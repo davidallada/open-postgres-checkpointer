@@ -5,9 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Final, LiteralString
 
-from open_postgres_checkpointer.ext.reads import (
-    _unique,  # pyright: ignore[reportPrivateUsage]
-)
+from open_postgres_checkpointer._twins import run_twin
+from open_postgres_checkpointer.ext._arguments import distinct
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -174,7 +173,7 @@ async def aget_thread_usage(
     Raises:
         TypeError: `thread_ids` is a bare string.
     """
-    unique = _unique(thread_ids, "thread_ids", "thread IDs")
+    unique = distinct(thread_ids, "thread_ids", "thread IDs")
     if not unique:
         return []
     by_thread: dict[str, list[DictRow]] = {thread_id: [] for thread_id in unique}
@@ -191,9 +190,7 @@ def get_thread_usage(
 ) -> list[ThreadUsage]:
     """[`aget_thread_usage`][open_postgres_checkpointer.ext.aget_thread_usage] for the sync
     saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_thread_usage(saver._saver, thread_ids)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, aget_thread_usage, thread_ids)
 
 
 async def top_threads(saver: AsyncOpenPostgresCheckpointer, top: int) -> list[str]:

@@ -25,10 +25,10 @@ from open_postgres_checkpointer import (
 )
 from open_postgres_checkpointer.ext import aget_channel_values
 
-from ._lifecycle import config, fetch
+from ._lifecycle import config, fetch, flatten_writes
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable
 
     from langgraph.checkpoint.base import BaseCheckpointSaver
 
@@ -54,13 +54,9 @@ class _TenantCipher:
 _SERDE = EncryptedSerializer(_TenantCipher())
 
 
-def _extend(state: list[str], writes: Sequence[list[str]]) -> list[str]:
-    return [*state, *(item for w in writes for item in w)]
-
-
 class _State(TypedDict):
     items: Annotated[list[str], operator.add]
-    log: Annotated[list[str], DeltaChannel(_extend, snapshot_frequency=2)]
+    log: Annotated[list[str], DeltaChannel(flatten_writes, snapshot_frequency=2)]
 
 
 def _ask(_state: _State) -> dict[str, list[str]]:

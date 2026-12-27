@@ -10,8 +10,7 @@ run measured something else.  So each record carries, alongside the value:
   record's include one every ``run_all.HOST_SAMPLE_S`` while its harness runs), a
   ``contended`` verdict and a free-text ``note`` from ``OPC_BENCH_NOTE``; the raw
   ``/proc/loadavg`` and PSI samples taken at the start and end of the run go to
-  :func:`host_samples`, which
-  the run sidecar stores once instead of on every row.  A run
+  the run sidecar once (``host_samples``) instead of on every row.  A run
   taken on a loaded machine is recorded as such, in the record;
 - :func:`commit_facts` — ``git rev-parse HEAD`` and whether the tree was dirty
   (untracked ledgers under ``benchmarks/results/`` don't count);
@@ -119,7 +118,7 @@ def host_sample() -> dict[str, Any]:
 def host_facts(*samples: dict[str, Any]) -> dict[str, Any]:
     """The host block carried by every record: enough to judge the number.
 
-    The raw samples go to the run's sidecar once (:func:`host_samples`); this block keeps
+    The raw samples go to the run's sidecar once (``host_samples``); this block keeps
     what a reader needs beside the number: cores, load, the ``contended`` verdict and the
     note.
     """
@@ -143,11 +142,6 @@ def host_facts(*samples: dict[str, Any]) -> dict[str, Any]:
         or (None if per_core is None else per_core >= CONTENTION_RATIO),
         "note": os.environ.get("OPC_BENCH_NOTE", ""),
     }
-
-
-def host_samples(start: dict[str, Any], end: dict[str, Any]) -> dict[str, Any]:
-    """The raw load/PSI/memory samples, for the run sidecar rather than each row."""
-    return {"start": start, "end": end}
 
 
 def now_iso() -> str:
