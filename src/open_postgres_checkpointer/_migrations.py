@@ -436,21 +436,21 @@ def _label(head: int) -> str:
     return "no versions" if head < 0 else f"version {head}"
 
 
-def _qualified(name: str, schema: str | None) -> sql.Identifier:
-    return sql.Identifier(name) if schema is None else sql.Identifier(schema, name)
-
-
-async def _is_built(
+async def _drop_if_invalid(
     conn: AsyncConnection[Any],
     index: str,
     *,
     schema: str | None,
     required_def_substr: str | None = None,
-) -> bool | None:
-    """Whether ``index``, the one in ``schema`` when given, is valid and, when
-    ``required_def_substr`` is given, ``pg_get_indexdef`` contains that. None without such
-    an index."""
-    name = _qualified(index, schema)
+) -> bool:
+    """Drop ``index``, the one in ``schema`` when given, if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
+    if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it. Return
+    whether it dropped it.
+
+    The migration that follows then builds the expected index, instead of keeping an
+    invalid or outdated index because of ``IF NOT EXISTS``.
+    """
+    name = sql.Identifier(index) if schema is None else sql.Identifier(schema, index)
     # tuple_row: on a pool built with dict_row the row would never unpack positionally
     async with conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(
@@ -459,66 +459,70 @@ async def _is_built(
                WHERE indexrelid = to_regclass(%s)""",
             (index if schema is None else name.as_string(conn),),
         )
+        # no row when the index does not exist
         row = await cur.fetchone()
     if row is None:
-        return None
+        return False
     is_invalid, indexdef = bool(row[0]), str(row[1])
     stale_shape = (
         required_def_substr is not None and required_def_substr not in indexdef
     )
-    return not (is_invalid or stale_shape)
+    if is_invalid or stale_shape:
+        await conn.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(name))
+        return True
+    return False
 
 
-async def _drop_index(
-    conn: AsyncConnection[Any], index: str, *, schema: str | None
-) -> None:
-    name = _qualified(index, schema)
-    await conn.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(name))
+def create_index(statement: str, table: str, *, partitioned: bool) -> str:
+    """A migration's ``CREATE INDEX`` for somebody to run by hand on ``table``, on one line.
 
-
-async def _drop_if_invalid(
-    conn: AsyncConnection[Any], index: str, *, schema: str | None
-) -> bool:
-    """Drop ``index`` if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, for
-    ``IF NOT EXISTS`` would keep it. Return whether it dropped it."""
-    if await _is_built(conn, index, schema=schema) is not False:
-        return False
-    await _drop_index(conn, index, schema=schema)
-    return True
-
-
-def create_index(statement: str, table: str, *, concurrently: bool) -> str:
-    """A migration's ``CREATE INDEX`` for somebody to run by hand, on one line. ``table`` is
-    the name to give its table. Postgres has no ``CONCURRENTLY`` for a partitioned one."""
-    index = "INDEX CONCURRENTLY " if concurrently else "INDEX "
-    create = re.sub("INDEX (?:CONCURRENTLY )?", index, " ".join(statement.split()))
-    return re.sub(r" ON \w+", lambda _: f" ON {table}", create, count=1)
+    Postgres has no ``CONCURRENTLY`` for a partitioned table. The table it replaced may
+    still be there with an index of that name, which ``IF NOT EXISTS`` would take for it.
+    """
+    create = (
+        "CREATE INDEX" if partitioned else "CREATE INDEX CONCURRENTLY IF NOT EXISTS"
+    )
+    return re.sub(
+        r"^CREATE INDEX (?:CONCURRENTLY )?IF NOT EXISTS (\w+) ON \w+",
+        lambda m: f"{create} {m[1]} ON {table}",
+        " ".join(statement.split()),
+    )
 
 
 async def _build_our_index(
     conn: AsyncConnection[Any], version: int, index: str, *, schema: str | None
 ) -> None:
-    """Apply our migration ``version``, which builds ``index``, unless that is built. One
-    that is invalid or outdated goes first: ``IF NOT EXISTS`` would keep it."""
-    statement = OPC_MIGRATIONS[version]
-    required = _OPC_INDEX_REQUIRED_DEF.get(version)
-    built = await _is_built(conn, index, schema=schema, required_def_substr=required)
-    if built:
-        return
+    """Apply our migration ``version``, which builds ``index`` on ``checkpoints``."""
+    required = _OPC_INDEX_REQUIRED_DEF.get(version, "")
     try:
-        if built is False:
-            await _drop_index(conn, index, schema=schema)
-        await _apply(conn, statement, schema=schema, concurrent=True)
+        await _drop_if_invalid(conn, index, schema=schema, required_def_substr=required)
+        await _apply(conn, OPC_MIGRATIONS[version], schema=schema, concurrent=True)
     except FeatureNotSupported as exc:
-        table = _qualified("checkpoints", schema).as_string(conn)
-        create = create_index(statement, table, concurrently=False)
-        if built is False:
-            create = f"DROP INDEX {_qualified(index, schema).as_string(conn)}; {create}"
+        # The adopter has partitioned the table. CONCURRENTLY fails on one, also when the
+        # index is there.
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(
+                """SELECT quote_ident(n.nspname), (
+                       SELECT x.indisvalid AND strpos(pg_get_indexdef(i.oid), %s) > 0
+                       FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+                       WHERE x.indrelid = c.oid AND i.relname = %s)
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE c.oid = to_regclass('checkpoints')""",
+                (required, index),
+            )
+            home, built = await cur.fetchone() or ("", None)
+        if built:
+            return
+        create = create_index(
+            OPC_MIGRATIONS[version], f"{home}.checkpoints", partitioned=True
+        )
+        if built is False:  # it has other columns, or a partition lacks it
+            create = f"DROP INDEX {home}.{index}; {create}"
         msg = (
-            f"setup() cannot build the index {index}: its table is partitioned, and "
-            "Postgres builds an index on such a table only while it blocks writes to it. "
-            "Run this yourself at a quiet moment, then call setup() again: "
-            f"{create}"
+            f"setup() cannot build the index {index}: the table checkpoints is "
+            "partitioned, and Postgres has no CREATE INDEX CONCURRENTLY for that. A plain "
+            "one blocks writes to the table while it runs. Run it at a quiet moment, then "
+            f"call setup() again: {create}"
         )
         raise MigrationError(msg) from exc
 

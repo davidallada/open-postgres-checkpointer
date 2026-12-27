@@ -659,13 +659,31 @@ async def test_setup_on_a_partitioned_table_says_which_index_to_build(
                WHERE checkpoint_ns = ''""",
         )
     async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        with pytest.raises(MigrationError, match="its table is partitioned") as refused:
+        with pytest.raises(
+            MigrationError, match="checkpoints is partitioned"
+        ) as refused:
             await saver.setup()
         await execute(fresh_db, str(refused.value).partition("setup() again: ")[2])  # pyright: ignore[reportArgumentType]
         await saver.setup()
         await grow(saver, "t", 3)
 
     assert await opc_ledger(fresh_db) == list(range(_migrations.OPC_HEAD + 1))
+
+
+async def test_setup_on_a_partitioned_table_does_not_take_the_index_of_another_table(
+    fresh_db: str,
+) -> None:
+    await _migrate_to(fresh_db, len(_migrations.MIGRATIONS), 0)
+    await partition(fresh_db, "checkpoints")
+    await execute(
+        fresh_db,
+        """CREATE TABLE before (LIKE checkpoints);
+           CREATE INDEX opc_checkpoints_root_latest
+           ON before (checkpoint_id DESC, thread_id DESC) WHERE checkpoint_ns = ''""",
+    )
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        with pytest.raises(MigrationError, match="checkpoints is partitioned"):
+            await saver.setup()
 
 
 async def test_setup_refuses_the_shallow_savers_tables_and_changes_nothing(

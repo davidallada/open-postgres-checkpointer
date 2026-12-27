@@ -297,17 +297,40 @@ async def test_adopting_finds_upstreams_tables_in_a_quoted_schema(
     await _assert_reads_upstreams_thread(uri)
 
 
-async def test_the_index_a_partitioned_table_needs_is_named_with_its_schema(
+async def test_an_index_of_another_table_further_down_the_path_is_not_taken_for_ours(
     fresh_db: str,
+) -> None:
+    await _boot(fresh_db)
+    for table in _ALL:
+        await execute(
+            fresh_db,
+            sql.SQL("ALTER TABLE {} RENAME TO {}").format(
+                sql.Identifier(table), sql.Identifier(f"{table}_old")
+            ),
+        )
+    await execute(fresh_db, "CREATE SCHEMA app")
+
+    await _boot(make_conninfo(fresh_db, options="-csearch_path=app,public"))
+
+    assert await fetch(
+        fresh_db,
+        """SELECT tablename FROM pg_indexes
+           WHERE schemaname = 'app' AND indexname = 'opc_checkpoints_root_latest'""",
+    ) == [("checkpoints",)]
+
+
+@pytest.mark.parametrize("path", ["app", "first,app"])
+async def test_the_index_a_partitioned_table_needs_is_named_with_its_schema(
+    fresh_db: str, path: str
 ) -> None:
     """The statement works in a session whose path does not find the tables."""
     await execute(fresh_db, "CREATE SCHEMA first; CREATE SCHEMA app")
     app_alone = make_conninfo(fresh_db, options="-csearch_path=app")
     await _migrate_to(app_alone, len(_migrations.MIGRATIONS), 0)
     await partition(app_alone, "checkpoints")
-    uri = make_conninfo(fresh_db, options="-csearch_path=first,app")
+    uri = make_conninfo(fresh_db, options=f"-csearch_path={path}")
 
-    with pytest.raises(MigrationError, match="its table is partitioned") as refused:
+    with pytest.raises(MigrationError, match="checkpoints is partitioned") as refused:
         await _boot(uri)
     await execute(fresh_db, str(refused.value).partition("setup() again: ")[2])  # pyright: ignore[reportArgumentType]
     await _boot(uri)

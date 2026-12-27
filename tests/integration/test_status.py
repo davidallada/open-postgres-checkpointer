@@ -14,7 +14,11 @@ import pytest
 from langgraph.checkpoint.serde.types import ERROR
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import ForeignKeyViolation, InsufficientPrivilege
+from psycopg.errors import (
+    DuplicateTable,
+    ForeignKeyViolation,
+    InsufficientPrivilege,
+)
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -633,6 +637,12 @@ async def test_the_statement_for_a_partitioned_tables_index_works_there(
     await partition(db, "checkpoints")  # which gives its indexes other names
     (finding,) = (await _status(db)).failures
     assert finding.name == "opc_checkpoints_root_latest"
+    assert "blocks writes" in finding.message
+    # as on the table it replaced, if that is kept
+    await execute(db, "CREATE INDEX opc_checkpoints_root_latest ON opc_migrations (v)")
+    with pytest.raises(DuplicateTable):
+        await _repair(db, finding)
+    await execute(db, "DROP INDEX opc_checkpoints_root_latest")
     await _repair(db, finding)
     assert (await _status(db)).ok
 

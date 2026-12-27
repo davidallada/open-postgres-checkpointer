@@ -324,17 +324,18 @@ def _object_findings(
             and e.table in existing
             and (e.table, e.name) not in by_name
         ):
+            split = e.table in partitioned
             create = _migrations.create_index(
-                e.statement,
-                existing[e.table],
-                concurrently=e.table not in partitioned,
+                e.statement, existing[e.table], partitioned=split
             )
+            blocks = ". Building it blocks writes to the partitioned table"
             yield (
                 _is_needed(e),
                 StatusFinding(
                     "index_missing",
                     e.name,
-                    f"index {e.name} is missing, {not_rebuilt}: run {create}",
+                    f"index {e.name} is missing, {not_rebuilt}{blocks if split else ''}"
+                    + f": run {create}",
                 ),
             )
 
