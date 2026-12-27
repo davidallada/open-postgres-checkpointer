@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import asynccontextmanager
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 
@@ -14,7 +14,6 @@ from open_postgres_checkpointer._twins import run_twin
 
 if TYPE_CHECKING:
     from collections.abc import (
-        AsyncGenerator,
         Collection,
         Iterator,
         Mapping,
@@ -22,7 +21,6 @@ if TYPE_CHECKING:
     )
     from datetime import datetime
 
-    from psycopg import AsyncConnection
     from psycopg.rows import DictRow
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
@@ -409,20 +407,6 @@ def _is_needed(index: _Expected) -> bool:
     return index.ledger == "opc_migrations"
 
 
-@asynccontextmanager
-async def _finding_tables(
-    conn: AsyncConnection[Any], schema: str | None
-) -> AsyncGenerator[None]:
-    """With ``schema``, a transaction whose ``search_path`` is that schema:
-    ``pg_get_constraintdef`` names a key's target alone only if the path finds it."""
-    if schema is None:
-        yield
-        return
-    async with conn.transaction():
-        await conn.execute(_migrations.SET_LOCAL_SCHEMA, (schema,))
-        yield
-
-
 async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
     """Read whether the saver's database is ready for this release, and what it holds.
 
@@ -462,7 +446,10 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
             relations = {row["name"]: row for row in await cur.fetchall()}
             await cur.execute(_INDEXES_SQL, {"names": _TABLES})
             indexes = await cur.fetchall()
-            async with _finding_tables(conn, saver.schema):
+            # pg_get_constraintdef names a key's target alone only if the search_path finds it
+            async with nullcontext() if saver.schema is None else conn.transaction():
+                if saver.schema is not None:
+                    await conn.execute(_migrations.SET_LOCAL_SCHEMA, (saver.schema,))
                 await cur.execute(_FOREIGN_KEYS_SQL, {"names": _TABLES})
             foreign_keys = await cur.fetchall()
             needed = [(n, p) for n, ps in _NEEDED_PRIVILEGES.items() for p in ps]

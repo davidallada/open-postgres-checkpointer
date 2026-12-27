@@ -34,6 +34,7 @@ from open_postgres_checkpointer.listing import alist_threads
 from open_postgres_checkpointer.rehydrate import rehydrate
 
 from ._lifecycle import (
+    TABLES,
     all_read_back,
     collect,
     config,
@@ -52,22 +53,12 @@ pytestmark = pytest.mark.integration
 
 _A = "tenant_a"
 _B = 'Tenant "B"\'s 100%s; --'
-_THREADS_TABLES = (
-    "checkpoints",
-    "checkpoint_blobs",
-    "checkpoint_writes",
-    "opc_blob_patch",
-    "opc_thread_head",
-)
+_THREADS_TABLES = (*TABLES, "opc_thread_head")
 
 
-def _pool(
-    uri: str, *, size: int = 1, **kwargs: Any
-) -> AsyncConnectionPool[AsyncConnection[Any]]:
+def _pool(uri: str, **kwargs: Any) -> AsyncConnectionPool[AsyncConnection[Any]]:
     kwargs = {"autocommit": True, **kwargs}
-    return AsyncConnectionPool(
-        uri, min_size=size, max_size=size, kwargs=kwargs, open=False
-    )
+    return AsyncConnectionPool(uri, min_size=1, max_size=1, kwargs=kwargs, open=False)
 
 
 @pytest.fixture
