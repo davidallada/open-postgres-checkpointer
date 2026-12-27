@@ -541,7 +541,7 @@ def is_scalar(value: object) -> TypeGuard[str | float]:
     return type(value) in {str, int, float, bool}
 
 
-def scalar_id(version: str, value: str | float) -> ScalarId:
+def scalar_id(version: str, value: str | float | None) -> ScalarId:
     """``True``, ``1`` and ``1.0`` are equal and have one `hash`, so the type counts too. So
     have ``-1`` and ``-2``, but not their texts."""
     return version, type(value), hash(value if isinstance(value, str) else repr(value))

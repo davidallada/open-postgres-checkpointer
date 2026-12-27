@@ -81,16 +81,11 @@ def _decode_channel_history(
     rows: Sequence[DictRow],
     held: Mapping[_patch.Key, _patch.Base],
     channel_spec: ChannelProtocol[Any, Any, Any] | None,
-    limit: int | None,
 ) -> Iterator[ChannelVersion]:
     """Newest-first `ChannelVersion` entries from `_ext_sql.CHANNEL_HISTORY_*_SQL` rows.
 
     A plain channel's are decoded as they are taken; a replayed history is built before
-    this returns.
-
-    The rows start at the newest wanted entry. With a ``limit`` they stop at the hop the
-    oldest one is read from, which then counts as a change of its own; the newest ``limit``
-    entries are the same."""
+    this returns."""
     chain_rows: list[DictRow] = []
     value_rows: list[tuple[_patch.Key, DictRow]] = []
     writes_by_cp: dict[str, list[DictRow]] = {}
@@ -105,22 +100,13 @@ def _decode_channel_history(
         else:
             writes_by_cp.setdefault(row["checkpoint_id"], []).append(row)
 
-    if not chain_rows:
-        return iter(())
-
     # Oldest checkpoint first (depth decreases down to 0 at target).
     chain_rows.sort(key=lambda r: -r["depth"])
     stored = stored_values(value_rows, held)
 
-    # Identify checkpoints where this channel's version appeared or changed from its parent.
-    changed_indices: list[int] = []
-    prev_version: str | None = None
-    for idx, row in enumerate(chain_rows):
-        ver: str | None = row["version"]
-        if ver is not None and ver != prev_version:
-            changed_indices.append(idx)
-        prev_version = ver
-
+    # The checkpoints where this channel's version appeared or changed from its parent. The
+    # rows after them are what the oldest one is replayed from.
+    changed_indices = [idx for idx, row in enumerate(chain_rows) if row["wanted"]]
     if not changed_indices:
         return iter(())
 
@@ -161,10 +147,7 @@ def _decode_channel_history(
     def _plain_entries() -> Iterator[ChannelVersion]:
         """Ends at a snapshot, which makes the whole history a replay."""
         nonlocal is_delta_channel
-        made = 0
         for idx in reversed(changed_indices):
-            if made == limit:
-                return
             row = chain_rows[idx]
             found_blob, val = _load_blob(row["version"])
             if isinstance(val, _DeltaSnapshot):
@@ -179,7 +162,6 @@ def _decode_channel_history(
                 val = row["inline"]
             elif not found_blob:
                 continue
-            made += 1
             yield _make_entry(thread_id, checkpoint_ns, row, val)
 
     if not is_delta_channel:
@@ -206,10 +188,6 @@ def _decode_channel_history(
     if channel_spec is None:
         raise ValueError(needs_spec)
 
-    target_indices = changed_indices[-limit:] if limit is not None else changed_indices
-    wanted_set = set(target_indices)
-    earliest_needed = target_indices[0]
-
     def _seed_for(row: DictRow) -> tuple[bool, Any]:
         ver: str | None = row["version"]
         if ver is None:
@@ -222,9 +200,9 @@ def _decode_channel_history(
             return True, row["inline"]
         return found_blob, blob_val
 
-    # Walk backwards from earliest_needed to find the nearest checkpoint holding a stored seed.
+    # Walk backwards from the oldest entry to the nearest checkpoint holding a stored seed.
     start_idx = 0
-    for idx in range(earliest_needed, -1, -1):
+    for idx in range(changed_indices[0], -1, -1):
         if _seed_for(chain_rows[idx])[0]:
             start_idx = idx
             break
@@ -250,7 +228,7 @@ def _decode_channel_history(
                     replay_fn(decoded_writes)
                 else:
                     ch.update([v for _, _, v in decoded_writes])
-        if idx in wanted_set:
+        if row["wanted"]:
             # Deep-copy so reducers that mutate nested state in place cannot alter earlier entries.
             replayed.append(
                 _make_entry(thread_id, checkpoint_ns, row, copy.deepcopy(ch.get()))
@@ -294,6 +272,10 @@ async def aget_channel_history(
     `config` as `before`, with the same `config` each time. A page shorter than `limit` is
     the last one. The pages join into the history read at once, also when a run adds
     checkpoints to the thread in between, from the latest checkpoint or an older one.
+
+    If saving a checkpoint again made a loop of parents, each read ends where the loop closes.
+    Pages with a `config` without `checkpoint_id` may then leave entries out or repeat one, and
+    an entry of a `DeltaChannel` lacks what only a checkpoint past that place holds.
 
     For a plain channel, only checkpoints where `channel`'s version changed are yielded.
     For a `DeltaChannel`, pass `channel_spec` (such as `graph.channels[channel]`); the
@@ -366,7 +348,6 @@ async def aget_channel_history(
             rows,
             held,
             channel_spec,
-            limit,
         )
 
     entries = await read_with_held_bases(

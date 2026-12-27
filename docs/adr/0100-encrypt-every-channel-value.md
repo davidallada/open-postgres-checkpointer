@@ -32,9 +32,9 @@ none of them. `None` stays there. The rules below also hold for the numbers and 
   checkpoint is stored. So is a value whose channel has no version: no reader would find it. LangGraph gives every
   value a version, and every change a new one. A put that names the version as new, though it is stored, is only found
   out afterwards: the error then says that the checkpoint is stored and the channel keeps the value it had.
-- Where a checkpoint's JSON has another number or boolean than the one stored, a read with such a serializer takes the
-  JSON's, as ADR-0096 does for text with any. A thread's older checkpoints so keep the value they were given. A saver
-  without encryption goes on taking the stored one.
+- Where a checkpoint's JSON has another number, boolean or enum text than the one stored, a read with such a serializer
+  takes the JSON's, as ADR-0096 does for text with any. A thread's older checkpoints so keep the value they were given.
+  A saver without encryption goes on taking the stored one.
 - **A value that a checkpoint of the thread has in its JSON, while another is stored for the version, stays in the JSON**
   of the checkpoints that follow it or are copied from it, until the channel changes. A version has one row, so the
   value could only be lost, or the run be refused. It takes a script that changed one checkpoint's value and not its
