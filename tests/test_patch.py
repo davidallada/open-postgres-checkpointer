@@ -673,6 +673,32 @@ def test_stored_raw_unkept_base_populates_dict_and_patch_reuses_it() -> None:
     assert stored.raw(k2) == ("msgpack", raw_v2)
 
 
+def test_a_base_zstd_refuses_as_a_prefix_stays_readable_when_a_patch_kept_it() -> None:
+    """This saver writes no patch on so short a base; a damaged side row can name one."""
+    k1 = ("t1", "", "m", "1")
+    k2 = ("t1", "", "m", "2")
+    rows: _Rows = {
+        k1: Encoded("msgpack", b"7 bytes", None),
+        k2: Encoded(PATCH_PREFIX + "msgpack", b"patch", "1"),
+    }
+
+    for keep in ((), rows):
+        base_first = Stored(rows, keep=keep)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="eight bytes"):
+                base_first.raw(k1)
+
+        patch_first = Stored(rows, keep=keep)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="eight bytes"):
+                patch_first.raw(k2)
+        if keep:
+            assert patch_first.raw(k1) == ("msgpack", b"7 bytes")
+        else:
+            with pytest.raises(ValueError, match="eight bytes"):
+                patch_first.raw(k1)
+
+
 def test_stored_reuses_cached_base_dict_for_patch_without_decompressing_base() -> None:
     raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
     raw_v2 = raw_v1 + b"tail-delta"
