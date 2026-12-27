@@ -21,6 +21,7 @@ from psycopg.errors import (
     DeadlockDetected,
     DuplicateObject,
     DuplicateTable,
+    FeatureNotSupported,
     InternalError_,
     LockNotAvailable,
     UndefinedTable,
@@ -277,11 +278,15 @@ class _Found(NamedTuple):
     """An unqualified ``CREATE`` goes to this schema too: it is the path's first."""
     has_blobs: bool
     """The schema holds a ``checkpoint_blobs`` of its own, found by the path or not."""
+    is_shallow: bool
+    """It is the ``checkpoint_blobs`` of upstream's ``ShallowPostgresSaver``."""
 
 
 _FIND_SQL: Final[LiteralString] = """
 SELECT r.name, n.nspname, n.nspname = current_schema(),
-       to_regclass(format('%%I.checkpoint_blobs', n.nspname)) IS NOT NULL
+       to_regclass(format('%%I.checkpoint_blobs', n.nspname)) IS NOT NULL,
+       r.name = 'checkpoint_blobs' AND NOT EXISTS (
+           SELECT FROM pg_attribute WHERE attrelid = c.oid AND attname = 'version')
 FROM unnest(%s::text[]) AS r(name)
 JOIN pg_class c ON c.oid = to_regclass(r.name)
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -322,8 +327,17 @@ def _schema_to_name(found: Mapping[str, _Found]) -> str | None:
     """The schema the migrations must run in, None when that is where they go anyway.
 
     Raises ``MigrationError`` when the tables of one database are in several schemas:
-    whichever one the migrations ran in, the rest would be missing from it.
+    whichever one the migrations ran in, the rest would be missing from it. Also when
+    they are the tables of upstream's ``ShallowPostgresSaver``, which have the same names.
     """
+    if any(where.is_shallow for where in found.values()):
+        msg = (
+            "checkpoint_blobs has no column 'version': langgraph-checkpoint-postgres's "
+            "ShallowPostgresSaver made these tables. It keeps only the latest checkpoint "
+            "of a thread, in a layout this saver cannot read. Use another database or "
+            "schema for this saver."
+        )
+        raise MigrationError(msg)
     homes = _homes(found)
     if not homes:
         # no thread is stored yet: a new database, in the path's first schema
@@ -422,21 +436,21 @@ def _label(head: int) -> str:
     return "no versions" if head < 0 else f"version {head}"
 
 
-async def _drop_if_invalid(
+def _qualified(name: str, schema: str | None) -> sql.Identifier:
+    return sql.Identifier(name) if schema is None else sql.Identifier(schema, name)
+
+
+async def _is_built(
     conn: AsyncConnection[Any],
     index: str,
     *,
     schema: str | None,
     required_def_substr: str | None = None,
-) -> bool:
-    """Drop ``index``, the one in ``schema`` when given, if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, or
-    if ``required_def_substr`` is given and ``pg_get_indexdef`` does not contain it. Return
-    whether it dropped it.
-
-    The migration that follows then builds the expected index, instead of keeping an
-    invalid or outdated index because of ``IF NOT EXISTS``.
-    """
-    name = sql.Identifier(index) if schema is None else sql.Identifier(schema, index)
+) -> bool | None:
+    """Whether ``index``, the one in ``schema`` when given, is valid and, when
+    ``required_def_substr`` is given, ``pg_get_indexdef`` contains that. None without such
+    an index."""
+    name = _qualified(index, schema)
     # tuple_row: on a pool built with dict_row the row would never unpack positionally
     async with conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(
@@ -445,18 +459,68 @@ async def _drop_if_invalid(
                WHERE indexrelid = to_regclass(%s)""",
             (index if schema is None else name.as_string(conn),),
         )
-        # no row when the index does not exist
         row = await cur.fetchone()
     if row is None:
-        return False
+        return None
     is_invalid, indexdef = bool(row[0]), str(row[1])
     stale_shape = (
         required_def_substr is not None and required_def_substr not in indexdef
     )
-    if is_invalid or stale_shape:
-        await conn.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(name))
-        return True
-    return False
+    return not (is_invalid or stale_shape)
+
+
+async def _drop_index(
+    conn: AsyncConnection[Any], index: str, *, schema: str | None
+) -> None:
+    name = _qualified(index, schema)
+    await conn.execute(sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(name))
+
+
+async def _drop_if_invalid(
+    conn: AsyncConnection[Any], index: str, *, schema: str | None
+) -> bool:
+    """Drop ``index`` if an interrupted ``CREATE INDEX CONCURRENTLY`` left it invalid, for
+    ``IF NOT EXISTS`` would keep it. Return whether it dropped it."""
+    if await _is_built(conn, index, schema=schema) is not False:
+        return False
+    await _drop_index(conn, index, schema=schema)
+    return True
+
+
+def create_index(statement: str, table: str, *, concurrently: bool) -> str:
+    """A migration's ``CREATE INDEX`` for somebody to run by hand, on one line. ``table`` is
+    the name to give its table. Postgres has no ``CONCURRENTLY`` for a partitioned one."""
+    index = "INDEX CONCURRENTLY " if concurrently else "INDEX "
+    create = re.sub("INDEX (?:CONCURRENTLY )?", index, " ".join(statement.split()))
+    return re.sub(r" ON \w+", lambda _: f" ON {table}", create, count=1)
+
+
+async def _build_our_index(
+    conn: AsyncConnection[Any], version: int, index: str, *, schema: str | None
+) -> None:
+    """Apply our migration ``version``, which builds ``index``, unless that is built. One
+    that is invalid or outdated goes first: ``IF NOT EXISTS`` would keep it."""
+    statement = OPC_MIGRATIONS[version]
+    required = _OPC_INDEX_REQUIRED_DEF.get(version)
+    built = await _is_built(conn, index, schema=schema, required_def_substr=required)
+    if built:
+        return
+    try:
+        if built is False:
+            await _drop_index(conn, index, schema=schema)
+        await _apply(conn, statement, schema=schema, concurrent=True)
+    except FeatureNotSupported as exc:
+        table = _qualified("checkpoints", schema).as_string(conn)
+        create = create_index(statement, table, concurrently=False)
+        if built is False:
+            create = f"DROP INDEX {_qualified(index, schema).as_string(conn)}; {create}"
+        msg = (
+            f"setup() cannot build the index {index}: its table is partitioned, and "
+            "Postgres builds an index on such a table only while it blocks writes to it. "
+            "Run this yourself at a quiet moment, then call setup() again: "
+            f"{create}"
+        )
+        raise MigrationError(msg) from exc
 
 
 async def migrate(conn: AsyncConnection[Any]) -> None:
@@ -586,18 +650,9 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                 for version in range(opc_head + 1, len(OPC_MIGRATIONS)):
                     index = _OPC_CONCURRENT_INDEXES.get(version)
                     if index is not None:
-                        await _drop_if_invalid(
-                            conn,
-                            index,
-                            schema=schema,
-                            required_def_substr=_OPC_INDEX_REQUIRED_DEF.get(version),
-                        )
-                    await _apply(
-                        conn,
-                        OPC_MIGRATIONS[version],
-                        schema=schema,
-                        concurrent=index is not None,
-                    )
+                        await _build_our_index(conn, version, index, schema=schema)
+                    else:
+                        await _apply(conn, OPC_MIGRATIONS[version], schema=schema)
                     await _apply(
                         conn,
                         "INSERT INTO opc_migrations (v) VALUES (%s)",

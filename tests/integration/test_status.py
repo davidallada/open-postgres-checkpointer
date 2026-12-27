@@ -627,6 +627,16 @@ async def test_a_partitioned_tables_rows_and_sizes_are_its_partitions(db: str) -
     assert tables["checkpoint_writes"].estimated_rows == 0
 
 
+async def test_the_statement_for_a_partitioned_tables_index_works_there(
+    db: str,
+) -> None:
+    await partition(db, "checkpoints")  # which gives its indexes other names
+    (finding,) = (await _status(db)).failures
+    assert finding.name == "opc_checkpoints_root_latest"
+    await _repair(db, finding)
+    assert (await _status(db)).ok
+
+
 async def test_a_dict_row_pool_and_one_without_autocommit(db: str) -> None:
     pool: AsyncConnectionPool[AsyncConnection[Any]] = AsyncConnectionPool(
         db, kwargs={"autocommit": True, "row_factory": dict_row}, open=False

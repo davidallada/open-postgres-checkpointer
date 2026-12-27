@@ -30,6 +30,7 @@ from ._lifecycle import (
     grow,
     login_role,
     opc_ledger,
+    partition,
     put_step,
     put_values,
     step_value,
@@ -294,6 +295,22 @@ async def test_adopting_finds_upstreams_tables_in_a_quoted_schema(
 
     assert await _tables(fresh_db) == {"My App": _ALL}
     await _assert_reads_upstreams_thread(uri)
+
+
+async def test_the_index_a_partitioned_table_needs_is_named_with_its_schema(
+    fresh_db: str,
+) -> None:
+    """The statement works in a session whose path does not find the tables."""
+    await execute(fresh_db, "CREATE SCHEMA first; CREATE SCHEMA app")
+    app_alone = make_conninfo(fresh_db, options="-csearch_path=app")
+    await _migrate_to(app_alone, len(_migrations.MIGRATIONS), 0)
+    await partition(app_alone, "checkpoints")
+    uri = make_conninfo(fresh_db, options="-csearch_path=first,app")
+
+    with pytest.raises(MigrationError, match="its table is partitioned") as refused:
+        await _boot(uri)
+    await execute(fresh_db, str(refused.value).partition("setup() again: ")[2])  # pyright: ignore[reportArgumentType]
+    await _boot(uri)
 
 
 async def test_concurrent_setups_adopt_the_tables_of_a_later_schema_once(

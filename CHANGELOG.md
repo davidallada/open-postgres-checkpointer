@@ -27,6 +27,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   invalid for good, while ours returned without an error. A database already in that state, or one whose `setup()`
   was killed in the middle of such a race, is not repaired by the next `setup()`: `opc status` names the index and the
   statement that repairs it.
+- Two threads that import from the package for the first time at the same moment no longer get an `ImportError`
+  about `psycopg`, as could happen with imports inside request handlers. `import open_postgres_checkpointer` now
+  loads `psycopg` at once.
+- `setup()` on a database whose `checkpoints` table you partitioned names the index you have to build, and goes on
+  once it is there. It failed with `cannot create index on partitioned table "checkpoints" concurrently` before, also
+  with the index in place. The statement `opc status` gives for a missing index of such a table works now, too.
+- `setup()` refuses a database of `langgraph-checkpoint-postgres`'s deprecated `ShallowPostgresSaver` before it
+  changes anything. It failed halfway with an error about a foreign key.
 
 ## [1.6.0] - 2026-12-25
 

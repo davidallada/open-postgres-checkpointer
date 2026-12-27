@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, LiteralString
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.postgres.shallow import AsyncShallowPostgresSaver
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
 from psycopg.errors import DeadlockDetected, InternalError_, UniqueViolation
@@ -33,6 +34,7 @@ from ._lifecycle import (
     listing_index_valid,
     login_role,
     opc_ledger,
+    partition,
     schema_of,
     wait_for_lock,
 )
@@ -640,6 +642,46 @@ async def test_setup_upgrades_v7_one_column_listing_index_to_v8_two_column(
     )
     assert "(checkpoint_id DESC, thread_id DESC)" in str(after_def)
     assert await opc_ledger(fresh_db) == list(range(_migrations.OPC_HEAD + 1))
+
+
+@pytest.mark.parametrize("old_index", [False, True])
+async def test_setup_on_a_partitioned_table_says_which_index_to_build(
+    fresh_db: str, *, old_index: bool
+) -> None:
+    """Postgres has no ``CREATE INDEX CONCURRENTLY`` for one, not even ``IF NOT EXISTS``
+    with the index there."""
+    await _migrate_to(fresh_db, len(_migrations.MIGRATIONS), 0)
+    await partition(fresh_db, "checkpoints")
+    if old_index:
+        await execute(
+            fresh_db,
+            """CREATE INDEX opc_checkpoints_root_latest ON checkpoints (checkpoint_id)
+               WHERE checkpoint_ns = ''""",
+        )
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        with pytest.raises(MigrationError, match="its table is partitioned") as refused:
+            await saver.setup()
+        await execute(fresh_db, str(refused.value).partition("setup() again: ")[2])  # pyright: ignore[reportArgumentType]
+        await saver.setup()
+        await grow(saver, "t", 3)
+
+    assert await opc_ledger(fresh_db) == list(range(_migrations.OPC_HEAD + 1))
+
+
+async def test_setup_refuses_the_shallow_savers_tables_and_changes_nothing(
+    fresh_db: str,
+) -> None:
+    async with await AsyncConnection.connect(fresh_db, autocommit=True) as conn:
+        with pytest.warns(DeprecationWarning, match="ShallowPostgresSaver"):
+            shallow = AsyncShallowPostgresSaver(conn)  # pyright: ignore[reportArgumentType]
+        await shallow.setup()
+    before = await schema_of(fresh_db)
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        with pytest.raises(MigrationError, match="ShallowPostgresSaver made these"):
+            await saver.setup()
+
+    assert await schema_of(fresh_db) == before
 
 
 async def test_concurrent_setups_on_a_fresh_database_all_succeed(fresh_db: str) -> None:

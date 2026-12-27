@@ -12,7 +12,7 @@ from open_postgres_checkpointer import _connection, _migrations
 from open_postgres_checkpointer._twins import run_twin
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Collection, Iterator, Mapping, Sequence
     from datetime import datetime
 
     from psycopg.rows import DictRow
@@ -101,6 +101,7 @@ _NEEDED_PRIVILEGES: Final = {
 # analyzes only those, so no statistics of its own are asked for.
 _RELATIONS_SQL: Final[LiteralString] = """
 SELECT r.name, n.nspname AS schema, format('%%I.%%I', n.nspname, c.relname) AS qualified,
+       c.relkind = 'p' AS partitioned,
        t.estimated_rows,
        CASE WHEN NOT pg_is_in_recovery() THEN t.dead_rows END AS dead_rows,
        pg_relation_size(c.oid) > CASE WHEN c.reltuples = 0
@@ -276,13 +277,15 @@ def _ledger_finding(ledger: str, version: int | None, head: int) -> StatusFindin
 def _object_findings(
     recorded: Mapping[_Ledger, int],
     existing: Mapping[str, str],
+    partitioned: Collection[str],
     indexes: Sequence[DictRow],
     foreign_keys: Sequence[DictRow],
 ) -> Iterator[tuple[bool, StatusFinding]]:
     """What is missing or invalid, and whether that is a failure.
 
     Only what a recorded version made can be missing: ``setup()`` makes the rest.
-    ``existing`` maps each table and sequence found to its name with the schema.
+    ``existing`` maps each table and sequence found to its name with the schema, and
+    ``partitioned`` names the tables on which Postgres refuses ``CONCURRENTLY``.
     """
     by_name = {(i["table_name"], i["name"]): i for i in indexes}
     with_primary_key = {i["table_name"] for i in indexes if i["is_primary"]}
@@ -321,9 +324,11 @@ def _object_findings(
             and e.table in existing
             and (e.table, e.name) not in by_name
         ):
-            create = re.sub(
-                "INDEX (?:CONCURRENTLY )?", "INDEX CONCURRENTLY ", e.statement
-            ).replace(f" ON {e.table}", f" ON {existing[e.table]}")
+            create = _migrations.create_index(
+                e.statement,
+                existing[e.table],
+                concurrently=e.table not in partitioned,
+            )
             yield (
                 _is_needed(e),
                 StatusFinding(
@@ -453,7 +458,10 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
         # a newer release may have dropped what this one expects
         recorded[ledger] = -1 if version is None or version > head else version
     existing = {name: row["qualified"] for name, row in relations.items()}
-    for failed, finding in _object_findings(recorded, existing, indexes, foreign_keys):
+    partitioned = {name for name, row in relations.items() if row["partitioned"]}
+    for failed, finding in _object_findings(
+        recorded, existing, partitioned, indexes, foreign_keys
+    ):
         (failures if failed else notes).append(finding)
     failures += [
         StatusFinding(
