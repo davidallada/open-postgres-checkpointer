@@ -13,8 +13,10 @@ from io import TextIOWrapper
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn, cast
 
-from psycopg import ProgrammingError
+from psycopg import Error, ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
+
+from open_postgres_checkpointer._errors import CheckpointerError
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -69,7 +71,17 @@ def not_a_conninfo(name: str) -> str:
     return name
 
 
-def add_prepare_threshold(parser: argparse.ArgumentParser) -> None:
+def add_connection_args(parser: argparse.ArgumentParser) -> None:
+    """The arguments that say how to connect, first in every command that does."""
+    parser.add_argument(
+        "conninfo",
+        nargs="?",
+        default="",
+        help=(
+            "a libpq connection string or URI; omit to use PG* environment variables "
+            "or .pgpass (avoids putting credentials in process arguments)"
+        ),
+    )
     parser.add_argument(
         "--prepare-threshold",
         default=None,
@@ -80,6 +92,21 @@ def add_prepare_threshold(parser: argparse.ArgumentParser) -> None:
             "transaction mode; default: psycopg/saver default 0)"
         ),
     )
+
+
+def module_parser(module: str, description: str) -> ArgumentParser:
+    """The parser of a command that also runs as a module of its own, with the connection
+    arguments."""
+    parser = ArgumentParser(
+        prog=(
+            f"python -m open_postgres_checkpointer.{module}"
+            if sys.argv[0].endswith(f"{module}.py")
+            else None
+        ),
+        description=description,
+    )
+    add_connection_args(parser)
+    return parser
 
 
 def _parse_prepare_threshold(raw: str) -> int | None:
@@ -109,6 +136,16 @@ def conn_kwargs_from_args(
     return {"prepare_threshold": threshold}
 
 
+def require_positive(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, *options: str
+) -> None:
+    """Refuse the first of ``options`` that was given and is below 1."""
+    for option in options:
+        value = getattr(args, option)
+        if value is not None and value < 1:
+            parser.error(f"--{option.replace('_', '-')} must be at least 1")
+
+
 def check_conninfo(conninfo: str) -> None:
     """Refuse a connection string libpq cannot parse, without quoting it as libpq does: it
     can hold a password, and a job's log keeps stderr. Refuse as well a URI with a plain "@"
@@ -125,6 +162,19 @@ def check_conninfo(conninfo: str) -> None:
             "and a '/' in the password as %2F"
         )
         raise ProgrammingError(msg)
+
+
+def format_bytes(n: int) -> str:
+    """Compact human-readable byte formatting."""
+    if n < 1024:
+        return f"{n} B"
+    value = float(n)
+    for unit in ("KiB", "MiB"):
+        value /= 1024.0
+        if value < 1024.0:
+            return f"{value:.2f} {unit}" if value < 10.0 else f"{value:.1f} {unit}"
+    value /= 1024.0
+    return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
 
 
 def escape_stdout() -> None:
@@ -169,6 +219,22 @@ def warnings_on_stderr(command: str, logger: str) -> Generator[None]:
         yield
     finally:
         log.removeHandler(handler)
+
+
+@contextmanager
+def exit_on_error(
+    command: str, *also: type[Exception], interrupted: str = "interrupted"
+) -> Generator[None]:
+    """End ``command`` with one line on stderr: exit code 1 for an error it expects, those of
+    ``also`` among them, and 130 for Ctrl-C."""
+    try:
+        yield
+    except (CheckpointerError, Error, ValueError, *also) as e:
+        sys.stderr.write(f"{command}: {e}\n")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.stderr.write(f"{command}: {interrupted}\n")
+        sys.exit(130)
 
 
 @contextmanager

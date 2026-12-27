@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.metadata
-import json
 import random
 import sys
 from datetime import UTC, datetime
@@ -45,7 +44,7 @@ from testcontainers.community.postgres import PostgresContainer
 import open_postgres_checkpointer
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, aio
 
-from ..generate import _jsonline, _server_version
+from ..generate import _jsonline, _server_version, write_provenance
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -144,9 +143,7 @@ async def main() -> None:
             "generator": "tests/corpus/defaults/generate.py",
         }
     (_THIS_DIR / "rows.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    with (_THIS_DIR / "provenance.json").open("w", encoding="utf-8") as fh:
-        json.dump(provenance, fh, indent=2, sort_keys=True)
-        fh.write("\n")
+    write_provenance(_THIS_DIR / "provenance.json", provenance)
     print(f"wrote {len(lines)} rows from {package.parent}", flush=True)  # noqa: T201 — CLI progress
 
 

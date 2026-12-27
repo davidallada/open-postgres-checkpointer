@@ -263,12 +263,18 @@ def test_a_patch_and_a_full_copy_written_by_python_zstandard_still_decode() -> N
     assert value == ("msgpack", base_raw + b" appended by the old codec")
 
 
-def test_a_patch_applied_to_other_bytes_fails_its_checksum() -> None:
+def _appended_patch() -> tuple[bytes, str, bytes]:
+    """A base, and the type and bytes of the patch for it with `` appended`` added."""
     base_raw = _text(50_000)
     base = Base.from_raw("1", base_raw, 12_000)
     typ, blob, _ = encode(
         "msgpack", base_raw + b" appended", base, "2", config=DEFAULT_PATCH_CONFIG
     )
+    return base_raw, typ, blob
+
+
+def test_a_patch_applied_to_other_bytes_fails_its_checksum() -> None:
+    base_raw, typ, blob = _appended_patch()
     other = Base.from_raw("1", base_raw.replace(b"w1", b"w2"), 12_000)
 
     with pytest.raises(PatchError, match="does not apply"):
@@ -276,11 +282,7 @@ def test_a_patch_applied_to_other_bytes_fails_its_checksum() -> None:
 
 
 def test_a_patch_whose_base_row_is_missing_raises() -> None:
-    base_raw = _text(50_000)
-    base = Base.from_raw("1", base_raw, 12_000)
-    typ, blob, _ = encode(
-        "msgpack", base_raw + b" appended", base, "2", config=DEFAULT_PATCH_CONFIG
-    )
+    _, typ, blob = _appended_patch()
     rows: _Rows = {_KEY: Encoded(typ, blob, "1")}
 
     with pytest.raises(PatchError, match="base row was not found"):
@@ -298,11 +300,7 @@ def test_a_patch_whose_base_is_a_patch_raises() -> None:
 
 
 def test_a_patch_whose_side_row_is_missing_says_so() -> None:
-    base_raw = _text(50_000)
-    base = Base.from_raw("1", base_raw, 12_000)
-    typ, blob, _ = encode(
-        "msgpack", base_raw + b" appended", base, "2", config=DEFAULT_PATCH_CONFIG
-    )
+    _, typ, blob = _appended_patch()
     rows: _Rows = {_KEY: Encoded(typ, blob, None)}
 
     with pytest.raises(PatchError, match="opc_blob_patch names no base"):
@@ -654,106 +652,81 @@ def test_stored_self_referencing_patch_reports_base_is_itself_a_patch() -> None:
         stored.raw(key)
 
 
-def test_stored_raw_unkept_base_populates_dict_and_patch_reuses_it() -> None:
+_K1 = ("t1", "", "m", "1")
+_K2 = ("t1", "", "m", "2")
+
+
+def _pair() -> tuple[bytes, bytes, Encoded, Base, Encoded]:
+    """Two values, the first stored full and the second as a patch of it."""
     raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
     raw_v2 = raw_v1 + b"tail-delta"
     enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
     base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
     enc_v2 = encode("msgpack", raw_v2, base, version="2", config=DEFAULT_PATCH_CONFIG)
     assert enc_v2.base_version == "1"
+    return raw_v1, raw_v2, enc_v1, base, enc_v2
 
-    k1 = ("t1", "", "m", "1")
-    k2 = ("t1", "", "m", "2")
-    stored = Stored({k1: enc_v1, k2: enc_v2}, keep=())
 
-    assert stored.raw(k1) == ("msgpack", raw_v1)
-    assert stored._dicts[k1] is not None
-    assert stored._base_lens[k1] == len(raw_v1)
-    assert k1 not in stored._decoded
-    assert stored.raw(k2) == ("msgpack", raw_v2)
+def _stale_base(enc_v1: Encoded) -> Base:
+    """A cached base under the first value's version whose bytes are not that value's."""
+    stale_raw = b"".join(f"stale-{i:04d}-other!!;".encode() for i in range(400))
+    return Base.from_raw("1", stale_raw, len(enc_v1.blob))
+
+
+def test_stored_raw_unkept_base_populates_dict_and_patch_reuses_it() -> None:
+    raw_v1, raw_v2, enc_v1, _, enc_v2 = _pair()
+    stored = Stored({_K1: enc_v1, _K2: enc_v2}, keep=())
+
+    assert stored.raw(_K1) == ("msgpack", raw_v1)
+    assert stored._dicts[_K1] is not None
+    assert stored._base_lens[_K1] == len(raw_v1)
+    assert _K1 not in stored._decoded
+    assert stored.raw(_K2) == ("msgpack", raw_v2)
 
 
 def test_stored_reuses_cached_base_dict_for_patch_without_decompressing_base() -> None:
-    raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
-    raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
-    base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode("msgpack", raw_v2, base, version="2", config=DEFAULT_PATCH_CONFIG)
-    assert enc_v2.base_version == "1"
+    _, raw_v2, enc_v1, base, enc_v2 = _pair()
+    stored = Stored({_K1: enc_v1, _K2: enc_v2}, cached_bases={_K1: base})
 
-    k1 = ("t1", "", "m", "1")
-    k2 = ("t1", "", "m", "2")
-    stored = Stored({k1: enc_v1, k2: enc_v2}, cached_bases={k1: base})
-
-    assert stored.raw(k2) == ("msgpack", raw_v2)
-    # _dicts[k1] stays None because the DB base blob was never decompressed
-    assert stored._dicts[k1] is None
+    assert stored.raw(_K2) == ("msgpack", raw_v2)
+    # _dicts[_K1] stays None because the DB base blob was never decompressed
+    assert stored._dicts[_K1] is None
 
 
 def test_stored_falls_back_to_db_base_when_cached_base_is_stale() -> None:
-    raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
-    raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
-    real_base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode(
-        "msgpack", raw_v2, real_base, version="2", config=DEFAULT_PATCH_CONFIG
-    )
-    assert enc_v2.base_version == "1"
+    _, raw_v2, enc_v1, _, enc_v2 = _pair()
+    stale_base = _stale_base(enc_v1)
 
-    stale_raw = b"".join(f"stale-{i:04d}-other!!;".encode() for i in range(400))
-    stale_base = Base.from_raw("1", stale_raw, len(enc_v1.blob))
+    stored = Stored({_K1: enc_v1, _K2: enc_v2}, cached_bases={_K1: stale_base})
 
-    k1 = ("t1", "", "m", "1")
-    k2 = ("t1", "", "m", "2")
-    stored = Stored({k1: enc_v1, k2: enc_v2}, cached_bases={k1: stale_base})
-
-    assert stored.raw(k2) == ("msgpack", raw_v2)
+    assert stored.raw(_K2) == ("msgpack", raw_v2)
     # Fell back to decompressing the DB base row and built its dictionary
-    assert stored._dicts[k1] is not None
+    assert stored._dicts[_K1] is not None
 
 
 def test_stored_missing_base_row_raises_even_when_cached() -> None:
-    raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
-    raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
-    base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode("msgpack", raw_v2, base, version="2", config=DEFAULT_PATCH_CONFIG)
-    assert enc_v2.base_version == "1"
-
-    k1 = ("t1", "", "m", "1")
-    k2 = ("t1", "", "m", "2")
-    stored = Stored({k2: enc_v2}, cached_bases={k1: base})
+    _, _, _, base, enc_v2 = _pair()
+    stored = Stored({_K2: enc_v2}, cached_bases={_K1: base})
 
     with pytest.raises(PatchError, match="base row was not found"):
-        stored.raw(k2)
+        stored.raw(_K2)
 
 
 def test_stored_wire_skipped_stale_base_raises_stale_cached_base_error() -> None:
     from open_postgres_checkpointer._patch import StaleCachedBaseError
 
-    raw_v1 = b"".join(f"item-{i:04d}-payload;".encode() for i in range(400))
-    raw_v2 = raw_v1 + b"tail-delta"
-    enc_v1 = encode("msgpack", raw_v1, None, version="1", config=DEFAULT_PATCH_CONFIG)
-    real_base = Base.from_raw("1", raw_v1, len(enc_v1.blob))
-    enc_v2 = encode(
-        "msgpack", raw_v2, real_base, version="2", config=DEFAULT_PATCH_CONFIG
-    )
-    assert enc_v2.base_version == "1"
+    _, _, enc_v1, _, enc_v2 = _pair()
+    stale_base = _stale_base(enc_v1)
 
-    stale_raw = b"".join(f"stale-{i:04d}-other!!;".encode() for i in range(400))
-    stale_base = Base.from_raw("1", stale_raw, len(enc_v1.blob))
-
-    k1 = ("t1", "", "m", "1")
-    k2 = ("t1", "", "m", "2")
     # Wire-skipped base row carries empty placeholder bytes and is named in skipped_bases
     stored = Stored(
-        {k1: Encoded(enc_v1.typ, b"", None), k2: enc_v2},
-        cached_bases={k1: stale_base},
-        skipped_bases={k1},
+        {_K1: Encoded(enc_v1.typ, b"", None), _K2: enc_v2},
+        cached_bases={_K1: stale_base},
+        skipped_bases={_K1},
     )
 
     with pytest.raises(StaleCachedBaseError):
-        stored.raw(k2)
+        stored.raw(_K2)
 
 
 def test_a_row_without_bytes_that_no_held_copy_explains_reads_as_an_empty_value() -> (

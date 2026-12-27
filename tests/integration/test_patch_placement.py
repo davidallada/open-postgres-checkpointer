@@ -56,13 +56,6 @@ async def conn(db: str) -> AsyncIterator[AsyncConnection[Any]]:
 
 
 @pytest.fixture
-async def upstream(db: str) -> AsyncIterator[AsyncPostgresSaver]:
-    """Upstream's saver on the same database, as ``from_conn_string`` builds it."""
-    async with AsyncPostgresSaver.from_conn_string(db) as saver:
-        yield saver
-
-
-@pytest.fixture
 async def upstream_pipeline(db: str) -> AsyncIterator[AsyncPostgresSaver]:
     """Upstream's saver in pipeline mode, the other way its docs build it."""
     conn = cast(

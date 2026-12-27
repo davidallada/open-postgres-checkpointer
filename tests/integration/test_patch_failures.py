@@ -140,13 +140,7 @@ async def test_threads_whose_version_strings_coincide_read_their_own_values(
     for step in range(1, 6):
         for thread, run in (("t1", ""), ("t2", "x")):
             # the same version strings in both threads, different contents
-            value = run_value(run, step) if run else step_value(step)
-            configs[thread] = await ours.aput(
-                configs[thread],
-                versioned_checkpoint(f"c{run}{step:02}", value, f"{step:02}"),
-                META,
-                {"m": f"{step:02}"},
-            )
+            configs[thread] = await _put_coinciding(ours, configs[thread], step, run)
 
     for reader in (ours, fresh_reader):
         for thread in ("t1", "t2"):
@@ -497,10 +491,10 @@ async def test_a_channel_history_yields_a_value_newer_than_a_damaged_held_base(
     """A stored base that no longer decompresses says nothing about the held one, which the
     newer patches still fit. The history raises only once it comes to the damaged value."""
     await grow(ours, "t", 3)
-    async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        await conn.execute(
-            "UPDATE checkpoint_blobs SET blob = 'x' WHERE thread_id = 't' AND version = '01'"
-        )
+    await execute(
+        db,
+        "UPDATE checkpoint_blobs SET blob = 'x' WHERE thread_id = 't' AND version = '01'",
+    )
 
     history = aget_channel_history(ours, config("t"), "m")
     assert (await anext(history)).value == step_value(3)

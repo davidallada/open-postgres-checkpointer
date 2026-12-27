@@ -48,6 +48,7 @@ from ._lifecycle import (
     pre_v4_head,
     read_back,
     run_turns,
+    until_paused,
 )
 from .conftest import _subgraph_graph, counted_saver, without_token
 
@@ -326,10 +327,7 @@ async def test_thinning_a_delta_thread_keeps_each_kept_checkpoints_history(
 async def test_thinning_without_run_ids_keeps_only_the_last_n(
     saver: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:
-    t = HandBuiltThread(saver, "t")
-    parent = None
-    for turn in range(10):
-        parent = await t.put(20 + turn, parent=parent, checkpoint_id=f"{turn:02}")
+    t = await _chain(saver, "t", 10)
     stored, bases = await blobs(db, "t")
     kept = {("", f"{turn:02}") for turn in (7, 8, 9)}
 
@@ -488,17 +486,6 @@ async def _fork_reads_back(saver: AsyncOpenPostgresCheckpointer) -> None:
     assert fork.checkpoint["channel_values"]["m"] == messages(21)
 
 
-async def _arrived(prune: asyncio.Task[None], arrived: asyncio.Event) -> None:
-    """``prune`` is at its paused statement; one that ended first raises its error."""
-    waiting = asyncio.create_task(arrived.wait())
-    async with asyncio.timeout(30):  # a hang guard, not a latency claim
-        await asyncio.wait([prune, waiting], return_when=asyncio.FIRST_COMPLETED)
-    waiting.cancel()
-    if prune.done():
-        prune.result()
-    assert arrived.is_set()
-
-
 @pytest.mark.parametrize("full_copies", [False], ids=["patches"])
 async def test_a_fork_patching_inside_a_prunes_snapshot_on_a_base_it_drops_fails_the_prune(
     db: str, savers: tuple[AsyncOpenPostgresCheckpointer, AsyncOpenPostgresCheckpointer]
@@ -511,7 +498,7 @@ async def test_a_fork_patching_inside_a_prunes_snapshot_on_a_base_it_drops_fails
     _, fork_writer = savers
     async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
         prune = asyncio.create_task(pruner.aprune(["t"]))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         await _fork(fork_writer)
         go.set()
         with pytest.raises(ForeignKeyViolation):
@@ -527,7 +514,7 @@ async def test_without_patches_a_fork_inside_a_prunes_snapshot_does_not_fail_the
     _, fork_writer = savers
     async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
         prune = asyncio.create_task(pruner.aprune(["t"]))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         await _fork(fork_writer)
         go.set()
         await prune
@@ -680,7 +667,7 @@ async def test_two_prunes_of_one_thread_one_fails_with_serialization_failure_and
     before = await read_back(ours, "t")
     async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
         first = asyncio.create_task(pruner.aprune(["t"]))
-        await _arrived(first, arrived)
+        await until_paused(first, arrived)
         await ours.aprune(["t"])
         go.set()
         with pytest.raises(SerializationFailure):
@@ -699,7 +686,7 @@ async def test_a_run_appending_to_the_head_during_a_prune_is_kept_and_reads_back
     t = await _chain(saver, "t", 5)
     async with paused_before(db, _sql.RETAIN_DELETE_SQL) as (pruner, arrived, go):
         prune = asyncio.create_task(pruner.aprune(["t"]))
-        await _arrived(prune, arrived)
+        await until_paused(prune, arrived)
         await t.put(25, parent="04", checkpoint_id="05")
         go.set()
         await prune

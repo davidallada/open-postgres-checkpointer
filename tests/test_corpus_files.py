@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from langgraph.types import Interrupt
 
-from .corpus._rows import CORPUS, SERDE, decode_blob, read_rows
+from .corpus._rows import CORPUS, SERDE, decode_blob, decoded, read_rows
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -199,7 +199,7 @@ def test_pending_writes_carries_both_special_channels() -> None:
     assert "__error__" in channels, "no __error__ pending write in pending_writes"
     for want in ("__interrupt__", "__error__"):
         row = next(w for w in writes if w["channel"] == want)
-        _ = SERDE.loads_typed((cast("str", row["type"]), decode_blob(row)))
+        _ = decoded(row)
 
 
 def test_pregel_tasks_carries_pending_send_rows() -> None:
@@ -233,9 +233,7 @@ def test_deltachannel_has_delta_thread_and_snapshot_twin() -> None:
         b for b in blobs if b["thread_id"] == "delta-02" and b["channel"] == "messages"
     ]
     assert snap_blobs, "delta-02 has no messages snapshot blobs"
-    value = SERDE.loads_typed(
-        (cast("str", snap_blobs[0]["type"]), decode_blob(snap_blobs[0]))
-    )
+    value = decoded(snap_blobs[0])
     assert type(value).__name__ == "_DeltaSnapshot", (
         f"delta-02 snapshot blob decodes to {type(value).__name__}"
     )
@@ -280,9 +278,6 @@ def test_semantic_anchors_pinned_to_generator_inputs() -> None:
     deliberate regeneration must update them in the same change (that is the
     no-silent-drift contract).
     """
-
-    def decoded(row: dict[str, Any]) -> Any:
-        return SERDE.loads_typed((cast("str", row["type"]), decode_blob(row)))
 
     # toast: exactly one 8 KiB message whose body is all 'L'
     toast = [
@@ -388,12 +383,12 @@ def test_pre_response_schema_interrupt_bodies_still_load() -> None:
     """
     pending, update = read_rows(CORPUS / "legacy" / "interrupts_langgraph_1_2_11.jsonl")
 
-    assert SERDE.loads_typed((pending["type"], decode_blob(pending))) == [
+    assert decoded(pending) == [
         Interrupt(
             value={"question": "pause-here"}, id="e647b48966dda66513565b2d7a1f21b3"
         )
     ]
-    assert SERDE.loads_typed((update["type"], decode_blob(update))) == [
+    assert decoded(update) == [
         Interrupt(value="need-approval", id="c824e393efd016605c3231a40ff6e9bc")
     ]
 

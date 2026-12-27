@@ -6,33 +6,15 @@ raise from the pool, not return.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.postgres.base import BasePostgresSaver
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+from .conftest import stub_saver
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
-    from psycopg import AsyncConnection
-    from psycopg_pool import AsyncConnectionPool
-
-
-class _TrapPool:
-    """A pool whose every checkout fails the test."""
-
-    closed = False
-    name = "trap"
-
-    def connection(self) -> Any:
-        msg = "no statement may be sent"
-        raise AssertionError(msg)
-
-
-def _trapped() -> AsyncOpenPostgresCheckpointer:
-    pool = cast("AsyncConnectionPool[AsyncConnection[Any]]", _TrapPool())
-    return AsyncOpenPostgresCheckpointer(pool)
 
 
 @pytest.mark.parametrize(
@@ -46,7 +28,7 @@ def _trapped() -> AsyncOpenPostgresCheckpointer:
 async def test_delta_history_of_no_channels_is_empty_and_sends_no_statement(
     target: RunnableConfig,
 ) -> None:
-    async with _trapped() as saver:
+    async with stub_saver() as saver:
         assert await saver.aget_delta_channel_history(config=target, channels=[]) == {}
 
 
@@ -69,7 +51,7 @@ _UPSTREAM: Any = None
 async def test_next_version_matches_upstreams_for_none_int_and_str(
     current: Any,
 ) -> None:
-    async with _trapped() as saver:
+    async with stub_saver() as saver:
         ours = saver.get_next_version(current, None)
     theirs = BasePostgresSaver.get_next_version(_UPSTREAM, current, None)
 

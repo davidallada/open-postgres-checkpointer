@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import TASKS
-from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
@@ -24,6 +23,7 @@ from ._lifecycle import (
     counts,
     execute,
     grow,
+    head_id,
     head_row,
     namespaces,
     pre_v4_head,
@@ -38,6 +38,7 @@ from .conftest import (
     _chat_graph,
     _DeltaChat,
     _interrupt_graph,
+    with_child,
     without_token,
 )
 
@@ -49,30 +50,9 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
-def _nothing(_state: dict[str, Any]) -> dict[str, Any]:
-    return {}
-
-
-def _with_child(child: Any, **compile_args: Any) -> Any:
-    """A parent graph that calls the subgraph ``child`` in its second step."""
-    g: Any = StateGraph(_Chat)
-    g.add_node("before", _nothing)
-    g.add_node("child", child.compile(**compile_args))
-    g.add_edge(START, "before")
-    g.add_edge("before", "child")
-    g.add_edge("child", END)
-    return g
-
-
 def _own_history_graph(schema: type[Any] = _Chat) -> Any:
     """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
-    return _with_child(_chat_graph(schema), checkpointer=True)
-
-
-async def _head_id(saver: AsyncOpenPostgresCheckpointer, thread: str) -> str:
-    head = await saver.aget_tuple(config(thread))
-    assert head is not None
-    return head.checkpoint["id"]
+    return with_child(_chat_graph(schema), checkpointer=True)
 
 
 async def _contents(app: Any, thread: str, ns: str = "") -> list[str]:
@@ -95,7 +75,7 @@ async def test_a_shallow_fork_is_a_full_fork_pruned_to_its_latest(
 ) -> None:
     app = build().compile(checkpointer=saver)
     await run_turns(app, "src", 8)  # past a snapshot of every DeltaChannel
-    at = await _head_id(saver, "src")
+    at = await head_id(saver, "src")
     await run_turns(app, "src", 2)
 
     await afork_thread(saver, "src", "shallow", checkpoint_id=at, include_history=False)
@@ -114,7 +94,7 @@ async def test_a_run_goes_on_from_a_shallow_fork_as_from_a_full_one(
 ) -> None:
     app = _own_history_graph(_DeltaChat if delta else _Chat).compile(checkpointer=saver)
     await run_turns(app, "src", 3)
-    at = await _head_id(saver, "src")
+    at = await head_id(saver, "src")
     await afork_thread(saver, "src", "full", checkpoint_id=at)
     await afork_thread(saver, "src", "shallow", checkpoint_id=at, include_history=False)
 
@@ -130,10 +110,10 @@ async def test_a_run_goes_on_from_a_shallow_fork_as_from_a_full_one(
 async def test_a_shallow_fork_at_an_interrupted_subgraph_resumes_inside_it(
     saver: AsyncOpenPostgresCheckpointer, db: str, durability: str
 ) -> None:
-    app = _with_child(_interrupt_graph()).compile(checkpointer=saver)
+    app = with_child(_interrupt_graph()).compile(checkpointer=saver)
     for step in (user_message("first"), Command(resume="yes"), user_message("second")):
         await app.ainvoke(step, config("src"), durability=durability)
-    at = await _head_id(saver, "src")
+    at = await head_id(saver, "src")
     paused = await app.aget_state(config("src"), subgraphs=True)
 
     await afork_thread(saver, "src", "dst", checkpoint_id=at, include_history=False)
@@ -159,7 +139,7 @@ async def test_a_shallow_fork_without_subgraphs_copies_the_root_only(
         saver,
         "src",
         "dst",
-        checkpoint_id=await _head_id(saver, "src"),
+        checkpoint_id=await head_id(saver, "src"),
         include_subgraphs=False,
         include_history=False,
     )
@@ -220,18 +200,17 @@ async def test_a_pre_v4_fork_point_keeps_its_pending_sends(
 
 
 async def test_a_shallow_fork_is_undone_by_rehydrate_and_then_read_by_upstream(
-    fresh_db: str,
+    db: str,
 ) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        await saver.setup()
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await grow(saver, "src", 4)
         await afork_thread(
             saver, "src", "dst", checkpoint_id="c04", include_history=False
         )
 
-    await rehydrate(fresh_db)
+    await rehydrate(db)
 
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         fork = await upstream.aget_tuple(config("dst"))
     assert fork is not None
     assert fork.checkpoint["channel_values"] == {"m": step_value(4)}
@@ -256,7 +235,7 @@ async def test_a_shallow_fork_is_pruned_and_swept_as_any_thread(
 ) -> None:
     app = big_graph().compile(checkpointer=ours)
     await run_turns(app, "src", 3)
-    at = await _head_id(ours, "src")
+    at = await head_id(ours, "src")
     await afork_thread(ours, "src", "dst", checkpoint_id=at, include_history=False)
     await run_turns(app, "dst", 6)
     state = (await app.aget_state(config("dst"))).values

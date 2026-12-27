@@ -34,6 +34,8 @@ from open_postgres_checkpointer.sync import (
     _submit,
 )
 
+from .conftest import sync_saver_on_a_loop
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Iterator
 
@@ -86,19 +88,10 @@ def test_a_call_after_gate_closing_raises_without_submitting(
 def _saver_on_a_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[OpenPostgresCheckpointer]:
-    """A sync saver without a database, on a loop running in its own thread, that reads
-    iterators one item at a time."""
+    """``sync_saver_on_a_loop``, reading iterators one item at a time."""
     monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
-    loop = asyncio.new_event_loop()
-    runner = threading.Thread(target=loop.run_forever, daemon=True)
-    runner.start()
-    no_database = cast("AsyncOpenPostgresCheckpointer", SimpleNamespace(serde=None))
-    try:
-        yield OpenPostgresCheckpointer(no_database, loop, _LoopGate())
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        runner.join()
-        loop.close()
+    with sync_saver_on_a_loop() as saver:
+        yield saver
 
 
 async def _rows_slow_to_close(closed: threading.Event) -> AsyncGenerator[int]:
@@ -171,6 +164,7 @@ def test_an_iterator_hands_out_what_it_read_before_an_error(
             next(iterator)
 
 
+@pytest.mark.usefixtures("no_collector")
 def test_an_iterator_collected_during_a_call_does_not_wait_for_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -209,18 +203,14 @@ def test_an_iterator_collected_during_a_call_does_not_wait_for_the_loop(
         monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", collect_and_submit)
         saver._run(call())
 
-    gc.disable()
-    try:
-        with _saver_on_a_loop(monkeypatch) as saver:
-            caller = threading.Thread(
-                target=abandon_an_iterator_and_call, args=(saver,), daemon=True
-            )
-            caller.start()
-            caller.join(timeout=10)  # a deadlock must fail the test, not hang it
-            assert not caller.is_alive()
-            assert closed.wait(timeout=10)
-    finally:
-        gc.enable()
+    with _saver_on_a_loop(monkeypatch) as saver:
+        caller = threading.Thread(
+            target=abandon_an_iterator_and_call, args=(saver,), daemon=True
+        )
+        caller.start()
+        caller.join(timeout=10)  # a deadlock must fail the test, not hang it
+        assert not caller.is_alive()
+        assert closed.wait(timeout=10)
 
 
 @pytest.mark.skipif(

@@ -68,19 +68,6 @@ _PATCHING_OFF_MSG: Final = (
 )
 
 
-def _format_bytes(n: int) -> str:
-    """Compact human-readable byte formatting."""
-    if n < 1024:
-        return f"{n} B"
-    value = float(n)
-    for unit in ("KiB", "MiB"):
-        value /= 1024.0
-        if value < 1024.0:
-            return f"{value:.2f} {unit}" if value < 10.0 else f"{value:.1f} {unit}"
-    value /= 1024.0
-    return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
-
-
 @dataclass(frozen=True, slots=True)
 class CompactReport:
     """Summary of one ``compact`` run.
@@ -141,7 +128,9 @@ class CompactReport:
                 if self.bytes_after > 0
                 else "n/a"
             )
-            savings = f"saved {_format_bytes(self.bytes_saved)} ({pct:.1f}%, {ratio})"
+            savings = (
+                f"saved {_console.format_bytes(self.bytes_saved)} ({pct:.1f}%, {ratio})"
+            )
         else:
             savings = "saved 0 B"
         lines = [
@@ -156,8 +145,8 @@ class CompactReport:
             + f"unchanged={self.blobs_unchanged}",
             f"Writes:   compressed={self.writes_compressed}, "
             + f"unchanged={self.writes_unchanged}",
-            f"Payload:  {_format_bytes(self.bytes_before)} -> "
-            + f"{_format_bytes(self.bytes_after)} ({savings})",
+            f"Payload:  {_console.format_bytes(self.bytes_before)} -> "
+            + f"{_console.format_bytes(self.bytes_after)} ({savings})",
         ]
         if self.has_more:
             if self.last_thread_id is not None:
@@ -268,8 +257,9 @@ class _Tally:
 class _Scan:
     """Keyset-scan state of one table within one thread, carried across batches.
 
-    ``meta`` is the unconsumed rest of the last page; a row in it that changes or goes
-    before its batch is skipped by ``_encode_batch`` or the update's ``type`` guard."""
+    ``meta`` is the unconsumed rest of the last page, whose last key is ``after``; a row in it
+    that changes or goes before its batch is skipped by ``_encode_batch`` or the update's
+    ``type`` guard."""
 
     after: tuple[Any, ...] | None = None
     meta: list[DictRow] = field(default_factory=list)
@@ -286,8 +276,8 @@ _LockStatus = Literal["locked", "seeded", "busy", "missing"]
 async def _check_patching_off(conn: AsyncConnection[Any]) -> None:
     async with conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(_sql.COMPACT_PATCHING_OFF_SQL)
-        row = await cur.fetchone()
-    if row is not None and bool(row[0]):
+        ((patching_off,),) = await cur.fetchall()
+    if patching_off:
         raise CheckpointerError(_PATCHING_OFF_MSG)
 
 
@@ -298,10 +288,8 @@ async def _try_lock_existing(
     if await cur.fetchone() is not None:
         return "locked"
     await cur.execute(_sql.COMPACT_HEAD_EXISTS_SQL, params)
-    exists_row = await cur.fetchone()
-    if exists_row is not None and bool(exists_row[0]):
-        return "busy"
-    return "missing"
+    ((exists,),) = await cur.fetchall()
+    return "busy" if exists else "missing"
 
 
 async def _lock_thread(conn: AsyncConnection[Any], thread_id: str) -> _LockStatus:
@@ -320,8 +308,7 @@ async def _lock_thread(conn: AsyncConnection[Any], thread_id: str) -> _LockStatu
         # No head row yet: seed one only if the thread still holds rows, with a short
         # lock timeout so a concurrent insert of the exact same thread_id never stalls us.
         await cur.execute("SELECT current_setting('lock_timeout')")
-        prev_row = await cur.fetchone()
-        prev_timeout = "0" if prev_row is None else str(prev_row[0])
+        ((prev_timeout,),) = await cur.fetchall()
         try:
             async with conn.transaction():
                 await cur.execute(
@@ -367,20 +354,18 @@ async def _scan_meta(
 
 
 def _take_batch(
-    table: _Table,
     meta_rows: list[DictRow],
     *,
     budget: int,
     config: _patch.PatchConfig,
     tally: _Tally,
-) -> tuple[list[DictRow], tuple[Any, ...] | None]:
+) -> tuple[list[DictRow], int]:
     """Consume a memory-bounded prefix of ``meta_rows``: the rows to fetch and encode,
-    and the keyset cursor after it. Rows under ``min_compress_bytes`` are tallied as
-    unchanged without fetching them."""
+    and their payload bytes. Rows under ``min_compress_bytes`` are tallied as unchanged
+    without fetching them."""
     taken: list[DictRow] = []
     held_bytes = 0
     consumed = 0
-    last_key: tuple[Any, ...] | None = None
     for r in meta_rows:
         stored_len = int(r["stored_len"])
         if stored_len >= config.min_compress_bytes:
@@ -391,9 +376,8 @@ def _take_batch(
         else:
             tally.keep(1, stored_len)
         consumed += 1
-        last_key = _key(table, r)
     del meta_rows[:consumed]
-    return taken, last_key
+    return taken, held_bytes
 
 
 async def _fetch_rows(
@@ -467,9 +451,9 @@ async def _apply_updates(
         )
     if refused:
         raise CheckpointerError(_PATCHING_OFF_MSG)
-    tally.compressed += int(compressed)
-    tally.bytes_before += int(b_before)
-    tally.bytes_after += int(b_after)
+    tally.compressed += compressed
+    tally.bytes_before += b_before
+    tally.bytes_after += b_after
 
 
 async def _compact_step(
@@ -488,15 +472,9 @@ async def _compact_step(
     if not scan.meta and not scan.exhausted:
         scan.meta = await _scan_meta(conn, table, thread_id, scan.after)
         scan.exhausted = len(scan.meta) < _SCAN_ROWS
-    if not scan.meta:
-        return tally, 0
-
-    rows, next_key = _take_batch(
-        table, scan.meta, budget=budget, config=config, tally=tally
-    )
-    if next_key is not None:
-        scan.after = next_key
-    used = 0
+        if scan.meta:
+            scan.after = _key(table, scan.meta[-1])
+    rows, used = _take_batch(scan.meta, budget=budget, config=config, tally=tally)
     if rows:
         fetched = await _fetch_rows(
             conn, table, thread_id, [_key(table, r) for r in rows]
@@ -512,7 +490,6 @@ async def _compact_step(
                 tally.bytes_after += sum(len(u.new_blob) for u in updates)
             else:
                 await _apply_updates(conn, table, thread_id, updates, tally)
-        used = sum(int(r["stored_len"]) for r in rows)
     return tally, used
 
 
@@ -601,12 +578,11 @@ async def _fetch_candidate_threads(
     limit: int,
 ) -> list[str]:
     after_sql = "TRUE" if after_thread is None else _sql.COMPACT_CANDIDATE_THREADS_AFTER
-    params: dict[str, Any] = {
+    params = {
         "min_compress_bytes": min_compress_bytes,
+        "after_thread": after_thread,
         "limit": limit,
     }
-    if after_thread is not None:
-        params["after_thread"] = after_thread
     async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(_sql.COMPACT_KEY_ORDER_SQL)
         await cur.execute(
@@ -762,56 +738,29 @@ def compact_sync(
     built with the selector loop factory psycopg requires on Windows. Call from synchronous
     code with no running event loop; inside an async context, await ``compact`` directly.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        msg = (
-            "compact_sync() cannot be called from a running event loop; "
-            + "await compact() instead"
-        )
-        raise RuntimeError(msg)
-    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-        return runner.run(
-            compact(
-                conn_string,
-                patch_config=patch_config,
-                batch_bytes=batch_bytes,
-                max_threads=max_threads,
-                after_thread=after_thread,
-                thread_ids=thread_ids,
-                dry_run=dry_run,
-                conn_kwargs=conn_kwargs,
-            )
-        )
+    return _connection.run_sync(
+        "compact",
+        lambda: compact(
+            conn_string,
+            patch_config=patch_config,
+            batch_bytes=batch_bytes,
+            max_threads=max_threads,
+            after_thread=after_thread,
+            thread_ids=thread_ids,
+            dry_run=dry_run,
+            conn_kwargs=conn_kwargs,
+        ),
+    )
 
 
 @_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-compact`` or ``python -m open_postgres_checkpointer.compact``."""
-    prog = (
-        "python -m open_postgres_checkpointer.compact"
-        if sys.argv[0].endswith("compact.py")
-        else None
+    parser = _console.module_parser(
+        "compact",
+        "Compress existing upstream checkpoint_blobs and checkpoint_writes "
+        + "history in place.",
     )
-    parser = _console.ArgumentParser(
-        prog=prog,
-        description=(
-            "Compress existing upstream checkpoint_blobs and checkpoint_writes "
-            + "history in place."
-        ),
-    )
-    parser.add_argument(
-        "conninfo",
-        nargs="?",
-        default="",
-        help=(
-            "a libpq connection string or URI; omit to use PG* environment variables "
-            + "or .pgpass (avoids putting credentials in process arguments)"
-        ),
-    )
-    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -822,8 +771,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         type=int,
         default=DEFAULT_BATCH_BYTES,
         help="maximum payload bytes fetched per batch (default: %(default)s, "
-        + f"{_format_bytes(DEFAULT_BATCH_BYTES)}; at most "
-        + f"{_format_bytes(_sql.MAX_BATCH_BYTES)})",
+        + f"{_console.format_bytes(DEFAULT_BATCH_BYTES)}; at most "
+        + f"{_console.format_bytes(_sql.MAX_BATCH_BYTES)})",
     )
     parser.add_argument(
         "--max-threads",
@@ -858,10 +807,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
-    if args.batch_bytes < 1:
-        parser.error("--batch-bytes must be at least 1")
-    if args.max_threads is not None and args.max_threads < 1:
-        parser.error("--max-threads must be at least 1")
+    _console.require_positive(args, parser, "batch_bytes", "max_threads")
     if args.after_thread is not None and args.thread_ids is not None:
         parser.error("--after-thread cannot be combined with --thread-id")
 
@@ -879,7 +825,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.error(str(e))
 
     _console.escape_stdout()
-    try:
+    with _console.exit_on_error(
+        "compact",
+        interrupted="interrupted; every committed batch stays readable, "
+        + "and running compact again continues where it stopped",
+    ):
         _console.check_conninfo(args.conninfo)
         with _console.warnings_on_stderr("compact", __name__):
             report = compact_sync(
@@ -892,15 +842,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 dry_run=args.dry_run,
                 conn_kwargs=conn_kwargs,
             )
-    except (CheckpointerError, psycopg.Error, ValueError) as e:
-        sys.stderr.write(f"compact: {e}\n")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.stderr.write(
-            "compact: interrupted; every committed batch stays readable, "
-            + "and running compact again continues where it stopped\n"
-        )
-        sys.exit(130)
 
     if args.as_json:
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")

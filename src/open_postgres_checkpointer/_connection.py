@@ -8,7 +8,7 @@ import select
 import sys
 import time
 from contextlib import asynccontextmanager, nullcontext, suppress
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from psycopg import AsyncConnection, AsyncPipeline, IsolationLevel, capabilities, pq
 from psycopg.conninfo import conninfo_to_dict
@@ -19,8 +19,10 @@ from psycopg_pool import AsyncConnectionPool
 from open_postgres_checkpointer._errors import PoolConfigError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
     from contextlib import AbstractAsyncContextManager
+
+_T = TypeVar("_T")
 
 #: Pool parameters that ``open_pool`` manages itself and refuses in ``pool_kwargs``.
 RESERVED_POOL_KWARGS: Final = frozenset({"open", "kwargs", "min_size", "max_size"})
@@ -83,6 +85,23 @@ def new_event_loop() -> asyncio.AbstractEventLoop:
     if sys.platform == "win32":
         return asyncio.SelectorEventLoop()
     return asyncio.new_event_loop()
+
+
+def run_sync(name: str, call: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+    """Run ``call()`` on a new event loop, for ``<name>_sync``, the synchronous twin of
+    ``name``. Refused where a loop already runs."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        msg = (
+            f"{name}_sync() cannot be called from a running event loop; "
+            f"await {name}() instead"
+        )
+        raise RuntimeError(msg)
+    with asyncio.Runner(loop_factory=new_event_loop) as runner:
+        return runner.run(call())
 
 
 def socket_needs_check(fd: int) -> bool:

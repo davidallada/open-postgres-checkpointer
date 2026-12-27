@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -94,13 +95,12 @@ def fork_thread(
     include_history: bool = True,
 ) -> None:
     """[`afork_thread`][open_postgres_checkpointer.ext.afork_thread] for the sync saver."""
-    saver._run(  # pyright: ignore[reportPrivateUsage]
-        afork_thread(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            source_thread_id,
-            target_thread_id,
-            checkpoint_id=checkpoint_id,
-            include_subgraphs=include_subgraphs,
-            include_history=include_history,
-        )
+    run_twin(
+        saver,
+        afork_thread,
+        source_thread_id,
+        target_thread_id,
+        checkpoint_id=checkpoint_id,
+        include_subgraphs=include_subgraphs,
+        include_history=include_history,
     )

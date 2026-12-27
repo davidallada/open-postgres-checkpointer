@@ -2,7 +2,7 @@
 
 Shared machinery: the synthetic conversation (:func:`build_conversation`), the byte
 measurement after ``VACUUM`` (:func:`measure`), ledger cells (:func:`cell`,
-:func:`latency`), one database per cell (:func:`new_db`, :func:`drop_db`), the savers
+:func:`latency`), one database per cell (:func:`new_db`, :func:`drop_bench_db`), the savers
 (:func:`open_saver`, on a pool of :data:`POOL_SIZE`), and the workloads below.
 
 The benchmark rule's arms (:data:`ARMS`, :data:`FOUR_ARMS`) are timed savers:
@@ -211,38 +211,24 @@ def build_conversation(n_turns: int, workers: int = 0) -> list[BaseMessage]:
 SIZE_SQL = """
 SELECT c.relname                                        AS table_name,
        pg_total_relation_size(c.oid)                    AS total_bytes,
-       pg_relation_size(c.oid, 'main')                  AS heap_main,
-       COALESCE(pg_relation_size(c.reltoastrelid, 'main'), 0) AS toast_main,
        pg_indexes_size(c.oid)                           AS index_bytes,
-       COALESCE(s.n_live_tup, 0)                        AS live_tuples,
        COALESCE((SELECT sum(avail) FROM pg_freespace(c.oid)), 0)
      + CASE WHEN c.reltoastrelid <> 0
             THEN COALESCE((SELECT sum(avail) FROM pg_freespace(c.reltoastrelid)), 0)
             ELSE 0 END                                  AS free_bytes
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
-  LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
  WHERE n.nspname = 'public' AND c.relkind = 'r'
    AND (c.relname = ANY(%s) OR c.relname LIKE 'opc\\_%%')
 """
 
 # Sum of the stored (post-TOAST, post-compression) size of every payload column, which
 # is immune to 8 kB page granularity and to dead-tuple bloat.
-#
-# ``blob_raw`` / ``blob_stored`` isolate the serialized channel payload alone, before
-# and after TOAST compression, so the ratio between them is the compression the schema
-# actually achieved on the serialized channel payload.
 PAYLOAD_SQL_UPSTREAM = """
 SELECT (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_blobs)
      + (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_writes)
      + (SELECT COALESCE(sum(pg_column_size(checkpoint) + pg_column_size(metadata)), 0)
-          FROM checkpoints)                                     AS payload_bytes,
-       (SELECT COALESCE(sum(octet_length(blob)), 0) FROM checkpoint_blobs)
-     + (SELECT COALESCE(sum(octet_length(blob)), 0) FROM checkpoint_writes)
-                                                                AS blob_raw,
-       (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_blobs)
-     + (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_writes)
-                                                                AS blob_stored
+          FROM checkpoints)                                     AS payload_bytes
 """
 
 
@@ -250,14 +236,9 @@ SELECT (SELECT COALESCE(sum(pg_column_size(blob)), 0) FROM checkpoint_blobs)
 class Measurement:
     """On-disk figures for one seeded configuration."""
 
-    label: str
-    n_turns: int
     total_bytes: int
-    data_bytes: int
     index_bytes: int
     payload_bytes: int
-    blob_raw: int
-    blob_stored: int
     compression: str
     per_table: tuple[tuple[str, int], ...]
     #: Heap and TOAST free space per table (pg_freespacemap, after VACUUM). A table's bytes
@@ -277,18 +258,8 @@ class Measurement:
         return self.total_bytes - self.free_bytes
 
 
-async def measure(
-    uri: str,
-    label: str,
-    n_turns: int,
-    payload_sql: str,
-    compression_sql: str,
-) -> Measurement:
-    """Upstream's tables and every ``opc_*`` table, after ``VACUUM (ANALYZE)``.
-
-    A table counts with its indexes, so ``checkpoints`` includes our listing index on it.
-    """
-    conn = cast(
+async def _dict_connect(uri: str) -> AsyncConnection[DictRow]:
+    return cast(
         "AsyncConnection[DictRow]",
         await AsyncConnection.connect(
             uri,
@@ -296,35 +267,33 @@ async def measure(
             row_factory=dict_row,  # pyright: ignore[reportArgumentType]
         ),
     )
-    async with conn:
+
+
+async def measure(uri: str) -> Measurement:
+    """Upstream's tables and every ``opc_*`` table, after ``VACUUM (ANALYZE)``.
+
+    A table counts with its indexes, so ``checkpoints`` includes our listing index on it.
+    """
+    async with await _dict_connect(uri) as conn:
         await conn.execute(sql.SQL("VACUUM (ANALYZE)"))
         await conn.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS pg_freespacemap"))
         cur = await conn.execute(SIZE_SQL, (list(UPSTREAM_TABLES),))
         rows = await cur.fetchall()
-        cur = await conn.execute(payload_sql)
+        cur = await conn.execute(PAYLOAD_SQL_UPSTREAM)
         payload = await cur.fetchone()
-        cur = await conn.execute(compression_sql)
+        cur = await conn.execute(COMPRESSION_SQL_UPSTREAM)
         compression = await cur.fetchall()
 
     total = sum(int(cast("int", r["total_bytes"])) for r in rows)
-    data = sum(
-        int(cast("int", r["heap_main"])) + int(cast("int", r["toast_main"]))
-        for r in rows
-    )
     indexes = sum(int(cast("int", r["index_bytes"])) for r in rows)
     methods = sorted(
         {str(r["method"]) for r in compression if r["method"] is not None}
     ) or ["(none: stored inline, uncompressed)"]
-    row = payload or {"payload_bytes": 0, "blob_raw": 0, "blob_stored": 0}
+    row = payload or {"payload_bytes": 0}
     return Measurement(
-        label=label,
-        n_turns=n_turns,
         total_bytes=total,
-        data_bytes=data,
         index_bytes=indexes,
         payload_bytes=int(cast("int", row["payload_bytes"])),
-        blob_raw=int(cast("int", row["blob_raw"])),
-        blob_stored=int(cast("int", row["blob_stored"])),
         compression=", ".join(methods),
         per_table=tuple(
             (str(r["table_name"]), int(cast("int", r["total_bytes"]))) for r in rows
@@ -455,6 +424,24 @@ def emit_disk_cells(
         cell(harness, arm, workload, n, "peak_rss_growth_kb", peak_rss_kb, "KB")
 
 
+def emit_run_cells(harness: str, r: Result, rep: int, empty: Measurement) -> None:
+    """The cells of one sequential repeat, the disk ones from the first repeat only;
+    *empty* is the arm's empty schema."""
+    window = r.put_ms[-PUT_WINDOW:]
+    latency(harness, r.arm, r.workload, r.n, f"aput_ms:rep{rep}", window)
+    latency(harness, r.arm, r.workload, r.n, f"aget_tuple_ms:rep{rep}", r.get_ms)
+    latency(
+        harness,
+        r.arm,
+        r.workload,
+        r.n,
+        f"client_cpu_ms_per_turn:rep{rep}",
+        r.step_cpu_ms,
+    )
+    if rep == 0:
+        emit_disk_cells(harness, r.arm, r.workload, r.n, r.m, empty, r.peak_rss_kb)
+
+
 def p50_p95(xs: Sequence[float]) -> str:
     if not xs:
         return "n/a"
@@ -553,6 +540,11 @@ async def new_db(base_uri: str, name: str) -> str:
     return db_uri(base_uri, slug)
 
 
+async def drop_bench_db(admin_uri: str, name: str) -> None:
+    """Drop the database :func:`new_db` made for *name*."""
+    await drop_db(admin_uri, bench_db_name(name))
+
+
 async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
     """Every table and index *arm* creates, after its setup and VACUUM, before a write.
 
@@ -562,8 +554,8 @@ async def empty_schema(base_uri: str, arm: Arm) -> Measurement:
     uri = await new_db(base_uri, f"empty_{arm.name}")
     async with open_saver(uri, arm):
         pass
-    m = await measure(uri, arm.name, 0, PAYLOAD_SQL_UPSTREAM, COMPRESSION_SQL_UPSTREAM)
-    await drop_db(base_uri, bench_db_name(f"empty_{arm.name}"))
+    m = await measure(uri)
+    await drop_bench_db(base_uri, f"empty_{arm.name}")
     return m
 
 
@@ -584,15 +576,7 @@ async def empty_schemas(
 
 
 async def server_line(base_uri: str) -> str:
-    conn = cast(
-        "AsyncConnection[DictRow]",
-        await AsyncConnection.connect(
-            base_uri,
-            autocommit=True,
-            row_factory=dict_row,  # pyright: ignore[reportArgumentType]
-        ),
-    )
-    async with conn:
+    async with await _dict_connect(base_uri) as conn:
         cur = await conn.execute(
             "SELECT version() AS v, current_setting('default_toast_compression') AS c"
         )
@@ -824,6 +808,14 @@ ARMS: dict[str, Arm] = {
 FOUR_ARMS = ("upstream", "upstream-delta", "ours", "ours-delta")
 
 
+#: Upstream's documented pool settings for AsyncPostgresSaver, the same on every arm.
+POOL_KWARGS: Final = {
+    "autocommit": True,
+    "prepare_threshold": 0,
+    "row_factory": dict_row,
+}
+
+
 def add_arms_argument(parser: argparse.ArgumentParser) -> None:
     def arm_set(text: str) -> frozenset[str]:
         arms = frozenset(text.split(","))
@@ -871,17 +863,12 @@ async def open_saver(uri: str, arm: Arm) -> AsyncIterator[TimedSaver | CoreSaver
                 ),
             )
         else:
-            # Upstream's documented pool settings for AsyncPostgresSaver.
             pool = await stack.enter_async_context(
                 AsyncConnectionPool(
                     uri,
                     min_size=POOL_SIZE,
                     max_size=POOL_SIZE,
-                    kwargs={
-                        "autocommit": True,
-                        "prepare_threshold": 0,
-                        "row_factory": dict_row,
-                    },
+                    kwargs=dict(POOL_KWARGS),
                     open=False,
                 )
             )
@@ -1078,18 +1065,23 @@ def serialized(msgs: Sequence[Any]) -> bytes:
     return JsonPlusSerializer().dumps_typed(list(msgs))[1]
 
 
-async def timed_reads(saver: TimedSaver | CoreSaver) -> list[float]:
+async def warm_timed(op: Callable[[], Awaitable[object]]) -> list[float]:
+    """*READ_SAMPLES* timings of the read *op* in ms, after every pool connection is warm."""
     wall: list[float] = []
-    config: Any = {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": ""}}
     # Untimed: the pool hands out its connections in turn, and after an ANALYZE each plans
     # its reads again; this takes every one past its custom plans to a warm, generic plan.
     for _ in range(POOL_SIZE * (CUSTOM_PLANS + 1)):
-        await saver.aget_tuple(config)
+        await op()
     for _ in range(READ_SAMPLES):
         t0 = time.perf_counter()
-        await saver.aget_tuple(config)
+        await op()
         wall.append((time.perf_counter() - t0) * 1e3)
     return wall
+
+
+async def timed_reads(saver: TimedSaver | CoreSaver) -> list[float]:
+    config: Any = {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": ""}}
+    return await warm_timed(lambda: saver.aget_tuple(config))
 
 
 async def run_cell(
@@ -1152,7 +1144,7 @@ async def run_cell(
             blob_types = {str(r["t"]): int(r["c"]) for r in await cur.fetchall()}
         put_ms = saver.put_ms
 
-    m = await measure(uri, arm.name, n, PAYLOAD_SQL_UPSTREAM, COMPRESSION_SQL_UPSTREAM)
+    m = await measure(uri)
     # Dropped, not left for the next arm's timed run to flush its dirty pages.
     await drop_db(base_uri, slug)
     return Result(

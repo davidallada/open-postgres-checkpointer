@@ -746,7 +746,8 @@ def _run_one(
     # The peak of the suite's start and now: load drifts over a long suite, and a busy
     # suite start still marks every later record contended.
     harness_context["host"] = _facts.host_facts(suite_start, now)
-    harness_context["host_samples"] = _facts.host_samples(suite_start, now)
+    # The raw samples, for the run sidecar rather than each row.
+    harness_context["host_samples"] = {"start": suite_start, "end": now}
     del harness_context["_samples"]
     context_path = run_dir / f"{label}.context.json"
     context_path.write_text(
@@ -1245,7 +1246,7 @@ def main(argv: list[str]) -> int:
 
     host_end = _facts.host_sample()
     context["host"] = _facts.host_facts(host_start, host_end)
-    context["host_samples"] = _facts.host_samples(host_start, host_end)
+    context["host_samples"] = {"start": host_start, "end": host_end}
     _facts.write_env(
         run_dir / "_env.json",
         {

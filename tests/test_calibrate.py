@@ -8,7 +8,7 @@ import io
 import json
 import random
 import sys
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 import pytest
@@ -31,6 +31,8 @@ from open_postgres_checkpointer.calibrate import (
     _select_base_cache_bytes,
     calibrate,
 )
+
+from .conftest import exit_code, fails_with
 
 
 def _make_thread(
@@ -75,6 +77,46 @@ def _make_thread(
         for idx, raw in enumerate(writes or ())
     ]
     return checkpoints, blobs, write_rows
+
+
+def _report(
+    cal: _Calibrator, source_format: Literal["upstream", "opc"] = "upstream"
+) -> CalibrationReport:
+    """``cal``'s report of a sample that nothing cut short."""
+    return cal.build_report(
+        source_format=source_format, has_more_threads=False, truncated_by_bytes=False
+    )
+
+
+def _cp(ns: str, i: int) -> dict[str, Any]:
+    return {
+        "checkpoint_ns": ns,
+        "checkpoint_id": f"{i:04d}",
+        "channel_versions": {"m": f"{i:04d}"},
+    }
+
+
+def _write(ns: str, i: int) -> dict[str, Any]:
+    return {
+        "checkpoint_ns": ns,
+        "checkpoint_id": f"{i:04d}",
+        "task_id": "t",
+        "idx": 0,
+        "channel": "m",
+        "type": "msgpack",
+        "blob": b"w",
+    }
+
+
+def _blob(ns: str, i: int) -> dict[str, Any]:
+    return {
+        "checkpoint_ns": ns,
+        "channel": "m",
+        "version": f"{i:04d}",
+        "type": "msgpack",
+        "blob": b"x",
+        "base_version": None,
+    }
 
 
 _VOCAB = [f"token{i:04d}" for i in range(4000)]
@@ -163,9 +205,7 @@ def test_base_cache_sizing_tiers_and_notes() -> None:
 
 def test_empty_corpus_keeps_defaults_and_renders() -> None:
     cal = _Calibrator(active_threads=64)
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.recommended_config == DEFAULT_PATCH_CONFIG
     assert report.recommended_base_cache_bytes == _patch.DEFAULT_BASE_CACHE_BYTES
     assert report.upstream_bytes == 0
@@ -188,9 +228,7 @@ def test_growing_chat_corpus_achieves_large_savings_and_keeps_defaults() -> None
         cps, blobs, writes = _make_thread(f"chat-{t}", "messages", payloads)
         cal.process_thread(f"chat-{t}", cps, blobs, writes)
 
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.recommended_estimate.patched_blobs > 100
     assert report.recommended_estimate.total_bytes < report.upstream_bytes * 0.15
     assert report.recommended_config == DEFAULT_PATCH_CONFIG
@@ -207,12 +245,8 @@ def test_thread_with_no_rows_is_not_counted() -> None:
     with_missing.process_thread("real", cps, blobs, writes)
     with_missing.process_thread("missing", [], [], [])
 
-    report = with_missing.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
-    alone_report = alone.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(with_missing)
+    alone_report = _report(alone)
     assert report.corpus.threads_sampled == 1
     assert (
         report.corpus.p95_thread_base_bytes == alone_report.corpus.p95_thread_base_bytes
@@ -232,9 +266,7 @@ def test_tiny_repetitive_corpus_lowers_min_compress_bytes() -> None:
         )
         cal.process_thread(f"tiny-{t}", cps, blobs, writes)
 
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.recommended_config.min_compress_bytes == 128
     assert report.recommended_estimate.total_bytes < report.default_estimate.total_bytes
 
@@ -249,9 +281,7 @@ def test_incompressible_corpus_raises_min_compress_bytes() -> None:
         cps, blobs, writes = _make_thread(f"enc-{t}", "cipher", payloads)
         cal.process_thread(f"enc-{t}", cps, blobs, writes)
 
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.recommended_config.min_compress_bytes == 4096
     assert report.recommended_config.min_patch_bytes >= 4096
     assert any("incompressible" in n for n in report.notes)
@@ -279,9 +309,7 @@ def test_incompressible_but_patchable_values_do_not_disable_patching() -> None:
             cps, blobs, writes = _make_thread(f"bin-{t}-{ch}", ch, payloads)
             cal.process_thread(f"bin-{t}-{ch}", cps, blobs, writes)
 
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.recommended_estimate.patched_blobs > 0
     assert (
         report.recommended_estimate.total_bytes
@@ -315,9 +343,7 @@ def test_small_values_with_long_namespace_raise_min_patch_bytes() -> None:
         )
         cal.process_thread(f"sub-{t}", cps, blobs, writes)
 
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.recommended_config.min_patch_bytes >= 2048
     assert report.recommended_estimate.total_bytes < report.default_estimate.total_bytes
 
@@ -339,9 +365,7 @@ def test_moderate_step_growth_raises_patch_fraction() -> None:
         cps, blobs, writes = _make_thread(f"grow-{t}", "chunks", payloads)
         cal.process_thread(f"grow-{t}", cps, blobs, writes)
 
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.recommended_config.patch_fraction > 0.25
     assert (
         report.recommended_estimate.patched_blobs
@@ -366,9 +390,7 @@ def test_internal_channels_are_never_patched_and_orphaned_blobs_are_counted() ->
         }
     )
     cal.process_thread("t-int", cps, blobs, [])
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     assert report.corpus.blobs_sampled == 6
     assert report.default_estimate.patched_blobs == 0
 
@@ -392,9 +414,7 @@ def test_the_default_estimate_is_what_the_saver_stores_for_a_long_chat() -> None
 
     cal = _Calibrator(active_threads=64)
     cal.process_thread("t", cps, blobs, writes)
-    estimate = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    ).default_estimate
+    estimate = _report(cal).default_estimate
 
     assert estimate.patched_blobs == sum(e.base_version is not None for e in stored)
     tags = sum(len(e.typ) - len(b["type"]) for e, b in zip(stored, blobs, strict=True))
@@ -440,15 +460,11 @@ def test_opc_encoded_corpus_matches_plain_upstream_simulation() -> None:
 
     cal_up = _Calibrator(active_threads=64)
     cal_up.process_thread("t-same", cps, plain_blobs, plain_writes)
-    rep_up = cal_up.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    rep_up = _report(cal_up)
 
     cal_opc = _Calibrator(active_threads=64)
     cal_opc.process_thread("t-same", cps, opc_blobs, opc_writes)
-    rep_opc = cal_opc.build_report(
-        source_format="opc", has_more_threads=False, truncated_by_bytes=False
-    )
+    rep_opc = _report(cal_opc, "opc")
 
     assert rep_opc.upstream_bytes == rep_up.upstream_bytes
     assert rep_opc.default_estimate == rep_up.default_estimate
@@ -476,9 +492,7 @@ def test_breakdown_puts_a_subgraph_channel_holding_most_bytes_first() -> None:
     )
     cal.process_thread("t-mix", root_cps + sub_cps, root_blobs + sub_blobs, root_writes)
 
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
 
     groups = report.corpus.channel_bytes
     assert [(g.table, g.namespace, g.channel) for g in groups] == [
@@ -513,9 +527,7 @@ def _working_set(*namespaces: tuple[str, int, int]) -> int:
         blobs += ns_blobs
     cal = _Calibrator(active_threads=64)
     cal.process_thread("t", checkpoints, blobs, [])
-    report = cal.build_report(
-        source_format="upstream", has_more_threads=False, truncated_by_bytes=False
-    )
+    report = _report(cal)
     return report.corpus.p95_thread_base_bytes
 
 
@@ -574,37 +586,9 @@ def test_align_thread_cut_trims_to_shared_checkpoint_prefix() -> None:
     """``_align_thread_cut`` keeps blobs and pending writes on the same checkpoint prefix
     for blob-heavy, write-heavy, sparse-blob (DeltaChannel), and multi-namespace cuts."""
     align = calibrate_module._align_thread_cut
-    cps = [
-        {
-            "checkpoint_ns": "",
-            "checkpoint_id": f"{i:04d}",
-            "channel_versions": {"m": f"{i:04d}"},
-        }
-        for i in range(1, 11)
-    ]
-    blobs = [
-        {
-            "checkpoint_ns": "",
-            "channel": "m",
-            "version": f"{i:04d}",
-            "type": "msgpack",
-            "blob": b"x",
-            "base_version": None,
-        }
-        for i in range(1, 11)
-    ]
-    writes = [
-        {
-            "checkpoint_ns": "",
-            "checkpoint_id": f"{i:04d}",
-            "task_id": "t",
-            "idx": 0,
-            "channel": "m",
-            "type": "msgpack",
-            "blob": b"w",
-        }
-        for i in range(1, 11)
-    ]
+    cps = [_cp("", i) for i in range(1, 11)]
+    blobs = [_blob("", i) for i in range(1, 11)]
+    writes = [_write("", i) for i in range(1, 11)]
 
     # 1. Blob-heavy cut (blobs 0001..0003 fetched, next_blob is 0004): trims writes to < 0004.
     b_out, w_out, b_cut, w_cut = align(
@@ -768,39 +752,14 @@ def test_align_thread_cut_trims_namespace_whose_blobs_all_lie_past_the_cut() -> 
     """#116: a subgraph none of whose blobs was read before the cut gets no writes past
     its first unread blob, so the sample holds none of its writes either."""
 
-    def cp(ns: str, i: int) -> dict[str, Any]:
-        return {
-            "checkpoint_ns": ns,
-            "checkpoint_id": f"{i:04d}",
-            "channel_versions": {"m": f"{i:04d}"},
-        }
-
-    def write(ns: str, i: int) -> dict[str, Any]:
-        return {
-            "checkpoint_ns": ns,
-            "checkpoint_id": f"{i:04d}",
-            "task_id": "t",
-            "idx": 0,
-            "channel": "m",
-            "type": "msgpack",
-            "blob": b"w",
-        }
-
-    def blob(ns: str, i: int) -> dict[str, Any]:
-        return {
-            "checkpoint_ns": ns,
-            "channel": "m",
-            "version": f"{i:04d}",
-            "type": "msgpack",
-            "blob": b"x",
-            "base_version": None,
-        }
-
     _, w_out, _, w_cut = calibrate_module._align_thread_cut(
-        [*(cp("", i) for i in range(1, 7)), *(cp("sub", i) for i in range(4, 9))],
-        [blob("", i) for i in range(1, 4)],
-        [*(write("", i) for i in range(1, 7)), *(write("sub", i) for i in range(4, 9))],
-        next_blob=blob("", 4),
+        [*(_cp("", i) for i in range(1, 7)), *(_cp("sub", i) for i in range(4, 9))],
+        [_blob("", i) for i in range(1, 4)],
+        [
+            *(_write("", i) for i in range(1, 7)),
+            *(_write("sub", i) for i in range(4, 9)),
+        ],
+        next_blob=_blob("", 4),
         next_write=None,
         blob_channels={("", "m"), ("sub", "m")},
     )
@@ -945,28 +904,25 @@ def test_cli_text_and_json_output_and_arg_forwarding(
     assert calls[-1]["thread_query"] == query
 
     # --thread-id and --thread-query are mutually exclusive
-    with pytest.raises(SystemExit) as raised:
-        calibrate_module.main(["--thread-id", "t1", "--thread-query", query])
-    assert raised.value.code == 2
+    assert (
+        exit_code(calibrate_module.main, ["--thread-id", "t1", "--thread-query", query])
+        == 2
+    )
 
 
-def test_cli_uses_psycopg_event_loop_factory(monkeypatch: pytest.MonkeyPatch) -> None:
-    made: list[asyncio.AbstractEventLoop] = []
+def test_cli_uses_psycopg_event_loop_factory(
+    monkeypatch: pytest.MonkeyPatch, loops_made: list[asyncio.AbstractEventLoop]
+) -> None:
     ran_on: list[asyncio.AbstractEventLoop] = []
-
-    def factory() -> asyncio.AbstractEventLoop:
-        made.append(asyncio.new_event_loop())
-        return made[-1]
 
     async def records_loop(*_args: object, **_kwargs: object) -> CalibrationReport:
         ran_on.append(asyncio.get_running_loop())
         return _dummy_report()
 
-    monkeypatch.setattr(calibrate_module._connection, "new_event_loop", factory)
     monkeypatch.setattr(calibrate_module, "calibrate", records_loop)
 
     calibrate_module.main(["dbname=x"])
-    assert ran_on == made
+    assert ran_on == loops_made
 
 
 def test_a_report_the_console_cannot_encode_is_printed_with_escapes(
@@ -1019,22 +975,16 @@ async def test_calibrate_sync_refuses_running_event_loop() -> None:
 def test_cli_errors_and_interrupt(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    async def fail_db(*_a: object, **_kw: object) -> CalibrationReport:
-        raise psycopg.OperationalError("connection refused")
-
-    monkeypatch.setattr(calibrate_module, "calibrate", fail_db)
-    with pytest.raises(SystemExit) as raised:
-        calibrate_module.main(["dbname=x"])
-    assert raised.value.code == 1
+    monkeypatch.setattr(
+        calibrate_module,
+        "calibrate",
+        fails_with(psycopg.OperationalError("connection refused")),
+    )
+    assert exit_code(calibrate_module.main, ["dbname=x"]) == 1
     assert capsys.readouterr().err.startswith("calibrate: connection refused")
 
-    async def fail_interrupt(*_a: object, **_kw: object) -> CalibrationReport:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(calibrate_module, "calibrate", fail_interrupt)
-    with pytest.raises(SystemExit) as raised:
-        calibrate_module.main(["dbname=x"])
-    assert raised.value.code == 130
+    monkeypatch.setattr(calibrate_module, "calibrate", fails_with(KeyboardInterrupt()))
+    assert exit_code(calibrate_module.main, ["dbname=x"]) == 130
     assert "interrupted" in capsys.readouterr().err
 
     for bad_args in (
@@ -1042,6 +992,4 @@ def test_cli_errors_and_interrupt(
         ["--max-bytes", "0"],
         ["--active-threads", "0"],
     ):
-        with pytest.raises(SystemExit) as raised:
-            calibrate_module.main(bad_args)
-        assert raised.value.code == 2
+        assert exit_code(calibrate_module.main, bad_args) == 2

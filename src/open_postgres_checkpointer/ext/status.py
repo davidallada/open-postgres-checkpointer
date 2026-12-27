@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 from psycopg.rows import dict_row
 
 from open_postgres_checkpointer import _connection, _migrations
+from open_postgres_checkpointer._twins import run_twin
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -518,6 +519,4 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
 
 def get_status(saver: OpenPostgresCheckpointer) -> DatabaseStatus:
     """[`aget_status`][open_postgres_checkpointer.ext.aget_status] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_status(saver._saver)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, aget_status)

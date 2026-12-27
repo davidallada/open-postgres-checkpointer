@@ -9,10 +9,11 @@ import struct
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Final
 
-from psycopg.rows import dict_row, tuple_row
+from psycopg.rows import dict_row
 from psycopg.types.json import set_json_loads
 
 from open_postgres_checkpointer import _connection, _migrations
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext import integrity, portability
 
@@ -186,25 +187,15 @@ async def athread_digest(
 
 def thread_digest(saver: OpenPostgresCheckpointer, thread_id: str) -> str | None:
     """[`athread_digest`][open_postgres_checkpointer.ext.athread_digest] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        athread_digest(saver._saver, thread_id)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, athread_digest, thread_id)
 
 
 async def threads_page(
     saver: AsyncOpenPostgresCheckpointer, after_thread: str | None, limit: int
 ) -> list[str]:
     """The next threads with a row to digest, for ``opc digest``."""
-    async with (
-        saver.pool.connection() as conn,
-        conn.cursor(row_factory=tuple_row) as cur,
-    ):
+    async with saver.pool.connection() as conn:
         await _migrations.check_calibrate_schema(conn)
-        await cur.execute(
-            _ext_sql.DIGEST_THREADS_SQL.replace(
-                "{after}",
-                "TRUE" if after_thread is None else _ext_sql.VERIFY_THREADS_AFTER,
-            ),
-            {"after_thread": after_thread, "limit": limit},
+        return await integrity._next_threads(  # pyright: ignore[reportPrivateUsage]
+            conn, _ext_sql.DIGEST_THREADS_SQL, after_thread, limit
         )
-        return [thread_id for (thread_id,) in await cur.fetchall()]

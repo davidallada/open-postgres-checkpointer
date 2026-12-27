@@ -11,6 +11,8 @@ from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import calibrate, cli, compact, rehydrate
 
+from .conftest import exit_code
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -58,10 +60,7 @@ def test_prepare_threshold_reaches_the_connection(
 
     monkeypatch.setattr(AsyncConnection, "connect", connect)
 
-    with pytest.raises(SystemExit) as raised:
-        main([*argv, "dbname=x", *options])
-
-    assert raised.value.code == 1
+    assert exit_code(main, [*argv, "dbname=x", *options]) == 1
     assert [c["prepare_threshold"] for c in connected] == [expected]
 
 

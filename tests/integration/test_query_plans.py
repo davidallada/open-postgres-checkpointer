@@ -16,7 +16,6 @@ import random
 from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
-from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.types import TASKS
 from psycopg import AsyncConnection, sql
 from psycopg.conninfo import make_conninfo
@@ -25,7 +24,7 @@ from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _patch, _s
 from open_postgres_checkpointer.aio import _LIST_PAGE_SIZE
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
-from ._lifecycle import rows_read
+from ._lifecycle import T_CONFIG, config, plan_of, put_on_empty, rows_read
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -37,14 +36,8 @@ pytestmark = pytest.mark.integration
 # from a few hundred rows; with it, a probe beats a scan from somewhere under a thousand.
 _OTHER_PATCHES = 5_000
 
-
-def _numbered(text: LiteralString) -> LiteralString:
-    """A read statement's thread, namespace and limit parameters as ``$1``-``$3``."""
-    return (
-        text.replace("%(thread_id)s", "$1")
-        .replace("%(checkpoint_ns)s", "$2")
-        .replace("%(limit)s", "$3")
-    )
+# The parameters of a read by thread and namespace, as ``$1``-``$3``.
+_READ_PARAMS = ("thread_id", "checkpoint_ns", "limit")
 
 
 def _positional(text: LiteralString, names: Iterable[LiteralString]) -> LiteralString:
@@ -53,6 +46,20 @@ def _positional(text: LiteralString, names: Iterable[LiteralString]) -> LiteralS
     for dollar, name in zip(dollars, names, strict=False):
         text = text.replace("%(" + name + ")s", dollar)
     return text
+
+
+async def _plan_counts(conn: AsyncConnection[Any], like: str) -> list[Any]:
+    """``(generic_plans, custom_plans)`` of each statement ``conn`` prepared that is
+    ``LIKE like``, this query aside."""
+    cur = await conn.execute(
+        """
+        SELECT generic_plans, custom_plans FROM pg_prepared_statements
+        WHERE statement LIKE %s
+          AND statement NOT LIKE '%%pg_prepared_statements%%'
+        """,
+        (like,),
+    )
+    return await cur.fetchall()
 
 
 async def test_patch_lookup_probes_the_key(db: str) -> None:
@@ -104,11 +111,12 @@ async def test_patch_lookup_probes_the_key(db: str) -> None:
             "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
         )
         await conn.execute(
-            "PREPARE read_page (text, text, bigint) AS " + _numbered(page)
+            "PREPARE read_page (text, text, bigint) AS "
+            + _positional(page, _READ_PARAMS)
         )
         await conn.execute(
             "PREPARE read_latest (text, text, bigint) AS "
-            + _numbered(_sql.GET_LATEST_SQL)
+            + _positional(_sql.GET_LATEST_SQL, _READ_PARAMS)
         )
         scans: list[str] = []
         for mode in ("force_generic_plan", "force_custom_plan"):
@@ -188,13 +196,9 @@ async def test_list_threads_uses_two_column_listing_index_without_sort(db: str) 
         )
         await conn.execute("VACUUM ANALYZE")
         cursor_query = _sql.list_threads_sql(_sql.LIST_THREADS_AFTER)
-        prepared = (
-            cursor_query.replace("%(after_id)s", "$1")
-            .replace("%(after_thread)s", "$2")
-            .replace("%(limit)s", "$3")
-        )
+        prepared = _positional(cursor_query, ("after_id", "after_thread", "limit"))
         await conn.execute("PREPARE list_page (text, text, bigint) AS " + prepared)
-        first_query = _sql.list_threads_sql("TRUE").replace("%(limit)s", "$1")
+        first_query = _positional(_sql.list_threads_sql("TRUE"), ["limit"])
         await conn.execute("PREPARE list_first (bigint) AS " + first_query)
         for mode in ("force_generic_plan", "force_custom_plan"):
             await conn.execute(
@@ -213,12 +217,7 @@ async def test_list_threads_uses_two_column_listing_index_without_sort(db: str) 
 def _rows_compared(plan: dict[str, Any]) -> int:
     """Rows of ``checkpoints`` a plan read, plus the pairs of them its joins compared and
     threw away: a materialized scan is read once and compared many times."""
-
-    def rejected(node: dict[str, Any]) -> int:
-        own = node.get("Rows Removed by Join Filter", 0) * node["Actual Loops"]
-        return own + sum(rejected(child) for child in node.get("Plans", []))
-
-    return rows_read(plan, "checkpoints") + rejected(plan)
+    return rows_read(plan, "checkpoints") + _join_filter_removed(plan)
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
@@ -259,9 +258,7 @@ async def test_list_threads_never_compares_checkpoints_pairwise_without_statisti
                         sql.SQL(call)  # pyright: ignore[reportArgumentType] -- built above
                     )
                 )
-                row = await cur.fetchone()
-                assert row is not None
-                compared[call] = _rows_compared(row[0][0]["Plan"])
+                compared[call] = _rows_compared(await plan_of(cur))
     # at worst each root checkpoint is read once and its thread probed once
     assert max(compared.values()) <= 2 * threads * each, compared
 
@@ -295,12 +292,9 @@ async def test_skip_read_probes_the_key(db: str) -> None:
             {"n": _OTHER_PATCHES},
         )
         await conn.execute("VACUUM ANALYZE")
-        prepared = (
-            _sql.GET_LATEST_SKIP_SQL.replace("%(thread_id)s", "$1")
-            .replace("%(checkpoint_ns)s", "$2")
-            .replace("%(limit)s", "$3")
-            .replace("%(skip_channels)s", "$4")
-            .replace("%(skip_versions)s", "$5")
+        prepared = _positional(
+            _sql.GET_LATEST_SKIP_SQL,
+            (*_READ_PARAMS, "skip_channels", "skip_versions"),
         )
         await conn.execute(
             "PREPARE read_skip (text, text, bigint, text[], text[]) AS " + prepared
@@ -516,9 +510,7 @@ async def test_per_row_lookups_probe_the_key_on_a_long_thread_among_many(
                     "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE probe ({})"
                 ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
             )
-            row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+            plan = await plan_of(cur)
     read = rows_read(plan, relation) + _join_filter_removed(plan)
 
     # linear in the thread: a fork also reads the whole thread to select and count it
@@ -534,26 +526,21 @@ async def test_a_streamed_export_reads_a_never_analysed_thread_once(
     through ``opc_blob_patch_base`` and reads the channel's every patch. A batch's rows
     are primary-key probes: a join reads the whole thread again for each batch."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        for table in ("checkpoint_blobs", "opc_blob_patch"):
-            await conn.execute(
-                sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
-                    sql.Identifier(table)
-                )
-            )
+        await _never_analyse(conn)
         await _long_thread_among_many(conn, analyse=False)
         await conn.execute(
             sql.SQL("SET plan_cache_mode = {}").format(sql.Literal(mode))
         )
         await conn.execute(
             "PREPARE keys (text) AS "
-            + ext_sql.STREAM_BLOB_KEYS_SQL.replace("%(thread_id)s", "$1")
+            + _positional(ext_sql.STREAM_BLOB_KEYS_SQL, ["thread_id"])
         )
         await conn.execute(
             "PREPARE batch (text, text[], text[], text[]) AS "
-            + ext_sql.STREAM_BLOBS_SQL.replace("%(thread_id)s", "$1")
-            .replace("%(checkpoint_ns)s", "$2")
-            .replace("%(channel)s", "$3")
-            .replace("%(version)s", "$4")
+            + _positional(
+                ext_sql.STREAM_BLOBS_SQL,
+                ("thread_id", "checkpoint_ns", "channel", "version"),
+            )
         )
         batch = [f"{i:06d}" for i in range(1, _CHAIN // 2)]
         plans: list[dict[str, Any]] = []
@@ -568,9 +555,7 @@ async def test_a_streamed_export_reads_a_never_analysed_thread_once(
                     call
                 )
             )
-            row = await cur.fetchone()
-            assert row is not None
-            plans.append(row[0][0]["Plan"])
+            plans.append(await plan_of(cur))
 
     keys, rows = plans
     assert rows_read(keys, "opc_blob_patch") == _CHAIN - 1
@@ -603,9 +588,7 @@ async def test_a_streamed_export_reads_the_checkpoints_once_for_all_leftover_pat
         plans: list[dict[str, Any]] = []
         for _ in range(2):
             cur = await conn.execute(query, {"thread_id": "t"})
-            row = await cur.fetchone()
-            assert row is not None
-            plans.append(row[0][0]["Plan"])
+            plans.append(await plan_of(cur))
             # without the foreign keys' triggers, so the patch rows outlive their values
             await conn.execute("SET session_replication_role = replica")
             await conn.execute(
@@ -657,23 +640,21 @@ async def test_reads_find_a_patch_row_by_its_key_on_never_analysed_tables(
         async with saver.pool.connection() as conn:
             await _never_analyse(conn)
         items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(400)]
-        config: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        last = config
+        last = T_CONFIG
         for step in range(1, steps + 1):
-            cp = empty_checkpoint()
-            cp["id"] = f"{step:04d}"
-            cp["channel_values"] = {"m": [*items, *(f"new-{j}" for j in range(step))]}
-            cp["channel_versions"] = {"m": f"{step:04d}"}
-            last = await saver.aput(last, cp, {}, {"m": f"{step:04d}"})
+            value = [*items, *(f"new-{j}" for j in range(step))]
+            last = await put_on_empty(
+                saver, last, f"{step:04d}", {"m": value}, f"{step:04d}"
+            )
         async with saver.pool.connection() as conn:
             cur = await conn.execute("SELECT count(*) FROM opc_blob_patch")
             row: Any = await cur.fetchone()
         assert row[0] > page  # else a read of every patch would pass
 
         start = await index_rows_read()
-        await saver.aget_tuple(config)
+        await saver.aget_tuple(T_CONFIG)
         after_get = await index_rows_read()
-        listed = [t async for t in saver.alist(config, limit=page)]
+        listed = [t async for t in saver.alist(T_CONFIG, limit=page)]
         after_list = await index_rows_read()
 
     assert len(listed) == page
@@ -704,16 +685,15 @@ async def test_a_put_finds_its_patchs_base_by_key_on_never_analysed_tables(
             return row
 
         async def put(last: Any, step: int) -> Any:
-            cp = empty_checkpoint()
-            cp["id"] = f"{step:04d}"
-            cp["channel_values"] = {"m": [*items, *(f"new-{j}" for j in range(step))]}
-            cp["channel_versions"] = {"m": f"{step:04d}"}
-            return await saver.aput(last, cp, {}, {"m": f"{step:04d}"})
+            value = [*items, *(f"new-{j}" for j in range(step))]
+            return await put_on_empty(
+                saver, last, f"{step:04d}", {"m": value}, f"{step:04d}"
+            )
 
         async with saver.pool.connection() as conn:
             await _never_analyse(conn)
         items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(400)]
-        last: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        last: Any = T_CONFIG
         for step in range(1, 9):  # the plan is cached while the table is small
             last = await put(last, step)
         async with saver.pool.connection() as conn:
@@ -857,9 +837,7 @@ async def test_a_patch_row_lookup_is_one_key_probe_with_or_without_a_row(
                         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE probe ({})"
                     ).format(sql.SQL(", ").join(map(sql.Literal, args.values())))
                 )
-                row = await cur.fetchone()
-                assert row is not None
-                plan = row[0][0]["Plan"]
+                plan = await plan_of(cur)
                 scans = _scans(plan, "opc_blob_patch")
                 loops = sum(s["Actual Loops"] for s in scans)
                 rows = rows_read(plan, "opc_blob_patch")
@@ -1032,19 +1010,15 @@ async def test_writes_subplans_probe_the_key_after_the_tables_grow_unanalysed(
     while the tables held a few rows and were never analysed. Such a plan otherwise reads
     the thread's writes by the ``thread_id`` index for each checkpoint (#94)."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
-        for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
-            await conn.execute(
-                sql.SQL("ALTER TABLE {} SET (autovacuum_enabled = false)").format(
-                    sql.Identifier(table)
-                )
-            )
+        await _never_analyse(conn)
         await _threads_with_writes(conn, 3, 0)
         await conn.execute(
             "PREPARE read_page (text, text, bigint) AS "
-            + _numbered(
+            + _positional(
                 _sql.select_sql(
                     "thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s"
-                )
+                ),
+                _READ_PARAMS,
             )
         )
         await conn.execute(
@@ -1058,9 +1032,7 @@ async def test_writes_subplans_probe_the_key_after_the_tables_grow_unanalysed(
                 "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE read_page ('t', '', {})"
             ).format(sql.Literal(limit))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
     read = rows_read(plan, "checkpoint_writes") + _join_filter_removed(plan)
 
     # each checkpoint's own writes and its parent's
@@ -1092,15 +1064,11 @@ def _record_reads(
 async def _three_step_thread(saver: AsyncOpenPostgresCheckpointer) -> list[Any]:
     """Thread ``t``: a ~2.5 KB list, then two appends that patch against it."""
     items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(100)]
-    last: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+    last: Any = T_CONFIG
     values: list[Any] = []
     for step in range(1, 4):
         value = [*items, *(f"appended-{j}" for j in range(step - 1))]
-        cp = empty_checkpoint()
-        cp["id"] = f"000{step}"
-        cp["channel_values"] = {"m": value}
-        cp["channel_versions"] = {"m": f"0{step}"}
-        last = await saver.aput(last, cp, {}, {"m": f"0{step}"})
+        last = await put_on_empty(saver, last, f"000{step}", {"m": value}, f"0{step}")
         values.append(value)
     return values
 
@@ -1116,25 +1084,9 @@ async def test_warm_get_tuple_by_checkpoint_id_skips_cached_bases_and_reads_back
         assert cached is not None
         assert cached.version == "01"
         sent = _record_reads(saver, monkeypatch)
-        warm = await saver.aget_tuple(
-            {
-                "configurable": {
-                    "thread_id": "t",
-                    "checkpoint_ns": "",
-                    "checkpoint_id": "0002",
-                }
-            }
-        )
+        warm = await saver.aget_tuple(config("t", "0002"))
     async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as fresh:
-        cold = await fresh.aget_tuple(
-            {
-                "configurable": {
-                    "thread_id": "t",
-                    "checkpoint_ns": "",
-                    "checkpoint_id": "0002",
-                }
-            }
-        )
+        cold = await fresh.aget_tuple(config("t", "0002"))
 
     assert sent == ["GET_BY_ID_SKIP_SQL"]
     assert warm is not None
@@ -1164,9 +1116,7 @@ async def test_stale_base_recovery_on_a_thread_deleted_meanwhile_returns_none(
                 await other.adelete_thread("t")
 
         sent = _record_reads(saver, monkeypatch, delete_elsewhere)
-        got = await saver.aget_tuple(
-            {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-        )
+        got = await saver.aget_tuple(T_CONFIG)
 
     assert sent == ["GET_LATEST_SKIP_SQL", "GET_LATEST_SQL"]
     assert got is None
@@ -1187,31 +1137,19 @@ async def test_latest_read_keeps_a_generic_plan(
         db, max_size=1, full_copies_only=full_copies_only
     ) as saver:
         items = [f"turn-{i:04d}-payload-{i * 7919}" for i in range(100)]
-        last: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        last: Any = T_CONFIG
         for step in range(1, 101):
-            cp = empty_checkpoint()
-            cp["id"] = f"{step:04d}"
-            cp["channel_values"] = {
-                "m": [*items, *(f"appended-{j}" for j in range(step))]
-            }
-            cp["channel_versions"] = {"m": f"{step:04d}"}
-            last = await saver.aput(last, cp, {}, {"m": f"{step:04d}"})
+            value = [*items, *(f"appended-{j}" for j in range(step))]
+            last = await put_on_empty(
+                saver, last, f"{step:04d}", {"m": value}, f"{step:04d}"
+            )
         async with await AsyncConnection.connect(db, autocommit=True) as other:
             await other.execute("VACUUM ANALYZE")
         sent = _record_reads(saver, monkeypatch)
         for _ in range(reads):
-            await saver.aget_tuple(
-                {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
-            )
+            await saver.aget_tuple(T_CONFIG)
         async with saver.pool.connection() as conn:
-            cur = await conn.execute(
-                """
-                SELECT generic_plans, custom_plans FROM pg_prepared_statements
-                WHERE statement LIKE '%%page AS MATERIALIZED%%'
-                  AND statement NOT LIKE '%%pg_prepared_statements%%'
-                """
-            )
-            plans = await cur.fetchall()
+            plans = await _plan_counts(conn, "%page AS MATERIALIZED%")
 
     assert set(sent) == {statement}
     assert plans == [(reads - 5, 5)]
@@ -1239,23 +1177,12 @@ async def test_a_put_keeps_a_generic_plan(
             )
             if analysed:
                 await conn.execute("ANALYZE")
-        last: Any = {"configurable": {"thread_id": "t", "checkpoint_ns": ""}}
+        last: Any = T_CONFIG
         for step in range(1, puts + 1):
-            versions: Any = {f"m{c}": f"{step:04d}" for c in range(channels)}
-            cp = empty_checkpoint()
-            cp["id"] = f"{step:04d}"
-            cp["channel_values"] = {c: [*items, f"appended-{step}"] for c in versions}
-            cp["channel_versions"] = versions
-            last = await saver.aput(last, cp, {}, versions)
+            values = {f"m{c}": [*items, f"appended-{step}"] for c in range(channels)}
+            last = await put_on_empty(saver, last, f"{step:04d}", values, f"{step:04d}")
         async with saver.pool.connection() as conn:
-            cur = await conn.execute(
-                """
-                SELECT generic_plans, custom_plans FROM pg_prepared_statements
-                WHERE statement LIKE '%%INSERT INTO opc_blob_patch%%'
-                  AND statement NOT LIKE '%%pg_prepared_statements%%'
-                """
-            )
-            plans = await cur.fetchall()
+            plans = await _plan_counts(conn, "%INSERT INTO opc_blob_patch%")
         patches = saver.stats().patch_writes
 
     assert patches == ((puts - 1) * channels if patched else 0)
@@ -1387,11 +1314,10 @@ async def test_picking_idle_threads_by_metadata_probes_each_threads_latest_check
         cur = await conn.execute(
             sql.SQL("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) {}").format(execute)
         )
-        row = await cur.fetchone()
-    assert row is not None
+        plan = await plan_of(cur)
 
     assert len(rows) == found
-    assert rows_read(row[0][0]["Plan"], "checkpoints") <= most_read
+    assert rows_read(plan, "checkpoints") <= most_read
 
 
 @pytest.mark.parametrize("mode", ["force_generic_plan", "force_custom_plan"])
@@ -1437,9 +1363,7 @@ async def test_a_delta_history_reads_its_chain_once_after_the_tables_grow_unanal
                    EXECUTE history ('t', '', {}, ARRAY['m'])"""
             ).format(sql.Literal(f"{target:06d}"))
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
 
     # nothing seeds `m`, so the walk goes to the root
     assert plan["Actual Rows"] == (target - 1) * (_WRITES - 1)
@@ -1511,9 +1435,7 @@ async def test_a_delta_history_keeps_no_inline_value_while_it_walks(db: str) -> 
                 "channels": ["m"],
             },
         )
-        row = await cur.fetchone()
-    assert row is not None
-    plan = row[0][0]["Plan"]
+        plan = await plan_of(cur)
 
     assert plan["Actual Rows"] == 255 * (_WRITES - 1)
     assert plan["Temp Written Blocks"] == 0
