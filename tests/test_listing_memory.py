@@ -25,6 +25,9 @@ class _Loaded:
 
     config = _CONFIG  # where the next page starts
 
+    def __getitem__(self, column: int) -> int | None:
+        return 1 if column == 0 else None  # a checkpoint's row, without pending writes
+
 
 @pytest.mark.usefixtures("no_collector")
 @pytest.mark.parametrize("sync", [False, True], ids=["alist", "list"])

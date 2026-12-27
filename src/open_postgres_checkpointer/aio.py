@@ -72,9 +72,10 @@ Rules a change must keep
    retried one stores the same rows again.
 4. No lock in the saver: LangGraph sends one run's puts in order, and two runs on one thread
    meet the fence inside the database.
-5. Serializing, compressing, patching and decoding run on the saver's one codec thread
-   (``_on_codec_thread``, and ``_ListedPages`` for ``alist``), never on the event loop. Two
-   exceptions:
+5. Serializing, compressing, patching and decoding run on the saver's codec thread
+   (``_on_codec_thread``, and ``_ListedPages`` for ``alist``), never on the event loop. Large
+   conversations have a second one, so that the others do not wait for them (ADR-0101): the
+   base cache and the counters are the event loop's alone. Two exceptions:
    ``aput_writes`` serializes on the event loop and compresses there
    too when its writes total at most ``_INLINE_WRITES_BYTES`` (ADR-0049), and a delta
    history decompresses up to that many bytes of small writes there before the codec
@@ -98,7 +99,7 @@ import sys
 import time
 import uuid
 import warnings
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from contextvars import Context, copy_context
@@ -195,7 +196,14 @@ _checkpoint_key = itemgetter("checkpoint_ns", "checkpoint_id")
 # Rows read per `alist` round trip; also bounds the values one page holds in memory.
 _LIST_PAGE_SIZE = 100
 
-# How long `alist` decodes on the codec thread before it lets the saver's waiting puts and
+# A conversation goes to the codec thread for large ones from this many serialized bytes in one
+# save or read: some milliseconds of work, where a small one takes a fraction of one.
+_LARGE_BYTES: Final = 1024 * 1024
+# How many large conversations a saver remembers. The next save of a forgotten one runs beside
+# the small ones once.
+_LARGE_HELD: Final = 1024
+
+# How long `alist` decodes on a codec thread before it lets the saver's waiting puts and
 # reads go first. One checkpoint always loads whole, as it does for `aget_tuple`. Not
 # `asyncio.to_thread`: `def` nodes waiting for a synchronous `list` hold its threads, and
 # enough of them would leave none to decode on.
@@ -312,9 +320,9 @@ class SaverStats:
     [`stats()`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.stats].
 
     The counters are plain in-process integers, never reset, and shared with every
-    ``with_allowlist`` clone. Each has one writer thread, so no count is lost, but they
-    are read one by one without a lock: a snapshot taken while calls run is not atomic,
-    so two counters may disagree by the calls in flight.
+    ``with_allowlist`` clone. Only the event loop's thread writes them, so no count is
+    lost, but they are read one by one without a lock: a snapshot taken while calls run is
+    not atomic, so two counters may disagree by the calls in flight.
     """
 
     base_cache_hits: int
@@ -343,8 +351,8 @@ class SaverStats:
 def _refused_at_exit(executor: ThreadPoolExecutor, error: RuntimeError) -> bool:
     """Whether ``executor`` refused a job because Python has ended its threads, which it does as
     soon as the main thread is done: before ``atexit`` hooks, and before threads that go on
-    longer. The caller then does the job itself. The codec thread has done its last one when
-    this returns, so still only one thread at a time touches what is the codec thread's."""
+    longer. The caller then does the job itself. The thread of ``executor`` has done its last
+    one when this returns, so still only one thread at a time touches what is that thread's."""
     if "cannot schedule new futures" not in str(error):
         return False  # no thread could be started: a later call may get one
     executor.shutdown(wait=True)
@@ -358,7 +366,7 @@ class _ListedPage(NamedTuple):
 
 
 class _ListedPages:
-    """Decodes `alist`'s pages on the codec thread, a step of `_LIST_STEP_SECONDS` at a time.
+    """Decodes `alist`'s pages on a codec thread, a step of `_LIST_STEP_SECONDS` at a time.
 
     The next step queues behind the puts and reads that wait. Pages go one after the other:
     if several took turns, each would hold its half-decoded values in memory meanwhile. Only
@@ -432,27 +440,69 @@ class _ListedPages:
         return False
 
 
+class _Lane:
+    """A codec thread, which starts at its first job, and the listings it decodes."""
+
+    def __init__(self, name: str) -> None:
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+        self.listed_pages = _ListedPages(self.executor)
+
+
 @dataclass(slots=True)
 class _CodecState:
     """Mutable state shared across a saver and its ``with_allowlist()`` shallow clones.
 
     Sharing this box ensures closing the owning saver, turning patching off after
     ``rehydrate``, and confirming migration heads stay consistent across the owner and
-    every clone, while closing a clone never stops the owning saver's thread. It also holds
-    the counters ``stats()`` reports beside the base cache's, each written by one thread
-    only (named per field), so none needs a lock.
+    every clone, while closing a clone never stops the owning saver's threads. It also holds
+    the counters ``stats()`` reports beside the base cache's, which only the event loop
+    writes, so none needs a lock.
     """
 
-    executor: ThreadPoolExecutor
-    listed_pages: _ListedPages
+    lane: _Lane = field(default_factory=lambda: _Lane("opc-codec"))
+    large_lane: _Lane = field(default_factory=lambda: _Lane("opc-codec-large"))
+    #: The ``(thread_id, checkpoint_ns)`` of the large conversations, the latest last. A save
+    #: does not know how much it will serialize, but the one before it, or the read, did.
+    large: OrderedDict[tuple[str, str], None] = field(default_factory=OrderedDict)
     closed: bool = False
     patching_off: bool = False
     migrations_checked: bool = False
-    wire_skip_hits: int = 0  # the codec thread
-    patch_writes: int = 0  # the event loop, as are the rest
+    wire_skip_hits: int = 0
+    patch_writes: int = 0
     full_copy_writes: int = 0
     thread_conflicts: int = 0
     fk_retries: int = 0
+
+    def note_large(self, scope: tuple[str, str]) -> None:
+        self.large[scope] = None
+        self.large.move_to_end(scope)
+        if len(self.large) > _LARGE_HELD:
+            self.large.popitem(last=False)
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        for lane in (self.lane, self.large_lane):
+            lane.executor.shutdown(wait=wait)
+
+
+def _value_sizes(
+    rows: Sequence[tuple[Any, ...]], held: Mapping[str, _patch.Base]
+) -> Iterator[int]:
+    """The serialized size of each value and pending write in a page's rows (`_load_page`).
+    ``held`` has the bases, by channel, that the read left in the database."""
+    for r in rows:
+        if r[0] is not None:
+            for write in r[9] or ():
+                yield _patch.raw_len(write[2].decode(), write[3])
+        elif r[14] is not None:
+            yield _patch.raw_len(r[13], r[14])
+        elif _came_without_bytes(r):
+            yield held[r[11]].raw_len
+
+
+def _came_without_bytes(row: tuple[Any, ...]) -> bool:
+    """Whether ``row`` of a page is a full copy that the read left in the database, since the
+    saver holds it. An ``empty`` value has no bytes."""
+    return row[0] is None and row[14] is None and row[13] != "empty"
 
 
 def _json_copy(value: Any) -> Any:
@@ -626,31 +676,30 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             base_cache_bytes, min_base_bytes=self.patch_config.min_base_bytes
         )
 
-        # Shared mutable state across this saver and with_allowlist() clones: the single
-        # codec thread (keeps zstd off the event loop and in one malloc arena), closed
+        # Shared mutable state across this saver and with_allowlist() clones: the codec
+        # threads (they keep zstd off the event loop and in one malloc arena each), closed
         # flag, patching-off switch, and whether migration ledgers were confirmed current.
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-codec")
-        self._codec_state = _CodecState(executor, _ListedPages(executor))
-        # Set on a with_allowlist() clone: the saver that owns the codec thread, kept alive
-        # as long as the clone is, because its __del__ shuts that thread.
+        self._codec_state = _CodecState()
+        # Set on a with_allowlist() clone: the saver that owns the codec threads, kept alive
+        # as long as the clone is, because its __del__ shuts them down.
         self._owner: AsyncOpenPostgresCheckpointer | None = None
         _savers.add(self)
 
     def __del__(self) -> None:
-        # no _owner: __init__ failed before it made the codec thread
+        # no _owner: __init__ failed before it made the codec state
         if getattr(self, "_owner", self) is None and not self._codec_state.closed:
             msg = (
                 f"unclosed {type(self).__name__}; use 'async with' or call "
-                "'await saver.aclose()' to shut down its codec worker thread"
+                "'await saver.aclose()' to shut down its codec worker threads"
             )
             warnings.warn(msg, ResourceWarning, stacklevel=2, source=self)
-            self._codec_state.executor.shutdown(wait=False)
+            self._codec_state.shutdown(wait=False)
 
     def with_allowlist(
         self, extra_allowlist: Collection[tuple[str, ...]]
     ) -> BaseCheckpointSaver[str]:
         """Clone with a stricter msgpack allowlist; the clone shares this saver's codec
-        thread without owning its shutdown, and keeps the owning saver alive."""
+        threads without owning their shutdown, and keeps the owning saver alive."""
         clone = super().with_allowlist(extra_allowlist)
         if clone is not self:
             cast("AsyncOpenPostgresCheckpointer", clone)._owner = self._owner or self
@@ -684,7 +733,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Shut down this saver's codec thread and release its cached bases.
+        """Shut down this saver's codec threads and release its cached bases.
 
         Marks the saver closed immediately and drains already-queued codec jobs instead of
         cancelling them: finish active runs before closing. Any later call, and any
@@ -701,20 +750,20 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             return
         self._codec_state.closed = True
         self._base_cache.clear()
-        executor = self._codec_state.executor
+        shutdown = self._codec_state.shutdown
         # Not the default executor: synchronous calls that wait for this loop can hold all of
         # its threads.
         closer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opc-close")
         try:
             # Drain queued jobs instead of cancelling them: cancelling a future turns it
             # into a bare CancelledError on callers (e.g. a TaskGroup or LangGraph).
-            await asyncio.get_running_loop().run_in_executor(closer, executor.shutdown)
+            await asyncio.get_running_loop().run_in_executor(closer, shutdown)
         except RuntimeError:
             # No thread can be started to wait on: the interpreter is exiting (an atexit
-            # hook) and has already joined the codec thread.
-            executor.shutdown(wait=False)
+            # hook) and has already joined the codec threads.
+            shutdown(wait=False)
         except BaseException:
-            executor.shutdown(wait=False)
+            shutdown(wait=False)
             raise
         finally:
             closer.shutdown(wait=False)
@@ -735,7 +784,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         conn_kwargs: Mapping[str, Any] | None = None,
     ) -> AsyncGenerator[Self]:
         """A saver on its own pool of autocommit connections to ``conn_string``; the pool
-        and the saver's codec thread close on exit.
+        and the saver's codec threads close on exit.
 
         ``min_size`` and ``max_size`` size the pool (defaulting to a fixed pool of 4, or
         ``min(4, max_size)`` when only ``max_size < 4`` is given). ``pool_kwargs`` are
@@ -828,16 +877,21 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         _patch.refuse_reserved_type(typ)
         return typ, bytes(raw)  # no copy when it is `bytes` already
 
-    async def _on_codec_thread(self, fn: Callable[[], _T]) -> _T:
-        """Run ``fn`` on the saver's codec thread, with the caller's context variables, and
-        return its result. A serializer may read them: a cipher its tenant's key, say."""
-        # After from_conn_string exits, the pool and codec thread are shut down: raise
+    async def _on_codec_thread(
+        self, fn: Callable[[], _T], *, large: bool = False
+    ) -> _T:
+        """Run ``fn`` on the saver's codec thread, or on the one for large conversations, with
+        the caller's context variables, and return its result. A serializer may read them: a
+        cipher its tenant's key, say."""
+        # After from_conn_string exits, the pool and codec threads are shut down: raise
         # PoolClosed, as a database call would, before checking saver-closed.
         self._check_open(check_pool=True)
-        return await self._codec_job(fn)
+        return await self._codec_job(fn, large=large)
 
-    def _codec_job(self, fn: Callable[[], _T]) -> asyncio.Future[_T]:
-        loop, executor = asyncio.get_running_loop(), self._codec_state.executor
+    def _codec_job(self, fn: Callable[[], _T], *, large: bool) -> asyncio.Future[_T]:
+        state = self._codec_state
+        executor = (state.large_lane if large else state.lane).executor
+        loop = asyncio.get_running_loop()
         try:
             return loop.run_in_executor(
                 executor, copy_context().run, partial(without_stop_iteration, fn)
@@ -1023,8 +1077,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         cached_bases: dict[str, _patch.Base] = {}
 
         if changed:
-            # Snapshot held bases on the event loop before entering the codec thread
+            # Snapshot held bases on the event loop before entering a codec thread
             # (BaseCache is event-loop-only).
+            scope = (thread_id, checkpoint_ns)
             full_copies = self._full_copies
             patch_config = self.patch_config
             if not full_copies:
@@ -1077,8 +1132,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 return vals, done, missing_limits, built_bases
 
             values, done, missing_limits, ready_bases = await self._on_codec_thread(
-                dump_and_encode
+                dump_and_encode, large=scope in self._codec_state.large
             )
+            if sum(len(v.raw) for v in values) >= _LARGE_BYTES:
+                self._codec_state.note_large(scope)
 
             # Cold-cache miss: fetch missing parent bases, then decode them and encode the
             # waiting channels together in one second codec hop (two hops total, not three).
@@ -1259,7 +1316,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             done, built_bases = self._encode_values(missing_values, fetched)
             return fetched, done, built_bases
 
-        fetched, done, built_bases = await self._on_codec_thread(decode_and_encode)
+        fetched, done, built_bases = await self._on_codec_thread(
+            decode_and_encode,
+            large=(thread_id, checkpoint_ns) in self._codec_state.large,
+        )
         # Committed parent rows: holding them in the base cache before this put commits is
         # safe.
         if self._can_cache:
@@ -1299,7 +1359,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         same[r["channel"]] = kept
             return same
 
-        same = await self._on_codec_thread(rewritten)
+        large = sum(len(v.raw) for v, _ in encoded) >= _LARGE_BYTES
+        same = await self._on_codec_thread(rewritten, large=large)
         if same and len(same) == len(bases):
             with suppress(ForeignKeyViolation, NotNullViolation):  # changed once more
                 stored, xid = await self._store(params, encoded, same)
@@ -1312,7 +1373,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 return stored, xid, ready_bases
         values = [v for v, _ in encoded]
         done, ready_bases = await self._on_codec_thread(
-            lambda: self._encode_values(values, {})
+            lambda: self._encode_values(values, {}), large=large
         )
         stored, xid = await self._store(
             params, [(v, done[v.channel]) for v in values], {}
@@ -1451,12 +1512,15 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 for t, raw in dumped
             ]
 
+        size = sum(len(raw) for _, raw in dumped)
         if self._full_copies:
             encoded = plain()
-        elif sum(len(raw) for _, raw in dumped) <= _INLINE_WRITES_BYTES:
+        elif size <= _INLINE_WRITES_BYTES:
             encoded = compressed()
         else:
-            encoded = await self._on_codec_thread(compressed)
+            encoded = await self._on_codec_thread(
+                compressed, large=size >= _LARGE_BYTES
+            )
         configurable = config.get("configurable", {})
         thread_id: str = configurable["thread_id"]
         token = _head_token(configurable, thread_id)
@@ -2177,13 +2241,19 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         if channel in cached_bases:
                             self._base_cache.get((thread_id, checkpoint_ns, channel))
                     break
+        large = sum(_value_sizes(rows, cached_bases)) >= _LARGE_BYTES
+        if large:
+            self._codec_state.note_large((thread_id, checkpoint_ns))
+        else:
+            self._codec_state.large.pop((thread_id, checkpoint_ns), None)
         try:
             tuples, primed = await self._on_codec_thread(
                 lambda: self._load_page(
                     rows,
                     prime_bound=prime_bound,
                     cached_bases=cached_bases,
-                )
+                ),
+                large=large,
             )
         except _patch.StaleCachedBaseError:
             # A cached base is not the stored row (stale cache entry); drop this scope's
@@ -2209,7 +2279,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                             primed[i] = (key, replace(kept, text=base.text))
                 return tuples, primed
 
-            tuples, primed = await self._on_codec_thread(reload)
+            tuples, primed = await self._on_codec_thread(reload, large=large)
+        else:
+            self._codec_state.wire_skip_hits += sum(map(_came_without_bytes, rows))
         if not tuples:
             return None
         # checked again: another task may have turned patching off or closed the saver
@@ -2270,9 +2342,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 return []
             self._check_open(check_pool=True)
             page = self._iter_page(rows)
-            return await asyncio.wrap_future(
-                self._codec_state.listed_pages.decode(page)
-            )
+            # One checkpoint always loads whole, so it counts how large one value is.
+            large = max(_value_sizes(rows, {}), default=0) >= _LARGE_BYTES
+            state = self._codec_state
+            lane = state.large_lane if large else state.lane
+            return await asyncio.wrap_future(lane.listed_pages.decode(page))
 
         def cursor(last_tuple: CheckpointTuple) -> dict[str, Any]:
             """The params of `_sql.AFTER`: the key of the last tuple yielded."""
@@ -2384,7 +2458,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
         Raises ``StaleCachedBaseError`` when one of ``cached_bases`` is not the stored row.
         """
-        checkpoint_rows, stored, xids, skipped = self._index_page(
+        checkpoint_rows, stored, xids = self._index_page(
             rows, prime_bound=prime_bound, cached_bases=cached_bases
         )
         texts: dict[str, str] = {}
@@ -2422,16 +2496,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 ) is not None:
                     base = replace(base, xid=xids[base_key], text=text)
                     primed.append(((t_id, ns, channel), base))
-        # Only aget_tuple passes cached_bases, always on the codec thread: ext calls this on
-        # other threads, so the guard keeps the counter's one writer. Reached only when no
-        # skipped base turned out stale.
-        if cached_bases:
-            self._codec_state.wire_skip_hits += skipped
         return tuples, primed
 
     def _iter_page(self, rows: Sequence[tuple[Any, ...]]) -> Iterator[CheckpointTuple]:
         """`_load_page`'s tuples, each decoded when it is asked for."""
-        checkpoint_rows, stored, _, _ = self._index_page(rows)
+        checkpoint_rows, stored, _ = self._index_page(rows)
         for row in checkpoint_rows:
             yield self._load_tuple(row, stored)
 
@@ -2441,10 +2510,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         *,
         prime_bound: int | None = None,
         cached_bases: Mapping[str, _patch.Base] | None = None,
-    ) -> tuple[list[tuple[Any, ...]], _patch.Stored, dict[_patch.Key, str], int]:
+    ) -> tuple[list[tuple[Any, ...]], _patch.Stored, dict[_patch.Key, str]]:
         """`_load_page`'s first part, which decodes nothing: the page's checkpoint rows in
-        the statement's order, its stored values, their rows' ``xmin``, and how many full
-        copies came without bytes."""
+        the statement's order, its stored values, and their rows' ``xmin``."""
         value_rows: dict[_patch.Key, _patch.Encoded] = {}
         xids: dict[_patch.Key, str] = {}
         skipped_bases: set[_patch.Key] = set()
@@ -2453,11 +2521,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             if r[0] is None:
                 key = (r[1], r[2], r[11], r[12])
                 row_typ: str = r[13]
-                row_blob: bytes | None = r[14]
-                if row_blob is None and row_typ != "empty":
+                if _came_without_bytes(r):
                     skipped_bases.add(key)
-                    row_blob = b""
-                value_rows[key] = _patch.Encoded(row_typ, row_blob or b"", r[15])
+                value_rows[key] = _patch.Encoded(row_typ, r[14] or b"", r[15])
                 xids[key] = r[16]
             else:
                 checkpoint_rows.append(r)
@@ -2501,7 +2567,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             cached_bases=stored_cached_bases,
             skipped_bases=skipped_bases,
         )
-        return checkpoint_rows, stored, xids, len(skipped_bases)
+        return checkpoint_rows, stored, xids
 
     def _load_tuple(
         self,
@@ -2665,8 +2731,15 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             },
         )
         _inflate_small_writes(rows)
+        size = sum(
+            _patch.raw_len(row[typ], row[blob])
+            for row in rows
+            for typ, blob in (("type", "blob"), ("base_type", "base_blob"))
+            if row[blob] is not None
+        )
         return await self._on_codec_thread(
-            lambda: self._load_delta_history(thread_id, checkpoint_ns, channels, rows)
+            lambda: self._load_delta_history(thread_id, checkpoint_ns, channels, rows),
+            large=size >= _LARGE_BYTES,
         )
 
     def _load_delta_history(
@@ -2763,7 +2836,7 @@ _savers: Final[WeakSet[AsyncOpenPostgresCheckpointer]] = WeakSet()
 
 
 def _after_fork_in_child() -> None:
-    """Refuse the savers whose pool is open in the parent, or whose codec thread ran there
+    """Refuse the savers whose pool is open in the parent, or whose codec threads ran there
     (ADR-0097).
 
     On one connection each process could read the other's rows, and what waits for a thread
@@ -2776,9 +2849,12 @@ def _after_fork_in_child() -> None:
             isinstance(pool, AsyncNullConnectionPool)
             and not pool.get_stats()["pool_size"]
         )
-        codec_threads = saver._codec_state.executor._threads  # pyright: ignore[reportPrivateUsage]
+        state = saver._codec_state  # pyright: ignore[reportPrivateUsage]
+        codec_threads = any(
+            lane.executor._threads for lane in (state.lane, state.large_lane)
+        )
         saver._saver_loop.forked(  # pyright: ignore[reportPrivateUsage]
-            refuse=not shares_nothing or bool(codec_threads)
+            refuse=not shares_nothing or codec_threads
         )
 
 

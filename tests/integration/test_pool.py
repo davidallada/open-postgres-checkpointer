@@ -189,6 +189,7 @@ def test_a_forked_child_can_use_a_saver_that_shares_no_connection(
     ("parent", "connections"),
     [
         ("codec thread runs", 0),
+        ("codec thread for large ones runs", 0),
         ("pool is open and empty", 0),
         ("null pool runs a statement", 1),
     ],
@@ -213,6 +214,8 @@ async def test_a_forked_child_is_refused_a_saver_it_cannot_use(
     async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
         if parent == "codec thread runs":
             await put_checkpoint(saver, config("t"), "01", ["x" * 5000])
+        elif parent == "codec thread for large ones runs":
+            await saver._on_codec_thread(int, large=True)
         async with pool.connection() if connections else nullcontext():
             assert pool.get_stats()["pool_size"] == connections
             assert exit_code_in_fork(lambda: asyncio.run(in_child())) == 0

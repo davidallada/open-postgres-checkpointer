@@ -282,7 +282,8 @@ async def aget_channel_values(
         [thread_id],
         configurable.get("checkpoint_ns", ""),
         unique,
-        saver._on_codec_thread,  # pyright: ignore[reportPrivateUsage]
+        # beside the puts and reads of small conversations, whatever its own size
+        partial(saver._on_codec_thread, large=True),  # pyright: ignore[reportPrivateUsage]
     )
     return by_thread.get(thread_id, {})
 

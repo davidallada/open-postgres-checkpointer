@@ -72,16 +72,16 @@ pytestmark = pytest.mark.integration
 def codec_hops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Callable[[AsyncOpenPostgresCheckpointer], list[Any]]:
-    """Spies on a saver's hops to its codec thread: returns the list each hop's job is
+    """Spies on a saver's hops to its codec threads: returns the list each hop's job is
     appended to."""
 
     def spy(saver: AsyncOpenPostgresCheckpointer) -> list[Any]:
         hops: list[Any] = []
         real = saver._on_codec_thread
 
-        async def record(fn: Any) -> Any:
+        async def record(fn: Any, *, large: bool) -> Any:
             hops.append(fn)
-            return await real(fn)
+            return await real(fn, large=large)
 
         monkeypatch.setattr(saver, "_on_codec_thread", record)
         return hops
@@ -514,8 +514,8 @@ async def test_a_put_fetches_no_base_once_patching_was_turned_off_while_it_encod
     async with counted_saver(db) as (saver, statements):
         real = saver._on_codec_thread
 
-        async def turned_off_meanwhile(fn: Any) -> Any:
-            result = await real(fn)
+        async def turned_off_meanwhile(fn: Any, *, large: bool) -> Any:
+            result = await real(fn, large=large)
             saver._turn_patching_off()
             return result
 
@@ -600,7 +600,8 @@ async def slow(db: str) -> AsyncGenerator[_SlowListing]:
 async def test_a_read_gets_in_between_the_checkpoints_of_a_listing(
     slow: _SlowListing,
 ) -> None:
-    """Both decode on the saver's one codec thread, and a page holds up to 100 checkpoints."""
+    """Both decode on the saver's codec thread for small conversations, and a page holds up to
+    100 checkpoints."""
     listing = asyncio.create_task(slow.count("a"))
     await slow.begun()
     assert await slow.saver.aget_tuple(config("b")) is not None

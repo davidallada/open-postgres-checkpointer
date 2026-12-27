@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import sys
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
@@ -242,6 +243,15 @@ def full_len(typ: str, blob: bytes) -> int:
     """The serde's byte count for a stored full copy, read without decompressing it."""
     if typ.startswith(FULL_PREFIX):
         return frame_len(blob)
+    return len(blob)
+
+
+def raw_len(typ: str, blob: bytes) -> int:
+    """The serde's byte count for a stored value, also a patch, read without decompressing it;
+    of a damaged one its stored size."""
+    if typ.startswith(OUR_PREFIX):
+        with suppress(PatchError):
+            return frame_len(blob)
     return len(blob)
 
 
