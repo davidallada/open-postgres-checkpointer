@@ -273,6 +273,49 @@ migration ledgers and which schema the tables are in. The exception is a `search
 upstream's tables in one schema and ours in a later one
 ([Which schema `setup()` uses](#which-schema-setup-uses)).
 
+### On a connection you hold
+
+`saver.on_connection(conn)` gives a saver whose calls run on your connection, for as long as the block lasts. It shares
+the first saver's threads and base cache, so making one for each request or run costs next to nothing.
+
+**To change a thread and your own rows in one transaction:**
+
+```python
+async with app_pool.connection() as conn, saver.on_connection(conn) as mine:
+    async with conn.transaction():
+        await conn.execute("DELETE FROM chats WHERE id = %s", (chat_id,))
+        await mine.adelete_thread(chat_id)
+```
+
+Both are gone after the commit, or neither. `acopy_thread`, `ext.afork_thread`, `aprune(strategy="delete")`, saves and
+`graph.aupdate_state` work the same way. With SQLAlchemy, take psycopg's connection from the session's:
+`(await (await session.connection()).get_raw_connection()).driver_connection`.
+
+**To run a graph on one connection**, such as the one that holds your lock for the conversation, compile the graph with
+that saver:
+
+```python
+async with app_pool.connection() as conn, saver.on_connection(conn) as mine:
+    graph = builder.compile(checkpointer=mine)
+    result = await graph.ainvoke(inputs, config)
+```
+
+What to know ([ADR-0102](adr/0102-a-saver-on-a-connection-the-caller-holds.md)):
+
+- In your transaction a save stores whole values, compressed, and no patches. Do not put whole runs into one: they take
+  more disk, and other saves to the thread wait until it ends.
+- Saves, deletes, copies and forks need READ COMMITTED there, Postgres's default. `setup`, the sweeps, the other prune
+  strategies and most of `ext` need transactions of their own and are refused, with nothing done.
+- A connection that is not in autocommit mode is always in a transaction: commit it yourself. One in pipeline mode
+  counts as in one too. Without a real transaction there, a delete, copy or fork commits by itself, and with it what
+  the pipeline was sent before.
+- `ext.aexport_thread_stream` and `ext.aarchive_expired` need a saver with a pool, in a transaction or not.
+- Do not use the connection for anything else while one of the saver's calls runs on it, and lend it to one saver at a
+  time.
+- **The nodes of a graph that runs on it need another connection for their own statements.** LangGraph saves in the
+  background while they run. A save that becomes part of a node's transaction is gone when that rolls back.
+- Use it on the event loop that the first saver runs on. The sync saver has no such method.
+
 ### Close a sync stream you stop reading
 
 Closing a `graph.stream()` waits for its running nodes and checkpoint writes. When a client

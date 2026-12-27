@@ -10,13 +10,21 @@ import time
 from contextlib import asynccontextmanager, nullcontext, suppress
 from typing import TYPE_CHECKING, Any, Final, TypeVar
 
-from psycopg import AsyncConnection, AsyncPipeline, IsolationLevel, capabilities, pq
+from psycopg import (
+    AsyncConnection,
+    AsyncPipeline,
+    IsolationLevel,
+    OperationalError,
+    capabilities,
+    pq,
+)
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import ProgrammingError
-from psycopg.pq import TransactionStatus
-from psycopg_pool import AsyncConnectionPool
+from psycopg.pq import PipelineStatus, TransactionStatus
+from psycopg.rows import tuple_row
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from open_postgres_checkpointer._errors import PoolConfigError
+from open_postgres_checkpointer._errors import CheckpointerError, PoolConfigError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
@@ -149,6 +157,106 @@ def require_autocommit(conn: AsyncConnection[Any]) -> None:
         raise PoolConfigError(msg)
 
 
+def _has_transaction(conn: AsyncConnection[Any]) -> bool:
+    """Whether what ``conn`` is sent now commits with a transaction its owner ends. Outside
+    autocommit mode the next statement starts one, and what a pipeline is sent commits at its
+    next sync, though the connection shows no transaction until then."""
+    return (
+        not conn.autocommit
+        or conn.info.transaction_status != TransactionStatus.IDLE
+        or conn.pgconn.pipeline_status != PipelineStatus.OFF
+    )
+
+
+class HeldConnection:
+    """The connection a caller lends a saver (``on_connection()``), in the place of a pool.
+
+    The saver's calls take it one after the other, as from a pool of one connection. It can be
+    in the caller's transaction, which only the calls that say so (``joins``) become part of
+    (ADR-0102). ``timeout`` is the longest a call waits for it, in seconds.
+    """
+
+    def __init__(self, conn: AsyncConnection[Any], timeout: float) -> None:
+        self.closed = False
+        self.timeout = timeout
+        self._conn = conn
+        self._lock = asyncio.Lock()
+        self._waiting = 0  # calls that wait for the connection
+        self.joined = 0  # how many statements were part of the caller's transaction
+        # What `in_transaction` was when the call that has the connection took it: that
+        # call's own statement or transaction shows on the connection too.
+        self._taken_in_transaction: bool | None = None
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether what a call stores now commits with the caller's transaction, or not."""
+        if self._taken_in_transaction is not None:
+            return self._taken_in_transaction
+        return _has_transaction(self._conn)
+
+    @asynccontextmanager
+    async def connection(
+        self, *, joins: bool = False
+    ) -> AsyncGenerator[AsyncConnection[Any]]:
+        """The connection, once the calls before have given it back."""
+        self._waiting += 1
+        try:
+            async with asyncio.timeout(self.timeout):
+                await self._lock.acquire()
+        except TimeoutError:
+            msg = (
+                f"another call of this saver has had the connection for {self.timeout} s: "
+                "calls on a connection you lent take turns"
+            )
+            raise PoolTimeout(msg) from None
+        finally:
+            self._waiting -= 1
+        try:
+            if self.closed:
+                raise CheckpointerError(GIVEN_BACK)
+            if self._conn.closed:
+                msg = "the connection this saver was given is closed, or was lost"
+                raise OperationalError(msg)
+            in_transaction = _has_transaction(self._conn)
+            if in_transaction and not joins:
+                msg = (
+                    "this operation needs transactions of its own, and the connection the "
+                    "saver was given has one open, or is in pipeline mode or not in autocommit "
+                    "mode. Nothing was done. Call it outside the transaction, or on a saver "
+                    "with a pool"
+                )
+                raise CheckpointerError(msg)
+            self._taken_in_transaction = in_transaction
+            try:
+                yield self._conn
+            finally:
+                # Asked now: the caller can have begun one since the call took the connection.
+                # A transaction of the call's own has ended, and one of theirs still shows,
+                # since a single statement's call waits for nothing after it.
+                if _has_transaction(self._conn):
+                    self.joined += 1
+                self._taken_in_transaction = None
+        finally:
+            self._lock.release()
+
+    def get_stats(self) -> dict[str, int]:
+        """What a sweep asks of a pool, to give a connection back that others wait for."""
+        return {"requests_waiting": self._waiting}
+
+    async def end(self) -> None:
+        """Refuse every later call, and wait for the one that has the connection."""
+        self.closed = True
+        async with self._lock:
+            pass
+
+
+#: Why a call after ``HeldConnection.end()`` is refused.
+GIVEN_BACK: Final = (
+    "the connection this saver was given has gone back to its owner: the `on_connection()` "
+    "block it came from has ended"
+)
+
+
 async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
     """Cancel ``sweep`` until it ends or ``_SWEEP_STOP_S`` has passed.
 
@@ -174,6 +282,21 @@ async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
         raise cancelled
 
 
+async def require_read_committed(conn: AsyncConnection[Any]) -> None:
+    """Raise ``CheckpointerError`` when the caller's transaction on ``conn`` is at another
+    isolation level, whose snapshot does not show what was committed since it began."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute("SELECT current_setting('transaction_isolation')")
+        found = await cur.fetchone()
+    if found is None or found[0] not in ("read committed", "read uncommitted"):
+        msg = (
+            "a saver on your connection writes only in a READ COMMITTED transaction: at any "
+            "other isolation level it does not see what was stored or deleted since the "
+            "transaction began. Nothing was done"
+        )
+        raise CheckpointerError(msg)
+
+
 @asynccontextmanager
 async def read_committed(
     conn: AsyncConnection[Any], *, force_rollback: bool = False
@@ -185,7 +308,17 @@ async def read_committed(
     A database or role can default to ``repeatable read``, where the delete would read the
     snapshot of the lock's statement. The level goes with ``BEGIN``, not in a statement of
     its own, and the connection, which can be from the application's pool, gets its own back.
+
+    In the caller's transaction (`HeldConnection`) it is a savepoint, and refused at any other
+    level: that is the caller's to choose. In a pipeline without one it is a transaction, whose
+    commit takes along what the pipeline was sent before.
     """
+    if _has_transaction(conn):
+        await require_read_committed(conn)
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        async with conn.transaction(force_rollback=force_rollback):
+            yield
+        return
     level = conn.isolation_level
     await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
     try:

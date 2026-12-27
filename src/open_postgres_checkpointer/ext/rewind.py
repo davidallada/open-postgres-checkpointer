@@ -149,7 +149,7 @@ async def arewind_thread(
             },
             prepare=False,
         )
-    saver._base_cache.drop_threads({thread_id})  # pyright: ignore[reportPrivateUsage]
+    saver._shared_cache.drop_threads({thread_id})  # pyright: ignore[reportPrivateUsage]
     gone = [(ns, i) for ns, i, deleted in rows if deleted]
     root = tuple(i for ns, i in gone if ns == "")
     return RewindReport(checkpoint_ids=root, subgraph_checkpoints=len(gone) - len(root))
