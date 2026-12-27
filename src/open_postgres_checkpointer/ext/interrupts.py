@@ -70,6 +70,13 @@ def _thread_fields(row: DictRow) -> dict[str, Any]:
     }
 
 
+def _interrupts(value: object) -> tuple[Any, ...]:
+    # LangGraph stores a list, and reads a single one too
+    if isinstance(value, Sequence):
+        return tuple(cast("Sequence[Any]", value))
+    return (value,)
+
+
 def _cursor(config: RunnableConfig) -> dict[str, Any]:
     """The `_core_sql.LIST_THREADS_AFTER` parameters that continue after ``config``."""
     given = config.get("configurable")
@@ -151,11 +158,7 @@ async def alist_interrupted_threads(
                 value: Any = saver.serde.loads_typed(
                     _patch.decode(typ.decode(), blob, None, "interrupt")
                 )
-                interrupts.extend(
-                    cast("Sequence[Any]", value)
-                    if isinstance(value, Sequence)
-                    else [value]
-                )
+                interrupts.extend(_interrupts(value))
             threads.append(
                 InterruptedThread(**_thread_fields(row), interrupts=tuple(interrupts))
             )

@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, LiteralString, cast
 
-from langgraph.checkpoint.base import writes_sort_key
 from langgraph.checkpoint.serde.types import ERROR, INTERRUPT, RESUME, TASKS
 
-from open_postgres_checkpointer import _patch, aio
+from open_postgres_checkpointer import aio
 from open_postgres_checkpointer._errors import without_stop_iteration
+from open_postgres_checkpointer.ext.interrupts import (
+    _interrupts,  # pyright: ignore[reportPrivateUsage]
+)
+from open_postgres_checkpointer.ext.reads import load_write, write_order
 from open_postgres_checkpointer.ext.timeline import CheckpointInfo, alist_checkpoints
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterator, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from psycopg.rows import DictRow
@@ -101,13 +103,6 @@ def _node(task_path: str) -> str | None:
     return task_path.removeprefix(_NODE_PATH).removesuffix(_HANDLER_SUFFIX)
 
 
-def _interrupts(value: object) -> tuple[Any, ...]:
-    # LangGraph stores a list, and reads a single one too
-    if isinstance(value, Sequence):
-        return tuple(cast("Sequence[Any]", value))
-    return (value,)
-
-
 def _is_exit_copy(task_id: str, step: object) -> bool:
     """Whether a write is one `durability="exit"` files under the checkpoint a run started
     from, to rebuild a `DeltaChannel`. LangGraph gives it a task ID that starts with the
@@ -122,12 +117,7 @@ def _tasks(
 ) -> tuple[StepTask, ...]:
     by_task: dict[str, list[DictRow]] = {}
     step = info.metadata.get("step")
-    for row in sorted(
-        rows,
-        key=lambda r: writes_sort_key(
-            task_path=r["task_path"], task_id=r["task_id"], idx=r["idx"]
-        ),
-    ):
+    for row in sorted(rows, key=write_order):
         if not _is_exit_copy(row["task_id"], step):
             by_task.setdefault(row["task_id"], []).append(row)
 
@@ -139,9 +129,7 @@ def _tasks(
         for row in task_rows:
             if row["blob"] is None:
                 continue
-            value = saver.serde.loads_typed(
-                _patch.decode(row["type"], row["blob"], None, "pending write")
-            )
+            value = load_write(saver, row)
             if row["channel"] == ERROR:
                 error = value
             elif row["channel"] == INTERRUPT:

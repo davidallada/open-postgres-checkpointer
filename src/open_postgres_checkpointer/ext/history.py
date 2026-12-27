@@ -8,15 +8,19 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
-from langgraph.checkpoint.base import get_checkpoint_id, writes_sort_key
+from langgraph.checkpoint.base import get_checkpoint_id
 from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
-from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer.ext import _sql as _ext_sql
-from open_postgres_checkpointer.ext.reads import read_with_held_bases, stored_values
+from open_postgres_checkpointer.ext.reads import (
+    load_write,
+    read_with_held_bases,
+    stored_values,
+    write_order,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
@@ -26,6 +30,7 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.types import ChannelProtocol
     from psycopg.rows import DictRow
 
+    from open_postgres_checkpointer import _patch
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
@@ -231,23 +236,9 @@ def _decode_channel_history(
             parent_cp_id: str = chain_rows[idx - 1]["checkpoint_id"]
             raw_writes = writes_by_cp.get(parent_cp_id)
             if raw_writes:
-                sorted_writes = sorted(
-                    raw_writes,
-                    key=lambda w: writes_sort_key(
-                        task_path=w["task_path"],
-                        task_id=w["task_id"],
-                        idx=w["idx"],
-                    ),
-                )
                 decoded_writes: list[PendingWrite] = [
-                    (
-                        w["task_id"],
-                        channel,
-                        saver.serde.loads_typed(
-                            _patch.decode(w["type"], w["blob"], None, "pending write")
-                        ),
-                    )
-                    for w in sorted_writes
+                    (w["task_id"], channel, load_write(saver, w))
+                    for w in sorted(raw_writes, key=write_order)
                 ]
                 replay_fn = getattr(ch, "replay_writes", None)
                 if callable(replay_fn):

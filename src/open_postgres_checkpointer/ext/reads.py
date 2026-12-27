@@ -6,7 +6,7 @@ import asyncio
 from functools import partial
 from typing import TYPE_CHECKING, Any, LiteralString, TypeVar
 
-from langgraph.checkpoint.base import get_checkpoint_id
+from langgraph.checkpoint.base import get_checkpoint_id, writes_sort_key
 from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
@@ -87,6 +87,20 @@ def stored_values(
         if raw != held[key].prefix.dict_content:
             raise _patch.StaleCachedBaseError(key)
     return stored
+
+
+def write_order(row: DictRow) -> Any:
+    """The sort key of a pending write: LangGraph applies a step's writes in this order."""
+    return writes_sort_key(
+        task_path=row["task_path"], task_id=row["task_id"], idx=row["idx"]
+    )
+
+
+def load_write(saver: AsyncOpenPostgresCheckpointer, row: DictRow) -> Any:
+    """The value of a pending write."""
+    return saver.serde.loads_typed(
+        _patch.decode(row["type"], row["blob"], None, "pending write")
+    )
 
 
 async def aget_latest_tuples(
