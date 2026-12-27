@@ -257,8 +257,9 @@ class _Tally:
 class _Scan:
     """Keyset-scan state of one table within one thread, carried across batches.
 
-    ``meta`` is the unconsumed rest of the last page; a row in it that changes or goes
-    before its batch is skipped by ``_encode_batch`` or the update's ``type`` guard."""
+    ``meta`` is the unconsumed rest of the last page, whose last key is ``after``; a row in it
+    that changes or goes before its batch is skipped by ``_encode_batch`` or the update's
+    ``type`` guard."""
 
     after: tuple[Any, ...] | None = None
     meta: list[DictRow] = field(default_factory=list)
@@ -275,8 +276,8 @@ _LockStatus = Literal["locked", "seeded", "busy", "missing"]
 async def _check_patching_off(conn: AsyncConnection[Any]) -> None:
     async with conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(_sql.COMPACT_PATCHING_OFF_SQL)
-        row = await cur.fetchone()
-    if row is not None and bool(row[0]):
+        ((patching_off,),) = await cur.fetchall()
+    if patching_off:
         raise CheckpointerError(_PATCHING_OFF_MSG)
 
 
@@ -287,10 +288,8 @@ async def _try_lock_existing(
     if await cur.fetchone() is not None:
         return "locked"
     await cur.execute(_sql.COMPACT_HEAD_EXISTS_SQL, params)
-    exists_row = await cur.fetchone()
-    if exists_row is not None and bool(exists_row[0]):
-        return "busy"
-    return "missing"
+    ((exists,),) = await cur.fetchall()
+    return "busy" if exists else "missing"
 
 
 async def _lock_thread(conn: AsyncConnection[Any], thread_id: str) -> _LockStatus:
@@ -309,8 +308,7 @@ async def _lock_thread(conn: AsyncConnection[Any], thread_id: str) -> _LockStatu
         # No head row yet: seed one only if the thread still holds rows, with a short
         # lock timeout so a concurrent insert of the exact same thread_id never stalls us.
         await cur.execute("SELECT current_setting('lock_timeout')")
-        prev_row = await cur.fetchone()
-        prev_timeout = "0" if prev_row is None else str(prev_row[0])
+        ((prev_timeout,),) = await cur.fetchall()
         try:
             async with conn.transaction():
                 await cur.execute(
@@ -356,20 +354,18 @@ async def _scan_meta(
 
 
 def _take_batch(
-    table: _Table,
     meta_rows: list[DictRow],
     *,
     budget: int,
     config: _patch.PatchConfig,
     tally: _Tally,
-) -> tuple[list[DictRow], tuple[Any, ...] | None]:
+) -> tuple[list[DictRow], int]:
     """Consume a memory-bounded prefix of ``meta_rows``: the rows to fetch and encode,
-    and the keyset cursor after it. Rows under ``min_compress_bytes`` are tallied as
-    unchanged without fetching them."""
+    and their payload bytes. Rows under ``min_compress_bytes`` are tallied as unchanged
+    without fetching them."""
     taken: list[DictRow] = []
     held_bytes = 0
     consumed = 0
-    last_key: tuple[Any, ...] | None = None
     for r in meta_rows:
         stored_len = int(r["stored_len"])
         if stored_len >= config.min_compress_bytes:
@@ -380,9 +376,8 @@ def _take_batch(
         else:
             tally.keep(1, stored_len)
         consumed += 1
-        last_key = _key(table, r)
     del meta_rows[:consumed]
-    return taken, last_key
+    return taken, held_bytes
 
 
 async def _fetch_rows(
@@ -456,9 +451,9 @@ async def _apply_updates(
         )
     if refused:
         raise CheckpointerError(_PATCHING_OFF_MSG)
-    tally.compressed += int(compressed)
-    tally.bytes_before += int(b_before)
-    tally.bytes_after += int(b_after)
+    tally.compressed += compressed
+    tally.bytes_before += b_before
+    tally.bytes_after += b_after
 
 
 async def _compact_step(
@@ -477,15 +472,9 @@ async def _compact_step(
     if not scan.meta and not scan.exhausted:
         scan.meta = await _scan_meta(conn, table, thread_id, scan.after)
         scan.exhausted = len(scan.meta) < _SCAN_ROWS
-    if not scan.meta:
-        return tally, 0
-
-    rows, next_key = _take_batch(
-        table, scan.meta, budget=budget, config=config, tally=tally
-    )
-    if next_key is not None:
-        scan.after = next_key
-    used = 0
+        if scan.meta:
+            scan.after = _key(table, scan.meta[-1])
+    rows, used = _take_batch(scan.meta, budget=budget, config=config, tally=tally)
     if rows:
         fetched = await _fetch_rows(
             conn, table, thread_id, [_key(table, r) for r in rows]
@@ -501,7 +490,6 @@ async def _compact_step(
                 tally.bytes_after += sum(len(u.new_blob) for u in updates)
             else:
                 await _apply_updates(conn, table, thread_id, updates, tally)
-        used = sum(int(r["stored_len"]) for r in rows)
     return tally, used
 
 
@@ -590,12 +578,11 @@ async def _fetch_candidate_threads(
     limit: int,
 ) -> list[str]:
     after_sql = "TRUE" if after_thread is None else _sql.COMPACT_CANDIDATE_THREADS_AFTER
-    params: dict[str, Any] = {
+    params = {
         "min_compress_bytes": min_compress_bytes,
+        "after_thread": after_thread,
         "limit": limit,
     }
-    if after_thread is not None:
-        params["after_thread"] = after_thread
     async with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
         await cur.execute(_sql.COMPACT_KEY_ORDER_SQL)
         await cur.execute(
