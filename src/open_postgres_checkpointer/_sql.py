@@ -1639,21 +1639,36 @@ COMPACT_KEY_ORDER_SQL: LiteralString = (
     "SELECT set_config('enable_sort', 'off', true), set_config('jit', 'off', true)"
 )
 
+
+# The plain, non-internal rows that compact may compress. The candidate threads and the scans
+# must agree on them, or a thread is found on every run and never finished. `t` is the
+# table's alias with its dot, or nothing.
+def _plain_blob(t: LiteralString = "") -> LiteralString:
+    return (
+        f"{t}type <> 'empty' AND {t}type NOT LIKE 'opc:%%'"
+        + f" AND {t}blob IS NOT NULL AND left({t}channel, 2) <> '__'"
+    )
+
+
+def _plain_write(t: LiteralString = "") -> LiteralString:
+    return (
+        f"{t}type IS NOT NULL AND {t}type NOT LIKE 'opc:%%'"
+        + f" AND {t}blob IS NOT NULL AND left({t}channel, 2) <> '__'"
+    )
+
+
 # Candidate threads holding at least one plain, non-internal blob or pending write large
 # enough to attempt compression, walked via loose index scans on checkpoint_blobs_pkey and
 # checkpoint_writes_pkey and merged inside PostgreSQL so ordering and deduplication follow
 # the database's own collation (e.g. en_US.utf8) in one round trip. `{after}` is TRUE on
 # the first page, else `COMPACT_CANDIDATE_THREADS_AFTER`.
-COMPACT_CANDIDATE_THREADS_SQL: LiteralString = """
+COMPACT_CANDIDATE_THREADS_SQL: LiteralString = f"""
 WITH RECURSIVE blob_t(thread_id) AS (
     (
         SELECT thread_id
         FROM checkpoint_blobs
-        WHERE {after}
-          AND type <> 'empty'
-          AND type NOT LIKE 'opc:%%'
-          AND blob IS NOT NULL
-          AND left(channel, 2) <> '__'
+        WHERE {{after}}
+          AND {_plain_blob()}
           AND octet_length(blob) >= %(min_compress_bytes)s
         ORDER BY thread_id ASC
         LIMIT 1
@@ -1665,10 +1680,7 @@ WITH RECURSIVE blob_t(thread_id) AS (
         SELECT b.thread_id
         FROM checkpoint_blobs b
         WHERE b.thread_id > blob_t.thread_id
-          AND b.type <> 'empty'
-          AND b.type NOT LIKE 'opc:%%'
-          AND b.blob IS NOT NULL
-          AND left(b.channel, 2) <> '__'
+          AND {_plain_blob("b.")}
           AND octet_length(b.blob) >= %(min_compress_bytes)s
         ORDER BY b.thread_id ASC
         LIMIT 1
@@ -1678,11 +1690,8 @@ write_t(thread_id) AS (
     (
         SELECT thread_id
         FROM checkpoint_writes
-        WHERE {after}
-          AND type IS NOT NULL
-          AND type NOT LIKE 'opc:%%'
-          AND blob IS NOT NULL
-          AND left(channel, 2) <> '__'
+        WHERE {{after}}
+          AND {_plain_write()}
           AND octet_length(blob) >= %(min_compress_bytes)s
         ORDER BY thread_id ASC
         LIMIT 1
@@ -1694,10 +1703,7 @@ write_t(thread_id) AS (
         SELECT w.thread_id
         FROM checkpoint_writes w
         WHERE w.thread_id > write_t.thread_id
-          AND w.type IS NOT NULL
-          AND w.type NOT LIKE 'opc:%%'
-          AND w.blob IS NOT NULL
-          AND left(w.channel, 2) <> '__'
+          AND {_plain_write("w.")}
           AND octet_length(w.blob) >= %(min_compress_bytes)s
         ORDER BY w.thread_id ASC
         LIMIT 1
@@ -1711,7 +1717,7 @@ FROM (
 ) t
 ORDER BY thread_id ASC
 LIMIT %(limit)s
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed predicates
 COMPACT_CANDIDATE_THREADS_AFTER: LiteralString = "thread_id > %(after_thread)s"
 
 # Lock an existing thread head row without waiting so busy threads are skipped cleanly.
@@ -1746,18 +1752,15 @@ RETURNING 1
 
 # Scan plain, non-internal blob metadata for one thread in primary-key order without
 # transferring payload bytes.
-COMPACT_SCAN_BLOBS_SQL: LiteralString = """
+COMPACT_SCAN_BLOBS_SQL: LiteralString = f"""
 SELECT checkpoint_ns, channel, version, octet_length(blob) AS stored_len
 FROM checkpoint_blobs
 WHERE thread_id = %(thread_id)s
-  AND type <> 'empty'
-  AND type NOT LIKE 'opc:%%'
-  AND blob IS NOT NULL
-  AND left(channel, 2) <> '__'
-  AND {after}
+  AND {_plain_blob()}
+  AND {{after}}
 ORDER BY checkpoint_ns, channel, version ASC
 LIMIT %(limit)s
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed predicates
 COMPACT_BLOBS_AFTER: LiteralString = (
     "(checkpoint_ns, channel, version)"
     + " > (%(after_checkpoint_ns)s, %(after_channel)s, %(after_version)s)"
@@ -1813,18 +1816,15 @@ FROM updated
 """
 
 # Scan plain, non-internal pending write metadata for one thread in primary-key order.
-COMPACT_SCAN_WRITES_SQL: LiteralString = """
+COMPACT_SCAN_WRITES_SQL: LiteralString = f"""
 SELECT checkpoint_ns, checkpoint_id, task_id, idx, octet_length(blob) AS stored_len
 FROM checkpoint_writes
 WHERE thread_id = %(thread_id)s
-  AND type IS NOT NULL
-  AND type NOT LIKE 'opc:%%'
-  AND blob IS NOT NULL
-  AND left(channel, 2) <> '__'
-  AND {after}
+  AND {_plain_write()}
+  AND {{after}}
 ORDER BY checkpoint_ns, checkpoint_id, task_id, idx ASC
 LIMIT %(limit)s
-"""
+"""  # noqa: S608 -- interpolates only this module's fixed predicates
 COMPACT_WRITES_AFTER: LiteralString = (
     "(checkpoint_ns, checkpoint_id, task_id, idx)"
     + " > (%(after_checkpoint_ns)s, %(after_checkpoint_id)s, %(after_task_id)s, %(after_idx)s)"
