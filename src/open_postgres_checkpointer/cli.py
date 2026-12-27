@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
         AsyncIterator,
+        Callable,
         Coroutine,
         Generator,
         Iterator,
@@ -151,16 +152,17 @@ class _ThinSummary:
 
     def format_text(self) -> str:
         """Render the summary, with how to go on when more threads wait."""
-        text = (
+        return (
             f"Thinned {self.thinned} thread(s) in {self.batches} batch(es) "
             + f"(failed={self.failed}, more={str(self.more).lower()})."
+            + _more_hint(self.more, self.last_thread_id)
         )
-        if self.more and self.last_thread_id is not None:
-            text += _more_hint(self.last_thread_id)
-        return text
 
 
-def _more_hint(last_thread_id: str) -> str:
+def _more_hint(more: bool, last_thread_id: str | None) -> str:
+    """The line that says how to go on, empty when there is nothing to go on with."""
+    if not more or last_thread_id is None:
+        return ""
     return (
         f"\nMore threads remain; pass --after-thread={shlex.quote(last_thread_id)} "
         + "to continue."
@@ -180,13 +182,11 @@ class _PruneSummary:
 
     def format_text(self) -> str:
         """Render the summary, with how to go on when more threads wait."""
-        text = (
+        return (
             f"Deleted {self.deleted} checkpoint(s), checking {self.threads} thread(s) in "
             + f"{self.batches} batch(es) (failed={self.failed}, more={str(self.more).lower()})."
+            + _more_hint(self.more, self.last_thread_id)
         )
-        if self.more and self.last_thread_id is not None:
-            text += _more_hint(self.last_thread_id)
-        return text
 
 
 def parse_duration(raw: str) -> timedelta:
@@ -1650,11 +1650,18 @@ def _run_async(args: argparse.Namespace, coro: Coroutine[Any, Any, _T]) -> _T:
         return runner.run(coro)
 
 
-def _print(text: str, *, failed: bool) -> None:
-    """Write the result of a command. One that ``failed`` still says so in its exit code when
-    nobody reads the result."""
+def _print(
+    args: argparse.Namespace,
+    data: Any,
+    text: Callable[[], str],
+    *,
+    failed: bool = False,
+) -> None:
+    """Write the result of a command: ``data`` with ``--json``, else ``text``. One that
+    ``failed`` still says so in its exit code when nobody reads the result."""
+    out = json.dumps(data, indent=2) if args.as_json else text()
     with _console.ignore_closed_pipe() if failed else nullcontext():
-        sys.stdout.write(f"{text}\n")
+        sys.stdout.write(f"{out}\n")
 
 
 def _forward(subcommand: str, rest: list[str]) -> None:
@@ -1670,15 +1677,15 @@ def _forward(subcommand: str, rest: list[str]) -> None:
 def _run_setup(args: argparse.Namespace) -> None:
     conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
     result = _run_async(args, _setup(args.conninfo, conn_kwargs=conn_kwargs))
-
-    if args.as_json:
-        sys.stdout.write(f"{json.dumps(result, indent=2)}\n")
-    else:
-        sys.stdout.write(
+    _print(
+        args,
+        result,
+        lambda: (
             "Schema is up to date "
             + f"(checkpoint_migrations={result['checkpoint_migrations_head']}, "
-            + f"opc_migrations={result['opc_migrations_head']}).\n"
-        )
+            + f"opc_migrations={result['opc_migrations_head']})."
+        ),
+    )
 
 
 def _run_sweep(args: argparse.Namespace) -> None:
@@ -1700,10 +1707,7 @@ def _run_sweep(args: argparse.Namespace) -> None:
             conn_kwargs=conn_kwargs,
         ),
     )
-    if args.as_json:
-        sys.stdout.write(f"{json.dumps(summary.to_dict(), indent=2)}\n")
-    else:
-        sys.stdout.write(f"{summary.format_text()}\n")
+    _print(args, summary.to_dict(), summary.format_text)
 
 
 def _run_usage(args: argparse.Namespace) -> None:
@@ -1717,8 +1721,7 @@ def _run_usage(args: argparse.Namespace) -> None:
             conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
         ),
     )
-    text = json.dumps(report, indent=2) if args.as_json else _format_usage(report)
-    sys.stdout.write(f"{text}\n")
+    _print(args, report, lambda: _format_usage(report))
 
 
 async def _seed_heads(
@@ -1767,16 +1770,15 @@ def _run_seed_heads(args: argparse.Namespace) -> None:
             conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
         ),
     )
-    if args.as_json:
-        sys.stdout.write(f"{json.dumps(summary, indent=2)}\n")
-        return
     did = "Dry run: would seed" if args.dry_run else "Seeded"
-    sys.stdout.write(f"{did} {summary['seeded']} thread(s).\n")
-    if summary["more"]:
-        sys.stdout.write(
-            "More threads remain; pass "
-            + f"--after-thread={shlex.quote(summary['last_thread_id'])} to continue.\n"
-        )
+    _print(
+        args,
+        summary,
+        lambda: (
+            f"{did} {summary['seeded']} thread(s)."
+            + _more_hint(summary["more"], summary["last_thread_id"])
+        ),
+    )
 
 
 def _run_export(args: argparse.Namespace) -> None:
@@ -1811,15 +1813,13 @@ def _run_import(args: argparse.Namespace) -> None:
                 conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
             ),
         )
-    text = json.dumps(summary, indent=2) if args.as_json else summary["thread_id"]
-    sys.stdout.write(f"{text}\n")
+    _print(args, summary, lambda: summary["thread_id"])
 
 
 def _run_inspect(args: argparse.Namespace) -> None:
     with _interrupt_blocking_io():
         report = _run_async(args, _inspect(args.file))
-    text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
-    sys.stdout.write(f"{text}\n")
+    _print(args, report, lambda: _format_inspection(report))
 
 
 def _run_verify(args: argparse.Namespace) -> None:
@@ -1834,10 +1834,12 @@ def _run_verify(args: argparse.Namespace) -> None:
             conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
         ),
     )
-    text = (
-        json.dumps(report, indent=2) if args.as_json else _format_verification(report)
+    _print(
+        args,
+        report,
+        lambda: _format_verification(report),
+        failed=bool(report["problems"]),
     )
-    _print(text, failed=bool(report["problems"]))
     if report["problems"]:
         sys.exit(1)
 
@@ -1871,18 +1873,18 @@ def _run_archive(args: argparse.Namespace) -> None:
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     summary = _run_async(args, coro)
-    if args.as_json:
-        text = json.dumps(summary, indent=2)
-    else:
-        text = "\n".join(
+    _print(
+        args,
+        summary,
+        lambda: "\n".join(
             [
                 f"Archived {len(summary['archived'])} thread(s) to {args.output_dir} "
                 + f"(kept={len(summary['kept'])}, failed={len(summary['failed'])}, "
                 + f"more={str(summary['more']).lower()}).",
                 *(f"Failed, not deleted: {t!r}" for t in summary["failed"]),
             ]
-        )
-    sys.stdout.write(f"{text}\n")
+        ),
+    )
 
 
 def _run_thin(args: argparse.Namespace) -> None:
@@ -1899,10 +1901,7 @@ def _run_thin(args: argparse.Namespace) -> None:
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     summary = _run_async(args, coro)
-    text = (
-        json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
-    )
-    sys.stdout.write(f"{text}\n")
+    _print(args, asdict(summary), summary.format_text)
 
 
 def _run_prune(args: argparse.Namespace) -> None:
@@ -1926,10 +1925,7 @@ def _run_prune(args: argparse.Namespace) -> None:
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
     summary = _run_async(args, coro)
-    text = (
-        json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
-    )
-    sys.stdout.write(f"{text}\n")
+    _print(args, asdict(summary), summary.format_text)
 
 
 def _run_delete(args: argparse.Namespace) -> None:
@@ -1952,19 +1948,21 @@ def _run_delete(args: argparse.Namespace) -> None:
     )
     result = _run_async(args, coro)
     verb = "Deleted" if args.yes else "Would delete"
-    text = (
-        json.dumps(result, indent=2)
-        if args.as_json
-        else "\n".join(
-            f"{verb} thread {t['thread_id']!r}"
-            + (f": {t['rows']} row(s)." if "rows" in t else ".")
-            for t in result["threads"]
-        )
-        or "No thread matches."
-    )
     failed = result.get("failed")
     refused = not (args.yes or args.dry_run)
-    _print(text, failed=bool(failed) or refused)
+    _print(
+        args,
+        result,
+        lambda: (
+            "\n".join(
+                f"{verb} thread {t['thread_id']!r}"
+                + (f": {t['rows']} row(s)." if "rows" in t else ".")
+                for t in result["threads"]
+            )
+            or "No thread matches."
+        ),
+        failed=bool(failed) or refused,
+    )
     if failed:
         names = ", ".join(map(repr, failed))
         with _console.ignore_closed_pipe():
@@ -1986,12 +1984,7 @@ def _run_status(args: argparse.Namespace) -> None:
             args.conninfo, conn_kwargs=_console.conn_kwargs_from_args(args, args.parser)
         ),
     )
-    text = (
-        json.dumps(status.to_dict(), indent=2)
-        if args.as_json
-        else _format_status(status)
-    )
-    _print(text, failed=not status.ok)
+    _print(args, status.to_dict(), lambda: _format_status(status), failed=not status.ok)
     if not status.ok:
         sys.exit(1)
 
