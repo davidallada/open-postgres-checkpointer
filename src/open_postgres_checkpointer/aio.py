@@ -100,6 +100,7 @@ from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from contextvars import Context, copy_context
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
@@ -2316,6 +2317,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         yield. Stops after a page with fewer items than it asked for, or after ``limit``
         items. The pager of `alist` and `listing.alist_threads`.
         """
+        # the caller may change its `filter` between two pages
+        params = deepcopy(params)
         query = first
         remaining = limit
         while True:
