@@ -35,12 +35,11 @@ from typing import (
     cast,
 )
 
-import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
 from open_postgres_checkpointer import _connection, _console, _patch, _sql
-from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._console import format_bytes as _format_bytes
 from open_postgres_checkpointer._migrations import check_calibrate_schema
 
 if TYPE_CHECKING:
@@ -142,19 +141,6 @@ def _percentile(values: Sequence[int], pct: float) -> int:
     ordered = sorted(values)
     rank = max(1, math.ceil((pct / 100.0) * len(ordered)))
     return ordered[min(rank, len(ordered)) - 1]
-
-
-def _format_bytes(n: int) -> str:
-    """Compact human-readable byte formatting."""
-    if n < 1024:
-        return f"{n} B"
-    value = float(n)
-    for unit in ("KiB", "MiB"):
-        value /= 1024.0
-        if value < 1024.0:
-            return f"{value:.2f} {unit}" if value < 10.0 else f"{value:.1f} {unit}"
-    value /= 1024.0
-    return f"{value:.2f} GiB" if value < 10.0 else f"{value:.1f} GiB"
 
 
 def _breakdown_lines(groups: Sequence[ChannelBytes]) -> list[str]:
@@ -720,12 +706,7 @@ class _Calibrator:
 
         # 1. Decode pending writes and accumulate write totals for each min_compress_bytes.
         for r in write_rows:
-            where = (
-                f"pending write (thread_id={thread_id!r}, "
-                f"checkpoint_ns={r['checkpoint_ns']!r}, "
-                f"checkpoint_id={r['checkpoint_id']!r}, "
-                f"task_id={r['task_id']!r}, idx={r['idx']!r})"
-            )
+            where = _patch.where_write(thread_id, r)
             _, raw = _patch.decode(r["type"], r["blob"], None, where)
             raw_len = len(raw)
             self.writes_sampled += 1
@@ -1469,55 +1450,28 @@ def calibrate_sync(
     built with the selector loop factory psycopg requires on Windows. Call from synchronous
     code with no running event loop; inside an async context, await ``calibrate`` directly.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        msg = (
-            "calibrate_sync() cannot be called from a running event loop; "
-            + "await calibrate() instead"
-        )
-        raise RuntimeError(msg)
-    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-        return runner.run(
-            calibrate(
-                conn_string,
-                max_threads=max_threads,
-                max_bytes=max_bytes,
-                active_threads=active_threads,
-                thread_ids=thread_ids,
-                thread_query=thread_query,
-                conn_kwargs=conn_kwargs,
-            )
-        )
+    return _connection.run_sync(
+        "calibrate",
+        lambda: calibrate(
+            conn_string,
+            max_threads=max_threads,
+            max_bytes=max_bytes,
+            active_threads=active_threads,
+            thread_ids=thread_ids,
+            thread_query=thread_query,
+            conn_kwargs=conn_kwargs,
+        ),
+    )
 
 
 @_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-calibrate`` or ``python -m open_postgres_checkpointer.calibrate``."""
-    prog = (
-        "python -m open_postgres_checkpointer.calibrate"
-        if sys.argv[0].endswith("calibrate.py")
-        else None
+    parser = _console.module_parser(
+        "calibrate",
+        "Analyze an existing Postgres LangGraph checkpoint corpus and recommend "
+        + "PatchConfig and base_cache_bytes settings.",
     )
-    parser = _console.ArgumentParser(
-        prog=prog,
-        description=(
-            "Analyze an existing Postgres LangGraph checkpoint corpus and recommend "
-            "PatchConfig and base_cache_bytes settings."
-        ),
-    )
-    parser.add_argument(
-        "conninfo",
-        nargs="?",
-        default="",
-        help=(
-            "a libpq connection string or URI; omit to use PG* environment variables "
-            "or .pgpass (avoids putting credentials in process arguments)"
-        ),
-    )
-    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--max-threads",
         type=int,
@@ -1568,15 +1522,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
-    if args.max_threads < 1:
-        parser.error("--max-threads must be at least 1")
-    if args.max_bytes < 1:
-        parser.error("--max-bytes must be at least 1")
-    if args.active_threads < 1:
-        parser.error("--active-threads must be at least 1")
+    _console.require_positive(
+        args, parser, "max_threads", "max_bytes", "active_threads"
+    )
 
     _console.escape_stdout()
-    try:
+    with _console.exit_on_error("calibrate"):
         _console.check_conninfo(args.conninfo)
         report = calibrate_sync(
             args.conninfo,
@@ -1587,12 +1538,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             thread_query=args.thread_query,
             conn_kwargs=conn_kwargs,
         )
-    except (CheckpointerError, psycopg.Error, ValueError) as e:
-        sys.stderr.write(f"calibrate: {e}\n")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.stderr.write("calibrate: interrupted\n")
-        sys.exit(130)
 
     if args.as_json:
         sys.stdout.write(f"{json.dumps(report.to_dict(), indent=2)}\n")

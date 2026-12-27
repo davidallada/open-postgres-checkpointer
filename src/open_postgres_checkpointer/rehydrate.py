@@ -44,7 +44,6 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple, cast
 
-import psycopg
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
 
@@ -124,11 +123,7 @@ def _where(r: DictRow) -> str:
     """How a message names ``r``: a stored value or, with a task, a pending write."""
     if "task_id" not in r:
         return _patch._where(_key(r))  # pyright: ignore[reportPrivateUsage]
-    thread_id, checkpoint_ns, checkpoint_id, task_id, idx = _write_key(r)
-    return (
-        f"pending write (thread_id={thread_id!r}, checkpoint_ns={checkpoint_ns!r}, "
-        f"checkpoint_id={checkpoint_id!r}, task_id={task_id!r}, idx={idx})"
-    )
+    return _patch.where_write(r["thread_id"], r)
 
 
 async def _blocks(conn: AsyncConnection[Any], table: str) -> range:
@@ -506,52 +501,25 @@ def rehydrate_sync(
     built with the selector loop factory psycopg requires on Windows. Call from synchronous
     code with no running event loop; inside an async context, await `rehydrate` directly.
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        msg = (
-            "rehydrate_sync() cannot be called from a running event loop; "
-            + "await rehydrate() instead"
-        )
-        raise RuntimeError(msg)
-    with asyncio.Runner(loop_factory=_connection.new_event_loop) as runner:
-        return runner.run(
-            rehydrate(
-                conn_string,
-                batch_bytes=batch_bytes,
-                dry_run=dry_run,
-                conn_kwargs=conn_kwargs,
-            )
-        )
+    return _connection.run_sync(
+        "rehydrate",
+        lambda: rehydrate(
+            conn_string,
+            batch_bytes=batch_bytes,
+            dry_run=dry_run,
+            conn_kwargs=conn_kwargs,
+        ),
+    )
 
 
 @_console.quiet_on_closed_pipe()
 def main(argv: Sequence[str] | None = None) -> None:
     """The command line: ``opc-rehydrate`` or ``python -m open_postgres_checkpointer.rehydrate``."""
-    prog = (
-        "python -m open_postgres_checkpointer.rehydrate"
-        if sys.argv[0].endswith("rehydrate.py")
-        else None
+    parser = _console.module_parser(
+        "rehydrate",
+        "Rewrite every patch, compressed copy and compressed pending write as a row "
+        + "upstream's saver reads.",
     )
-    parser = _console.ArgumentParser(
-        prog=prog,
-        description=(
-            "Rewrite every patch, compressed copy and compressed pending write as a row "
-            "upstream's saver reads."
-        ),
-    )
-    parser.add_argument(
-        "conninfo",
-        nargs="?",
-        default="",
-        help=(
-            "a libpq connection string or URI; omit to use PG* environment variables "
-            "or .pgpass (avoids putting credentials in process arguments)"
-        ),
-    )
-    _console.add_prepare_threshold(parser)
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -569,33 +537,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
-    if args.batch_bytes < 1:
-        parser.error("--batch-bytes must be at least 1")
-    # The package installs a NullHandler, so attach a stderr handler for CLI runs
-    # so wait warnings reach the operator.
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.WARNING)
-    handler.setFormatter(logging.Formatter("rehydrate: %(message)s"))
-    _log.addHandler(handler)
-    try:
+    _console.require_positive(args, parser, "batch_bytes")
+    with _console.exit_on_error(
+        "rehydrate",
+        interrupted="interrupted; every batch already rewritten stays readable, "
+        + "and running rehydrate again continues where it stopped",
+    ):
         _console.check_conninfo(args.conninfo)
-        report = rehydrate_sync(
-            args.conninfo,
-            batch_bytes=args.batch_bytes,
-            dry_run=args.dry_run,
-            conn_kwargs=conn_kwargs,
-        )
-    except (CheckpointerError, psycopg.Error, ValueError) as e:
-        sys.stderr.write(f"rehydrate: {e}\n")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        sys.stderr.write(
-            "rehydrate: interrupted; every batch already rewritten stays readable, "
-            "and running rehydrate again continues where it stopped\n"
-        )
-        sys.exit(130)
-    finally:
-        _log.removeHandler(handler)
+        with _console.warnings_on_stderr("rehydrate", __name__):
+            report = rehydrate_sync(
+                args.conninfo,
+                batch_bytes=args.batch_bytes,
+                dry_run=args.dry_run,
+                conn_kwargs=conn_kwargs,
+            )
     sys.stdout.write(f"{report}\n")
 
 

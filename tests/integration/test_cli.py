@@ -680,7 +680,7 @@ async def test_a_command_nobody_reads_finishes_its_work_and_exits_with_141(
     }
     (subcommands,) = (
         action.choices
-        for action in cli_module._build_parser()[0]._actions
+        for action in cli_module._build_parser()._actions
         if action.dest == "command"
     )
     assert subcommands is not None

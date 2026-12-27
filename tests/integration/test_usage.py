@@ -213,6 +213,12 @@ async def test_opc_usage(ours: AsyncOpenPostgresCheckpointer, db: str) -> None:
     text = run_opc("usage", db, "--thread-id", "t", "--thread-id", "no\x1b[1m").stdout
     assert f"Thread 't': {expected[0].bytes:,} bytes\n" in text
     assert "  'm' writes: plain 1 (" in text
+    (blobs,) = (c.blobs for c in expected[0].channels if c.channel == "m")
+    assert (
+        f"  'm' blobs: full copy {blobs.full_copy.rows} "
+        f"({blobs.full_copy.bytes:,} bytes), "
+        f"patch {blobs.patch.rows} ({blobs.patch.bytes:,} bytes)\n"
+    ) in text
     assert "Thread 'no\\x1b[1m': 0 bytes\n  checkpoints: 0 (0 bytes)\n" in text
     assert "\x1b" not in text
 
