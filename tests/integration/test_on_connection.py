@@ -224,7 +224,15 @@ async def test_after_a_rollback_nothing_is_taken_for_stored(
                 assert await _values(lent, thread) == _VALUES
             assert (await counts(db, thread))["checkpoints"] == 1
 
-            await put_values(saver, thread, "c1", _VALUES, parent="c0")
+            # as a script may, it names only one of the values as new
+            await put_values(
+                saver,
+                thread,
+                "c1",
+                _VALUES,
+                new_versions={"items": "v-c1-items"},
+                parent="c0",
+            )
             assert await _values(saver, thread) == _VALUES
             # its values named by the next one, which does not send them again
             versions: Any = {k: f"v-c1-{k}" for k in _VALUES}
