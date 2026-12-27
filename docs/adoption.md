@@ -9,6 +9,15 @@ the same database, without migrating data. The way back is [Rolling back](rollba
 - A database upstream's saver set up, at the migrations of `langgraph-checkpoint-postgres` 3.2.0 or 3.3.0 (the same list),
   or an empty one. The saver checks upstream's migration ledger on its first operation and raises
   `MigrationError` unless `setup()` has brought it to the head this saver knows.
+- Tables of upstream's `PostgresSaver` or `AsyncPostgresSaver`. The deprecated `ShallowPostgresSaver`
+  and its async twin store threads in another layout, under the same table names: `setup()` refuses
+  such a database and changes nothing. Give this saver another database or schema.
+- If you partitioned `checkpoints` yourself: `setup()` cannot build its index there without blocking
+  writes, so it stops with a `MigrationError` that holds a `CREATE INDEX` statement. Run that at a
+  quiet moment, then call `setup()` again. To keep writes going, create the index `ON ONLY` the
+  table instead, build one with `CONCURRENTLY` on each partition and attach those to it. If Postgres
+  says that the name exists already, a table you kept from before has that index: rename it there.
+  Savers of this package refuse to work until `setup()` has succeeded; upstream's go on.
 - Every pooled connection in autocommit mode. `from_conn_string` sets that up; a pool you build
   yourself needs `kwargs={"autocommit": True}`, or the first operation raises `PoolConfigError`.
 - Any `default_transaction_isolation`. Where it is `repeatable read` or `serializable`, a save that

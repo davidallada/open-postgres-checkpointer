@@ -21,6 +21,7 @@ from psycopg.errors import (
     DeadlockDetected,
     DuplicateObject,
     DuplicateTable,
+    FeatureNotSupported,
     InternalError_,
     LockNotAvailable,
     UndefinedTable,
@@ -277,11 +278,15 @@ class _Found(NamedTuple):
     """An unqualified ``CREATE`` goes to this schema too: it is the path's first."""
     has_blobs: bool
     """The schema holds a ``checkpoint_blobs`` of its own, found by the path or not."""
+    is_shallow: bool
+    """It is the ``checkpoint_blobs`` of upstream's ``ShallowPostgresSaver``."""
 
 
 _FIND_SQL: Final[LiteralString] = """
 SELECT r.name, n.nspname, n.nspname = current_schema(),
-       to_regclass(format('%%I.checkpoint_blobs', n.nspname)) IS NOT NULL
+       to_regclass(format('%%I.checkpoint_blobs', n.nspname)) IS NOT NULL,
+       r.name = 'checkpoint_blobs' AND NOT EXISTS (
+           SELECT FROM pg_attribute WHERE attrelid = c.oid AND attname = 'version')
 FROM unnest(%s::text[]) AS r(name)
 JOIN pg_class c ON c.oid = to_regclass(r.name)
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -322,8 +327,17 @@ def _schema_to_name(found: Mapping[str, _Found]) -> str | None:
     """The schema the migrations must run in, None when that is where they go anyway.
 
     Raises ``MigrationError`` when the tables of one database are in several schemas:
-    whichever one the migrations ran in, the rest would be missing from it.
+    whichever one the migrations ran in, the rest would be missing from it. Also when
+    they are the tables of upstream's ``ShallowPostgresSaver``, which have the same names.
     """
+    if any(where.is_shallow for where in found.values()):
+        msg = (
+            "checkpoint_blobs has no column 'version': langgraph-checkpoint-postgres's "
+            "ShallowPostgresSaver made these tables. It keeps only the latest checkpoint "
+            "of a thread, in a layout this saver cannot read. Use another database or "
+            "schema for this saver."
+        )
+        raise MigrationError(msg)
     homes = _homes(found)
     if not homes:
         # no thread is stored yet: a new database, in the path's first schema
@@ -459,6 +473,63 @@ async def _drop_if_invalid(
     return False
 
 
+def create_index(statement: str, table: str, *, partitioned: bool) -> str:
+    """A migration's ``CREATE INDEX`` for somebody to run by hand on ``table``, on one line.
+
+    Postgres has no ``CONCURRENTLY`` for a partitioned table. The table it replaced may
+    still be there with an index of that name, which ``IF NOT EXISTS`` would take for it.
+    """
+    create = (
+        "CREATE INDEX" if partitioned else "CREATE INDEX CONCURRENTLY IF NOT EXISTS"
+    )
+    return re.sub(
+        r"^CREATE INDEX (?:CONCURRENTLY )?IF NOT EXISTS (\w+) ON \w+",
+        lambda m: f"{create} {m[1]} ON {table}",
+        " ".join(statement.split()),
+    )
+
+
+async def _build_our_index(
+    conn: AsyncConnection[Any], version: int, index: str, *, schema: str | None
+) -> None:
+    """Apply our migration ``version``, which builds ``index`` on ``checkpoints``."""
+    required = _OPC_INDEX_REQUIRED_DEF.get(version, "")
+    try:
+        await _drop_if_invalid(conn, index, schema=schema, required_def_substr=required)
+        await _apply(conn, OPC_MIGRATIONS[version], schema=schema, concurrent=True)
+    except FeatureNotSupported as exc:
+        # The adopter has partitioned the table. CONCURRENTLY fails on one, also when the
+        # index is there.
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(
+                """SELECT quote_ident(n.nspname), (
+                       SELECT x.indisvalid AND strpos(pg_get_indexdef(i.oid), %s) > 0
+                       FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+                       WHERE x.indrelid = c.oid AND i.relname = %s)
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE c.oid = to_regclass('checkpoints') AND c.relkind = 'p'""",
+                (required, index),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise  # the index is there, on another table that is partitioned
+        home, built = row
+        if built:
+            return
+        create = create_index(
+            OPC_MIGRATIONS[version], f"{home}.checkpoints", partitioned=True
+        )
+        if built is False:  # it has other columns, or a partition lacks it
+            create = f"DROP INDEX {home}.{index}; {create}"
+        msg = (
+            f"setup() cannot build the index {index}: the table checkpoints is "
+            "partitioned, and Postgres has no CREATE INDEX CONCURRENTLY for that. A plain "
+            "one blocks writes to the table while it runs. Run it at a quiet moment, then "
+            f"call setup() again: {create}"
+        )
+        raise MigrationError(msg) from exc
+
+
 async def migrate(conn: AsyncConnection[Any]) -> None:
     """Apply upstream's migrations past its recorded head, as its ``setup()`` does, then ours.
 
@@ -586,18 +657,9 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                 for version in range(opc_head + 1, len(OPC_MIGRATIONS)):
                     index = _OPC_CONCURRENT_INDEXES.get(version)
                     if index is not None:
-                        await _drop_if_invalid(
-                            conn,
-                            index,
-                            schema=schema,
-                            required_def_substr=_OPC_INDEX_REQUIRED_DEF.get(version),
-                        )
-                    await _apply(
-                        conn,
-                        OPC_MIGRATIONS[version],
-                        schema=schema,
-                        concurrent=index is not None,
-                    )
+                        await _build_our_index(conn, version, index, schema=schema)
+                    else:
+                        await _apply(conn, OPC_MIGRATIONS[version], schema=schema)
                     await _apply(
                         conn,
                         "INSERT INTO opc_migrations (v) VALUES (%s)",

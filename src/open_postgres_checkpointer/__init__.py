@@ -33,6 +33,11 @@ if TYPE_CHECKING:
 # A library adds no output of its own; the application configures logging.
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
+# Now, not with the first export: psycopg's modules import each other, and two threads that
+# ask for different exports first, at once, would enter that circle at two ends. One of them
+# then gets an ImportError.
+importlib.import_module("psycopg")
+
 # Lazy top-level exports keep lightweight subcommands (e.g. `opc-rehydrate`) from
 # eagerly importing `langgraph.checkpoint.base` and `langchain_core`.
 _EXPORTS: dict[str, str] = {

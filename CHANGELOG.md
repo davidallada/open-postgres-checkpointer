@@ -33,6 +33,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PYTHONUNBUFFERED=1` a report could be cut short in the same way.
 - `opc archive --output-dir ""` is refused, as a directory that does not exist is. It wrote the bundles to the current
   directory and deleted the threads, which a script does whose variable for the directory is not set.
+- Two threads that import from the package for the first time at the same moment no longer get an `ImportError`
+  about `psycopg`, as could happen with imports inside request handlers. `import open_postgres_checkpointer` now
+  loads `psycopg` at once.
+- `setup()` on a database whose `checkpoints` table you partitioned names the index you have to build, and goes on
+  once it is there. It failed with `cannot create index on partitioned table "checkpoints" concurrently` before, also
+  with the index in place. The statement `opc status` gives for a missing index of such a table works now, too.
+- `setup()` refuses a database of `langgraph-checkpoint-postgres`'s deprecated `ShallowPostgresSaver` before it
+  changes anything. It failed halfway with an error about a foreign key.
 
 ## [1.6.0] - 2026-12-25
 

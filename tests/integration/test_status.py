@@ -14,7 +14,11 @@ import pytest
 from langgraph.checkpoint.serde.types import ERROR
 from psycopg import AsyncConnection, AsyncCursor, sql
 from psycopg.conninfo import make_conninfo
-from psycopg.errors import ForeignKeyViolation, InsufficientPrivilege
+from psycopg.errors import (
+    DuplicateTable,
+    ForeignKeyViolation,
+    InsufficientPrivilege,
+)
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -625,6 +629,43 @@ async def test_a_partitioned_tables_rows_and_sizes_are_its_partitions(db: str) -
            FROM pg_partition_tree('checkpoints')""",
     ) == [(split.table_bytes + split.index_bytes + split.toast_bytes,)]
     assert tables["checkpoint_writes"].estimated_rows == 0
+
+
+async def test_the_statement_for_a_partitioned_tables_index_works_there(
+    db: str,
+) -> None:
+    await partition(db, "checkpoints")  # which gives its indexes other names
+    (finding,) = (await _status(db)).failures
+    assert finding.name == "opc_checkpoints_root_latest"
+    assert "blocks writes" in finding.message
+    # as on the table it replaced, if that is kept
+    await execute(db, "CREATE INDEX opc_checkpoints_root_latest ON opc_migrations (v)")
+    with pytest.raises(DuplicateTable):
+        await _repair(db, finding)
+    await execute(db, "DROP INDEX opc_checkpoints_root_latest")
+    await _repair(db, finding)
+    assert (await _status(db)).ok
+
+
+async def test_an_index_that_a_partition_lacks_is_built_there_and_attached(
+    db: str,
+) -> None:
+    """``REINDEX`` succeeds on it and leaves it invalid."""
+    await partition(db, "checkpoints")
+    columns = "(checkpoint_id DESC, thread_id DESC) WHERE checkpoint_ns = ''"
+    await execute(
+        db,
+        f"CREATE INDEX opc_checkpoints_root_latest ON ONLY checkpoints {columns}",
+    )
+    for i in ("0", "1", "2", "3"):
+        (finding,) = (await _status(db)).failures
+        assert finding.code == "index_invalid"
+        _, _, attach = finding.message.partition("and run ")
+        await execute(
+            db, f"CREATE INDEX CONCURRENTLY latest_{i} ON checkpoints_{i} {columns}"
+        )
+        await execute(db, attach.replace(" for each", f" latest_{i}"))  # pyright: ignore[reportArgumentType]
+    assert (await _status(db)).ok
 
 
 async def test_a_dict_row_pool_and_one_without_autocommit(db: str) -> None:
