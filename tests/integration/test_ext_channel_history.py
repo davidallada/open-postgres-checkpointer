@@ -402,6 +402,28 @@ async def test_pages_join_into_a_history_with_a_newer_ancestor(
     assert paged == whole
 
 
+@pytest.mark.parametrize(
+    ("before", "rest"),
+    [("055", ["05", "03", "06"]), ("04", ["03", "06"]), ("01", [])],
+)
+@pytest.mark.parametrize("limit", [None, 1, 3])
+async def test_a_place_the_history_does_not_pass_is_before_its_first_older_checkpoint(
+    saver: AsyncOpenPostgresCheckpointer,
+    before: str,
+    rest: list[str],
+    limit: int | None,
+) -> None:
+    parent = None
+    for i in ("06", "03", "05", "07"):
+        await put_values(saver, "t", i, {"tag": i}, versions={"tag": i}, parent=parent)
+        parent = i
+
+    entries = aget_channel_history(
+        saver, config("t", "07"), "tag", before=config("t", before), limit=limit
+    )
+    assert [e.value async for e in entries] == rest[:limit]
+
+
 async def test_history_reads_each_checkpoint_of_a_loop_once(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:

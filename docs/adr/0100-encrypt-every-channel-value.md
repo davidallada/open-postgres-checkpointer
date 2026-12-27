@@ -19,7 +19,8 @@ older checkpoints already held.
 
 When the saver's serializer is an `EncryptedSerializer`, or a subclass of it, every text, number and boolean of a channel
 is stored as a list is: serialized, so encrypted, in `checkpoint_blobs` under the channel's version. The JSON names
-none of them. `None` stays there.
+none of them. `None` stays there. The rules below also hold for the numbers and texts that the JSON cannot take
+(ADR-0086).
 
 - A save that does not change such a value sends it only when nothing is stored for its version: a checkpoint written
   before may hold it only in its JSON. The saver remembers for the last 4,096 checkpoints it read or stored which
@@ -31,12 +32,14 @@ none of them. `None` stays there.
   checkpoint is stored. So is a value whose channel has no version: no reader would find it. LangGraph gives every
   value a version, and every change a new one. A put that names the version as new, though it is stored, is only found
   out afterwards: the error then says that the checkpoint is stored and the channel keeps the value it had.
-- Where a checkpoint's JSON has a value beside a stored number or boolean, a read takes the JSON's, as ADR-0096 does
-  for text. A thread's older checkpoints so keep the value they were given.
-- **A value that such a checkpoint has only in its JSON, while another is stored for the version, stays in the JSON** of
-  the checkpoints that follow it, until the channel changes. A version has one row, so the value could only be lost, or
-  the run be refused. It takes a thread from before this release, in which a script changed one checkpoint's value and
-  not its version: with this release, or a text of 1,024 characters or more with an earlier one.
+- Where a checkpoint's JSON has another number or boolean than the one stored, a read with such a serializer takes the
+  JSON's, as ADR-0096 does for text with any. A thread's older checkpoints so keep the value they were given. A saver
+  without encryption goes on taking the stored one.
+- **A value that a checkpoint of the thread has in its JSON, while another is stored for the version, stays in the JSON**
+  of the checkpoints that follow it or are copied from it, until the channel changes. A version has one row, so the
+  value could only be lost, or the run be refused. It takes a script that changed one checkpoint's value and not its
+  version: in a checkpoint from before this release, with a text of 1,024 characters or more under an earlier release,
+  or with a server of an earlier release beside this one.
 
 ## Alternatives considered
 
@@ -59,19 +62,22 @@ none of them. `None` stays there.
 - Upstream reads these values, from a full-copies saver or after `rehydrate`, and so does every release of ours. When
   one of them saves the thread again, it stores them readable again.
 - A save has one more row for each such channel that changed. The first save on a parent the saver has not read, or that
-  an earlier release wrote, costs a query. So does one that sends a version again, as a retry does.
+  an earlier release wrote, costs a query. So does one that sends a version again, as a retry does. While a value stays
+  in the JSON because another is stored, every save costs two, and a copy or a refused save one that reads the JSON of
+  all the thread's checkpoints.
 - SQL that reads such a value from `checkpoint -> 'channel_values'` no longer finds it. `aget_channel_values` returns it.
 - **With such a serializer, a script that changes a text or number in a stored checkpoint has to give the channel a new
   version.** ADR-0096 lets it keep the version. A channel of your own that returns another value when it is loaded than
   the one it saved is refused too.
 - In a checkpoint of an earlier release such a change is accepted once, since nothing is stored for the version yet, and
-  is encrypted. The thread's other checkpoints keep theirs.
+  is encrypted. The thread's other checkpoints keep theirs. Only one in which the channel had no value at all under
+  that version then returns the new value too.
 - While servers of an earlier release still run, a number or short text that this one stored can be changed under its
-  version by a script on the earlier one, which puts it into the JSON. That release then reads the stored value, and
-  this one the changed one. Change such values only when every server runs the same release.
+  version by a script on the earlier one, which puts it into the JSON. Of a number that release then reads the stored
+  value, and this one the changed one. Change such values only when every server runs the same release.
 
 ## References
 
-- Step 1 of `aput`, `_encrypted_ids` and `_dump_scalar` in `src/open_postgres_checkpointer/aio.py`; `BaseCache.scalars`
-  in `_patch.py`
+- Step 1 of `aput`, `_encrypted_ids`, `_inline_wins` and `_dump_scalar` in `src/open_postgres_checkpointer/aio.py`;
+  `BaseCache.scalars` in `_patch.py`
 - `tests/integration/test_encrypted_values.py`

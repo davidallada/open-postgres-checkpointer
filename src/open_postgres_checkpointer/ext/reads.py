@@ -195,8 +195,10 @@ def _decode_channel_values(
                 decoded = saver.serde.loads_typed(stored.raw(key))
                 if isinstance(decoded, _DeltaSnapshot):
                     raise _delta_channel_error(thread_id, channel)
-                # as in core's `_load_tuple`, the row's own value beside a stored scalar wins
-                if not (_patch.is_scalar(decoded) and row["has_inline"]):
+                # as in core's `_load_tuple`
+                if not (
+                    row["has_inline"] and saver._inline_wins(decoded, row["inline"])  # pyright: ignore[reportPrivateUsage]
+                ):
                     values[channel] = decoded
                     continue
         if row["has_inline"]:

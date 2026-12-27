@@ -638,10 +638,9 @@ wanted AS MATERIALIZED (
     ) s
     WHERE s.version IS NOT NULL AND s.version IS DISTINCT FROM s.parent_version
       -- by place in the walk, which can pass a parent newer than its child
-      AND coalesce(
-          s.depth > (SELECT depth FROM chain WHERE checkpoint_id = %(before)s::text),
-          s.checkpoint_id < %(before)s::text,
-          TRUE)
+      AND (%(before)s::text IS NULL OR s.depth >= coalesce(
+          (SELECT depth + 1 FROM chain WHERE checkpoint_id = %(before)s::text),
+          (SELECT min(depth) FROM chain WHERE checkpoint_id < %(before)s::text)))
       AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
            OR s.has_inline OR {has_value})
     LIMIT least(%(limit)s::numeric, 9223372036854775807)::bigint  -- takes any int, or NULL

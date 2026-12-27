@@ -998,6 +998,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
     def _encrypts(self) -> bool:
         return isinstance(self.serde, EncryptedSerializer)
 
+    def _inline_wins(self, stored: object, inline: object) -> bool:
+        """Whether a checkpoint whose JSON has ``inline`` was given that, and not ``stored``,
+        the value stored for the channel's version: a text (ADR-0096), or another number or
+        boolean than an ``EncryptedSerializer`` stored (ADR-0100)."""
+        return type(stored) is str or (
+            self._encrypts and _patch.is_scalar(stored) and stored != inline
+        )
+
     def _dump_scalar(self, value: str | float) -> tuple[str, bytes]:
         """`_dump` for a text or number that an ``EncryptedSerializer`` encrypts. LangGraph's
         serde takes no int of more than 64 bits, but reads one from the JSON it once wrote."""
@@ -1182,7 +1190,6 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             elif (
                 encrypts
                 and isinstance(v, (str, int, float, bool))
-                and _fits_jsonb(v)
                 and not (isinstance(v, str) and _utf8_len(v) < 0)
             ):
                 encrypted[k] = blob_values[k] = _as_json(v)
@@ -1483,35 +1490,39 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         if not changed:
             return ids, unsent, set()
         # 3. Another value is stored for the version. This one may be from the JSON of one of
-        #    those checkpoints.
-        rows = await self._fetch(
-            _sql.INLINE_VALUES_SQL,
-            {
-                "thread_id": scope[0],
-                "checkpoint_ns": scope[1],
-                "checkpoint_ids": [parent_id, checkpoint["id"]],
-                "channels": list(changed),
-            },
-        )
-        readable = {
-            r["channel"]
-            for r in rows
-            if _patch.is_scalar(r["value"])
-            and _patch.scalar_id(r["version"], r["value"]) == ids[r["channel"]]
-        }
-        if lost := changed - readable:
-            msg = (
-                f"the value of channel {min(lost)!r} changed, but its version did not. "
-                f"{_STORED_ONCE}: nothing of this checkpoint was stored"
+        #    those checkpoints, or of any other: a copy names the parent of what it copies.
+        readable: set[str] = set()
+        for statement in (_sql.INLINE_VALUES_OF_SQL, _sql.INLINE_VALUES_SQL):
+            rows = await self._fetch(
+                statement,
+                {
+                    "thread_id": scope[0],
+                    "checkpoint_ns": scope[1],
+                    "checkpoint_ids": [parent_id, checkpoint["id"]],
+                    "channels": list(changed),
+                    "versions": [ids[k][0] for k in changed],
+                },
             )
-            raise CheckpointerError(msg)
-        return ids, unsent, readable
+            readable |= {
+                r["channel"]
+                for r in rows
+                if _patch.is_scalar(r["value"])
+                and _patch.scalar_id(ids[r["channel"]][0], r["value"])
+                == ids[r["channel"]]
+            }
+            if readable == changed:
+                return ids, unsent, readable
+        msg = (
+            f"the value of channel {min(changed - readable)!r} changed, but its version did "
+            f"not. {_STORED_ONCE}: nothing of this checkpoint was stored"
+        )
+        raise CheckpointerError(msg)
 
     async def _stored_scalars(
         self, thread_id: str, checkpoint_ns: str, versions: Mapping[str, str]
     ) -> dict[str, _patch.ScalarId | None]:
         """The ids of what is stored under ``versions``, by channel: ``None`` for anything but
-        a text, a number or a boolean."""
+        a text, a number or a boolean. Upstream stored an enum whole up to 2.0.21."""
         rows = await self._fetch(
             _sql.STORED_VALUES_SQL,
             {
@@ -1545,8 +1556,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     else self.serde.loads_typed(stored.raw(key))
                 )
                 ids[channel] = (
-                    _patch.scalar_id(version, value)
-                    if _patch.is_scalar(value)
+                    _patch.scalar_id(version, _as_json(value))
+                    if isinstance(value, (str, int, float, bool))
                     else None
                 )
             return ids
@@ -2917,8 +2928,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         row_pending_sends = row[10]
 
         # 1. Channel values: each stored value the checkpoint names, decoded. Where the row
-        #    has a value beside a stored text, number or boolean, that is what this
-        #    checkpoint was given (`aput` step 1).
+        #    has a value beside it, that can be what this checkpoint was given (`aput`
+        #    step 1).
         inline_values: dict[str, Any] | None = checkpoint.get("channel_values")
         channel_values: dict[str, Any] = {}
         for channel, version in row_versions or ():
@@ -2927,11 +2938,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             # "empty" is upstream's type for a channel with no value
             if value_row is not None and value_row.typ != "empty":
                 value = self.serde.loads_typed(stored.raw(key))
-                if _patch.is_scalar(value):
-                    if scalars is not None:
-                        scalars[channel] = value
-                    if inline_values and channel in inline_values:
-                        continue
+                if scalars is not None and _patch.is_scalar(value):
+                    scalars[channel] = value
+                if (
+                    inline_values
+                    and channel in inline_values
+                    and self._inline_wins(value, inline_values[channel])
+                ):
+                    continue
                 channel_values[channel] = value
 
         # 2. Pending sends: set only on a checkpoint older than format v4, which kept
@@ -3138,8 +3152,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     row["base_type"], row["base_blob"], None
                 )
             seed = self.serde.loads_typed(_patch.Stored(seed_rows).raw(seed_key))
-            # as in `_load_tuple`, the row's own value beside a stored scalar wins
-            if _patch.is_scalar(seed) and row["inline"] is not None:
+            # as in `_load_tuple`
+            if row["inline"] is not None and self._inline_wins(seed, row["inline"]):
                 seed = row["inline"]
             history[channel]["seed"] = seed
         return history

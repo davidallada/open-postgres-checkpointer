@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import operator
 import os
 from contextlib import asynccontextmanager
@@ -241,6 +242,25 @@ async def test_a_value_without_a_version_is_refused(db: str) -> None:
     assert await fetch(db, "SELECT count(*) FROM checkpoints") == [(0,)]
 
 
+@pytest.mark.parametrize("odd", [math.nan, math.inf, "readable-\0"], ids=repr)
+@pytest.mark.parametrize("cold", [False, True], ids=["same-saver", "another-saver"])
+async def test_a_value_json_refuses_follows_the_same_rules(
+    db: str, odd: Any, cold: bool
+) -> None:
+    async with _saver(db) as saver:
+        with pytest.raises(CheckpointerError, match="'v' has a value but no version"):
+            await saver.aput(config("t"), new_checkpoint("1", {"v": odd}, {}), META, {})
+        await _put(saver, "1", {"v": 5.0, "odd": odd})
+    async with _saver(db) as saver:
+        if not cold:
+            await _values(saver)
+        await _put(saver, "2", {"v": 5.0, "odd": odd}, parent="1", new=())
+        with pytest.raises(CheckpointerError, match="'v' changed, but its version did"):
+            await _put(saver, "3", {"v": odd, "odd": odd}, parent="2", new=())
+        assert repr(await _values(saver)) == repr({"v": 5.0, "odd": odd})
+    assert [r for r in await _readable(db) if "readable" in r] == []
+
+
 async def test_a_text_no_database_takes_is_refused_as_without_encryption(
     db: str,
 ) -> None:
@@ -377,6 +397,110 @@ async def test_an_edit_of_an_older_checkpoint_stops_no_other(db: str) -> None:
     assert names[0] == "bo"
     assert set(names[1:]) == {"al"}
     assert ran == names
+
+
+async def test_a_copy_of_an_edited_checkpoint_keeps_its_value(db: str) -> None:
+    """LangGraph names the parent of the checkpoint it copies, and not that checkpoint. So the
+    value may be neither stored for the version nor in the parent's JSON."""
+
+    class State(TypedDict):
+        name: str
+        count: int
+
+    def step(state: State) -> dict[str, Any]:
+        return {"count": state["count"] + 1}
+
+    builder: Any = StateGraph(State)
+    builder.add_node("step", step)
+    builder.add_edge(START, "step")
+    builder.add_edge("step", END)
+    async with _saver(db, encrypted=False) as old:
+        graph = builder.compile(checkpointer=old)
+        await graph.ainvoke({"name": "al", "count": 0}, config("t"))
+    async with _saver(db) as saver:
+        last = await saver.aget_tuple(config("t"))
+        assert last is not None
+        last.checkpoint["channel_values"]["name"] = "bo"
+        await saver.aput(last.config, last.checkpoint, last.metadata, {})
+    async with _saver(db) as saver:
+        graph = builder.compile(checkpointer=saver)
+        states = [s async for s in graph.aget_state_history(config("t"))]
+        named = [s for s in states if "name" in s.values]
+        copies = [
+            await graph.aupdate_state(s.config, None, as_node="__copy__") for s in named
+        ]
+        got = [(await graph.aget_state(c)).values for c in copies]
+
+    assert [s.values["name"] for s in named] == ["bo", "al"]
+    assert got == [s.values for s in named]
+
+
+class _Mood(StrEnum):
+    GOOD = "readable-good"
+
+
+class _Level(IntEnum):
+    HIGH = 48_291_537
+
+
+async def test_an_enum_that_an_older_upstream_stored_whole_goes_on(db: str) -> None:
+    """Up to 2.0.21 it kept no value in the JSON, so an enum reads back as one."""
+    values: dict[str, Any] = {"mood": _Mood.GOOD, "level": _Level.HIGH, "n": 1}
+    async with _saver(db) as saver:
+        await _put(saver, "1", {"mood": "", "level": 0, "n": 1})
+        for channel in ("mood", "level"):
+            typ, blob = _SERDE.dumps_typed(values[channel])
+            await execute(
+                db,
+                "UPDATE checkpoint_blobs SET type = %s, blob = %s WHERE channel = %s",
+                (typ, blob, channel),
+            )
+    async with _saver(db) as saver:
+        read = await _values(saver)
+        await _put(saver, "2", {**read, "n": 2}, parent="1", new=("n",))
+        got = await _values(saver)
+
+    assert {k: type(v) for k, v in got.items()} == {
+        k: type(v) for k, v in values.items()
+    }
+    assert got == {**values, "n": 2}
+
+
+@pytest.mark.parametrize(
+    ("encrypted", "inline"),
+    [(False, "1e16"), (True, "1e16"), (False, "7")],
+    ids=["plain", "encrypted", "plain-changed"],
+)
+async def test_a_number_an_older_upstream_stored_whole_reads_as_before(
+    db: str, encrypted: bool, inline: str
+) -> None:
+    """Later releases keep a copy of it in the JSON, which gives a large float back as an int.
+    Without encryption the stored number counts, also when that copy was changed."""
+    async with _saver(db) as saver:
+        await _put(saver, "1", {"n": 0.5})
+        await _put(saver, "2", {}, parent="1")
+    serde = _SERDE if encrypted else _SERDE.serde
+    typ, blob = serde.dumps_typed(1e16)
+    await execute(db, "UPDATE checkpoint_blobs SET type = %s, blob = %s", (typ, blob))
+    await execute(
+        db,
+        """UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint, '{channel_values}',
+               jsonb_build_object('n', %s::jsonb)) WHERE checkpoint_id = '1'""",
+        (inline,),
+    )
+    first = config("t", "1")
+    async with _saver(db, encrypted=encrypted) as saver:
+        delta = await saver.aget_delta_channel_history(
+            config=config("t", "2"), channels=["n"]
+        )
+        got = [
+            (await _values(saver, "1"))["n"],
+            (await aget_channel_values(saver, first, ["n"]))["n"],
+            *[e.value async for e in aget_channel_history(saver, first, "n")],
+            delta["n"].get("seed"),
+        ]
+
+    assert [(type(v), v) for v in got] == [(float, 1e16)] * 4
 
 
 async def test_a_run_goes_on_from_a_text_changed_under_its_version(db: str) -> None:
