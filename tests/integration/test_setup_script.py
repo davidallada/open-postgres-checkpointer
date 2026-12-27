@@ -14,7 +14,6 @@ from open_postgres_checkpointer import cli
 from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
 from ._lifecycle import execute, login_role, schema_of
-from .conftest import _new_database
 
 if TYPE_CHECKING:
     from testcontainers.community.postgres import PostgresContainer
@@ -44,18 +43,21 @@ def _psql(container: PostgresContainer, uri: str, script: str) -> None:
     assert code == 0, output
 
 
+@pytest.mark.parametrize("upstream_first", [False, True], ids=["empty", "upstream"])
 async def test_the_script_builds_what_setup_builds(
     postgres_container: PostgresContainer,
-    postgres_uri: str,
     fresh_db: str,
+    db: str,
     script: str,
+    upstream_first: bool,
 ) -> None:
+    if upstream_first:
+        async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+            await upstream.setup()
+
     _psql(postgres_container, fresh_db, script)
 
-    async with _new_database(postgres_uri, "by_setup") as by_setup:
-        async with AsyncOpenPostgresCheckpointer.from_conn_string(by_setup) as saver:
-            await saver.setup()
-        assert await schema_of(fresh_db) == await schema_of(by_setup)
+    assert await schema_of(fresh_db) == await schema_of(db)
 
 
 async def test_the_script_runs_again_on_a_database_it_set_up(
@@ -67,23 +69,6 @@ async def test_the_script_runs_again_on_a_database_it_set_up(
     _psql(postgres_container, fresh_db, script)
 
     assert await schema_of(fresh_db) == schema
-
-
-async def test_the_script_adds_ours_to_a_database_upstream_set_up(
-    postgres_container: PostgresContainer,
-    postgres_uri: str,
-    fresh_db: str,
-    script: str,
-) -> None:
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
-        await upstream.setup()
-
-    _psql(postgres_container, fresh_db, script)
-
-    async with _new_database(postgres_uri, "by_setup") as by_setup:
-        async with AsyncOpenPostgresCheckpointer.from_conn_string(by_setup) as saver:
-            await saver.setup()
-        assert await schema_of(fresh_db) == await schema_of(by_setup)
 
 
 async def test_setup_after_the_script_needs_no_right_to_create(
