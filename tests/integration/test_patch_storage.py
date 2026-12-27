@@ -79,9 +79,9 @@ def codec_hops(
         hops: list[Any] = []
         real = saver._on_codec_thread
 
-        async def record(fn: Any, *, large: bool) -> Any:
+        async def record(fn: Any, **size: Any) -> Any:
             hops.append(fn)
-            return await real(fn, large=large)
+            return await real(fn, **size)
 
         monkeypatch.setattr(saver, "_on_codec_thread", record)
         return hops
@@ -514,8 +514,8 @@ async def test_a_put_fetches_no_base_once_patching_was_turned_off_while_it_encod
     async with counted_saver(db) as (saver, statements):
         real = saver._on_codec_thread
 
-        async def turned_off_meanwhile(fn: Any, *, large: bool) -> Any:
-            result = await real(fn, large=large)
+        async def turned_off_meanwhile(fn: Any, **size: Any) -> Any:
+            result = await real(fn, **size)
             saver._turn_patching_off()
             return result
 

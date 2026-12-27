@@ -11,7 +11,7 @@ from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
-from open_postgres_checkpointer import PatchError, _patch, aio
+from open_postgres_checkpointer import PatchError, _patch
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -240,13 +240,8 @@ async def _read_channel_values(
         decode = partial(_decode_channel_values, saver, checkpoint_ns, rows, held)
         if on_thread is not None:
             return await on_thread(decode)
-        size = sum(base.raw_len for base in held.values()) + sum(
-            _patch.raw_len(r["type"], r["blob"]) for r in rows if r["blob"] is not None
-        )
-        return await saver._on_codec_thread(  # pyright: ignore[reportPrivateUsage]
-            decode,
-            large=size >= aio._LARGE_BYTES,  # pyright: ignore[reportPrivateUsage]
-        )
+        size = sum(base.raw_len for base in held.values()) + _patch.rows_size(rows)
+        return await saver._on_codec_thread(decode, size=size)  # pyright: ignore[reportPrivateUsage]
 
     return await read_with_held_bases(saver, thread_ids, checkpoint_ns, channels, read)
 

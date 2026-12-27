@@ -473,7 +473,13 @@ class _CodecState:
     thread_conflicts: int = 0
     fk_retries: int = 0
 
-    def note_large(self, scope: tuple[str, str]) -> None:
+    def lane_for(self, *, large: bool) -> _Lane:
+        return self.large_lane if large else self.lane
+
+    def note_size(self, scope: tuple[str, str], *, large: bool) -> None:
+        if not large:
+            self.large.pop(scope, None)
+            return
         self.large[scope] = None
         self.large.move_to_end(scope)
         if len(self.large) > _LARGE_HELD:
@@ -484,6 +490,11 @@ class _CodecState:
             lane.executor.shutdown(wait=wait)
 
 
+def _write_sizes(row: tuple[Any, ...]) -> Iterator[int]:
+    """The serialized size of each pending write of a page's checkpoint row."""
+    return (_patch.raw_len(w[2].decode(), w[3]) for w in row[9] or ())
+
+
 def _value_sizes(
     rows: Sequence[tuple[Any, ...]], held: Mapping[str, _patch.Base]
 ) -> Iterator[int]:
@@ -491,8 +502,7 @@ def _value_sizes(
     ``held`` has the bases, by channel, that the read left in the database."""
     for r in rows:
         if r[0] is not None:
-            for write in r[9] or ():
-                yield _patch.raw_len(write[2].decode(), write[3])
+            yield from _write_sizes(r)
         elif r[14] is not None:
             yield _patch.raw_len(r[13], r[14])
         elif _came_without_bytes(r) and (base := held.get(r[11])) is not None:
@@ -511,7 +521,7 @@ def _has_large_checkpoint(rows: Sequence[tuple[Any, ...]]) -> bool:
     }
     return any(
         sum(sizes.get((r[1], r[2], *named), 0) for named in r[8] or ())
-        + sum(_patch.raw_len(w[2].decode(), w[3]) for w in r[9] or ())
+        + sum(_write_sizes(r))
         >= _LARGE_BYTES
         for r in rows
         if r[0] is not None
@@ -899,19 +909,19 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         return typ, bytes(raw)  # no copy when it is `bytes` already
 
     async def _on_codec_thread(
-        self, fn: Callable[[], _T], *, large: bool = False
+        self, fn: Callable[[], _T], *, size: int = 0, large: bool = False
     ) -> _T:
-        """Run ``fn`` on the saver's codec thread, or on the one for large conversations, with
-        the caller's context variables, and return its result. A serializer may read them: a
-        cipher its tenant's key, say."""
+        """Run ``fn`` on the saver's codec thread, with the caller's context variables, and
+        return its result. A serializer may read them: a cipher its tenant's key, say. It runs
+        on the one for large conversations if it handles ``size`` serialized bytes of one, or
+        ``large`` says so."""
         # After from_conn_string exits, the pool and codec threads are shut down: raise
         # PoolClosed, as a database call would, before checking saver-closed.
         self._check_open(check_pool=True)
-        return await self._codec_job(fn, large=large)
+        return await self._codec_job(fn, large=large or size >= _LARGE_BYTES)
 
     def _codec_job(self, fn: Callable[[], _T], *, large: bool) -> asyncio.Future[_T]:
-        state = self._codec_state
-        executor = (state.large_lane if large else state.lane).executor
+        executor = self._codec_state.lane_for(large=large).executor
         loop = asyncio.get_running_loop()
         try:
             return loop.run_in_executor(
@@ -1156,7 +1166,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 dump_and_encode, large=scope in self._codec_state.large
             )
             if sum(len(v.raw) for v in values) >= _LARGE_BYTES:
-                self._codec_state.note_large(scope)
+                self._codec_state.note_size(scope, large=True)
 
             # Cold-cache miss: fetch missing parent bases, then decode them and encode the
             # waiting channels together in one second codec hop (two hops total, not three).
@@ -1380,8 +1390,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         same[r["channel"]] = kept
             return same
 
-        large = sum(len(v.raw) for v, _ in encoded) >= _LARGE_BYTES
-        same = await self._on_codec_thread(rewritten, large=large)
+        size = sum(len(v.raw) for v, _ in encoded)
+        same = await self._on_codec_thread(rewritten, size=size)
         if same and len(same) == len(bases):
             with suppress(ForeignKeyViolation, NotNullViolation):  # changed once more
                 stored, xid = await self._store(params, encoded, same)
@@ -1394,7 +1404,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 return stored, xid, ready_bases
         values = [v for v, _ in encoded]
         done, ready_bases = await self._on_codec_thread(
-            lambda: self._encode_values(values, {}), large=large
+            lambda: self._encode_values(values, {}), size=size
         )
         stored, xid = await self._store(
             params, [(v, done[v.channel]) for v in values], {}
@@ -1539,9 +1549,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         elif size <= _INLINE_WRITES_BYTES:
             encoded = compressed()
         else:
-            encoded = await self._on_codec_thread(
-                compressed, large=size >= _LARGE_BYTES
-            )
+            encoded = await self._on_codec_thread(compressed, size=size)
         configurable = config.get("configurable", {})
         thread_id: str = configurable["thread_id"]
         token = _head_token(configurable, thread_id)
@@ -2263,10 +2271,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                             self._base_cache.get((thread_id, checkpoint_ns, channel))
                     break
         large = sum(_value_sizes(rows, cached_bases)) >= _LARGE_BYTES
-        if large:
-            self._codec_state.note_large((thread_id, checkpoint_ns))
-        else:
-            self._codec_state.large.pop((thread_id, checkpoint_ns), None)
+        self._codec_state.note_size((thread_id, checkpoint_ns), large=large)
         try:
             tuples, primed = await self._on_codec_thread(
                 lambda: self._load_page(
@@ -2302,7 +2307,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
             tuples, primed = await self._on_codec_thread(reload, large=large)
         else:
-            self._codec_state.wire_skip_hits += sum(map(_came_without_bytes, rows))
+            if cached_bases:
+                self._codec_state.wire_skip_hits += sum(map(_came_without_bytes, rows))
         if not tuples:
             return None
         # checked again: another task may have turned patching off or closed the saver
@@ -2363,8 +2369,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 return []
             self._check_open(check_pool=True)
             page = self._iter_page(rows)
-            state = self._codec_state
-            lane = state.large_lane if _has_large_checkpoint(rows) else state.lane
+            lane = self._codec_state.lane_for(large=_has_large_checkpoint(rows))
             return await asyncio.wrap_future(lane.listed_pages.decode(page))
 
         def cursor(last_tuple: CheckpointTuple) -> dict[str, Any]:
@@ -2750,18 +2755,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             },
         )
         _inflate_small_writes(rows)
-        size = sum(
-            _patch.raw_len(row[typ], row[blob])
-            for row in rows
-            for typ, blob in (("type", "blob"), ("base_type", "base_blob"))
-            if row[blob] is not None
-        )
-        if large := size >= _LARGE_BYTES:
+        size = _patch.rows_size(rows) + _patch.rows_size(rows, "base_type", "base_blob")
+        if size >= _LARGE_BYTES:
             # `aget_tuple` saw none of this, and the run's next snapshot is as large
-            self._codec_state.note_large((thread_id, checkpoint_ns))
+            self._codec_state.note_size((thread_id, checkpoint_ns), large=True)
         return await self._on_codec_thread(
             lambda: self._load_delta_history(thread_id, checkpoint_ns, channels, rows),
-            large=large,
+            size=size,
         )
 
     def _load_delta_history(

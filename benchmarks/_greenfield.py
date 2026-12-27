@@ -748,11 +748,11 @@ class CoreSaver(_Timed, AsyncOpenPostgresCheckpointer):
 
     @override
     async def _on_codec_thread(
-        self, fn: Callable[[], _T], *, large: bool = False
+        self, fn: Callable[[], _T], *, size: int = 0, large: bool = False
     ) -> _T:
         call = _CALL.get()
         if call is None:
-            return await super()._on_codec_thread(fn, large=large)
+            return await super()._on_codec_thread(fn, size=size, large=large)
         started, ran = [0.0], [0.0]
 
         def timed() -> _T:
@@ -764,7 +764,7 @@ class CoreSaver(_Timed, AsyncOpenPostgresCheckpointer):
 
         t0 = time.perf_counter()
         try:
-            return await super()._on_codec_thread(timed, large=large)
+            return await super()._on_codec_thread(timed, size=size, large=large)
         finally:
             call.codec_ms += (time.perf_counter() - t0) * 1e3
             call.codec_wait_ms += (started[0] - t0) * 1e3
