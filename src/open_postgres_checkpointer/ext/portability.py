@@ -28,7 +28,6 @@ from typing import (
     LiteralString,
     NamedTuple,
     NoReturn,
-    Protocol,
     TypeVar,
     cast,
 )
@@ -778,17 +777,6 @@ class _StreamWriter:
         return self._record({"kind": "end", **self._counts}) + self._zstd.flush()
 
 
-class _KeyedTable(Protocol):
-    """What reading a table by batches of keys needs; ``integrity`` has its own."""
-
-    @property
-    def keys_sql(self) -> LiteralString: ...
-    @property
-    def rows_sql(self) -> LiteralString: ...
-    @property
-    def key(self) -> tuple[str, ...]: ...
-
-
 class _StreamTable(NamedTuple):
     """How the export reads one table."""
 
@@ -851,12 +839,12 @@ def _base_key(row: DictRow) -> tuple[str, str, str] | None:
     return row["checkpoint_ns"], row["channel"], base_version
 
 
-def _key(table: _KeyedTable, row: DictRow) -> tuple[Any, ...]:
+def _key(table: _StreamTable, row: DictRow) -> tuple[Any, ...]:
     return tuple(row[c] for c in table.key)
 
 
 async def _key_batches(
-    conn: AsyncConnection[Any], table: _KeyedTable, thread_id: str
+    conn: AsyncConnection[Any], table: _StreamTable, thread_id: str
 ) -> AsyncGenerator[list[DictRow]]:
     """The table's key rows, in batches of at most ``_STREAM_KEYS`` whose rows, with each
     base their patches name counted once, fit ``_STREAM_BATCH_BYTES`` as stored."""
@@ -885,7 +873,7 @@ async def _key_batches(
 
 async def _fetch_batch(
     cur: AsyncCursor[DictRow],
-    table: _KeyedTable,
+    table: _StreamTable,
     thread_id: str,
     batch: Sequence[DictRow],
 ) -> dict[tuple[Any, ...], DictRow]:
@@ -907,7 +895,7 @@ async def _fetch_batch(
 async def _whole_batches(
     conn: AsyncConnection[Any],
     cur: AsyncCursor[DictRow],
-    table: _KeyedTable,
+    table: _StreamTable,
     thread_id: str,
 ) -> AsyncGenerator[tuple[list[DictRow], dict[tuple[Any, ...], DictRow]]]:
     """Each of ``_key_batches`` with its ``_fetch_batch``, refusing a key without a row and a

@@ -7,7 +7,7 @@ import sys
 from contextlib import aclosing
 from dataclasses import dataclass
 from itertools import groupby
-from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString
 
 from psycopg.rows import dict_row, tuple_row
 
@@ -95,20 +95,6 @@ class VerifyReport:
     last_thread_id: str | None
     """The last thread checked; pass it as `after_thread` to go on while `more` is true.
     `None` when there was none, or with `thread_ids`."""
-
-
-class _Table(NamedTuple):
-    """A table to check, read as a streamed export reads its tables."""
-
-    keys_sql: LiteralString
-    rows_sql: LiteralString
-    key: tuple[str, ...]
-    check: Callable[
-        [str, Sequence[DictRow], Mapping[tuple[Any, ...], DictRow]],
-        list[VerifyProblem],
-    ]
-    """The problems of a batch's rows that were found: from the thread, their key rows, and
-    each fetched row by key."""
 
 
 def _problem(kind: ProblemKind, thread_id: str, row: DictRow) -> VerifyProblem:
@@ -205,12 +191,9 @@ def _check_writes(
     ]
 
 
-_WRITES: Final = _Table(
-    _ext_sql.VERIFY_WRITE_KEYS_SQL,
-    _ext_sql.STREAM_WRITES_SQL,
-    ("checkpoint_ns", "checkpoint_id", "task_id", "idx"),
-    _check_writes,
-)
+# Read as a streamed export reads its tables, but by key rows of our own.
+_, _VALUES, _EXPORT_WRITES = portability._STREAM_TABLES  # pyright: ignore[reportPrivateUsage]
+_WRITES: Final = _EXPORT_WRITES._replace(keys_sql=_ext_sql.VERIFY_WRITE_KEYS_SQL)
 
 
 async def _patches_source(conn: AsyncConnection[Any]) -> LiteralString:
@@ -243,9 +226,18 @@ async def _next_threads(
 
 
 async def _check_table(
-    conn: AsyncConnection[Any], table: _Table, thread_id: str
+    conn: AsyncConnection[Any],
+    table: portability._StreamTable,  # pyright: ignore[reportPrivateUsage]
+    check: Callable[
+        [str, Sequence[DictRow], Mapping[tuple[Any, ...], DictRow]],
+        list[VerifyProblem],
+    ],
+    thread_id: str,
 ) -> tuple[int, list[VerifyProblem]]:
-    """How many of the thread's rows were checked, and their problems, a batch at a time."""
+    """How many of the thread's rows were checked, and their problems, a batch at a time.
+
+    ``check`` gives the problems of a batch's rows that were found: from the thread, their
+    key rows, and each fetched row by key."""
     checked = 0
     problems: list[VerifyProblem] = []
     async with (
@@ -264,7 +256,7 @@ async def _check_table(
                 else:
                     problems.append(_problem("not-found-by-key", thread_id, key))
             # a worker thread, as in aexport_thread
-            problems += await asyncio.to_thread(table.check, thread_id, found, rows)
+            problems += await asyncio.to_thread(check, thread_id, found, rows)
             # a side row alone, or a plain value's, is a problem but no value of ours
             checked += sum(
                 1
@@ -363,16 +355,15 @@ async def averify(
             await conn.execute(_ext_sql.VERIFY_SNAPSHOT_SQL)
             # asked again in each snapshot: setup() may make the table during the call
             patches = await _patches_source(conn)
-            values_table = _Table(
-                _ext_sql.VERIFY_BLOB_KEYS_SQL.replace("{patches}", patches),
-                _ext_sql.STREAM_BLOBS_SQL,
-                ("checkpoint_ns", "channel", "version"),
-                _check_values,
+            values_table = _VALUES._replace(
+                keys_sql=_ext_sql.VERIFY_BLOB_KEYS_SQL.replace("{patches}", patches)
             )
-            checked, bad = await _check_table(conn, values_table, thread_id)
+            checked, bad = await _check_table(
+                conn, values_table, _check_values, thread_id
+            )
             values += checked
             problems += bad
-            checked, bad = await _check_table(conn, _WRITES, thread_id)
+            checked, bad = await _check_table(conn, _WRITES, _check_writes, thread_id)
             writes += checked
             problems += bad
     return VerifyReport(
