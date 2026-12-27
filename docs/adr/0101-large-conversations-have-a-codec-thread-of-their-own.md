@@ -23,6 +23,8 @@ A saver has a second codec thread, for large conversations. All others stay on t
 - The saver remembers the last 1,024 large conversations.
 - Reads, a call's pending writes and a page of `alist` go by their own size. For the page it is that of its largest
   checkpoint, since others get their turn between two checkpoints.
+- The full copy that a patch is stored against does not count. It has at most four times the value's bytes with the
+  default settings, and is decompressed in milliseconds.
 - The second thread starts with the first large job. A process without one has the threads it had.
 - What both threads could touch is the event loop's alone: the base cache, the counters and the list of large
   conversations.
@@ -73,14 +75,15 @@ Small conversations that save without a pause:
 ## Consequences
 
 - Large conversations still wait for each other.
-- A serializer can be called from two threads at the same time. That was so before: `aput_writes` serializes on the
-  event loop while the codec thread works.
+- A serializer can be asked to load two values at the same time, and to save two. Before, only a save could overlap with
+  another call: `aput_writes` serializes on the event loop while the codec thread works. A serializer of your own has to
+  allow for that, as LangGraph's do.
 - With several large conversations the peak memory is higher, by 14 MB of 119 and 68 MB of 634 above.
 - Both threads need Python's lock where they do not compress. A small save beside a large one is still slower than
   alone.
 - `aclose()` waits for both threads.
 - A process that is at its limit of threads when its first large job comes gets an error for that call, as it did for
-  its first job of any size.
+  its first job of any size. Python keeps the job, and with it the rows it has read, until a thread can start.
 
 ## References
 

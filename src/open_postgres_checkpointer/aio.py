@@ -490,38 +490,28 @@ class _CodecState:
             lane.executor.shutdown(wait=wait)
 
 
-def _write_sizes(row: tuple[Any, ...]) -> Iterator[int]:
-    """The serialized size of each pending write of a page's checkpoint row."""
-    return (_patch.raw_len(w[2].decode(), w[3]) for w in row[9] or ())
+def _has_large_checkpoint(
+    rows: Sequence[tuple[Any, ...]], held: Mapping[str, _patch.Base] | None = None
+) -> bool:
+    """Whether a checkpoint of a page's rows (`_load_page`) has ``_LARGE_BYTES`` serialized: its
+    values, pending writes and pending sends. A page lets other jobs go first between two
+    checkpoints, but decodes each one whole. ``held`` has the full copies, by channel, that
+    the read left in the database.
 
-
-def _value_sizes(
-    rows: Sequence[tuple[Any, ...]], held: Mapping[str, _patch.Base]
-) -> Iterator[int]:
-    """The serialized size of each value and pending write in a page's rows (`_load_page`).
-    ``held`` has the bases, by channel, that the read left in the database."""
+    The full copy that a patch needs is not counted. It has at most four times the value's
+    bytes, by default, and is decompressed in milliseconds."""
+    sizes: dict[tuple[Any, ...], int] = {}
     for r in rows:
         if r[0] is not None:
-            yield from _write_sizes(r)
-        elif r[14] is not None:
-            yield _patch.raw_len(r[13], r[14])
-        elif _came_without_bytes(r) and (base := held.get(r[11])) is not None:
-            yield base.raw_len
-
-
-def _has_large_checkpoint(rows: Sequence[tuple[Any, ...]]) -> bool:
-    """Whether a page of `alist` has a checkpoint of ``_LARGE_BYTES``: `_ListedPages` lets other
-    jobs go first between two of them, but decodes each one whole."""
-    if sum(_value_sizes(rows, {})) < _LARGE_BYTES:
-        return False
-    sizes = {
-        (r[1], r[2], r[11], r[12]): _patch.raw_len(r[13], r[14])
-        for r in rows
-        if r[0] is None and r[14] is not None
-    }
+            continue
+        if r[14] is not None:
+            sizes[r[1], r[2], r[11], r[12]] = _patch.raw_len(r[13], r[14])
+        elif held and r[11] in held and _came_without_bytes(r):
+            sizes[r[1], r[2], r[11], r[12]] = held[r[11]].raw_len
     return any(
         sum(sizes.get((r[1], r[2], *named), 0) for named in r[8] or ())
-        + sum(_write_sizes(r))
+        + sum(_patch.raw_len(w[2].decode(), w[3]) for w in r[9] or ())
+        + sum(_patch.raw_len(typ.decode(), blob) for typ, blob in r[10] or ())
         >= _LARGE_BYTES
         for r in rows
         if r[0] is not None
@@ -1390,21 +1380,19 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         same[r["channel"]] = kept
             return same
 
-        size = sum(len(v.raw) for v, _ in encoded)
-        same = await self._on_codec_thread(rewritten, size=size)
+        scope = (params["thread_id"], params["checkpoint_ns"])
+        large = scope in self._codec_state.large
+        same = await self._on_codec_thread(rewritten, large=large)
         if same and len(same) == len(bases):
             with suppress(ForeignKeyViolation, NotNullViolation):  # changed once more
                 stored, xid = await self._store(params, encoded, same)
                 if self._can_cache:
                     for channel, base in same.items():
-                        self._base_cache.put(
-                            (params["thread_id"], params["checkpoint_ns"], channel),
-                            base,
-                        )
+                        self._base_cache.put((*scope, channel), base)
                 return stored, xid, ready_bases
         values = [v for v, _ in encoded]
         done, ready_bases = await self._on_codec_thread(
-            lambda: self._encode_values(values, {}), size=size
+            lambda: self._encode_values(values, {}), large=large
         )
         stored, xid = await self._store(
             params, [(v, done[v.channel]) for v in values], {}
@@ -2270,7 +2258,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                         if channel in cached_bases:
                             self._base_cache.get((thread_id, checkpoint_ns, channel))
                     break
-        large = sum(_value_sizes(rows, cached_bases)) >= _LARGE_BYTES
+        large = _has_large_checkpoint(rows, cached_bases)
         self._codec_state.note_size((thread_id, checkpoint_ns), large=large)
         try:
             tuples, primed = await self._on_codec_thread(
@@ -2755,7 +2743,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             },
         )
         _inflate_small_writes(rows)
-        size = _patch.rows_size(rows) + _patch.rows_size(rows, "base_type", "base_blob")
+        size = _patch.rows_size(rows)
         if size >= _LARGE_BYTES:
             # `aget_tuple` saw none of this, and the run's next snapshot is as large
             self._codec_state.note_size((thread_id, checkpoint_ns), large=True)
