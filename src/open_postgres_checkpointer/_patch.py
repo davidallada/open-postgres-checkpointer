@@ -19,7 +19,6 @@ from __future__ import annotations
 import math
 import sys
 from collections import OrderedDict
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypeGuard, cast
 
@@ -31,7 +30,7 @@ else:
 from open_postgres_checkpointer._errors import CheckpointerError, PatchError
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Iterable, Mapping
     from collections.abc import Set as AbstractSet
 
 #: Below this a zstd frame costs more than it saves; such a value stays in upstream's form.
@@ -250,9 +249,18 @@ def raw_len(typ: str, blob: bytes) -> int:
     """The serde's byte count for a stored value, also a patch, read without decompressing it;
     of a damaged one its stored size."""
     if typ.startswith(OUR_PREFIX):
-        with suppress(PatchError):
+        try:
             return frame_len(blob)
+        except PatchError:
+            pass
     return len(blob)
+
+
+def rows_size(
+    rows: Iterable[Mapping[str, Any]], typ: str = "type", blob: str = "blob"
+) -> int:
+    """The serialized bytes of the stored values in two columns of a statement's rows."""
+    return sum(raw_len(r[typ], r[blob]) for r in rows if r[blob] is not None)
 
 
 def decode(
