@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `saver.on_connection(conn)` lends the async saver a connection you hold, for as long as a block lasts. In a
+  transaction of yours, `adelete_thread`, `acopy_thread`, `ext.afork_thread` and saves commit or roll back with your own
+  rows. Such a saver shares the first one's threads and base cache, so one for each run or request costs next to nothing
+  ([ADR-0102](docs/adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
+
 ### Security
 
 - With LangGraph's `EncryptedSerializer`, short text, numbers and booleans of a channel are encrypted too. They were
