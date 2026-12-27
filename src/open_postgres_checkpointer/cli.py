@@ -1639,9 +1639,12 @@ def _add_threads_parser(subparsers: _Subparsers) -> None:
     threads_parser.set_defaults(run=_run_threads, parser=threads_parser)
 
 
-def _run_async(label: str, coro: Coroutine[Any, Any, _T]) -> _T:
+def _run_async(args: argparse.Namespace, coro: Coroutine[Any, Any, _T]) -> _T:
+    command = f"opc {args.command}"
     with (
-        _console.exit_on_error(f"opc {label}", OSError),
+        _console.exit_on_error(command, OSError),
+        # from any module: one can say why a thread failed, which it can do on every run
+        _console.warnings_on_stderr(command, "open_postgres_checkpointer"),
         asyncio.Runner(loop_factory=_connection.new_event_loop) as runner,
     ):
         return runner.run(coro)
@@ -1666,8 +1669,7 @@ def _forward(subcommand: str, rest: list[str]) -> None:
 
 def _run_setup(args: argparse.Namespace) -> None:
     conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
-    with _console.warnings_on_stderr("opc setup", _migrations.__name__):
-        result = _run_async("setup", _setup(args.conninfo, conn_kwargs=conn_kwargs))
+    result = _run_async(args, _setup(args.conninfo, conn_kwargs=conn_kwargs))
 
     if args.as_json:
         sys.stdout.write(f"{json.dumps(result, indent=2)}\n")
@@ -1680,27 +1682,24 @@ def _run_setup(args: argparse.Namespace) -> None:
 
 
 def _run_sweep(args: argparse.Namespace) -> None:
-    from open_postgres_checkpointer import aio
-
     parser: argparse.ArgumentParser = args.parser
     older_than = _older_than_from_args(args, parser)
     _console.require_positive(args, parser, "batch_size", "max_threads")
     metadata_filter = _filter_from_args(args, parser)
     conn_kwargs = _console.conn_kwargs_from_args(args, parser)
 
-    with _console.warnings_on_stderr("opc sweep", aio.__name__):
-        summary = _run_async(
-            "sweep",
-            _sweep(
-                args.conninfo,
-                older_than=older_than,
-                batch_size=args.batch_size,
-                max_threads=args.max_threads,
-                dry_run=args.dry_run,
-                metadata_filter=metadata_filter,
-                conn_kwargs=conn_kwargs,
-            ),
-        )
+    summary = _run_async(
+        args,
+        _sweep(
+            args.conninfo,
+            older_than=older_than,
+            batch_size=args.batch_size,
+            max_threads=args.max_threads,
+            dry_run=args.dry_run,
+            metadata_filter=metadata_filter,
+            conn_kwargs=conn_kwargs,
+        ),
+    )
     if args.as_json:
         sys.stdout.write(f"{json.dumps(summary.to_dict(), indent=2)}\n")
     else:
@@ -1710,7 +1709,7 @@ def _run_sweep(args: argparse.Namespace) -> None:
 def _run_usage(args: argparse.Namespace) -> None:
     _console.require_positive(args, args.parser, "top")
     report = _run_async(
-        "usage",
+        args,
         _usage(
             args.conninfo,
             thread_ids=args.thread_ids,
@@ -1759,7 +1758,7 @@ async def _seed_heads(
 def _run_seed_heads(args: argparse.Namespace) -> None:
     _console.require_positive(args, args.parser, "max_threads")
     summary = _run_async(
-        "seed-heads",
+        args,
         _seed_heads(
             args.conninfo,
             max_threads=args.max_threads,
@@ -1783,7 +1782,7 @@ def _run_seed_heads(args: argparse.Namespace) -> None:
 def _run_export(args: argparse.Namespace) -> None:
     with _interrupt_blocking_io():
         summary = _run_async(
-            "export",
+            args,
             _export(
                 args.conninfo,
                 thread_id=args.thread_id,
@@ -1804,7 +1803,7 @@ def _run_export(args: argparse.Namespace) -> None:
 def _run_import(args: argparse.Namespace) -> None:
     with _interrupt_blocking_io():
         summary = _run_async(
-            "import",
+            args,
             _import(
                 args.conninfo,
                 source=args.input,
@@ -1818,7 +1817,7 @@ def _run_import(args: argparse.Namespace) -> None:
 
 def _run_inspect(args: argparse.Namespace) -> None:
     with _interrupt_blocking_io():
-        report = _run_async("inspect", _inspect(args.file))
+        report = _run_async(args, _inspect(args.file))
     text = json.dumps(report, indent=2) if args.as_json else _format_inspection(report)
     sys.stdout.write(f"{text}\n")
 
@@ -1826,7 +1825,7 @@ def _run_inspect(args: argparse.Namespace) -> None:
 def _run_verify(args: argparse.Namespace) -> None:
     _check_page_args(args)
     report = _run_async(
-        "verify",
+        args,
         _verify(
             args.conninfo,
             thread_ids=args.thread_ids,
@@ -1846,7 +1845,7 @@ def _run_verify(args: argparse.Namespace) -> None:
 def _run_digest(args: argparse.Namespace) -> None:
     _check_page_args(args)
     complete = _run_async(
-        "digest",
+        args,
         _digest(
             args.conninfo,
             thread_ids=args.thread_ids,
@@ -1860,8 +1859,6 @@ def _run_digest(args: argparse.Namespace) -> None:
 
 
 def _run_archive(args: argparse.Namespace) -> None:
-    from open_postgres_checkpointer.ext import archive
-
     parser: argparse.ArgumentParser = args.parser
     older_than = _older_than_from_args(args, parser)
     _console.require_positive(args, parser, "max_threads")
@@ -1873,9 +1870,7 @@ def _run_archive(args: argparse.Namespace) -> None:
         max_threads=args.max_threads,
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
-    # names why a thread failed, which it can do on every run
-    with _console.warnings_on_stderr("opc archive", archive.__name__):
-        summary = _run_async("archive", coro)
+    summary = _run_async(args, coro)
     if args.as_json:
         text = json.dumps(summary, indent=2)
     else:
@@ -1891,8 +1886,6 @@ def _run_archive(args: argparse.Namespace) -> None:
 
 
 def _run_thin(args: argparse.Namespace) -> None:
-    from open_postgres_checkpointer.ext import retention
-
     parser: argparse.ArgumentParser = args.parser
     older_than = _older_than_from_args(args, parser)
     _console.require_positive(args, parser, "keep_last", "max_threads")
@@ -1905,9 +1898,7 @@ def _run_thin(args: argparse.Namespace) -> None:
         after_thread=args.after_thread,
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
-    # names the threads that can fail again on every run
-    with _console.warnings_on_stderr("opc thin", retention.__name__):
-        summary = _run_async("thin", coro)
+    summary = _run_async(args, coro)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
     )
@@ -1915,8 +1906,6 @@ def _run_thin(args: argparse.Namespace) -> None:
 
 
 def _run_prune(args: argparse.Namespace) -> None:
-    from open_postgres_checkpointer.ext import age
-
     parser: argparse.ArgumentParser = args.parser
     if args.older_than.strip().isdecimal():
         # seconds to the other commands; here a forgotten unit deletes nearly all history
@@ -1936,9 +1925,7 @@ def _run_prune(args: argparse.Namespace) -> None:
         after_thread=args.after_thread,
         conn_kwargs=_console.conn_kwargs_from_args(args, parser),
     )
-    # names the threads that will fail again on every run
-    with _console.warnings_on_stderr("opc prune", age.__name__):
-        summary = _run_async("prune", coro)
+    summary = _run_async(args, coro)
     text = (
         json.dumps(asdict(summary), indent=2) if args.as_json else summary.format_text()
     )
@@ -1946,8 +1933,6 @@ def _run_prune(args: argparse.Namespace) -> None:
 
 
 def _run_delete(args: argparse.Namespace) -> None:
-    from open_postgres_checkpointer.ext import matching
-
     metadata_filter = _filter_from_args(args, args.parser)
     conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
     coro = (
@@ -1965,9 +1950,7 @@ def _run_delete(args: argparse.Namespace) -> None:
             conn_kwargs=conn_kwargs,
         )
     )
-    # says why a thread failed that can fail again on every run
-    with _console.warnings_on_stderr("opc delete", matching.__name__):
-        result = _run_async("delete", coro)
+    result = _run_async(args, coro)
     verb = "Deleted" if args.yes else "Would delete"
     text = (
         json.dumps(result, indent=2)
@@ -1998,7 +1981,7 @@ def _run_delete(args: argparse.Namespace) -> None:
 
 def _run_status(args: argparse.Namespace) -> None:
     status = _run_async(
-        "status",
+        args,
         _status(
             args.conninfo, conn_kwargs=_console.conn_kwargs_from_args(args, args.parser)
         ),
@@ -2029,7 +2012,7 @@ def _run_threads(args: argparse.Namespace) -> None:
                 f"--before must be the value an earlier page printed; got {args.before!r}"
             )
     page = _run_async(
-        "threads",
+        args,
         _threads(
             args.conninfo,
             metadata_filter=_filter_from_args(args, parser),
