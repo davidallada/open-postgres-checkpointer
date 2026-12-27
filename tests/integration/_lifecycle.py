@@ -46,7 +46,7 @@ from open_postgres_checkpointer import _sql
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterable, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Sequence
 
     import pytest
     from langchain_core.runnables import RunnableConfig
@@ -894,6 +894,20 @@ async def barrier(uri: str) -> AsyncGenerator[Barrier]:
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         await conn.execute("SELECT pg_advisory_lock(%s)", (_BARRIER_KEY,))
         yield Barrier(conn)
+
+
+async def second_behind_first(
+    uri: str, first: Coroutine[Any, Any, Any], second: Coroutine[Any, Any, Any]
+) -> tuple[asyncio.Task[Any], asyncio.Task[Any]]:
+    """Both calls as tasks, let go once ``first`` was held at the installed barrier and
+    ``second``, started only then, waited for a lock too."""
+    async with barrier(uri) as held:
+        ahead = asyncio.create_task(first)
+        await held.reached()
+        behind = asyncio.create_task(second)
+        await held.reached(waiting=2)
+        await held.release()
+    return ahead, behind
 
 
 def is_statement(query: Query, statement: str) -> bool:

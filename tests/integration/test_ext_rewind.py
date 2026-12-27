@@ -56,6 +56,7 @@ from ._lifecycle import (
     read_config,
     root_ids,
     run_turns,
+    second_behind_first,
     set_default_isolation,
     step_value,
     until_paused,
@@ -490,14 +491,13 @@ async def test_a_put_that_commits_first_is_deleted_by_the_rewind(
     await grow(ours, "t", 3)
     run = await read_config(ours, "t")
     await install_barrier(db, "checkpoints", "t")
-    async with barrier(db) as held:
-        put = asyncio.create_task(put_step(ours, run, 4, step_value(4)))
-        await held.reached()
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", "c02")))
-        await held.reached(waiting=2)
-        await held.release()
-        await put
-        report = await rewind
+    put, rewind = await second_behind_first(
+        db,
+        put_step(ours, run, 4, step_value(4)),
+        arewind_thread(ours, config("t", "c02")),
+    )
+    await put
+    report = await rewind
 
     assert report.checkpoint_ids == ("c04", "c03")
     assert await all_read_back(ours, "t") == 2
@@ -566,14 +566,13 @@ async def test_writes_that_commit_first_are_deleted_by_the_rewind(
         else config("t", "c03s", checkpoint_ns=ns)
     )
     await install_barrier(db, "checkpoint_writes", "t")
-    async with barrier(db) as held:
-        write = asyncio.create_task(ours.aput_writes(run, [("m", "late")], "task"))
-        await held.reached()
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", "c02")))
-        await held.reached(waiting=2)
-        await held.release()
-        await write
-        await rewind
+    write, rewind = await second_behind_first(
+        db,
+        ours.aput_writes(run, [("m", "late")], "task"),
+        arewind_thread(ours, config("t", "c02")),
+    )
+    await write
+    await rewind
 
     assert (await counts(db, "t"))["checkpoint_writes"] == 0
     assert await namespaces(db, "t") == {""}
@@ -585,15 +584,14 @@ async def test_writes_that_come_second_are_refused(
     await grow(ours, "t", 3)
     run = await read_config(ours, "t", "c02")
     await install_barrier(db, "checkpoints", "t", "DELETE")
-    async with barrier(db) as held:
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", "c02")))
-        await held.reached()
-        write = asyncio.create_task(ours.aput_writes(run, [("m", "late")], "task"))
-        await held.reached(waiting=2)
-        await held.release()
-        await rewind
-        with pytest.raises(ThreadConflictError):
-            await write
+    rewind, write = await second_behind_first(
+        db,
+        arewind_thread(ours, config("t", "c02")),
+        ours.aput_writes(run, [("m", "late")], "task"),
+    )
+    await rewind
+    with pytest.raises(ThreadConflictError):
+        await write
 
     assert (await counts(db, "t"))["checkpoint_writes"] == 0
 
@@ -603,16 +601,13 @@ async def test_a_subgraph_put_that_commits_first_is_deleted_by_the_rewind(
 ) -> None:
     await grow(ours, "t", 3)
     await install_barrier(db, "checkpoints", "t")
-    async with barrier(db) as held:
-        put = asyncio.create_task(
-            put_values(ours, "t", "c03s", {"m": messages(3)}, ns="child")
-        )
-        await held.reached()
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", "c02")))
-        await held.reached(waiting=2)
-        await held.release()
-        await put
-        report = await rewind
+    put, rewind = await second_behind_first(
+        db,
+        put_values(ours, "t", "c03s", {"m": messages(3)}, ns="child"),
+        arewind_thread(ours, config("t", "c02")),
+    )
+    await put
+    report = await rewind
 
     assert report.subgraph_checkpoints == 1
     assert await namespaces(db, "t") == {""}
@@ -627,19 +622,12 @@ async def test_a_rewind_on_a_repeatable_read_database_sees_what_it_waited_for(
     await grow(ours, "t", 3)
     await set_default_isolation(db, "repeatable read")
     await install_barrier(db, "checkpoints", "t")
-    async with (
-        AsyncOpenPostgresCheckpointer.from_conn_string(db) as rewinder,
-        barrier(db) as held,
-    ):
-        put = asyncio.create_task(
-            put_values(ours, "t", "c03s", {"m": messages(3)}, ns="child")
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as rewinder:
+        put, rewind = await second_behind_first(
+            db,
+            put_values(ours, "t", "c03s", {"m": messages(3)}, ns="child"),
+            arewind_thread(rewinder, config("t", "c02"), dry_run=dry_run),
         )
-        await held.reached()
-        rewind = asyncio.create_task(
-            arewind_thread(rewinder, config("t", "c02"), dry_run=dry_run)
-        )
-        await held.reached(waiting=2)
-        await held.release()
         await put
         report = await rewind
 
@@ -661,15 +649,12 @@ async def test_a_prune_cannot_take_what_a_rewind_goes_back_to(
     said = await _said(app, "t")
     await run_turns(app, "t", 4)
     await install_barrier(db, "checkpoints", "t", "DELETE")
-    async with barrier(db) as held:
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", kept)))
-        await held.reached()
-        prune = asyncio.create_task(ours.aprune(["t"]))
-        await held.reached(waiting=2)
-        await held.release()
-        await rewind
-        with pytest.raises(SerializationFailure):
-            await prune
+    rewind, prune = await second_behind_first(
+        db, arewind_thread(ours, config("t", kept)), ours.aprune(["t"])
+    )
+    await rewind
+    with pytest.raises(SerializationFailure):
+        await prune
 
     assert await _stored(ours, db, "t") == before
     assert await _said(app, "t") == said
@@ -692,16 +677,15 @@ async def test_a_prune_that_shares_no_deleted_row_with_a_rewind_still_cannot_und
     target, newest = ("c01", "c02") if rows == "newer" else ("c03", "c04")
     await grow(ours, "t", 2 if rows == "newer" else 4)
     await install_barrier(db, "checkpoints", "t", "DELETE")
-    async with barrier(db) as held:
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", target)))
-        await held.reached()
-        kept = (newest,) if rows == "newer" else (target, newest)
-        prune = asyncio.create_task(_keep_only_the_tips(ours, "t", *kept))
-        await held.reached(waiting=2)
-        await held.release()
-        await rewind
-        with pytest.raises(SerializationFailure):
-            await prune
+    kept = (newest,) if rows == "newer" else (target, newest)
+    rewind, prune = await second_behind_first(
+        db,
+        arewind_thread(ours, config("t", target)),
+        _keep_only_the_tips(ours, "t", *kept),
+    )
+    await rewind
+    with pytest.raises(SerializationFailure):
+        await prune
 
     got = await ours.aget_tuple(config("t"))
     assert got is not None
@@ -718,15 +702,12 @@ async def test_a_rewind_behind_a_prune_that_took_its_target_deletes_nothing(
     target = (await root_ids(db, "t"))[1]
     said = await _contents(app, "t")
     await install_barrier(db, "checkpoints", "t", "DELETE")
-    async with barrier(db) as held:
-        prune = asyncio.create_task(ours.aprune(["t"]))
-        await held.reached()
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", target)))
-        await held.reached(waiting=2)
-        await held.release()
-        await prune
-        with pytest.raises(SerializationFailure, match="can be retried"):
-            await rewind
+    prune, rewind = await second_behind_first(
+        db, ours.aprune(["t"]), arewind_thread(ours, config("t", target))
+    )
+    await prune
+    with pytest.raises(SerializationFailure, match="can be retried"):
+        await rewind
 
     pruned = await _stored(ours, db, "t")
     with pytest.raises(LookupError):  # the retry says why it cannot go there
@@ -740,15 +721,12 @@ async def test_a_delete_that_commits_first_leaves_nothing_to_rewind(
 ) -> None:
     await grow(ours, "t", 3)
     await install_barrier(db, "checkpoints", "t", "DELETE")
-    async with barrier(db) as held:
-        delete = asyncio.create_task(ours.adelete_thread("t"))
-        await held.reached()
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", "c02")))
-        await held.reached(waiting=2)
-        await held.release()
-        await delete
-        with pytest.raises(LookupError):
-            await rewind
+    delete, rewind = await second_behind_first(
+        db, ours.adelete_thread("t"), arewind_thread(ours, config("t", "c02"))
+    )
+    await delete
+    with pytest.raises(LookupError):
+        await rewind
 
     assert set((await counts(db, "t")).values()) == {0}
     assert await head_row(db, "t") is None
@@ -759,13 +737,10 @@ async def test_a_delete_that_comes_second_deletes_the_rewound_thread(
 ) -> None:
     await grow(ours, "t", 3)
     await install_barrier(db, "checkpoints", "t", "DELETE")
-    async with barrier(db) as held:
-        rewind = asyncio.create_task(arewind_thread(ours, config("t", "c02")))
-        await held.reached()
-        delete = asyncio.create_task(ours.adelete_thread("t"))
-        await held.reached(waiting=2)
-        await held.release()
-        await asyncio.gather(rewind, delete)
+    rewind, delete = await second_behind_first(
+        db, arewind_thread(ours, config("t", "c02")), ours.adelete_thread("t")
+    )
+    await asyncio.gather(rewind, delete)
 
     assert set((await counts(db, "t")).values()) == {0}
     assert await head_row(db, "t") is None
@@ -801,15 +776,14 @@ async def test_two_rewinds_of_one_thread_run_one_after_the_other(
 ) -> None:
     await grow(ours, "t", 4)
     await install_barrier(db, "checkpoints", "t", "DELETE")
-    async with barrier(db) as held:
-        deeper = asyncio.create_task(arewind_thread(ours, config("t", "c01")))
-        await held.reached()
-        other = asyncio.create_task(arewind_thread(ours, config("t", "c03")))
-        await held.reached(waiting=2)
-        await held.release()
-        await deeper
-        with pytest.raises(LookupError):
-            await other
+    deeper, other = await second_behind_first(
+        db,
+        arewind_thread(ours, config("t", "c01")),
+        arewind_thread(ours, config("t", "c03")),
+    )
+    await deeper
+    with pytest.raises(LookupError):
+        await other
 
     assert await all_read_back(ours, "t") == 1
 
@@ -898,23 +872,22 @@ async def test_a_saver_that_holds_a_deleted_full_copy_goes_on_after_the_rewind(
     assert await _unread_rows(db, "t") == []
 
 
-async def test_rehydrate_then_upstream_read_a_rewound_thread(fresh_db: str) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        await saver.setup()
+async def test_rehydrate_then_upstream_read_a_rewound_thread(db: str) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await grow(saver, "t", 5)
         await arewind_thread(saver, config("t", "c03"))
         await put_step(
             saver, await read_config(saver, "t"), 4, run_step := step_value(4)
         )
 
-    await rehydrate(fresh_db)
+    await rehydrate(db)
 
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         listed = [t async for t in upstream.alist(config("t"))]
     assert [t.checkpoint["id"] for t in listed] == ["c04", "c03", "c02", "c01"]
     assert listed[0].checkpoint["channel_values"] == {"m": run_step}
     # the switch is on, and a rewind writes no row of ours: it still works
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await arewind_thread(saver, config("t", "c02"))
         assert await all_read_back(saver, "t") == 2
 

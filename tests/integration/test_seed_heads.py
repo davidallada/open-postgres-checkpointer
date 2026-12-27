@@ -53,6 +53,7 @@ from ._lifecycle import (
     rows_read,
     run_opc,
     run_turns,
+    second_behind_first,
     upstream_put,
     user_message,
 )
@@ -305,14 +306,11 @@ async def test_a_seed_behind_an_uncommitted_put_leaves_the_puts_row(
     await _upstream_puts(db, "t", "01")
     read = await read_config(ours, "t")
     await install_barrier(db, "checkpoints", "t")
-    async with barrier(db) as held:
-        put = asyncio.create_task(put_checkpoint(ours, read, "02"))
-        await held.reached()
-        seed = asyncio.create_task(aseed_thread_heads(ours))
-        await held.reached(2)  # it waits for the put's row
-        await held.release()
-        await put
-        report = await seed
+    put, seed = await second_behind_first(  # the seed waits for the put's row
+        db, put_checkpoint(ours, read, "02"), aseed_thread_heads(ours)
+    )
+    await put
+    report = await seed
     assert report == SeedReport((), more=False, last_thread_id="t")
     row = await head_row(db, "t")
     assert row is not None
@@ -327,21 +325,14 @@ async def test_a_put_behind_an_uncommitted_seed_is_admitted(
     await _upstream_puts(db, "t", "01")
     read = await read_config(ours, "t")
     await install_barrier(db, "opc_thread_head", "t")
-    async with barrier(db) as held:
-        seed = asyncio.create_task(aseed_thread_heads(ours))
-        await held.reached()
-        call: Any = (
-            ours.aput_writes(read, [("m", 1)], "task")
-            if write == "writes"
-            else put_checkpoint(
-                ours, read if write == "put" else config("t", "01"), "02"
-            )
-        )
-        waiting = asyncio.create_task(call)
-        await held.reached(2)
-        await held.release()
-        assert (await seed).thread_ids == ("t",)
-        await waiting
+    call: Any = (
+        ours.aput_writes(read, [("m", 1)], "task")
+        if write == "writes"
+        else put_checkpoint(ours, read if write == "put" else config("t", "01"), "02")
+    )
+    seed, waiting = await second_behind_first(db, aseed_thread_heads(ours), call)
+    assert (await seed).thread_ids == ("t",)
+    await waiting
     row = await head_row(db, "t")
     assert row is not None
     assert row[0] == ("01" if write == "writes" else "02")

@@ -46,6 +46,7 @@ from ._lifecycle import (
     put_checkpoint,
     read_config,
     root_ids,
+    second_behind_first,
     until_paused,
     user_message,
     wait_for_lock,
@@ -70,8 +71,8 @@ pytestmark = pytest.mark.integration
 
 async def _held_in_order(
     db: str,
-    first: Callable[[], Coroutine[Any, Any, Any]],
-    second: Callable[[], Coroutine[Any, Any, Any]],
+    first: Coroutine[Any, Any, Any],
+    second: Coroutine[Any, Any, Any],
     *,
     table: str = "checkpoints",
 ) -> asyncio.Task[Any]:
@@ -79,13 +80,8 @@ async def _held_in_order(
     ``table`` (head row written, not committed); only then start ``second``, and let go once
     it waits on that row. ``first`` must be admitted; ``second`` is the caller's to judge."""
     await install_barrier(db, table, "t")
-    async with barrier(db) as held:
-        winner = asyncio.create_task(first())
-        await held.reached()
-        waiting = asyncio.create_task(second())
-        await held.reached(2)  # the second waits on the first's head row
-        await held.release()
-        await winner
+    winner, waiting = await second_behind_first(db, first, second)
+    await winner
     return waiting
 
 
@@ -95,8 +91,8 @@ async def _barrier_race(
     """Two runs' first puts from one read, held in order: the first must win."""
     second = await _held_in_order(
         db,
-        lambda: put_checkpoint(saver, read, "a1"),
-        lambda: put_checkpoint(saver, read, "b1"),
+        put_checkpoint(saver, read, "a1"),
+        put_checkpoint(saver, read, "b1"),
     )
     with pytest.raises(ThreadConflictError):
         await second
@@ -158,8 +154,8 @@ async def test_two_resumes_writing_at_once_to_a_thread_with_no_head_row_admit_on
 
     second = await _held_in_order(
         db,
-        lambda: racing.aput_writes(read_a, [("m", "a")], "task"),
-        lambda: racing.aput_writes(read_b, [("m", "b")], "task"),
+        racing.aput_writes(read_a, [("m", "a")], "task"),
+        racing.aput_writes(read_b, [("m", "b")], "task"),
         table="checkpoint_writes",
     )
     with pytest.raises(ThreadConflictError):
@@ -325,8 +321,8 @@ async def test_two_first_puts_without_a_token_on_a_new_thread_are_both_admitted(
     second's head row insert meets the first's and, having no token, is admitted."""
     second = await _held_in_order(
         db,
-        lambda: put_checkpoint(racing, config("t"), "a1"),
-        lambda: put_checkpoint(racing, config("t"), "b1"),
+        put_checkpoint(racing, config("t"), "a1"),
+        put_checkpoint(racing, config("t"), "b1"),
     )
     await second
 
@@ -357,8 +353,8 @@ async def test_a_retry_overlapping_its_first_attempt_on_a_thread_with_no_head_ro
     read = await read_config(racing, "t")
     retry = await _held_in_order(
         db,
-        lambda: put_checkpoint(racing, read, "a1"),
-        lambda: put_checkpoint(racing, read, "a1"),
+        put_checkpoint(racing, read, "a1"),
+        put_checkpoint(racing, read, "a1"),
     )
     await retry
 
@@ -745,8 +741,8 @@ async def test_a_full_copies_saver_fences_a_racing_put(
         )
         loser = await _held_in_order(
             db,
-            lambda: put_checkpoint(first, first_read, "a1", messages(31)),
-            lambda: put_checkpoint(second, second_read, "b1", messages(32)),
+            put_checkpoint(first, first_read, "a1", messages(31)),
+            put_checkpoint(second, second_read, "b1", messages(32)),
         )
         with pytest.raises(ThreadConflictError):
             await loser
