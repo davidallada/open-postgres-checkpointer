@@ -11,6 +11,33 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The docs say that `langgraph-checkpoint-postgres` 3.2.1, not 3.3.0, was the first release whose async saver
   holds no saver-wide lock on a pool. The known limits say which figures were measured against 3.2.0.
 
+### Security
+
+- With LangGraph's `EncryptedSerializer`, short text, numbers and booleans of a channel are encrypted too. They were
+  stored readable in the `checkpoints` table, as `langgraph-checkpoint-postgres` still stores them
+  ([langgraph#10150](https://github.com/langchain-ai/langgraph/issues/10150)). So was longer text with
+  `full_copies_only=True` or `base_cache_bytes=0`, when it was larger than the cache, and when an older checkpoint of
+  the thread already held it. **Rows stored before stay readable until you delete or prune them.** SQL of your own that
+  reads such a value from `checkpoint -> 'channel_values'` no longer finds it there; `aget_channel_values` returns it.
+- With that serializer, a save is refused with a `CheckpointerError` when such a value has no version, or was changed
+  without a new one, as a script may do in a stored checkpoint. `graph.update_state` gives it one. A long text that a
+  script changed that way under 1.6.x stays readable until the channel is set again
+  ([ADR-0100](docs/adr/0100-encrypt-every-channel-value.md)).
+
+### Fixed
+
+- When a task saves its writes again, a new resume value, interrupt or error is kept also when the same call writes to
+  other channels. The first one stayed, without an error
+  ([langgraph#10077](https://github.com/langchain-ai/langgraph/issues/10077)).
+- A checkpoint saved again under another parent takes that parent, and a repeated special write its new place in the
+  order. The first ones stayed ([langgraph#10078](https://github.com/langchain-ai/langgraph/issues/10078)). A put that
+  names no parent, or the checkpoint itself, keeps the stored parent.
+- A `DeltaChannel` keeps its whole history when a parent has a higher ID than its child, as a host whose clock is behind
+  leaves one. The history ended there without an error, and a prune then deleted the rest
+  ([langgraph#10250](https://github.com/langchain-ai/langgraph/issues/10250)). `ext.aget_channel_history` goes on there
+  too, also in pages; a fork at such a checkpoint still ends there. `langgraph-checkpoint-postgres` still does all three
+  ([ADR-0099](docs/adr/0099-repeated-saves-follow-the-in-memory-saver.md)).
+
 ## [1.6.1] - 2026-12-27
 
 ### Changed

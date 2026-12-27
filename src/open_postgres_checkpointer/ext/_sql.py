@@ -147,8 +147,7 @@ root_walk(depth, checkpoint_id, parent_checkpoint_id) AS (
         SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
         WHERE thread_id = %(source)s AND checkpoint_ns = ''
           AND checkpoint_id = w.parent_checkpoint_id
-          -- base's lineage rule: an overwritten checkpoint can name a newer one as its
-          -- parent, which upstream's walk, paging downwards from the target, never reaches
+          -- not a newer parent (`_OLDER_PARENTS`)
           AND checkpoint_id <= %(checkpoint_id)s
         LIMIT 1
     ) c
@@ -302,11 +301,17 @@ _SHALLOW_STARTS: LiteralString = """starts AS MATERIALIZED (
        OR c.metadata -> 'parents' ->> '' = %(checkpoint_id)s
 )"""
 
+# `walk_sql`'s `stop` for a walk that must not go on to a parent newer than its start, as a
+# lagging clock leaves one. A thread's latest checkpoint is the one with the highest id: in a
+# fork that would be this parent and not the fork point, and a rewind deletes it.
+_OLDER_PARENTS: LiteralString = " AND w.parent_checkpoint_id <= w.target"
+
 # The ancestors each start's DeltaChannel history walks through, for the channels core's
-# RETAIN_CHAINS_SQL walks for, by the same rule. Core's walk names the source thread
-# `%(thread_id)s`.
+# RETAIN_CHAINS_SQL walks for, by the same rule, but for `_OLDER_PARENTS`. Core's walk names
+# the source thread `%(thread_id)s`.
 _SHALLOW_WALK: LiteralString = (
-    _core_sql.walk_sql("""
+    _core_sql.walk_sql(
+        """
     SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
            ARRAY(SELECT ch
                  FROM jsonb_object_keys(c.metadata -> 'counters_since_delta_snapshot') ch
@@ -316,7 +321,9 @@ _SHALLOW_WALK: LiteralString = (
     JOIN checkpoints c
       ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = s.checkpoint_ns
      AND c.checkpoint_id = s.checkpoint_id
-    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'""")
+    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'""",
+        stop=_OLDER_PARENTS,
+    )
     .strip()
     .removeprefix("WITH RECURSIVE ")
 )
@@ -431,6 +438,13 @@ _REPLAYED_CHANNELS: LiteralString = f"""ARRAY(
                            AND p.channel = b.channel AND p.version = b.version))
                    OFFSET 0))"""  # noqa: S608 -- core's and this module's fixed fragments
 
+_REWIND_ANCHOR: LiteralString = f"""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
+           {_REPLAYED_CHANNELS},
+           c.checkpoint_id
+    FROM ({_REWIND_TIPS}
+    ) c"""  # noqa: S608 -- core's and this module's fixed fragments
+
 # Rewrites the tips and the ancestors their DeltaChannel history walks through with what
 # they hold. A prune takes no head lock, and one whose snapshot is older than this
 # transaction keeps the newest checkpoints, which the rewind deletes, and deletes these; now
@@ -444,12 +458,7 @@ _REPLAYED_CHANNELS: LiteralString = f"""ARRAY(
 #   parent though it is not of that subgraph's first run. In a first run `__start__` gets
 #   version 1 with the input and 2 when it is read; every later run gives it a higher one.
 REWIND_HOLD_SQL: LiteralString = (
-    _core_sql.walk_sql(f"""
-    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
-           {_REPLAYED_CHANNELS},
-           c.checkpoint_id
-    FROM ({_REWIND_TIPS}
-    ) c""")  # noqa: S608 -- core's and this module's fixed fragments
+    _core_sql.walk_sql(_REWIND_ANCHOR, stop=_OLDER_PARENTS)  # noqa: S608 -- as above
     + f""", needed AS MATERIALIZED (
     SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk
 ),
@@ -533,12 +542,14 @@ ORDER BY c.checkpoint_ns, c.checkpoint_id DESC
 # ── aget_channel_history ────────────────────────────────────────────────────────────────
 
 
-def _channel_history_sql(target: LiteralString) -> LiteralString:
+def _channel_history_sql(
+    target: LiteralString, *, from_before: bool = False
+) -> LiteralString:
     """Walk the parent chain from one checkpoint to root for a single channel.
 
     Returns three row kinds in one snapshot, all from the ``needed`` hops only:
-    - ``c``: each checkpoint hop (``depth`` 0 at target, increasing toward root);
-      ``is_delta`` is the whole chain's: whether any hop records
+    - ``c``: each checkpoint hop (``depth`` 0 at target, increasing toward root), and whether
+      it is a wanted entry; ``is_delta`` is the whole chain's: whether any hop records
       ``counters_since_delta_snapshot`` for ``%(channel)s``;
     - ``b``: each distinct stored blob version for ``%(channel)s`` (plus its
       ``opc_blob_patch`` base, with a NULL ``blob`` when it is only a base and
@@ -548,8 +559,13 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
 
     ``needed`` holds what the wanted entries are read from: the hops from the newest of
     them back to the oldest, then on to the nearest hop that holds a value to replay from.
-    The wanted entries are the newest ``%(limit)s`` (all when NULL) whose checkpoint id is
-    below ``%(before)s`` (any when NULL), as ``alist``'s ``before`` reads.
+    The wanted entries are the first ``%(limit)s`` (all when NULL) that come after the
+    checkpoint ``%(before)s`` in the walk (any when NULL). When the walk does not pass it, they
+    start at the first checkpoint whose id is below it.
+
+    ``from_before``: ``target`` starts the walk at ``%(before)s`` when that exists. In a loop of
+    parents this brings a page to the entries of earlier pages again, so there only lower ids
+    are wanted.
     """
     # Whether hop `s` holds a value a DeltaChannel can replay from. OFFSET 0: a primary-key
     # probe per hop, never a hash of the channel's blobs.
@@ -562,6 +578,15 @@ def _channel_history_sql(target: LiteralString) -> LiteralString:
               OFFSET 0
           )
       )"""
+    end: LiteralString = (
+        """      AND (s.checkpoint_id < %(before)s::text OR NOT EXISTS (
+          SELECT 1 FROM chain first JOIN chain last
+            ON last.parent_checkpoint_id = first.checkpoint_id
+          WHERE first.depth = 0 AND first.checkpoint_id = %(before)s::text))
+"""
+        if from_before
+        else ""
+    )
     return f"""
 WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
     SELECT 0, t.checkpoint_id, t.parent_checkpoint_id, t.checkpoint_id
@@ -577,9 +602,7 @@ WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
         SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
         WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
           AND checkpoint_id = w.parent_checkpoint_id
-          -- as the base lineage walk (`_sql.py`): upstream never reaches an ancestor
-          -- newer than the target, which an overwritten checkpoint can name as its parent
-          AND checkpoint_id <= w.target
+          AND checkpoint_id <> w.target  -- a loop: the rest would only repeat
         LIMIT 1
     ) c
     WHERE w.parent_checkpoint_id IS NOT NULL
@@ -629,8 +652,11 @@ wanted AS MATERIALIZED (
         OFFSET 0
     ) s
     WHERE s.version IS NOT NULL AND s.version IS DISTINCT FROM s.parent_version
-      AND (%(before)s::text IS NULL OR s.checkpoint_id < %(before)s::text)
-      AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
+      -- by place in the walk, which can pass a parent newer than its child
+      AND (%(before)s::text IS NULL OR s.depth >= coalesce(
+          (SELECT depth + 1 FROM chain WHERE checkpoint_id = %(before)s::text),
+          (SELECT min(depth) FROM chain WHERE checkpoint_id < %(before)s::text)))
+{end}      AND (%(limit)s::numeric IS NULL OR (SELECT need_writes FROM has_delta)
            OR s.has_inline OR {has_value})
     LIMIT least(%(limit)s::numeric, 9223372036854775807)::bigint  -- takes any int, or NULL
 ),
@@ -670,13 +696,13 @@ fetch_keys AS (
 )
 SELECT 'c'::text AS kind, c.depth, c.checkpoint_id, c.parent_checkpoint_id,
        c.version, c.inline, c.has_inline, (SELECT need_writes FROM has_delta) AS is_delta,
-       c.metadata, c.created_at,
+       c.metadata, c.created_at, c.depth IN (SELECT depth FROM wanted) AS wanted,
        NULL::text AS type, NULL::bytea AS blob, NULL::text AS base_version,
        NULL::text AS task_id, NULL::text AS task_path, NULL::int AS idx
 FROM needed c
 UNION ALL
 SELECT 'b'::text, NULL::int, NULL::text, NULL::text,
-       bl.version, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
+       bl.version, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text, FALSE,
        bl.type,
        CASE WHEN bl.version = %(held_version)s::text
                  AND NOT EXISTS (SELECT 1 FROM vers v WHERE v.version = bl.version)
@@ -691,7 +717,7 @@ CROSS JOIN LATERAL (
 ) bl
 UNION ALL
 SELECT 'w'::text, c.depth, c.checkpoint_id, NULL::text,
-       NULL::text, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text,
+       NULL::text, NULL::jsonb, FALSE, FALSE, NULL::jsonb, NULL::text, FALSE,
        cw.type, cw.blob, NULL::text, cw.task_id, cw.task_path, cw.idx
 FROM needed c
 CROSS JOIN LATERAL (
@@ -718,7 +744,8 @@ CHANNEL_HISTORY_LATEST_SQL: LiteralString = _channel_history_sql(
               (SELECT checkpoint_id FROM checkpoints
                WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
                ORDER BY checkpoint_id DESC LIMIT 1)
-          )"""
+          )""",
+    from_before=True,
 )
 
 
