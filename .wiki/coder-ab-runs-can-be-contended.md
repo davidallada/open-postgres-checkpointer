@@ -1,23 +1,24 @@
 ---
 type: gotcha
 title: A/B runs on a Coder workspace can still be contended; check each run before quoting
-description: just bench-ab on a Coder workspace can table contended runs; uncontended runs of one commit differ 14 to 31 %, same-version processes up to 23 %; compare in rounds with fresh processes.
+description: just bench-ab on a Coder workspace can table contended runs; one commit's runs differ 14 to 31 %, processes up to 23 %; compare in fresh-process rounds with a control to show the noise.
 tags: [benchmarks]
 triggers:
   commands: [just bench-ab, benchmarks/_ab.py]
-generated: {by: okf-wiki/unknown, at: 2026-12-25T20:22:37Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-27T21:13:30Z}
 verified:
-  - {by: okf-wiki/unknown, at: 2026-12-23T19:15:48Z, commit: 600679e023c8}
   - {by: okf-wiki/unknown, at: 2026-12-25T07:11:54Z, commit: f90a235b0e1f}
   - {by: okf-wiki/unknown, at: 2026-12-25T07:12:12Z, commit: f90a235b0e1f}
   - {by: okf-wiki/unknown, at: 2026-12-25T20:22:28Z, commit: b8e04e16731f}
   - {by: okf-wiki/unknown, at: 2026-12-25T20:22:37Z, commit: b8e04e16731f}
+  - {by: okf-wiki/unknown, at: 2026-12-27T21:13:30Z, commit: 4b83a725ffc2}
 sources:
   - {id: s1, resource: benchmarks/_ab.py, title: "bench-ab runs base, fix, base, fix and tables every run it is given"}
   - {id: s2, resource: https://github.com/davidallada/open-postgres-checkpointer/pull/138, title: "PR 138 branch feat/compression-level, _ab.md of deac8ae against 19522ce"}
   - {id: s3, resource: benchmarks/_facts.py, title: contended is computed from the load average and PSI io full only}
   - {id: s4, resource: fix/warm-patch-base, title: uncommitted measurements of 2026-12-25 on a Coder workspace; the script ships in that branch's pull request}
   - {id: s5, resource: "uncommitted measurements of 2026-12-25 on an idle 13-core Coder workspace, PostgreSQL 16, Python 3.13", title: "process-to-process spread of one commit, 200-round starts and 12 whole starts"}
+  - {id: s6, resource: "uncommitted measurements of 2026-12-27 on one 13-core Coder workspace, PostgreSQL 16, Python 3.13, base 6f0ea73 (1.6.1) against the same commit in a second checkout", title: "control and branch put p50 over 12, 16 and 45 rounds, a fresh process per version each round"}
 ---
 
 # A/B runs on a Coder workspace can still be contended; check each run before quoting
@@ -67,11 +68,16 @@ geometric means over all workloads[^s4]. Neither run was flagged contended.
   over starts of branch against main was -2.7 % with a standard error of 0.9 % over the starts[^s5].
   So repeat with fresh processes and take the error over the starts. The 3 % seen at p25 of a long read
   earlier is not a floor.
+- Run a control (a second checkout of the base) in the same rounds. Believe a difference only if it is
+  clearly larger than the control's and than twice its standard error; with a standard error above
+  about 1 %, add rounds first. Observed on 2026-12-27, `put` p50 against the base (standard error):
+  control, one thread, 16 rounds +6.4 % (2.3); eight threads, 12 rounds -1.9 % (3.8), 45 rounds of 2 s
+  -0.4 % (0.5). A branch read +5.5 % (3.2) after 12 eight-thread rounds and +0.4 % (0.5) after 45[^s6].
 - Then run `_ab.py --summarize <base dirs> <fix dirs>`. It writes `_ab.md` into the last directory
   named, so name a fix directory last, and do not commit the `_ab.md` of the first try. It tables clean
   runs with any tags[^s1].
-- Sample steal during a run (the eighth number of the `cpu` line in `/proc/stat`), and compare base with
-  base in alternating blocks. If those two differ, the host does not give a verdict.
+- Sample steal during a run (the eighth number of the `cpu` line in `/proc/stat`). For whole runs,
+  compare base with base in alternating blocks; if those differ, the host gives no verdict.
 - Use the upstream arm to tell host drift from a real change; upstream runs none of our code. For the
   threshold and sampling, see [dev-host-benchmarks-io-contended](./dev-host-benchmarks-io-contended.md).
 
