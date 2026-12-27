@@ -14,9 +14,10 @@ from psycopg import AsyncConnection, AsyncPipeline, IsolationLevel, capabilities
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import ProgrammingError
 from psycopg.pq import TransactionStatus
+from psycopg.rows import tuple_row
 from psycopg_pool import AsyncConnectionPool
 
-from open_postgres_checkpointer._errors import PoolConfigError
+from open_postgres_checkpointer._errors import CheckpointerError, PoolConfigError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
@@ -149,6 +150,75 @@ def require_autocommit(conn: AsyncConnection[Any]) -> None:
         raise PoolConfigError(msg)
 
 
+def _has_transaction(conn: AsyncConnection[Any]) -> bool:
+    """Whether what ``conn`` is sent now commits with a transaction its owner ends. Outside
+    autocommit mode the next statement starts one."""
+    return not conn.autocommit or conn.info.transaction_status != TransactionStatus.IDLE
+
+
+class HeldConnection:
+    """The connection a caller lends a saver (``on_connection()``), in the place of a pool.
+
+    The saver's calls take it one after the other, as from a pool of one connection. It can be
+    in the caller's transaction, which only the calls that say so (``joins``) become part of
+    (ADR-0102).
+    """
+
+    def __init__(self, conn: AsyncConnection[Any]) -> None:
+        self.closed = False
+        self._conn = conn
+        self._lock = asyncio.Lock()
+        # What `in_transaction` was when the call that has the connection took it: that
+        # call's own statement or transaction shows on the connection too.
+        self._taken_in_transaction: bool | None = None
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether what a call stores now commits with the caller's transaction, or not."""
+        if self._taken_in_transaction is not None:
+            return self._taken_in_transaction
+        return _has_transaction(self._conn)
+
+    @asynccontextmanager
+    async def connection(
+        self, *, joins: bool = False
+    ) -> AsyncGenerator[AsyncConnection[Any]]:
+        """The connection, once the calls before have given it back."""
+        async with self._lock:
+            if self.closed:
+                raise CheckpointerError(GIVEN_BACK)
+            in_transaction = _has_transaction(self._conn)
+            if in_transaction and not joins:
+                msg = (
+                    "this operation needs transactions of its own, and the connection the "
+                    "saver was given has one open or is not in autocommit mode. Nothing was "
+                    "done. Call it outside the transaction, or on a saver with a pool"
+                )
+                raise CheckpointerError(msg)
+            self._taken_in_transaction = in_transaction
+            try:
+                yield self._conn
+            finally:
+                self._taken_in_transaction = None
+
+    def get_stats(self) -> dict[str, int]:
+        """What a sweep asks of a pool, to give a connection back that others wait for."""
+        return {"requests_waiting": 0}
+
+    async def end(self) -> None:
+        """Refuse every later call, and wait for the one that has the connection."""
+        self.closed = True
+        async with self._lock:
+            pass
+
+
+#: Why a call after ``HeldConnection.end()`` is refused.
+GIVEN_BACK: Final = (
+    "the connection this saver was given has gone back to its owner: the `on_connection()` "
+    "block it came from has ended"
+)
+
+
 async def _stop_sweep(sweep: asyncio.Task[None]) -> None:
     """Cancel ``sweep`` until it ends or ``_SWEEP_STOP_S`` has passed.
 
@@ -185,7 +255,24 @@ async def read_committed(
     A database or role can default to ``repeatable read``, where the delete would read the
     snapshot of the lock's statement. The level goes with ``BEGIN``, not in a statement of
     its own, and the connection, which can be from the application's pool, gets its own back.
+
+    In the caller's transaction (`HeldConnection`) it is a savepoint, and refused at any other
+    level: that is the caller's to choose.
     """
+    if _has_transaction(conn):
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute("SELECT current_setting('transaction_isolation')")
+            found = await cur.fetchone()
+        if found is None or found[0] not in ("read committed", "read uncommitted"):
+            msg = (
+                "this operation runs only in a READ COMMITTED transaction: at any other "
+                "isolation level it could leave rows that were stored since the transaction "
+                "began. Nothing was done"
+            )
+            raise CheckpointerError(msg)
+        async with conn.transaction(force_rollback=force_rollback):
+            yield
+        return
     level = conn.isolation_level
     await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
     try:

@@ -106,6 +106,7 @@ from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from contextvars import Context, copy_context
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
@@ -147,7 +148,7 @@ from psycopg_pool import (
 )
 
 from open_postgres_checkpointer import _connection, _patch, _sql
-from open_postgres_checkpointer._bridge import SyncMethods
+from open_postgres_checkpointer._bridge import SaverLoop, SyncMethods
 from open_postgres_checkpointer._errors import (
     CONFLICTS,
     REFERENCED,
@@ -665,7 +666,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             msg = (
                 "pool must be a psycopg_pool.AsyncConnectionPool, not "
                 f"{type(pool).__name__}: each operation takes its own connection from it. "
-                "For a single connection, use from_conn_string(conn_string, max_size=1); "
+                "For a single connection, use from_conn_string(conn_string, max_size=1), or "
+                "lend it to a saver with a pool: on_connection(conn); "
                 "for synchronous code, use OpenPostgresCheckpointer.from_conn_string(conn_string)."
             )
             raise TypeError(msg)
@@ -684,7 +686,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # The latest full copy per channel, to patch new values against; LRU, byte-bounded.
         # A per-process speed-up only: every patch names its base row, which the database
         # must hold.
-        self._base_cache = _patch.BaseCache(
+        self._shared_cache = _patch.BaseCache(
             base_cache_bytes, min_base_bytes=self.patch_config.min_base_bytes
         )
 
@@ -692,8 +694,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # threads (they keep zstd off the event loop and in one malloc arena each), closed
         # flag, patching-off switch, and whether migration ledgers were confirmed current.
         self._codec_state = _CodecState()
-        # Set on a with_allowlist() clone: the saver that owns the codec threads, kept alive
-        # as long as the clone is, because its __del__ shuts them down.
+        # Set on a with_allowlist() clone and by on_connection(): the saver that owns the
+        # codec threads, kept alive as long as this one is, because its __del__ shuts them down.
         self._owner: AsyncOpenPostgresCheckpointer | None = None
         _savers.add(self)
 
@@ -717,11 +719,70 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             cast("AsyncOpenPostgresCheckpointer", clone)._owner = self._owner or self
         return clone
 
+    @asynccontextmanager
+    async def on_connection(self, conn: AsyncConnection[Any]) -> AsyncGenerator[Self]:
+        """A saver like this one whose calls run on ``conn``, a connection the caller holds, for
+        as long as the block lasts::
+
+            async with app_pool.connection() as conn, saver.on_connection(conn) as mine:
+                async with conn.transaction():
+                    await conn.execute("DELETE FROM chats WHERE id = %s", (chat_id,))
+                    await mine.adelete_thread(chat_id)
+
+        It shares this saver's codec threads, base cache and counters, so making one for each
+        run or request costs next to nothing. Its calls take the connection one after the
+        other. Leaving the block waits for the call that runs, and refuses every later one,
+        so that a run's late task cannot use a connection that somebody else has by then.
+
+        **In a transaction of the caller** (one is open on ``conn``, or it is not in autocommit
+        mode) every call becomes part of it: what it stored is there once the caller commits,
+        and gone after a rollback.
+
+        - A save stores full copies and no patches: Postgres checks that a patch's full copy is
+          there only at the commit, when it is too late to store the value whole. Nothing the
+          transaction reads or stores is remembered for later saves.
+        - The thread's head row stays locked until the transaction ends, and other saves to
+          the thread wait for it. Keep the transaction short.
+        - ``adelete_thread``, ``aprune`` with ``strategy="delete"`` and ``acopy_thread`` need the
+          isolation level READ COMMITTED, Postgres's default.
+        - Refused, since they need transactions of their own: ``setup``, the other ``aprune``
+          strategies, ``adelete_for_runs``, the sweeps, and in ``ext`` export, import, rewind,
+          archive, verify, digest and status.
+        - A database error leaves the transaction unusable, as any statement's does. A
+          refused save (``ThreadConflictError``) does not.
+
+        Outside a transaction it works as on a pool of one connection, patches included.
+
+        Use it on the event loop this saver runs on. While one of its calls runs, leave the
+        connection alone: do not send it a statement of your own, or begin or end a
+        transaction ([ADR-0102](adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
+
+        Raises:
+            TypeError: ``conn`` is not a psycopg ``AsyncConnection``.
+        """
+        given = cast("object", conn)
+        if not isinstance(given, AsyncConnection):
+            msg = f"conn must be a psycopg.AsyncConnection, not {type(given).__name__}"
+            raise TypeError(msg)
+        self._check_open()
+        held = _connection.HeldConnection(conn)
+        saver = copy(self)
+        saver.pool = cast("Any", held)
+        saver._owner = self._owner or self
+        saver._saver_loop = SaverLoop()
+        _savers.add(saver)
+        try:
+            yield saver
+        finally:
+            await held.end()
+
     def _check_open(self, *, check_pool: bool = False) -> None:
         """Raise PoolClosed or CheckpointerError if this saver (or its pool) is closed, or was
         in use in the process this one was forked from (`_after_fork_in_child`)."""
         self._saver_loop.refuse_forked()
         if check_pool and self.pool.closed:
+            if self._held is not None:
+                raise CheckpointerError(_connection.GIVEN_BACK)
             msg = f"the pool {self.pool.name!r} is not open: it was closed, or never opened"
             raise PoolClosed(msg)
         if self._codec_state.closed and (check_pool or not self.pool.closed):
@@ -761,7 +822,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         if self._owner is not None or self._codec_state.closed:
             return
         self._codec_state.closed = True
-        self._base_cache.clear()
+        self._shared_cache.clear()
         shutdown = self._codec_state.shutdown
         # Not the default executor: synchronous calls that wait for this loop can hold all of
         # its threads.
@@ -843,7 +904,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         full-copy writes, fence refusals and foreign-key retries
         ([`SaverStats`][open_postgres_checkpointer.SaverStats]). A non-atomic snapshot,
         safe to call from any thread, also after the saver closed."""
-        cache, state = self._base_cache, self._codec_state
+        cache, state = self._shared_cache, self._codec_state
         return SaverStats(
             base_cache_hits=cache.hits,
             base_cache_misses=cache.misses,
@@ -854,6 +915,26 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             thread_conflicts=state.thread_conflicts,
             fk_retries=state.fk_retries,
         )
+
+    @property
+    def _held(self) -> _connection.HeldConnection | None:
+        """The connection the caller lent this saver (`on_connection`)."""
+        pool: object = self.pool
+        return pool if isinstance(pool, _connection.HeldConnection) else None
+
+    @property
+    def _in_transaction(self) -> bool:
+        """Whether what a call stores now is the caller's to commit or roll back."""
+        held = self._held
+        return held is not None and held.in_transaction
+
+    @property
+    def _base_cache(self) -> _patch.BaseCache:
+        """What this saver remembers of the database. In the caller's transaction that is
+        nothing: a rollback would make it false, and a patch on it could fail their commit."""
+        if self._in_transaction:
+            return _patch.BaseCache(0, min_base_bytes=self.patch_config.min_base_bytes)
+        return self._shared_cache
 
     @property
     def _full_copies(self) -> bool:
@@ -957,12 +1038,19 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self._codec_state.migrations_checked = True
 
     @asynccontextmanager
-    async def _connection(self) -> AsyncGenerator[AsyncConnection[Any]]:
-        """A pooled autocommit connection; the saver's first one also checks the ledgers."""
+    async def _connection(
+        self, *, joins: bool = False
+    ) -> AsyncGenerator[AsyncConnection[Any]]:
+        """A pooled autocommit connection; the saver's first one also checks the ledgers.
+        With ``joins``, one the caller lent can be in a transaction of theirs."""
         self._check_open()
         self._saver_loop.remember()
-        async with self.pool.connection() as conn:
-            _connection.require_autocommit(conn)
+        held = self._held
+        async with (
+            self.pool.connection() if held is None else held.connection(joins=joins)
+        ) as conn:
+            if held is None:
+                _connection.require_autocommit(conn)
             if not self._codec_state.migrations_checked:
                 await check_head(conn)
                 self._codec_state.migrations_checked = True
@@ -991,7 +1079,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         Where a database or role defaults to ``repeatable read`` or ``serializable``, a
         statement that meets a row changed since its snapshot fails, and wrote nothing: a
         run's own parallel writes share the thread's head row. It is sent once more, at READ
-        COMMITTED, where it waits for the row and checks it again (ADR-0085).
+        COMMITTED, where it waits for the row and checks it again (ADR-0085). In the caller's
+        transaction it has failed that one, which only they can repeat.
         """
         statement = _sql.shorten(query, params)
 
@@ -1001,9 +1090,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 return await cur.fetchall()
 
         try:
-            async with self._connection() as conn:
+            async with self._connection(joins=True) as conn:
                 return await send(conn)
         except SerializationFailure:
+            if self._in_transaction:
+                raise
             async with self._connection() as conn, _connection.read_committed(conn):
                 return await send(conn)
 
@@ -1321,9 +1412,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         if parent_id is not None:
             of_parent = self._base_cache.scalars((*scope, parent_id))
             if of_parent is None:
-                await self.aget_tuple(config)
-                of_parent = self._base_cache.scalars((*scope, parent_id))
-            for channel, scalar in (of_parent or {}).items():
+                read: dict[str, _patch.ScalarId] = {}
+                await self._read_tuple(config, read)
+                of_parent = read
+            for channel, scalar in of_parent.items():
                 stored.setdefault(channel, scalar)
         ids: dict[str, _patch.ScalarId] = {}
         unsent: ChannelVersions = {}
@@ -1699,7 +1791,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         patching off. For good: puts now write as in full-copies mode, which never reads
         or fills the base cache, so the cache is cleared to free its memory."""
         self._codec_state.patching_off = True
-        self._base_cache.clear()
+        self._shared_cache.clear()
 
     async def adelete_thread(self, thread_id: str) -> None:
         """Delete every checkpoint, stored value and write of ``thread_id``, and its head
@@ -1791,11 +1883,11 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         threads = list(dict.fromkeys(str(t) for t in thread_ids))
         if not threads:
             return
-        self._base_cache.drop_threads(set(threads))
+        self._shared_cache.drop_threads(set(threads))
         if strategy == "delete":
             params = {"thread_ids": threads}
             async with (
-                self._connection() as conn,
+                self._connection(joins=True) as conn,
                 _connection.read_committed(conn),
                 _connection.one_round_trip(conn),
             ):
@@ -2018,7 +2110,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         target_exists_msg = (
             f"thread {target_thread_id!r} already exists; {operation} wrote nothing"
         )
-        async with self._connection() as conn:
+        async with self._connection(joins=True) as conn:
             try:
                 # tuple rows whatever the pool's row factory (upstream's pools use dict_row)
                 async with (
@@ -2299,6 +2391,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         A root-namespace tuple's ``config`` and ``parent_config`` carry the fence's token
         (see [`aput`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput]).
         """
+        return await self._read_tuple(config, {})
+
+    async def _read_tuple(
+        self, config: RunnableConfig, ids: dict[str, _patch.ScalarId]
+    ) -> CheckpointTuple | None:
+        """`aget_tuple`. ``ids`` gets the ids of the encrypted texts, numbers and booleans the
+        checkpoint has stored."""
         configurable = config.get("configurable", {})
         thread_id: str = configurable["thread_id"]
         checkpoint_ns: str = configurable.get("checkpoint_ns", "")
@@ -2405,15 +2504,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     self._base_cache.note_text(channel_key, base.version, base.text)
         if self._encrypts:
             read = tuples[0].checkpoint
-            self._base_cache.note_scalars(
-                (thread_id, checkpoint_ns, read["id"]),
-                {
-                    channel: _patch.scalar_id(
-                        str(read["channel_versions"][channel]), value
-                    )
-                    for channel, value in scalars.items()
-                },
+            ids.update(
+                (
+                    channel,
+                    _patch.scalar_id(str(read["channel_versions"][channel]), value),
+                )
+                for channel, value in scalars.items()
             )
+            self._base_cache.note_scalars((thread_id, checkpoint_ns, read["id"]), ids)
         return tuples[0]
 
     async def alist(
