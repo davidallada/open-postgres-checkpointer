@@ -41,6 +41,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the index in place. The statement `opc status` gives for a missing index of such a table works now, too.
 - `setup()` refuses a database of `langgraph-checkpoint-postgres`'s deprecated `ShallowPostgresSaver` before it
   changes anything. It failed halfway with an error about a foreign key.
+- The async saver refuses every call in a forked process when it was in use before the fork, with a
+  `CheckpointerError`, as the sync saver and its own synchronous methods did. The child used the parent's
+  connections: the parent could then read another thread's checkpoint without an error, and the child hung.
+  `langgraph-checkpoint-postgres` still does this. Create the saver and its pool in the child. A saver whose pool
+  each worker opens itself (`gunicorn --preload`), or on a null pool used only for `setup()`, works as before. By
+  default uWSGI does not tell Python that it forks, so async calls are not refused there
+  ([ADR-0097](docs/adr/0097-refuse-a-saver-that-was-in-use-before-a-fork.md)).
+- A listing keeps the `filter` it was started with when the caller changes the dict in the loop. From the second
+  page on, `alist` with a `checkpoint_ns`, the thread listings and `ext.alist_checkpoints` listed rows of the
+  changed filter.
+- A put or a pending write that the fence refuses raises `ThreadConflictError` also when no connection is free to
+  look up the thread's head for the message. It raised `PoolTimeout`, and `SaverStats.thread_conflicts` did not
+  count it.
+- A put on a pool that was never opened no longer says that the pool "is already closed".
 
 ## [1.6.0] - 2026-12-25
 

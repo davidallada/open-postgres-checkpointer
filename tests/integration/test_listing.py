@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import itertools
 import random
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -35,12 +35,22 @@ from open_postgres_checkpointer import (
     aio,
     alist_threads,
 )
+from open_postgres_checkpointer.ext import CheckpointInfo, alist_checkpoints
 
-from ._lifecycle import TYPED_FILTERS, TYPED_METADATA, config
+from ._lifecycle import (
+    TYPED_FILTERS,
+    TYPED_METADATA,
+    config,
+    put_checkpoint,
+    tagged,
+)
 from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.base import CheckpointTuple
 
 pytestmark = pytest.mark.integration
 
@@ -289,6 +299,38 @@ async def test_listing_equals_aget_state_for_every_filter_and_page_size(
         monkeypatch.setattr(aio, "_LIST_PAGE_SIZE", 2)
         assert await _listing(saver, None, None) == oracle
         assert [_entry(i) async for i in alist_threads(saver, limit=5)] == oracle[:5]
+
+
+class _AttrDict(dict[str, str]):
+    """A dict that `copy.deepcopy` cannot copy, and `json.dumps` takes."""
+
+    def __getattr__(self, name: str) -> str:
+        return self[name]
+
+
+@pytest.mark.parametrize("listed", ["checkpoints", "threads", "timeline"])
+async def test_the_filter_of_a_running_listing_is_the_one_it_started_with(
+    ours: AsyncOpenPostgresCheckpointer, monkeypatch: pytest.MonkeyPatch, listed: str
+) -> None:
+    """A caller may use its dict again inside the loop. Later pages would then list another
+    tenant's rows."""
+    for n in range(8):
+        thread = f"t{n}" if listed == "threads" else "t"
+        await put_checkpoint(ours, tagged(thread, tenant=("a", "b")[n % 2]), f"{n:02}")
+    monkeypatch.setattr(aio, "_LIST_PAGE_SIZE", 2)
+    mine = _AttrDict(tenant="a")
+    listing: AsyncIterator[CheckpointTuple | ThreadInfo | CheckpointInfo] = {
+        "checkpoints": lambda: ours.alist(config("t"), filter=mine),
+        "threads": lambda: alist_threads(ours, filter=mine),
+        "timeline": lambda: alist_checkpoints(ours, config("t"), filter=mine),
+    }[listed]()
+
+    tenants: list[str] = []
+    async for entry in listing:
+        tenants.append(cast("dict[str, str]", entry.metadata)["tenant"])
+        mine["tenant"] = "b"
+
+    assert tenants == ["a"] * 4
 
 
 async def test_a_write_between_pages_is_never_listed_twice(

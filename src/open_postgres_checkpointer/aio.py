@@ -92,7 +92,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
+import sys
 import time
 import uuid
 import warnings
@@ -106,6 +108,7 @@ from functools import partial
 from math import isfinite
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Final, LiteralString, NamedTuple, TypeVar, cast
+from weakref import WeakSet
 
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
@@ -131,7 +134,12 @@ from psycopg.errors import (
 from psycopg.rows import dict_row, tuple_row
 from psycopg.types.json import Jsonb
 from psycopg.types.numeric import Int4, Int8
-from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed
+from psycopg_pool import (
+    AsyncConnectionPool,
+    AsyncNullConnectionPool,
+    ConnectionPool,
+    PoolClosed,
+)
 
 from open_postgres_checkpointer import _connection, _patch, _sql
 from open_postgres_checkpointer._bridge import SyncMethods
@@ -447,6 +455,16 @@ class _CodecState:
     fk_retries: int = 0
 
 
+def _json_copy(value: Any) -> Any:
+    """``value`` with its dicts and lists copied. `copy.deepcopy` would also copy, or fail to
+    copy, what a caller's own dict class holds beside its items."""
+    if isinstance(value, dict):
+        return {k: _json_copy(v) for k, v in cast("dict[Any, Any]", value).items()}
+    if isinstance(value, list | tuple):
+        return [_json_copy(v) for v in cast("Sequence[Any]", value)]
+    return value
+
+
 def _fits_jsonb(value: str | float) -> bool:
     """Whether ``value`` stays in the checkpoint's jsonb, which takes no NUL character and no
     NaN or infinity (ADR-0086). It takes no lone surrogate either, but the serializer would
@@ -616,6 +634,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # Set on a with_allowlist() clone: the saver that owns the codec thread, kept alive
         # as long as the clone is, because its __del__ shuts that thread.
         self._owner: AsyncOpenPostgresCheckpointer | None = None
+        _savers.add(self)
 
     def __del__(self) -> None:
         # no _owner: __init__ failed before it made the codec thread
@@ -638,15 +657,18 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         return clone
 
     def _check_open(self, *, check_pool: bool = False) -> None:
-        """Raise PoolClosed or CheckpointerError if this saver (or its pool) is closed."""
+        """Raise PoolClosed or CheckpointerError if this saver (or its pool) is closed, or was
+        in use in the process this one was forked from (`_after_fork_in_child`)."""
+        self._saver_loop.refuse_forked()
         if check_pool and self.pool.closed:
-            msg = f"the pool {self.pool.name!r} is already closed"
+            msg = f"the pool {self.pool.name!r} is not open: it was closed, or never opened"
             raise PoolClosed(msg)
         if self._codec_state.closed and (check_pool or not self.pool.closed):
             msg = "this AsyncOpenPostgresCheckpointer is closed"
             raise CheckpointerError(msg)
 
     async def __aenter__(self) -> Self:
+        self._saver_loop.refuse_forked()
         if self._codec_state.closed:
             msg = "this AsyncOpenPostgresCheckpointer is closed"
             raise CheckpointerError(msg)
@@ -1490,11 +1512,14 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """Why the fence refused a run's put or write, and what to do, for its error. It names
         every cause: the head row does not tell a delete from another run, since a subgraph's
         save makes the row anew and upstream's delete leaves it."""
-        head = await self._fetch(_sql.HEAD_SQL, {"thread_id": thread_id})
+        try:
+            head = await self._fetch(_sql.HEAD_SQL, {"thread_id": thread_id})
+            now = f" (its head is now {head[0]['head_id'] if head else None!r})"
+        except Error:  # no connection free, say: the caller has to know of the refusal
+            now = ""
         return (
             "since the thread was read for this run, another run saved to it or it was "
-            "deleted, in whole or in part (its head is now "
-            f"{head[0]['head_id'] if head else None!r}). Read it again with a config that "
+            f"deleted, in whole or in part{now}. Read it again with a config that "
             "holds only the thread_id and go on from there; a config kept from before a "
             "delete is refused every time. A node that calls a graph on its own run's "
             "thread_id must pass it the node's config, or the two runs refuse each other."
@@ -2313,6 +2338,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         yield. Stops after a page with fewer items than it asked for, or after ``limit``
         items. The pager of `alist` and `listing.alist_threads`.
         """
+        if "filter" in params:  # the caller may change its dict between two pages
+            params = {**params, "filter": Jsonb(_json_copy(params["filter"].obj))}
         query = first
         remaining = limit
         while True:
@@ -2729,3 +2756,31 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         next_v = current_v + 1
         next_h = random.random()  # noqa: S311 -- a tie-breaker, not a secret
         return f"{next_v:032}.{next_h:016}"
+
+
+#: The savers of this process, for `_after_fork_in_child`; clones share their owner's state.
+_savers: Final[WeakSet[AsyncOpenPostgresCheckpointer]] = WeakSet()
+
+
+def _after_fork_in_child() -> None:
+    """Refuse the savers whose pool is open in the parent, or whose codec thread ran there
+    (ADR-0097).
+
+    On one connection each process could read the other's rows, and what waits for a thread
+    or a task that is not here waits forever. A null pool without a connection has neither.
+    Asked at the fork: later, a pool the child has opened looks the same.
+    """
+    for saver in list(_savers):
+        pool = saver.pool
+        shares_nothing = pool.closed or (
+            isinstance(pool, AsyncNullConnectionPool)
+            and not pool.get_stats()["pool_size"]
+        )
+        codec_threads = saver._codec_state.executor._threads  # pyright: ignore[reportPrivateUsage]
+        saver._saver_loop.forked(  # pyright: ignore[reportPrivateUsage]
+            refuse=not shares_nothing or bool(codec_threads)
+        )
+
+
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_after_fork_in_child)

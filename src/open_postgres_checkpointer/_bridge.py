@@ -106,15 +106,22 @@ def drain(
                 del error  # its traceback holds this frame, which has the error
 
 
+_FORKED: Final = (
+    "this AsyncOpenPostgresCheckpointer was in use before a fork: create it, and its pool, "
+    "after the fork"
+)
+
+
 class SaverLoop:
     """The event loop a saver's async calls run on, and the way onto it from other threads.
     A saver shares it with its ``with_allowlist()`` clones."""
 
-    __slots__ = ("_loop", "_pid")
+    __slots__ = ("_loop", "_pid", "_refused")
 
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pid = 0
+        self._refused = False
         with suppress(RuntimeError):  # no loop runs here: the first async call has it
             self.remember()
 
@@ -124,6 +131,17 @@ class SaverLoop:
             self._loop = asyncio.get_running_loop()
             self._pid = os.getpid()
 
+    def forked(self, *, refuse: bool) -> None:
+        """Called in a forked child: the loop runs only in the parent, though it looks as if
+        it ran here. With ``refuse``, every later call of the saver raises."""
+        self._loop = None
+        self._refused = self._refused or refuse
+
+    def refuse_forked(self) -> None:
+        """Raise where `forked` was told to ``refuse``."""
+        if self._refused:
+            raise CheckpointerError(_FORKED)
+
     def run(
         self,
         method: Callable[_P, Coroutine[Any, Any, _T]],
@@ -132,7 +150,12 @@ class SaverLoop:
     ) -> _T:
         """Run ``method``, an async method of the saver or ``next_page`` of its ``alist``, on
         the loop, and wait for its result."""
+        self.refuse_forked()
         loop = self._loop
+        # A fork that skips Python's hooks, as uWSGI's does, leaves the parent's loop here. It
+        # still looks as if it ran, but its thread is not there.
+        if loop is not None and self._pid != os.getpid():
+            raise CheckpointerError(_FORKED)
         try:
             here = asyncio.get_running_loop()
         except RuntimeError:
@@ -158,13 +181,12 @@ class SaverLoop:
                 "OpenPostgresCheckpointer.from_conn_string()"
             )
             raise CheckpointerError(msg)
-        # in a forked child the loop still looks as if it ran, but its thread is not there
-        if not loop.is_running() or self._pid != os.getpid():
+        if not loop.is_running():
             msg = (
                 "a synchronous call to the async saver runs on the event loop of its async "
-                "calls, and that loop is closed, not running, or in the process this one was "
-                "forked from: await setup() on the loop that runs now. Code without an event "
-                "loop uses OpenPostgresCheckpointer.from_conn_string()"
+                "calls, and that loop is closed or not running: await setup() on the loop that "
+                "runs now. Code without an event loop uses "
+                "OpenPostgresCheckpointer.from_conn_string()"
             )
             raise CheckpointerError(msg)
         work = _contained(method, *args, **kwargs)

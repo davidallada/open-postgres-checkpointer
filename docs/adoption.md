@@ -353,7 +353,14 @@ def on_worker_shutdown() -> None:
 
 Create the sync saver **after** process fork (for example in a Gunicorn `post_fork` or Celery
 `worker_process_init` hook), never in a pre-fork master process: a saver created before `fork()`
-refuses calls in child processes with `CheckpointerError`.
+refuses calls in child processes with `CheckpointerError`. The async saver does the same when its pool was
+open at the fork, since parent and child would each read the other's rows on its connections, or when it had
+stored or read a value. A saver made before the fork works where each worker opens the pool
+(`gunicorn --preload`), or on an open `AsyncNullConnectionPool` used only for `setup()`, which a worker then
+does not close ([ADR-0097](adr/0097-refuse-a-saver-that-was-in-use-before-a-fork.md)). By default uWSGI
+does not tell Python that it forks, and the async saver's async calls are then not refused: create the saver in
+each worker there (`--lazy-apps`). `multiprocessing` starts its processes with a fork on Linux up to Python
+3.13.
 
 Under gevent (`gunicorn -k gevent`) the sync saver works on Python 3.11, 3.12, 3.13 up to 3.13.11 and 3.14
 up to 3.14.2, with one saver open at a time, if gevent has patched everything before the saver is opened.
