@@ -11,6 +11,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `alist`, `list` and the thread listings free a page of checkpoints before they load the next one, so reading a
   long history holds one page of values in memory instead of two. For 400 checkpoints with 100 KB values, the peak
   fell from 19.8 to 10.1 MiB.
+- `opc verify` and `opc digest` quote the thread ID in their hint for the next page as the other commands do:
+  `--after-thread='a b'`, where it was `'--after-thread=a b'`. A shell reads both the same way.
 - `ext.alist_interrupted_threads` refuses a `before` it cannot use with the message of `alist_threads`. It is a
   `ValueError`, as before.
 

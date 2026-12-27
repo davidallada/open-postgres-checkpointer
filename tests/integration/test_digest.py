@@ -380,7 +380,7 @@ async def test_opc_digest_prints_a_line_per_thread(
     first = run_opc("digest", db, "--max-threads=2")
     assert (first.returncode, first.stdout) == (0, "".join(lines[:2]))
     assert first.stderr == (
-        """More threads remain; pass '--after-thread=it'"'"'s' to continue.\n"""
+        """More threads remain; pass --after-thread='it'"'"'s' to continue.\n"""
     )
     rest = run_opc("digest", db, "--after-thread=it's", "--max-threads=4")
     assert (rest.returncode, rest.stdout, rest.stderr) == (0, "".join(lines[2:]), "")
