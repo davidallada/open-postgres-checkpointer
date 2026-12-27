@@ -104,6 +104,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from decimal import Decimal
 from functools import partial
 from math import isfinite
 from operator import itemgetter
@@ -119,6 +120,7 @@ from langgraph.checkpoint.base import (
     writes_sort_key,
 )
 from langgraph.checkpoint.serde import types as _serde_types
+from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.checkpoint.serde.types import (
     TASKS,
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage] -- upstream's aput keys on it too
@@ -472,6 +474,21 @@ def _fits_jsonb(value: str | float) -> bool:
     if isinstance(value, str):
         return "\0" not in value
     return not isinstance(value, float) or isfinite(value)
+
+
+def _plain(value: str | float) -> str | float:
+    """``value`` as jsonb would give it back: a text or a number, not a subclass's, such as an
+    enum, which the serializer would restore as one."""
+    if isinstance(value, str):
+        return str.__str__(value)  # an enum has a `__str__` of its own
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return float(value)
+    if not -(2**63) <= value < 2**64 and Decimal(repr(float(value))) == value:
+        # jsonb gives 1e300 back as an int, and the serializer takes none of over 64 bits
+        return float(value)
+    return int(value)
 
 
 def _utf8_len(text: str) -> int:
@@ -967,10 +984,15 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # 1. Split the values. As upstream: primitives stay inline in the checkpoint
         # row, everything else goes to checkpoint_blobs, and a _DeltaSnapshot leaves a
         # `true` marker inline. Unlike upstream, a long text and a primitive that jsonb
-        # cannot hold are stored as blobs too. Copies, so the caller's checkpoint is never
-        # changed.
+        # cannot hold are stored as blobs too, and so is every primitive but None when the
+        # serde encrypts: the checkpoint row is readable. Copies, so the caller's checkpoint
+        # is never changed.
         inline_values: dict[str, Any] = {}
         blob_values: dict[str, Any] = {}
+        # The versions of the primitives stored because the serde encrypts, also those this
+        # put did not change: the thread's earlier rows may hold them inline.
+        encrypted: dict[str, str | int | float] = {}
+        encrypts = isinstance(self.serde, EncryptedSerializer)
         for k, v in checkpoint["channel_values"].items():
             if isinstance(v, _DeltaSnapshot):
                 inline_values[k] = True
@@ -993,6 +1015,21 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                     and self._is_long_text(k, v)
                 ):
                     blob_values[k] = v
+                elif (
+                    encrypts
+                    and v is not None
+                    and not (isinstance(v, str) and _utf8_len(v) < 0)
+                ):
+                    if not same:
+                        if k not in checkpoint["channel_versions"]:
+                            msg = (
+                                f"channel {k!r} has a value but no version, so the value "
+                                "cannot be stored encrypted: nothing of this checkpoint "
+                                "was stored"
+                            )
+                            raise CheckpointerError(msg)
+                        blob_values[k] = _plain(v)
+                        encrypted[k] = checkpoint["channel_versions"][k]
                 elif not same:
                     # Also a long text that is not known to be stored (the thread may be
                     # older than ADR-0096) or that differs from the one stored for its
@@ -1015,7 +1052,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         # 2 & 3. Serialize and encode the blob values this put changed in one codec-thread
         # hop whenever their bases are already held in memory (the common warm-cache path).
         # Unchanged channels are already stored under their current version.
-        changed = [k for k in new_versions if k in blob_values]
+        versions = {**new_versions, **encrypted}
+        changed = [k for k in versions if k in blob_values]
         parent_id: str | None = configurable.get("checkpoint_id")
         values: list[_Value] = []
         pre_encoded: list[tuple[_Value, _patch.Encoded]] = []
@@ -1029,6 +1067,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             patch_config = self.patch_config
             if not full_copies:
                 for k in changed:
+                    if k in encrypted:
+                        continue  # stored as it is
                     if (
                         base := self._base_cache.get((thread_id, checkpoint_ns, k))
                     ) is not None:
@@ -1050,9 +1090,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 # One value at a time: compressing a large one while the serialized bytes
                 # of all the others wait would raise the put's peak memory.
                 for k in changed:
-                    v = _Value(k, str(new_versions[k]), *self._dump(blob_values[k]))
+                    v = _Value(k, str(versions[k]), *self._dump(blob_values[k]))
                     vals.append(v)
-                    if full_copies:
+                    if full_copies or k in encrypted:
                         continue
                     if (
                         k not in cached_bases
@@ -1098,8 +1138,8 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
                 done |= missing_done
                 ready_bases |= missing_bases
 
-            # A value with no entry is written plain: full-copies mode, or patching turned
-            # off concurrently during hop #1.
+            # A value with no entry is written plain: full-copies mode, patching turned off
+            # concurrently during hop #1, or an encrypted primitive.
             pre_encoded = [
                 (v, done.get(v.channel) or _patch.Encoded(v.typ, v.raw, None))
                 for v in values

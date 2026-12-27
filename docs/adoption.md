@@ -407,6 +407,12 @@ such check, and hangs under gevent on those later releases. A few partial patche
   ([ADR-0099](adr/0099-repeated-saves-follow-the-in-memory-saver.md)).
 - **A checkpoint whose ID is lower than its parent's**, as a host whose clock is behind leaves one. A `DeltaChannel`
   keeps its whole history. Upstream's saver ends it there, without an error (the same ADR).
+- **Encryption.** With LangGraph's `EncryptedSerializer`, every value of a channel is encrypted. Upstream's saver
+  leaves text, numbers and booleans readable in the `checkpoints` table, and so did releases of this saver up to 1.6.1,
+  for text of under 1,024 characters. Rows stored before stay readable until you delete or prune them. Thread IDs,
+  channel names and metadata are never encrypted. A serializer of your own has to be a subclass of
+  `EncryptedSerializer`, or an `EncryptedSerializer` with a cipher of your own
+  ([ADR-0100](adr/0100-encrypt-every-channel-value.md)).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
   `subgraph.invoke()`, and `asyncio.to_thread(graph.get_state, config)` works, as with
   `AsyncPostgresSaver`. On the event loop's own thread every synchronous method raises

@@ -6,6 +6,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- With LangGraph's `EncryptedSerializer`, short text, numbers and booleans of a channel are encrypted too. They were
+  stored readable in the `checkpoints` table, as `langgraph-checkpoint-postgres` still stores them
+  ([langgraph#10150](https://github.com/langchain-ai/langgraph/issues/10150)). Rows stored before stay readable until
+  you delete or prune them. SQL of your own that reads such a value from `checkpoint -> 'channel_values'` no longer
+  finds it there; `aget_channel_values` returns it. A value whose channel has no version is refused
+  ([ADR-0100](docs/adr/0100-encrypt-every-channel-value.md)).
+
 ### Fixed
 
 - When a task saves its writes again, a new resume value, interrupt or error is kept also when the same call writes to

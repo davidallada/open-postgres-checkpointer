@@ -153,3 +153,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0097](0097-refuse-a-saver-that-was-in-use-before-a-fork.md) | Refuse the async saver in a forked child when it was in use before the fork | Accepted |
 | [0098](0098-a-command-reports-lost-output-itself.md) | A command whose output cannot be written says so and exits with 1 | Accepted |
 | [0099](0099-repeated-saves-follow-the-in-memory-saver.md) | Repeated saves and newer parents follow LangGraph's in-memory saver | Accepted |
+| [0100](0100-encrypt-every-channel-value.md) | With an encrypting serializer, every channel value is encrypted | Accepted |
