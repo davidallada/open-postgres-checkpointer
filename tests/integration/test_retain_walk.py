@@ -11,7 +11,7 @@ import pytest
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql
+from open_postgres_checkpointer import _sql
 
 from ._lifecycle import plan_of
 
@@ -207,8 +207,6 @@ async def test_the_rows_visited_grow_with_the_thread_not_its_square(
     db: str, every: int
 ) -> None:
     visited: list[int] = []
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
-        await saver.setup()
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         for size in (100, 200):
             thread_id = f"chain-{size}"

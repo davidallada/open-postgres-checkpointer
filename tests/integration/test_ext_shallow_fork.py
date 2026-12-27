@@ -200,18 +200,17 @@ async def test_a_pre_v4_fork_point_keeps_its_pending_sends(
 
 
 async def test_a_shallow_fork_is_undone_by_rehydrate_and_then_read_by_upstream(
-    fresh_db: str,
+    db: str,
 ) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        await saver.setup()
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
         await grow(saver, "src", 4)
         await afork_thread(
             saver, "src", "dst", checkpoint_id="c04", include_history=False
         )
 
-    await rehydrate(fresh_db)
+    await rehydrate(db)
 
-    async with AsyncPostgresSaver.from_conn_string(fresh_db) as upstream:
+    async with AsyncPostgresSaver.from_conn_string(db) as upstream:
         fork = await upstream.aget_tuple(config("dst"))
     assert fork is not None
     assert fork.checkpoint["channel_values"] == {"m": step_value(4)}
