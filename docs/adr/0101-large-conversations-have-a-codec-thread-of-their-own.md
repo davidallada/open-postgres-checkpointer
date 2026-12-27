@@ -75,9 +75,9 @@ Small conversations that save without a pause:
 ## Consequences
 
 - Large conversations still wait for each other.
-- A serializer can be asked to load two values at the same time, and to save two. Before, only a save could overlap with
-  another call: `aput_writes` serializes on the event loop while the codec thread works. A serializer of your own has to
-  allow for that, as LangGraph's do.
+- The calls of `BaseCheckpointSaver` can ask a serializer to load two values at the same time, and to save two. Before,
+  only `aput_writes`, which serializes on the event loop, could overlap with another of them. A serializer of your own
+  has to allow for that, as LangGraph's do. Several of the `ext` reads already needed it.
 - With several large conversations the peak memory is higher, by 14 MB of 119 and 68 MB of 634 above.
 - Both threads need Python's lock where they do not compress. A small save beside a large one is still slower than
   alone.

@@ -14,7 +14,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.serde.types import TASKS
 from langgraph.graph import END, START, StateGraph
 
-from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, aio
+from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, _sql, aio
 from open_postgres_checkpointer.ext import aget_channel_values
 
 from ._lifecycle import (
@@ -29,9 +29,11 @@ from ._lifecycle import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Coroutine
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+    from typing import LiteralString
 
     from langchain_core.runnables import RunnableConfig
+    from psycopg.rows import DictRow
 
 pytestmark = pytest.mark.integration
 
@@ -240,6 +242,36 @@ async def test_a_save_that_fetches_or_replaces_its_base_stays_with_the_large(
         await put_checkpoint(other, config("t", "03"), "04", [value, "4"])
         assert went_to_large == [True] * 3
         assert other.stats().full_copy_writes == 1
+
+
+async def test_a_small_checkpoint_read_meanwhile_leaves_a_save_with_the_large(
+    db: str,
+    ours: AsyncOpenPostgresCheckpointer,
+    went_to_large: list[bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It takes the conversation off the list while the save waits for a base."""
+    value = random.Random(1).randbytes(aio._LARGE_BYTES // 2).hex()  # worth a patch
+    small = await put_checkpoint(ours, config("t"), "00", ["small"])
+    await put_checkpoint(ours, small, "01", [value])
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        fetch = other._fetch
+
+        async def read_meanwhile(
+            query: LiteralString, params: Mapping[str, Any]
+        ) -> list[DictRow]:
+            rows = await fetch(query, params)
+            if query in {_sql.BASES_SQL, _sql.HELD_BASES_SQL}:
+                await other.aget_tuple(small)
+            return rows
+
+        monkeypatch.setattr(other, "_fetch", read_meanwhile)
+        await put_checkpoint(other, config("t", "01"), "02", [value, "2"])
+        assert went_to_large[-2:] == [False, True]  # the read, then the save
+
+        await execute(db, "UPDATE checkpoint_blobs SET blob = '' WHERE version = '01'")
+        await put_checkpoint(other, config("t", "02"), "03", [value, "3"])
+        assert went_to_large[-3:] == [False, True, True]
 
 
 async def test_large_pending_writes_go_by_their_own_size(
