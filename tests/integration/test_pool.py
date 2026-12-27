@@ -9,6 +9,7 @@ import asyncio
 import gc
 import os
 import weakref
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, LiteralString
 
@@ -184,19 +185,25 @@ def test_a_forked_child_can_use_a_saver_that_shares_no_connection(
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
-@pytest.mark.parametrize("parent", ["codec thread runs", "pool is open and empty"])
-async def test_a_forked_child_is_refused_a_saver_it_would_wait_for(
-    db: str, parent: str
+@pytest.mark.parametrize(
+    ("parent", "connections"),
+    [
+        ("codec thread runs", 0),
+        ("pool is open and empty", 0),
+        ("null pool runs a statement", 1),
+    ],
+)
+async def test_a_forked_child_is_refused_a_saver_it_cannot_use(
+    db: str, parent: str, connections: int
 ) -> None:
-    """No connection is shared in either, but the codec thread, and the tasks with which a
-    pool opens connections, are only in the parent."""
-    stored = parent == "codec thread runs"
+    """Without a connection to share, the codec thread, and the tasks with which a pool
+    opens connections, are still only in the parent."""
     pool: AsyncConnectionPool[AsyncConnection[Any]] = (
-        AsyncNullConnectionPool(db, kwargs={"autocommit": True}, open=False)
-        if stored
-        else AsyncConnectionPool(
+        AsyncConnectionPool(
             db, min_size=0, max_size=1, kwargs={"autocommit": True}, open=False
         )
+        if parent == "pool is open and empty"
+        else AsyncNullConnectionPool(db, kwargs={"autocommit": True}, open=False)
     )
 
     async def in_child() -> None:
@@ -204,10 +211,11 @@ async def test_a_forked_child_is_refused_a_saver_it_would_wait_for(
             await put_checkpoint(saver, config("t"), "02", ["y" * 5000])
 
     async with pool, AsyncOpenPostgresCheckpointer(pool) as saver:
-        if stored:
+        if parent == "codec thread runs":
             await put_checkpoint(saver, config("t"), "01", ["x" * 5000])
-        assert pool.get_stats()["pool_size"] == 0
-        assert exit_code_in_fork(lambda: asyncio.run(in_child())) == 0
+        async with pool.connection() if connections else nullcontext():
+            assert pool.get_stats()["pool_size"] == connections
+            assert exit_code_in_fork(lambda: asyncio.run(in_child())) == 0
 
 
 async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps_pool_open(

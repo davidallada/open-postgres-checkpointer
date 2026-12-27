@@ -42,7 +42,10 @@ The synchronous methods also compare the process id, as they did, for a fork tha
 - The error comes at once and says to create the saver, and its pool, after the fork.
 - A null pool with a statement running at the moment of the fork counts as holding a connection. One that is
   still opening a connection does not, and a call in the child can then wait forever.
-- By default uWSGI forks without Python's hooks, as other C code can. There the synchronous methods raise, and an
-  async call on a pool the parent opened uses the parent's connections, as before.
+- The worker tasks of an open null pool stay in the parent. One with a `max_size` and a `reset` callback needs
+  them, and can run into its timeout in the child.
+- By default uWSGI forks without Python's hooks, as other C code can. There an async call on a pool the parent
+  opened uses the parent's connections, as before. The synchronous methods raise, unless the parent's loop had
+  ended and an async call in the child came first.
 - A pool shared without the saver, in the application's own queries, is still the application's to avoid.
 - Each call checks one more flag. Nothing about what is stored or read changes.
