@@ -719,12 +719,7 @@ class _Calibrator:
 
         # 1. Decode pending writes and accumulate write totals for each min_compress_bytes.
         for r in write_rows:
-            where = (
-                f"pending write (thread_id={thread_id!r}, "
-                f"checkpoint_ns={r['checkpoint_ns']!r}, "
-                f"checkpoint_id={r['checkpoint_id']!r}, "
-                f"task_id={r['task_id']!r}, idx={r['idx']!r})"
-            )
+            where = _patch.where_write(thread_id, r)
             _, raw = _patch.decode(r["type"], r["blob"], None, where)
             raw_len = len(raw)
             thread_raw_bytes += raw_len

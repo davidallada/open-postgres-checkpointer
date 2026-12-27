@@ -123,11 +123,7 @@ def _where(r: DictRow) -> str:
     """How a message names ``r``: a stored value or, with a task, a pending write."""
     if "task_id" not in r:
         return _patch._where(_key(r))  # pyright: ignore[reportPrivateUsage]
-    thread_id, checkpoint_ns, checkpoint_id, task_id, idx = _write_key(r)
-    return (
-        f"pending write (thread_id={thread_id!r}, checkpoint_ns={checkpoint_ns!r}, "
-        f"checkpoint_id={checkpoint_id!r}, task_id={task_id!r}, idx={idx})"
-    )
+    return _patch.where_write(r["thread_id"], r)
 
 
 async def _blocks(conn: AsyncConnection[Any], table: str) -> range:
