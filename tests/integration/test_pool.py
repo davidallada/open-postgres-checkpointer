@@ -155,17 +155,20 @@ def test_a_forked_child_can_use_a_saver_that_shares_no_connection(
         read = await asyncio.to_thread(saver.get_tuple, config("t"))  # on this loop
         assert read is not None
         assert read.checkpoint["channel_values"] == {"m": ["x" * 5000]}
-        await pool.close()
+        if not null:  # the null pool's worker tasks are on the parent's loop
+            await pool.close()
 
-    if parent == "builds the saver":
-        saver = AsyncOpenPostgresCheckpointer(pool)
-    else:
-        saver = asyncio.run(build())
+    with asyncio.Runner() as parents:
+        if parent == "builds the saver":
+            saver = AsyncOpenPostgresCheckpointer(pool)
+        else:
+            saver = parents.run(build())
 
-    assert exit_code_in_fork(lambda: asyncio.run(in_worker())) == 0
-
-    asyncio.run(saver.aclose())
-    asyncio.run(pool.close())
+        try:
+            assert exit_code_in_fork(lambda: asyncio.run(in_worker())) == 0
+        finally:
+            parents.run(saver.aclose())
+            parents.run(pool.close())
 
 
 async def test_async_context_manager_on_external_pool_shuts_down_codec_and_keeps_pool_open(
