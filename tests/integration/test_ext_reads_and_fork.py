@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
-from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -41,6 +40,7 @@ from ._lifecycle import (
     config,
     counts,
     execute,
+    head_id,
     install_barrier,
     long_chain,
     namespaces,
@@ -48,21 +48,18 @@ from ._lifecycle import (
     read_back,
     run_turns,
 )
-from .conftest import _Chat, _chat_graph, _DeltaChat, _subgraph_graph, without_token
+from .conftest import (
+    _Chat,
+    _DeltaChat,
+    _subgraph_graph,
+    own_history_graph,
+    without_token,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
 pytestmark = pytest.mark.integration
-
-
-def _own_history_graph(schema: type[Any]) -> Any:
-    """A parent whose subgraph keeps one history per thread (``checkpointer=True``)."""
-    g: Any = StateGraph(_Chat)
-    g.add_node("child", _chat_graph(schema).compile(checkpointer=True))
-    g.add_edge(START, "child")
-    g.add_edge("child", END)
-    return g
 
 
 async def _latest_big(
@@ -407,9 +404,7 @@ async def test_afork_thread_copies_only_lineage_and_can_continue(
     assert await read_back(saver, "src") == src_before
 
     # Target head is the forked checkpoint; newer steps and the sibling branch are gone.
-    forked_head = await saver.aget_tuple(config("forked"))
-    assert forked_head is not None
-    assert forked_head.config.get("configurable", {})["checkpoint_id"] == fork_cp
+    assert await head_id(saver, "forked") == fork_cp
     forked_ids = [
         t.config.get("configurable", {})["checkpoint_id"]
         async for t in saver.alist(config("forked"))
@@ -448,9 +443,7 @@ async def test_afork_thread_subgraph_inclusion_and_exclusion(
     app = _subgraph_graph().compile(checkpointer=saver)
     await run_turns(app, "src", 2)
     nss_at_fork = await _namespaces(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
-    mid_cp = head.config.get("configurable", {})["checkpoint_id"]
+    mid_cp = await head_id(saver, "src")
     # turn 3's subgraph call comes after the fork point, so it is excluded
     await run_turns(app, "src", 1)
 
@@ -476,65 +469,27 @@ async def _namespaces(saver: AsyncOpenPostgresCheckpointer, thread: str) -> set[
     }
 
 
+@pytest.mark.parametrize(
+    ("schema", "run", "run_after"),
+    [
+        (_Chat, run_turns, run_turns),
+        (_Chat, _run_exit_turns, _run_exit_turns),
+        # Default durability after the fork: an exit-mode run would store its delta writes
+        # on the fork point.
+        (_DeltaChat, _run_exit_turns, run_turns),
+    ],
+    ids=["each-step", "written-at-exit", "exit-delta-with-its-stub"],
+)
 async def test_afork_thread_copies_own_history_subgraph_only_up_to_fork(
-    saver: AsyncOpenPostgresCheckpointer,
+    saver: AsyncOpenPostgresCheckpointer, schema: type[Any], run: Any, run_after: Any
 ) -> None:
-    app = _own_history_graph(_Chat).compile(checkpointer=saver)
-    await run_turns(app, "src", 2)
+    app = own_history_graph(schema).compile(checkpointer=saver)
+    await run(app, "src", 2)
     at_fork = await read_back(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
-    await run_turns(app, "src", 2)
+    at = await head_id(saver, "src")
+    await run_after(app, "src", 2)
 
-    await afork_thread(
-        saver,
-        "src",
-        "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
-    )
-
-    assert {ns for ns, _ in at_fork} == {"", "child"}
-    assert await read_back(saver, "forked") == at_fork
-
-
-async def test_afork_thread_copies_own_history_subgraph_written_at_exit(
-    saver: AsyncOpenPostgresCheckpointer,
-) -> None:
-    app = _own_history_graph(_Chat).compile(checkpointer=saver)
-    await _run_exit_turns(app, "src", 2)
-    at_fork = await read_back(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
-    await _run_exit_turns(app, "src", 2)
-
-    await afork_thread(
-        saver,
-        "src",
-        "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
-    )
-
-    assert {ns for ns, _ in at_fork} == {"", "child"}
-    assert await read_back(saver, "forked") == at_fork
-
-
-async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
-    saver: AsyncOpenPostgresCheckpointer,
-) -> None:
-    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
-    await _run_exit_turns(app, "src", 2)
-    at_fork = await read_back(saver, "src")
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
-    # Default durability: an exit-mode run would store its delta writes on the fork point.
-    await run_turns(app, "src", 2)
-
-    await afork_thread(
-        saver,
-        "src",
-        "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
-    )
+    await afork_thread(saver, "src", "forked", checkpoint_id=at)
 
     assert {ns for ns, _ in at_fork} == {"", "child"}
     assert await read_back(saver, "forked") == at_fork
@@ -543,26 +498,24 @@ async def test_afork_thread_copies_exit_delta_subgraph_with_its_stub(
 async def test_afork_thread_copies_subgraph_ancestors_outside_the_root_lineage(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    app = _own_history_graph(_DeltaChat).compile(checkpointer=saver)
+    app = own_history_graph(_DeltaChat).compile(checkpointer=saver)
     await run_turns(app, "src", 1)
-    first_turn_end = await saver.aget_tuple(config("src"))
-    assert first_turn_end is not None
+    first_turn_end = await head_id(saver, "src")
     await run_turns(app, "src", 1)
     # A new input at an earlier root checkpoint: the subgraph still continues from its
     # latest checkpoint, so its parent chain leaves the new root branch.
     await app.ainvoke(
         {"messages": [{"role": "user", "content": "branch"}]},
-        config("src", first_turn_end.config.get("configurable", {})["checkpoint_id"]),
+        config("src", first_turn_end),
     )
-    head = await saver.aget_tuple(config("src"))
-    assert head is not None
+    at = await head_id(saver, "src")
     want = (await app.aget_state(config("src", checkpoint_ns="child"))).values
 
     await afork_thread(
         saver,
         "src",
         "forked",
-        checkpoint_id=head.config.get("configurable", {})["checkpoint_id"],
+        checkpoint_id=at,
     )
 
     assert len(want["messages"]) == 6
@@ -655,9 +608,7 @@ async def test_two_forks_racing_onto_one_target_admit_exactly_one(
 
     assert sorted(type(r).__name__ for r in results) == ["NoneType", "ValueError"]
     won = "01" if results[0] is None else "02"
-    head = await saver.aget_tuple(config("dst"))
-    assert head is not None
-    assert head.checkpoint["id"] == won
+    assert await head_id(saver, "dst") == won
 
 
 async def test_a_put_committed_onto_the_fork_target_mid_fork_refuses_the_fork(
@@ -698,32 +649,24 @@ def _checkpoint(checkpoint_id: str) -> Any:
 
 @pytest.mark.parametrize("include_history", [True, False])
 async def test_afork_thread_refuses_mid_rehydrate_then_succeeds_after(
-    fresh_db: str, include_history: bool
+    ours: AsyncOpenPostgresCheckpointer, db: str, include_history: bool
 ) -> None:
-    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
-        await saver.setup()
-        await put_values(saver, "src", "01", {"big": ["a" * 2048]})
-        await put_values(
-            saver, "src", "02", {"big": ["a" * 2048, "delta"]}, parent="01"
-        )
-        # Flip patching off without rewriting yet (simulates mid-rehydrate).
-        await execute(fresh_db, "INSERT INTO opc_patching_off DEFAULT VALUES")
+    await put_values(ours, "src", "01", {"big": ["a" * 2048]})
+    await put_values(ours, "src", "02", {"big": ["a" * 2048, "delta"]}, parent="01")
+    # Flip patching off without rewriting yet (simulates mid-rehydrate).
+    await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
 
-        with pytest.raises(CheckpointerError, match="rehydrate"):
-            await afork_thread(
-                saver,
-                "src",
-                "dst",
-                checkpoint_id="02",
-                include_history=include_history,
-            )
-        assert set((await counts(fresh_db, "dst")).values()) == {0}
-
-        await rehydrate(fresh_db)
+    with pytest.raises(CheckpointerError, match="rehydrate"):
         await afork_thread(
-            saver, "src", "dst", checkpoint_id="02", include_history=include_history
+            ours, "src", "dst", checkpoint_id="02", include_history=include_history
         )
-        assert await saver.aget_tuple(config("dst")) is not None
+    assert set((await counts(db, "dst")).values()) == {0}
+
+    await rehydrate(db)
+    await afork_thread(
+        ours, "src", "dst", checkpoint_id="02", include_history=include_history
+    )
+    assert await ours.aget_tuple(config("dst")) is not None
 
 
 async def test_afork_thread_refuses_compressed_pending_writes_mid_rehydrate(

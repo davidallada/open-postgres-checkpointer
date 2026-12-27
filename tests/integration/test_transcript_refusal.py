@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 import pytest
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.graph import END, START, StateGraph, add_messages
-from psycopg import AsyncConnection
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -21,6 +20,7 @@ from open_postgres_checkpointer import (
 )
 
 from ..test_transcript_refusal import PickleSerde
+from ._lifecycle import fetch
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
@@ -58,13 +58,10 @@ def _turn(text: str) -> dict[str, Any]:
 
 
 async def _message_blobs(db: str) -> int:
-    async with await AsyncConnection.connect(db) as conn:
-        cur = await conn.execute(
-            "SELECT count(*) FROM checkpoint_blobs WHERE channel = 'messages'"
-        )
-        row = await cur.fetchone()
-        assert row is not None
-        return row[0]
+    ((count,),) = await fetch(
+        db, "SELECT count(*) FROM checkpoint_blobs WHERE channel = 'messages'"
+    )
+    return count
 
 
 @pytest.mark.parametrize("serde", [None, PickleSerde()], ids=["default", "pickle"])

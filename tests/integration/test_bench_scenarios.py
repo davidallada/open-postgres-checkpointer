@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import PatchConfig, _patch, _sql
 
-from ._lifecycle import fetch
+from ._lifecycle import fetch, plan_of
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
 gf = importlib.import_module("_greenfield")
@@ -100,9 +100,7 @@ async def test_s6_list_buffers_describe_the_generic_plan_a_pooled_connection_run
                     "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}"
                 ).format(execute)
             )
-            row = await cur.fetchone()
-            assert row is not None
-            plan: dict[str, Any] = row[0][0]["Plan"]
+            plan = await plan_of(cur)
             generic[fname] = int(plan.get("Shared Hit Blocks", 0)) + int(
                 plan.get("Shared Read Blocks", 0)
             )
@@ -265,12 +263,7 @@ async def test_run_cell_drops_its_database_once_measured(postgres_uri: str) -> N
     r = await gf.run_cell(postgres_uri, "W-graph", gf.ARMS["upstream"], 2, 0)
     assert r.m.total_bytes > 0
     slug = gf.bench_db_name("gf_W-graph_upstream_2_0")
-    assert (
-        await fetch(
-            postgres_uri, "SELECT 1 FROM pg_database WHERE datname = %s", (slug,)
-        )
-        == []
-    )
+    assert not await _database_exists(postgres_uri, slug)
 
 
 async def _run_cell_seen_before_measure(

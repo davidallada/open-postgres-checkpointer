@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
-import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -45,6 +43,7 @@ from ._lifecycle import (
     grow,
     partition,
     restore_blobs_table,
+    run_opc,
 )
 from .test_setup import _migrate_to
 
@@ -646,19 +645,9 @@ async def test_the_sync_twin(db: str) -> None:
     assert status == await _status(db)
 
 
-def _opc_status(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", "status", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-
 async def test_opc_status_exits_1_only_when_a_check_fails(db: str) -> None:
     await execute(db, "INSERT INTO opc_patching_off DEFAULT VALUES")
-    ready = _opc_status(db)
+    ready = run_opc("status", db)
     assert ready.returncode == 0, ready.stderr
     assert ready.stdout.startswith("Ready for this version.\n")
     assert "note: rehydrate turned patching off at " in ready.stdout
@@ -666,13 +655,13 @@ async def test_opc_status_exits_1_only_when_a_check_fails(db: str) -> None:
     assert "row bytes" in ready.stdout
 
     await execute(db, "DELETE FROM opc_migrations WHERE v > 3")
-    behind = _opc_status(db)
+    behind = run_opc("status", db)
     assert behind.returncode == 1
     assert behind.stderr == ""
     assert behind.stdout.startswith("Not ready for this version.\n")
     assert "FAIL: opc_migrations records version 3" in behind.stdout
 
-    as_json = _opc_status(db, "--json")
+    as_json = run_opc("status", db, "--json")
     assert as_json.returncode == 1
     report = json.loads(as_json.stdout)
     assert report == json.loads(json.dumps((await _status(db)).to_dict()))
@@ -681,7 +670,7 @@ async def test_opc_status_exits_1_only_when_a_check_fails(db: str) -> None:
 
 
 async def test_opc_status_on_an_empty_database(fresh_db: str) -> None:
-    proc = _opc_status(fresh_db)
+    proc = run_opc("status", fresh_db)
     assert proc.returncode == 1
     assert "checkpoint_migrations: none (needs " in proc.stdout
     assert "row bytes" not in proc.stdout

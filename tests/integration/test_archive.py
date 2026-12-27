@@ -7,7 +7,6 @@ import asyncio
 import json
 import os
 import stat
-import subprocess
 import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -37,10 +36,12 @@ from open_postgres_checkpointer.ext import (
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import (
+    HOLD_BAD,
     LEFTOVER_SIDE_ROWS,
     META,
     backdate,
     big_graph,
+    cancel_the_blocked_statement,
     config,
     counts,
     duplicate_a_row,
@@ -54,6 +55,7 @@ from ._lifecycle import (
     read_config,
     restore_blobs_table,
     root_ids,
+    run_opc,
     run_turns,
     tagged,
     wait_for_lock,
@@ -350,7 +352,6 @@ async def test_an_insert_just_before_the_delete_statement_keeps_the_thread(
     db: str,
 ) -> None:
     """After the head row is locked, upstream can still commit a row."""
-    from psycopg import AsyncCursor
 
     class Racing(AsyncCursor[Any]):
         async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
@@ -550,9 +551,6 @@ async def _bad_is_longest_idle(saver: AsyncOpenPostgresCheckpointer, uri: str) -
         await backdate(uri, thread)
 
 
-_HOLD_BAD = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
-
-
 @pytest.mark.parametrize("where", ["statement_timeout", "lock_timeout", "commit"])
 async def test_a_thread_whose_delete_times_out_fails_alone_and_loses_its_bundle(
     ours: AsyncOpenPostgresCheckpointer, db: str, where: str
@@ -560,7 +558,7 @@ async def test_a_thread_whose_delete_times_out_fails_alone_and_loses_its_bundle(
     """It stays the longest idle, so a call that ended here would end here every time, and
     leave one more bundle of a thread that still exists."""
     await _bad_is_longest_idle(ours, db)
-    setting, hold = where, _HOLD_BAD
+    setting, hold = where, HOLD_BAD
     if where == "commit":  # statement_timeout does not run during a commit
         setting, hold = "lock_timeout", "LOCK TABLE test_gate"
         await execute(db, "CREATE TABLE test_gate ()")
@@ -656,17 +654,11 @@ async def test_a_delete_that_is_cancelled_on_the_server_ends_the_call(
     await _bad_is_longest_idle(ours, db)
     store = Store()
     async with await AsyncConnection.connect(db) as holder:
-        await holder.execute(_HOLD_BAD)
+        await holder.execute(HOLD_BAD)
         archive = asyncio.create_task(
             aarchive_expired(ours, HOUR, store.write, discard=store.discard)
         )
-        await wait_for_lock(db, marker="checkpoints")
-        cancelled = await fetch(
-            db,
-            """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-               WHERE wait_event_type = 'Lock' AND datname = current_database()""",
-        )
-        assert cancelled == [(True,)]
+        await cancel_the_blocked_statement(db, "checkpoints")
         with pytest.raises(QueryCanceled, match="user request"):
             await archive
 
@@ -775,11 +767,7 @@ async def test_a_connection_lost_while_a_changed_thread_is_put_back_keeps_it_and
     for thread in ("next", "changed"):
         await grow(ours, thread, 1)
         await backdate(db, thread)
-    await execute(
-        db,
-        """UPDATE opc_thread_head SET touched_at = touched_at - interval '1 hour'
-           WHERE thread_id = 'changed'""",
-    )
+    await backdate(db, "changed", timedelta(hours=3))
 
     async def change() -> None:
         if not killed:
@@ -833,16 +821,6 @@ async def test_the_sync_twin_archives_and_discards(
 # ── opc archive ─────────────────────────────────────────────────────────────────────────
 
 
-def _opc(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
-        [sys.executable, "-m", "open_postgres_checkpointer", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-
 async def test_opc_archive_writes_importable_files_then_deletes(
     ours: AsyncOpenPostgresCheckpointer, db: str, tmp_path: Path
 ) -> None:
@@ -857,7 +835,7 @@ async def test_opc_archive_writes_importable_files_then_deletes(
     out = tmp_path / "out"
     out.mkdir()
 
-    proc = _opc(
+    proc = run_opc(
         *("archive", db, "--older-than=1h", f"--output-dir={out}", "--json"),
         '--filter={"tenant": "a"}',
     )
@@ -874,14 +852,14 @@ async def test_opc_archive_writes_importable_files_then_deletes(
     assert left == [("other",)]
     for thread, name in files.items():
         assert stat.S_IMODE((out / name).stat().st_mode) == 0o600
-        restored = _opc("import", db, f"--input={out / name}")
+        restored = run_opc("import", db, f"--input={out / name}")
         assert restored.returncode == 0, restored.stderr
         assert await read_back(ours, thread) == before[thread]
 
     # the same id archived again gets a file of its own
     await backdate(db, "tenant/a")
     old = {p.name: p.read_bytes() for p in out.iterdir()}
-    again = _opc(
+    again = run_opc(
         "archive", db, "--older-than=1h", f"--output-dir={out}", "--max-threads=9"
     )
     assert again.returncode == 0, again.stderr
@@ -895,7 +873,7 @@ async def test_opc_archive_refuses_a_missing_directory(
 ) -> None:
     await grow(ours, "t", 1)
     await backdate(db, "t")
-    proc = _opc("archive", db, "--older-than=1h", f"--output-dir={tmp_path / 'no'}")
+    proc = run_opc("archive", db, "--older-than=1h", f"--output-dir={tmp_path / 'no'}")
     assert proc.returncode == 1
     assert "not an existing directory" in proc.stderr
     assert await root_ids(db, "t") == ["c01"]
@@ -1143,7 +1121,7 @@ async def test_opc_archive_says_on_stderr_why_a_thread_was_not_archived(
     await fail_checkpoint_deletes(db, "locked", "40P01")
 
     result = await asyncio.to_thread(
-        _opc,
+        run_opc,
         "archive",
         db,
         "--older-than",

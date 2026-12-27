@@ -13,17 +13,29 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import itertools
 import logging
 import operator
 import random
+import subprocess
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any, LiteralString, TypedDict, cast
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    LiteralString,
+    TypedDict,
+    TypeVar,
+    cast,
+)
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.base import empty_checkpoint
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.types import _DeltaSnapshot
 from langgraph.graph import END, START, StateGraph, add_messages
 from psycopg import AsyncConnection, AsyncCursor, sql
@@ -34,7 +46,7 @@ from open_postgres_checkpointer import _sql
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Sequence
 
     import pytest
     from langchain_core.runnables import RunnableConfig
@@ -48,6 +60,8 @@ if TYPE_CHECKING:
     from psycopg.abc import Params, Query, QueryNoTemplate
 
     from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
+
+_Item = TypeVar("_Item")
 
 #: Metadata for a hand-built checkpoint whose test is not about metadata.
 META: CheckpointMetadata = {"source": "loop", "step": 1, "parents": {}}
@@ -90,7 +104,8 @@ def new_checkpoint(
     return cp
 
 
-def _log_reducer(state: list[str], writes: Sequence[list[str]]) -> list[str]:
+def flatten_writes(state: list[str], writes: Sequence[list[str]]) -> list[str]:
+    """A ``DeltaChannel`` reducer for a list channel: each write's items, appended in order."""
     return [*state, *(line for w in writes for line in w)]
 
 
@@ -98,7 +113,7 @@ class _Big(TypedDict):
     messages: Annotated[
         list[AnyMessage], DeltaChannel(_MESSAGES_DELTA_REDUCER, snapshot_frequency=3)
     ]
-    log: Annotated[list[str], DeltaChannel(_log_reducer, snapshot_frequency=5)]
+    log: Annotated[list[str], DeltaChannel(flatten_writes, snapshot_frequency=5)]
     notes: list[str]
 
 
@@ -336,6 +351,11 @@ def blobs_read(
     }
 
 
+def plan_nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """``plan`` and every node below it."""
+    return [plan, *(n for p in plan.get("Plans", []) for n in plan_nodes(p))]
+
+
 def rows_read(plan: dict[str, Any], relation: str) -> int:
     """Rows an ``EXPLAIN (ANALYZE, FORMAT JSON)`` plan's scans of ``relation`` read, over all
     their loops: returned or removed by a filter."""
@@ -345,6 +365,19 @@ def rows_read(plan: dict[str, Any], relation: str) -> int:
             "Actual Loops"
         ]
     return own + sum(rows_read(p, relation) for p in plan.get("Plans", []))
+
+
+async def collect(items: AsyncIterable[_Item]) -> list[_Item]:
+    return [item async for item in items]
+
+
+async def state_history(
+    saver: BaseCheckpointSaver[Any], builder: Any, thread: str
+) -> list[Any]:
+    """The values of each state of ``thread``, as graph ``builder`` on ``saver`` reads them."""
+    app = builder.compile(checkpointer=saver)
+    conf = {"configurable": {"thread_id": thread}}
+    return [s.values async for s in app.aget_state_history(conf)]
 
 
 async def read_back(
@@ -399,6 +432,35 @@ async def execute(
     """Run ``query`` on a connection of its own, autocommitted."""
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         await conn.execute(query, params)
+
+
+async def drop_foreign_keys(uri: str) -> None:
+    """Drop the foreign keys of ``opc_blob_patch``."""
+    for (name,) in await fetch(
+        uri,
+        """SELECT conname FROM pg_constraint
+           WHERE conrelid = 'opc_blob_patch'::regclass AND contype = 'f'""",
+    ):
+        await execute(
+            uri,
+            sql.SQL("ALTER TABLE opc_blob_patch DROP CONSTRAINT {}").format(
+                sql.Identifier(name)
+            ),
+        )
+
+
+@asynccontextmanager
+async def login_role(uri: str, prefix: str) -> AsyncGenerator[str]:
+    """A new role that may log in with password ``pw`` and holds no grant of its own; yields
+    its name. On exit it is dropped, with what it owns and holds in ``uri``'s database."""
+    name = f"{prefix}_{uuid.uuid4().hex[:12]}"
+    role = sql.Identifier(name)
+    await execute(uri, sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'pw'").format(role))
+    try:
+        yield name
+    finally:
+        await execute(uri, sql.SQL("DROP OWNED BY {}").format(role))
+        await execute(uri, sql.SQL("DROP ROLE {}").format(role))
 
 
 async def restore_blobs_table(uri: str) -> None:
@@ -458,13 +520,14 @@ async def partition(uri: str, table: LiteralString) -> None:
         )
 
 
-async def backdate(uri: str, thread: str) -> None:
-    """The database clock, faked: the thread was last written two hours ago."""
+async def backdate(uri: str, thread: str, ago: timedelta = timedelta(hours=2)) -> None:
+    """The database clock, faked: the thread was last written ``ago``."""
     await execute(
         uri,
-        """UPDATE opc_thread_head SET touched_at = now() - interval '2 hours'
+        # seconds, not a timedelta: psycopg sends one over 24 h with a day part
+        """UPDATE opc_thread_head SET touched_at = now() - make_interval(secs => %s)
            WHERE thread_id = %s""",
-        (thread,),
+        (ago.total_seconds(), thread),
     )
 
 
@@ -537,6 +600,34 @@ async def fetch(
     async with await AsyncConnection.connect(uri, autocommit=True) as conn:
         cur = await conn.execute(query, params)
         return await cur.fetchall()
+
+
+async def ours_in(uri: str) -> tuple[int, int]:
+    """The stored values and the pending writes in our encoding, counted by the server."""
+    ((values, writes),) = await fetch(
+        uri,
+        """SELECT (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%'),
+                  (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%')""",
+    )
+    return values, writes
+
+
+async def ours_left(uri: str) -> tuple[int, int]:
+    """Side rows, and stored values and pending writes under a tag of ours."""
+    ((patches, tagged),) = await fetch(
+        uri,
+        """SELECT (SELECT count(*) FROM opc_blob_patch),
+                  (SELECT count(*) FROM checkpoint_blobs WHERE type LIKE 'opc:%%')
+                  + (SELECT count(*) FROM checkpoint_writes WHERE type LIKE 'opc:%%')""",
+    )
+    return patches, tagged
+
+
+async def plan_of(cur: AsyncCursor[Any]) -> dict[str, Any]:
+    """The root node of the plan ``cur`` holds after an ``EXPLAIN (..., FORMAT JSON)``."""
+    row = await cur.fetchone()
+    assert row is not None
+    return row[0][0]["Plan"]
 
 
 async def rows_scanned(uri: str, table: str) -> int:
@@ -676,6 +767,22 @@ async def wait_for_lock(
             await asyncio.sleep(0.02)
 
 
+#: Locks thread ``bad``'s checkpoints, so a statement that deletes them waits.
+HOLD_BAD: LiteralString = "SELECT FROM checkpoints WHERE thread_id = 'bad' FOR UPDATE"
+
+
+async def cancel_the_blocked_statement(uri: str, marker: str) -> None:
+    """``pg_cancel_backend`` the one session that waits for a lock, once it does so in a
+    statement containing ``marker``."""
+    await wait_for_lock(uri, marker=marker)
+    cancelled = await fetch(
+        uri,
+        """SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+           WHERE wait_event_type = 'Lock' AND datname = current_database()""",
+    )
+    assert cancelled == [(True,)]
+
+
 #: The head checkpoint of the corpus thread :func:`pre_v4_head` cuts.
 PRE_V4_HEAD = "1f1dcb4c-5c8d-6066-8001-dfb133006967"
 
@@ -789,6 +896,20 @@ async def barrier(uri: str) -> AsyncGenerator[Barrier]:
         yield Barrier(conn)
 
 
+async def second_behind_first(
+    uri: str, first: Coroutine[Any, Any, Any], second: Coroutine[Any, Any, Any]
+) -> tuple[asyncio.Task[Any], asyncio.Task[Any]]:
+    """Both calls as tasks, let go once ``first`` was held at the installed barrier and
+    ``second``, started only then, waited for a lock too."""
+    async with barrier(uri) as held:
+        ahead = asyncio.create_task(first)
+        await held.reached()
+        behind = asyncio.create_task(second)
+        await held.reached(waiting=2)
+        await held.release()
+    return ahead, behind
+
+
 def is_statement(query: Query, statement: str) -> bool:
     """Whether ``query``, as a cursor gets it, is ``statement``. The saver shortens most
     statements before it sends them."""
@@ -798,16 +919,17 @@ def is_statement(query: Query, statement: str) -> bool:
 
 @asynccontextmanager
 async def paused_before(
-    uri: str, statement: str, *, pool_size: int = 4
+    uri: str, statement: str, *, nth: int = 1, pool_size: int = 4
 ) -> AsyncGenerator[tuple[AsyncOpenPostgresCheckpointer, asyncio.Event, asyncio.Event]]:
-    """A saver that, about to send ``statement``, sets the first event and waits for the
-    second: a seam between two statements of one transaction, which a trigger cannot
-    reach."""
+    """A saver that, about to send ``statement`` for the ``nth`` time or later, sets the
+    first event and waits for the second: a seam between two statements of one transaction,
+    which a trigger cannot reach."""
     arrived, go = asyncio.Event(), asyncio.Event()
+    sends = itertools.count(1)
 
     class Pausing(AsyncCursor[Any]):
         async def execute(self, query: Query, *args: Any, **kwargs: Any) -> Any:
-            if is_statement(query, statement):
+            if is_statement(query, statement) and next(sends) >= nth:
                 # in a pipeline the statements before it may still be on their way, and with
                 # them the locks a test counts on; SHOW, unlike SELECT, takes no snapshot
                 sent = await self.connection.execute("SHOW server_version")
@@ -818,6 +940,17 @@ async def paused_before(
 
     async with saver_with_cursor(uri, Pausing, pool_size=pool_size) as saver:
         yield saver, arrived, go
+
+
+async def until_paused(task: asyncio.Task[Any], arrived: asyncio.Event) -> None:
+    """``task`` is at its paused statement; one that ended first raises its error."""
+    waiting = asyncio.create_task(arrived.wait())
+    async with asyncio.timeout(30):  # a hang guard, not a latency claim
+        await asyncio.wait([task, waiting], return_when=asyncio.FIRST_COMPLETED)
+    waiting.cancel()
+    if task.done():
+        task.result()
+    assert arrived.is_set()
 
 
 def id_versioned_checkpoint(checkpoint_id: str, value: Any = None) -> Checkpoint:
@@ -834,6 +967,42 @@ async def put_checkpoint(
 ) -> RunnableConfig:
     cp = id_versioned_checkpoint(checkpoint_id, value)
     return await saver.aput(conf, cp, META, dict(cp["channel_versions"]))
+
+
+async def put_on_empty(
+    saver: AsyncOpenPostgresCheckpointer,
+    parent: RunnableConfig,
+    checkpoint_id: str,
+    values: dict[str, Any] | None = None,
+    version: str = "",
+) -> RunnableConfig:
+    """Checkpoint ``checkpoint_id`` holding ``values``, every channel at ``version``, in
+    the format version ``empty_checkpoint()`` gives (:func:`new_checkpoint` sets its own)
+    and with empty metadata."""
+    versions: ChannelVersions = dict.fromkeys(values or {}, version)
+    cp = empty_checkpoint()
+    cp["id"] = checkpoint_id
+    cp["channel_values"] = values or {}
+    cp["channel_versions"] = versions
+    return await saver.aput(parent, cp, {}, versions)
+
+
+async def put_threads(saver: AsyncOpenPostgresCheckpointer, *threads: str) -> None:
+    """One checkpoint, ``01``, in each of ``threads``."""
+    for thread in threads:
+        await put_checkpoint(saver, config(thread), "01")
+
+
+async def upstream_put(
+    uri: str, thread: str, *ids: str, parent: str | None = None, value: Any = None
+) -> None:
+    """Upstream's saver writes a chain of root checkpoints ``ids`` to ``thread``, the first
+    a child of ``parent``."""
+    async with AsyncPostgresSaver.from_conn_string(uri) as upstream:
+        conf = config(thread, parent)
+        for checkpoint_id in ids:
+            cp = id_versioned_checkpoint(checkpoint_id, value)
+            conf = await upstream.aput(conf, cp, META, dict(cp["channel_versions"]))
 
 
 async def read_config(
@@ -858,6 +1027,13 @@ async def head_row(uri: str, thread: str) -> tuple[str | None, int] | None:
         uri, "SELECT head_id, seq FROM opc_thread_head WHERE thread_id = %s", (thread,)
     )
     return (rows[0][0], rows[0][1]) if rows else None
+
+
+async def head_id(saver: AsyncOpenPostgresCheckpointer, thread: str) -> str:
+    """The id of ``thread``'s latest checkpoint, as ``saver`` reads it."""
+    head = await saver.aget_tuple(config(thread))
+    assert head is not None
+    return head.checkpoint["id"]
 
 
 async def root_ids(uri: str, thread: str) -> list[str]:
@@ -911,3 +1087,20 @@ async def listing_index_valid(db: str) -> bool | None:
            WHERE i.indexrelid = to_regclass('opc_checkpoints_root_latest')""",
     )
     return rows[0][0] if rows else None
+
+
+def run_opc(
+    *args: str,
+    env: dict[str, str] | None = None,
+    module: str = "open_postgres_checkpointer",
+    timeout: float = 60,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``python -m {module}`` as a real CLI subprocess."""
+    return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
+        [sys.executable, "-m", module, *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+    )

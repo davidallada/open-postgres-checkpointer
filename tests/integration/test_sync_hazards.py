@@ -30,6 +30,27 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
+def _communicate(
+    args: list[str], env: dict[str, str], hang_message: str
+) -> tuple[int, str, str]:
+    """The exit code, stdout and stderr of a Python process of its own. One that does not
+    end is killed and fails the test with ``hang_message`` and what it wrote."""
+    child = subprocess.Popen(  # noqa: S603 -- fixed sys.executable + literal script
+        [sys.executable, *args],
+        env={**os.environ, **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out, err = child.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        out, err = child.communicate()
+        pytest.fail(f"{hang_message}; stdout={out!r} stderr={err!r}")
+    return child.returncode, out, err
+
+
 _LEFT_OPEN = {
     # docs/adoption.md's recipe for Flask, Django and Celery, without the shutdown hook
     # having run: a worker that exits through sys.exit(), a management command, a REPL
@@ -64,20 +85,10 @@ def test_a_process_exits_with_the_block_still_open(db: str, held: str) -> None:
         "assert saver.get_tuple({'configurable': {'thread_id': 't'}}) is None\n"
         "print('done', flush=True)\n"
     )
-    child = subprocess.Popen(  # noqa: S603 -- fixed sys.executable + literal script
-        [sys.executable, "-c", script],
-        env={**os.environ, "OPC_TEST_URI": db},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    code, out, err = _communicate(
+        ["-c", script], {"OPC_TEST_URI": db}, "the process never exited"
     )
-    try:
-        out, err = child.communicate(timeout=20)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        out, err = child.communicate()
-        pytest.fail(f"the process never exited; stdout={out!r} stderr={err!r}")
-    assert (child.returncode, out) == (0, "done\n"), err
+    assert (code, out) == (0, "done\n"), err
 
 
 def test_the_block_can_be_left_from_an_atexit_hook(db: str) -> None:
@@ -199,20 +210,12 @@ print(answer, flush=True)
 
 
 def test_an_open_block_collected_on_the_loops_thread_is_closed_there(db: str) -> None:
-    child = subprocess.Popen(  # noqa: S603 -- fixed sys.executable + literal script
-        [sys.executable, "-W", "always", "-c", _COLLECT_AN_OPEN_BLOCK],
-        env={**os.environ, "OPC_TEST_URI": db},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    ended = _communicate(
+        ["-W", "always", "-c", _COLLECT_AN_OPEN_BLOCK],
+        {"OPC_TEST_URI": db},
+        "the block was never closed",
     )
-    try:
-        out, err = child.communicate(timeout=20)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        out, err = child.communicate()
-        pytest.fail(f"the block was never closed; stdout={out!r} stderr={err!r}")
-    assert (child.returncode, out, err) == (0, "closed\nanswered\n", "")
+    assert ended == (0, "closed\nanswered\n", "")
 
 
 #: The same, collected on a thread that holds a lock the loop needs. Any allocation there can
@@ -269,20 +272,12 @@ print(answer, flush=True)
 def test_an_open_block_collected_with_a_lock_held_does_not_wait_for_the_loop(
     db: str, collect: str
 ) -> None:
-    child = subprocess.Popen(  # noqa: S603 -- fixed sys.executable + literal script
-        [sys.executable, "-W", "always", "-c", _COLLECT_WITH_A_LOCK_HELD],
-        env={**os.environ, "OPC_TEST_URI": db, "COLLECT": collect},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    ended = _communicate(
+        ["-W", "always", "-c", _COLLECT_WITH_A_LOCK_HELD],
+        {"OPC_TEST_URI": db, "COLLECT": collect},
+        "both threads wait for good",
     )
-    try:
-        out, err = child.communicate(timeout=20)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        out, err = child.communicate()
-        pytest.fail(f"both threads wait for good; stdout={out!r} stderr={err!r}")
-    assert (child.returncode, out, err) == (0, "answered\n", "")
+    assert ended == (0, "answered\n", "")
 
 
 #: A signal handler leaves the block while another thread is in a call. ``INTERRUPTED`` is
