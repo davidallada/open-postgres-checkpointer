@@ -6,8 +6,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `alist`, `list` and the thread listings free a page of checkpoints before they load the next one, so reading a
+  long history holds one page of values in memory instead of two. For 400 checkpoints with 100 KB values, the peak
+  fell from 19.8 to 10.1 MiB.
+
 ### Fixed
 
+- Code that changes the `config` of a checkpoint a listing gave it no longer changes where the listing goes on. The
+  next page could skip or repeat checkpoints.
 - `setup()` rebuilds an index whose build died because `langgraph-checkpoint-postgres` ran its own `setup()` at the
   same moment. Two builds of one index can deadlock, and one of upstream's `*_thread_id_idx` indexes then stayed
   invalid for good, while ours returned without an error. A database already in that state, or one whose `setup()`
