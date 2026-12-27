@@ -357,17 +357,17 @@ async def test_delta_channel_history_isolates_nested_in_place_mutations(
     assert [e.value["nested"]["count"] for e in entries] == [3, 2, 1]
 
 
-async def test_history_stops_at_an_ancestor_newer_than_the_target(
+async def test_history_goes_on_past_an_ancestor_newer_than_the_target(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    """The base lineage walk's rule: upstream pages downwards from the target, so a parent
-    id newer than the target (an overwritten checkpoint can name one) is never reached."""
+    """The base lineage walk's rule: ids of two hosts are in the order of their clocks, so a
+    parent can have the higher one."""
     await put_values(saver, "t", "03", {"tag": "c"}, versions={"tag": "3"})
     await put_values(saver, "t", "01", {"tag": "a"}, versions={"tag": "1"}, parent="03")
     await put_values(saver, "t", "02", {"tag": "b"}, versions={"tag": "2"}, parent="01")
 
     entries = [e async for e in aget_channel_history(saver, config("t", "02"), "tag")]
-    assert [e.value for e in entries] == ["b", "a"]
+    assert [e.value for e in entries] == ["b", "a", "c"]
 
 
 async def test_history_reads_each_checkpoint_of_a_loop_once(

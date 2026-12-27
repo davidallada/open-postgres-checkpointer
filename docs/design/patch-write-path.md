@@ -80,11 +80,11 @@ Each read stays one statement, as in stage 2:
 
 - `aget_tuple` and `alist`: the page's distinct stored values, each patch's side row, and each base
   the page does not already hold, fetched once.
-- Delta history: each seed row joins its side row and its base. The walk reaches only ancestors
-  no newer than the target, as upstream's paged walk does, and ends where a parent chain loops
-  back (only reused checkpoint ids make one). Upstream's walk never returns on such a loop; stage
-  2's walk did not return either, which the stage 3 differential found
-  (`test_delta_history_stops_at_an_ancestor_newer_than_the_target_like_upstream`, `measured`).
+- Delta history: each seed row joins its side row and its base. The walk ends where a parent chain
+  loops back (only reused checkpoint ids make one). Upstream's walk never returns on such a loop;
+  stage 2's walk did not return either, which the stage 3 differential found (`measured`). Until
+  [ADR-0099](../adr/0099-repeated-saves-follow-the-in-memory-saver.md) the walk also ended at an
+  ancestor newer than the target, as upstream's paged walk does.
 
 Each base is decompressed once per read and held as one zstd dictionary that every patch on it
 reads through. A value that several checkpoints of a page name is decompressed once and kept

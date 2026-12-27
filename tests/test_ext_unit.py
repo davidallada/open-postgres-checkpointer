@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -207,9 +208,10 @@ async def test_aget_latest_channel_values_validates_and_short_circuits_empty() -
 
 def test_the_default_fork_statement_is_the_one_released_in_1_4_0() -> None:
     """`include_history=False` sends a statement of its own; the default sends the same
-    text as before it existed."""
-    digest = hashlib.sha256(ext_sql.FORK_THREAD_SQL.encode()).hexdigest()
-    assert digest == "a86dac88a2c5c3405d21a954995653a78610c7da3a6b1e129a18b790f601e2f5"
+    text as before it existed, but for its comments."""
+    sql = re.sub(r" *--[^\n]*\n", "", ext_sql.FORK_THREAD_SQL)
+    digest = hashlib.sha256(sql.encode()).hexdigest()
+    assert digest == "77ae9f1d898a0bc8e7aa3c641850fcaf9a21a4bb9a624524d5cbc1ad5c624255"
 
 
 @pytest.mark.parametrize(

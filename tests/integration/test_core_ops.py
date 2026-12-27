@@ -429,8 +429,8 @@ async def test_delta_history_follows_the_parent_chain_and_skips_a_fork(
         ) == await upstream.aget_delta_channel_history(config=target, channels=channels)
 
 
-async def test_delta_history_stops_at_an_ancestor_newer_than_the_target_like_upstream(
-    ours_full: AsyncOpenPostgresCheckpointer, upstream: AsyncPostgresSaver
+async def test_delta_history_goes_on_past_an_ancestor_newer_than_the_target(
+    ours_full: AsyncOpenPostgresCheckpointer,
 ) -> None:
     # c1 names c3 as its parent before c3 exists (a thread deleted and written again
     # reuses ids this way): c3 -> c2 -> c1 -> c3 is a loop
@@ -441,14 +441,13 @@ async def test_delta_history_stops_at_an_ancestor_newer_than_the_target_like_ups
     await ours_full.aput_writes(c3, [("a", 3)], "t3")
     c4 = await _put(ours_full, c3, "04", {}, {"a": "4"})
 
-    # from c2 the walk reaches c1, whose parent c3 is newer than c2: it stops there
+    # from c2 the walk goes on past c1, whose parent c3 is newer than c2 (upstream's stops
+    # there), and ends where the loop comes back to c2
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
         from_c2 = await ours_full.aget_delta_channel_history(config=c2, channels=["a"])
-    assert from_c2 == await upstream.aget_delta_channel_history(
-        config=c2, channels=["a"]
-    )
-    # from c4 every ancestor is older, and the loop comes back to c3: upstream's walk
-    # never returns here; ours ends at the loop
+    assert from_c2 == {"a": {"writes": [("t3", "a", 3)]}}
+    # from c4 the loop comes back to c3: upstream's walk never returns here; ours ends at
+    # the loop
     async with asyncio.timeout(60):  # a hang guard, not a latency claim
         history = await ours_full.aget_delta_channel_history(config=c4, channels=["a"])
     assert history == {"a": {"writes": [("t2", "a", 2), ("t3", "a", 3)]}}
