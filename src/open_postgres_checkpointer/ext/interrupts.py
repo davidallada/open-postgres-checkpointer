@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import without_stop_iteration
+from open_postgres_checkpointer._twins import iterate_twin, run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import distinct
 from open_postgres_checkpointer.listing import (
@@ -177,13 +178,8 @@ def list_interrupted_threads(
 ) -> Iterator[InterruptedThread]:
     """[`alist_interrupted_threads`][open_postgres_checkpointer.ext.alist_interrupted_threads]
     for the sync saver."""
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage] -- runs on the saver's loop
-        alist_interrupted_threads(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            filter=filter,
-            before=before,
-            limit=limit,
-        )
+    return iterate_twin(
+        saver, alist_interrupted_threads, filter=filter, before=before, limit=limit
     )
 
 
@@ -227,9 +223,4 @@ def get_thread_statuses(
 ) -> dict[str, ThreadStatus]:
     """[`aget_thread_statuses`][open_postgres_checkpointer.ext.aget_thread_statuses] for the
     sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_thread_statuses(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-        )
-    )
+    return run_twin(saver, aget_thread_statuses, thread_ids)

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from psycopg import DataError
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.retention import pick_threads, prune_each
 
@@ -154,12 +155,11 @@ def delete_threads_matching(
 ) -> DeleteReport:
     """[`adelete_threads_matching`][open_postgres_checkpointer.ext.adelete_threads_matching]
     for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        adelete_threads_matching(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            filter,
-            dry_run=dry_run,
-            max_threads=max_threads,
-            after_thread=after_thread,
-        )
+    return run_twin(
+        saver,
+        adelete_threads_matching,
+        filter,
+        dry_run=dry_run,
+        max_threads=max_threads,
+        after_thread=after_thread,
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Final, LiteralString
 
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext._arguments import distinct
 
 if TYPE_CHECKING:
@@ -189,9 +190,7 @@ def get_thread_usage(
 ) -> list[ThreadUsage]:
     """[`aget_thread_usage`][open_postgres_checkpointer.ext.aget_thread_usage] for the sync
     saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_thread_usage(saver._saver, thread_ids)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, aget_thread_usage, thread_ids)
 
 
 async def top_threads(saver: AsyncOpenPostgresCheckpointer, top: int) -> list[str]:

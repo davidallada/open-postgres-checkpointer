@@ -14,6 +14,7 @@ from langgraph.checkpoint.serde.types import (
 )
 
 from open_postgres_checkpointer._errors import without_stop_iteration
+from open_postgres_checkpointer._twins import iterate_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.reads import (
     load_write,
@@ -390,13 +391,12 @@ def get_channel_history(
     limit: int | None = None,
 ) -> Iterator[ChannelVersion]:
     """[`aget_channel_history`][open_postgres_checkpointer.ext.aget_channel_history] for the sync saver."""
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage]
-        aget_channel_history(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            config,
-            channel,
-            channel_spec=channel_spec,
-            before=before,
-            limit=limit,
-        )
+    return iterate_twin(
+        saver,
+        aget_channel_history,
+        config,
+        channel,
+        channel_spec=channel_spec,
+        before=before,
+        limit=limit,
     )

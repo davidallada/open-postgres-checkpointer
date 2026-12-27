@@ -9,6 +9,7 @@ from langgraph.checkpoint.base import get_checkpoint_id
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql, aio
+from open_postgres_checkpointer._twins import iterate_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
@@ -173,12 +174,6 @@ def list_checkpoints(
     limit: int | None = None,
 ) -> Iterator[CheckpointInfo]:
     """[`alist_checkpoints`][open_postgres_checkpointer.ext.alist_checkpoints] for the sync saver."""
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage] -- runs on the saver's loop
-        alist_checkpoints(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            config,
-            filter=filter,
-            before=before,
-            limit=limit,
-        )
+    return iterate_twin(
+        saver, alist_checkpoints, config, filter=filter, before=before, limit=limit
     )

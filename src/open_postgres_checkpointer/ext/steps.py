@@ -10,6 +10,7 @@ from langgraph.checkpoint.serde.types import ERROR, INTERRUPT, RESUME, TASKS
 
 from open_postgres_checkpointer import aio
 from open_postgres_checkpointer._errors import without_stop_iteration
+from open_postgres_checkpointer._twins import iterate_twin
 from open_postgres_checkpointer.ext.interrupts import (
     _interrupts,  # pyright: ignore[reportPrivateUsage]
 )
@@ -270,12 +271,6 @@ def list_steps(
     limit: int | None = None,
 ) -> Iterator[Step]:
     """[`alist_steps`][open_postgres_checkpointer.ext.alist_steps] for the sync saver."""
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage] -- runs on the saver's loop
-        alist_steps(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            config,
-            filter=filter,
-            before=before,
-            limit=limit,
-        )
+    return iterate_twin(
+        saver, alist_steps, config, filter=filter, before=before, limit=limit
     )

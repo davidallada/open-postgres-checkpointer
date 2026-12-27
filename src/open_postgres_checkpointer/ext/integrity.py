@@ -14,6 +14,7 @@ from psycopg.rows import dict_row, tuple_row
 from open_postgres_checkpointer import _connection, _migrations, _patch
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import PatchError
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext import portability
 from open_postgres_checkpointer.ext._arguments import at_least_one, distinct
@@ -384,11 +385,10 @@ def verify(
     max_threads: int = 100,
 ) -> VerifyReport:
     """[`averify`][open_postgres_checkpointer.ext.averify] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        averify(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids=thread_ids,
-            after_thread=after_thread,
-            max_threads=max_threads,
-        )
+    return run_twin(
+        saver,
+        averify,
+        thread_ids=thread_ids,
+        after_thread=after_thread,
+        max_threads=max_threads,
     )

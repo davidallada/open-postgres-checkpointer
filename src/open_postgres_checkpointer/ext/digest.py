@@ -13,6 +13,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import set_json_loads
 
 from open_postgres_checkpointer import _connection, _migrations
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext import integrity, portability
 
@@ -186,9 +187,7 @@ async def athread_digest(
 
 def thread_digest(saver: OpenPostgresCheckpointer, thread_id: str) -> str | None:
     """[`athread_digest`][open_postgres_checkpointer.ext.athread_digest] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        athread_digest(saver._saver, thread_id)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, athread_digest, thread_id)
 
 
 async def threads_page(

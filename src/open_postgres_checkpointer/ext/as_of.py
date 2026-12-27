@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.timeline import alist_config
 
@@ -70,6 +71,4 @@ def get_checkpoint_at(
     at: datetime,
 ) -> RunnableConfig | None:
     """[`aget_checkpoint_at`][open_postgres_checkpointer.ext.aget_checkpoint_at] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_checkpoint_at(saver._saver, config, at)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, aget_checkpoint_at, config, at)

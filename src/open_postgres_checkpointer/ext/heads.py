@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, LiteralString
 
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext.retention import pick_threads
 
 if TYPE_CHECKING:
@@ -160,11 +161,10 @@ def seed_thread_heads(
 ) -> SeedReport:
     """[`aseed_thread_heads`][open_postgres_checkpointer.ext.aseed_thread_heads] for the sync
     saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aseed_thread_heads(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            max_threads=max_threads,
-            after_thread=after_thread,
-            dry_run=dry_run,
-        )
+    return run_twin(
+        saver,
+        aseed_thread_heads,
+        max_threads=max_threads,
+        after_thread=after_thread,
+        dry_run=dry_run,
     )

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from psycopg.types.json import Jsonb
 
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import (
     at_least_one,
@@ -165,14 +166,7 @@ def prune_older_than(
     keep_last: int = 1,
 ) -> int:
     """[`aprune_older_than`][open_postgres_checkpointer.ext.aprune_older_than] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aprune_older_than(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-            age,
-            keep_last=keep_last,
-        )
-    )
+    return run_twin(saver, aprune_older_than, thread_ids, age, keep_last=keep_last)
 
 
 async def sweep_threads(
@@ -278,13 +272,12 @@ def sweep_older_than(
     after_thread: str | None = None,
 ) -> AgeSweepReport:
     """[`asweep_older_than`][open_postgres_checkpointer.ext.asweep_older_than] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        asweep_older_than(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            age,
-            keep_last=keep_last,
-            filter=filter,
-            max_threads=max_threads,
-            after_thread=after_thread,
-        )
+    return run_twin(
+        saver,
+        asweep_older_than,
+        age,
+        keep_last=keep_last,
+        filter=filter,
+        max_threads=max_threads,
+        after_thread=after_thread,
     )

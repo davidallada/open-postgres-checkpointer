@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, LiteralString
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql
+from open_postgres_checkpointer._twins import iterate_twin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -155,6 +156,4 @@ def list_threads(
     limit: int | None = None,
 ) -> Iterator[ThreadInfo]:
     """[`alist_threads`][open_postgres_checkpointer.alist_threads] for the sync saver."""
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage] -- runs on the saver's loop
-        alist_threads(saver._saver, filter=filter, before=before, limit=limit)  # pyright: ignore[reportPrivateUsage]
-    )
+    return iterate_twin(saver, alist_threads, filter=filter, before=before, limit=limit)

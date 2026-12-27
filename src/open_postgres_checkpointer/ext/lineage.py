@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, LiteralString
 
+from open_postgres_checkpointer._twins import iterate_twin, run_twin
 from open_postgres_checkpointer.ext.timeline import alist_config
 
 if TYPE_CHECKING:
@@ -248,14 +249,8 @@ def list_namespaces(
     limit: int | None = None,
 ) -> Iterator[NamespaceInfo]:
     """[`alist_namespaces`][open_postgres_checkpointer.ext.alist_namespaces] for the sync saver."""
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage]
-        alist_namespaces(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_id,
-            prefix=prefix,
-            after=after,
-            limit=limit,
-        )
+    return iterate_twin(
+        saver, alist_namespaces, thread_id, prefix=prefix, after=after, limit=limit
     )
 
 
@@ -332,6 +327,4 @@ def get_branches(
     saver: OpenPostgresCheckpointer, config: RunnableConfig
 ) -> list[Branch]:
     """[`aget_branches`][open_postgres_checkpointer.ext.aget_branches] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_branches(saver._saver, config)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, aget_branches, config)

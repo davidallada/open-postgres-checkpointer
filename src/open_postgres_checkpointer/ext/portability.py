@@ -32,6 +32,8 @@ from typing import (
     cast,
 )
 
+from open_postgres_checkpointer._twins import iterate_twin, run_twin
+
 if sys.version_info >= (3, 14):
     from compression import zstd
 else:
@@ -428,9 +430,7 @@ def export_thread(
     thread_id: str,
 ) -> ThreadExport | None:
     """[`aexport_thread`][open_postgres_checkpointer.ext.aexport_thread] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aexport_thread(saver._saver, thread_id)  # pyright: ignore[reportPrivateUsage]
-    )
+    return run_twin(saver, aexport_thread, thread_id)
 
 
 def _check_checkpoint(c: ExportedCheckpoint) -> None:
@@ -667,13 +667,7 @@ def import_thread(
     target_thread_id: str | None = None,
 ) -> str:
     """[`aimport_thread`][open_postgres_checkpointer.ext.aimport_thread] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aimport_thread(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            bundle,
-            target_thread_id=target_thread_id,
-        )
-    )
+    return run_twin(saver, aimport_thread, bundle, target_thread_id=target_thread_id)
 
 
 # ── bundle version 2: a stream ──────────────────────────────────────────────────────────
@@ -982,9 +976,7 @@ def export_thread_stream(
 
     Closing the iterator, or leaving a `for` loop over it early, gives the connection back.
     """
-    return saver._iterate(  # pyright: ignore[reportPrivateUsage]
-        aexport_thread_stream(saver._saver, thread_id)  # pyright: ignore[reportPrivateUsage]
-    )
+    return iterate_twin(saver, aexport_thread_stream, thread_id)
 
 
 class _StreamReader:
@@ -1262,10 +1254,6 @@ def import_thread_stream(
     target_thread_id: str | None = None,
 ) -> str:
     """[`aimport_thread_stream`][open_postgres_checkpointer.ext.aimport_thread_stream] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aimport_thread_stream(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            chunks,
-            target_thread_id=target_thread_id,
-        )
+    return run_twin(
+        saver, aimport_thread_stream, chunks, target_thread_id=target_thread_id
     )

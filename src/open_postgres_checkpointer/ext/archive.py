@@ -22,6 +22,7 @@ from open_postgres_checkpointer._errors import (
     timed_out,
     without_stop_iteration,
 )
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import at_least_one, non_negative
 from open_postgres_checkpointer.ext.portability import (
@@ -415,13 +416,12 @@ def archive_expired(
     async def adiscard(thread_id: str, /) -> None:
         await asyncio.to_thread(without_stop_iteration, discard, thread_id)
 
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aarchive_expired(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            idle_for,
-            awrite,
-            discard=adiscard,
-            filter=filter,
-            max_threads=max_threads,
-        )
+    return run_twin(
+        saver,
+        aarchive_expired,
+        idle_for,
+        awrite,
+        discard=adiscard,
+        filter=filter,
+        max_threads=max_threads,
     )

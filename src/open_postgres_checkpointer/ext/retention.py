@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _sql as _core_sql
 from open_postgres_checkpointer._errors import CONFLICTS, REFERENCED, timed_out
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import at_least_one, non_negative
 
@@ -183,13 +184,12 @@ def sweep_thin(
     after_thread: str | None = None,
 ) -> ThinReport:
     """[`asweep_thin`][open_postgres_checkpointer.ext.asweep_thin] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        asweep_thin(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            idle_for,
-            keep_last=keep_last,
-            filter=filter,
-            max_threads=max_threads,
-            after_thread=after_thread,
-        )
+    return run_twin(
+        saver,
+        asweep_thin,
+        idle_for,
+        keep_last=keep_last,
+        filter=filter,
+        max_threads=max_threads,
+        after_thread=after_thread,
     )

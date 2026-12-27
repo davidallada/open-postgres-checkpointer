@@ -13,6 +13,7 @@ from langgraph.checkpoint.serde.types import (
 
 from open_postgres_checkpointer import PatchError, _patch
 from open_postgres_checkpointer._errors import without_stop_iteration
+from open_postgres_checkpointer._twins import run_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext._arguments import distinct
 
@@ -150,13 +151,7 @@ def get_latest_tuples(
     checkpoint_ns: str = "",
 ) -> dict[str, CheckpointTuple]:
     """[`aget_latest_tuples`][open_postgres_checkpointer.ext.aget_latest_tuples] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_latest_tuples(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-            checkpoint_ns=checkpoint_ns,
-        )
-    )
+    return run_twin(saver, aget_latest_tuples, thread_ids, checkpoint_ns=checkpoint_ns)
 
 
 def _delta_channel_error(thread_id: str, channel: str) -> ValueError:
@@ -298,13 +293,7 @@ def get_channel_values(
     channels: Sequence[str],
 ) -> dict[str, Any]:
     """[`aget_channel_values`][open_postgres_checkpointer.ext.aget_channel_values] for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_channel_values(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            config,
-            channels,
-        )
-    )
+    return run_twin(saver, aget_channel_values, config, channels)
 
 
 async def aget_latest_channel_values(
@@ -361,11 +350,10 @@ def get_latest_channel_values(
 ) -> dict[str, dict[str, Any]]:
     """[`aget_latest_channel_values`][open_postgres_checkpointer.ext.aget_latest_channel_values]
     for the sync saver."""
-    return saver._run(  # pyright: ignore[reportPrivateUsage]
-        aget_latest_channel_values(
-            saver._saver,  # pyright: ignore[reportPrivateUsage]
-            thread_ids,
-            channels,
-            checkpoint_ns=checkpoint_ns,
-        )
+    return run_twin(
+        saver,
+        aget_latest_channel_values,
+        thread_ids,
+        channels,
+        checkpoint_ns=checkpoint_ns,
     )
