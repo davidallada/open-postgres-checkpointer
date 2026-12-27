@@ -253,7 +253,7 @@ async def lifespan(app: FastAPI):
     ):
         await saver.setup()
         app.state.graph = builder.compile(checkpointer=saver)
-        yield  # serves requests here; closes saver codec thread first, then pool
+        yield  # serves requests here; closes the saver's codec threads first, then pool
 
 
 app = FastAPI(lifespan=lifespan)
@@ -763,8 +763,8 @@ such check, and hangs under gevent on those later releases. A few partial patche
   ([ADR-0075](adr/0075-delta-history-client-cpu.md)).
 - **Compression level.** `PatchConfig(compression_level=N)` sets the zstd level, 1 to 22 (default
   3), of the full copies a put stores. A higher level trades client CPU for disk: `aput` waits for
-  the compression, and so does every other put and read of that saver, since they share one codec
-  thread. The cost grows with the value, and the highest levels can hold a put of a large value
+  the compression, and so do the puts and reads that share its codec thread:
+  those of the other small conversations, or of the other large ones. The cost grows with the value, and the highest levels can hold a put of a large value
   for seconds. Patches and pending writes stay at level 3, so a workload stored mostly as those
   gains little ([ADR-0053](adr/0053-full-copy-compression-level.md)).
 

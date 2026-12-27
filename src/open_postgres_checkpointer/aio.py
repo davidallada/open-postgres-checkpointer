@@ -604,7 +604,9 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
     In the saver's own methods, serializing stored values, compressing, patching
     and decoding them run on one thread per saver, never on the event loop, so zstd's large, short-lived buffers
-    come from one allocator arena instead of one per worker thread. Pending writes
+    come from one allocator arena instead of one per worker thread. Conversations of 1 MiB or
+    more have a second thread, so that the others do not wait for them
+    ([ADR-0101](adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)). Pending writes
     serialize on the event loop, and a call's small writes compress there
     too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)). The checkpoint's
     inline JSON (numbers, booleans and short texts stay there, if JSON can hold them)

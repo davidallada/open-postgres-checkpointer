@@ -105,7 +105,8 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
    full copies, `3` by default ([ADR-0053](adr/0053-full-copy-compression-level.md)).
 3. One statement, array parameters, `ON CONFLICT`. A retried `put` is a no-op.
 4. On the base saver's paths, serializing, compressing, patching and decoding run on one thread per
-   saver, never on the event loop. Bulk `ext/` reads decode on a worker thread instead
+   saver, never on the event loop. Conversations of 1 MiB or more have a second one, so the small ones
+   do not wait for them ([ADR-0101](adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)). Bulk `ext/` reads decode on a worker thread instead
    (how-it-works §4.5). `aput_writes` serializes on the event loop and
    compresses a small call's writes there too ([ADR-0049](adr/0049-small-pending-writes-on-the-event-loop.md)),
    and a `DeltaChannel` history decompresses its small writes there

@@ -3,7 +3,7 @@
 There is one implementation. ``OpenPostgresCheckpointer`` owns an event loop running in a
 daemon thread, builds an ``AsyncOpenPostgresCheckpointer`` and its pool on that loop, and
 hands every call to it. Each caller's thread blocks until its call is done. All of the
-saver's work runs on that one loop and the async saver's codec thread, as under an async
+saver's work runs on that one loop and the async saver's codec threads, as under an async
 application. So the base cache, the fence and the patching rules are the async saver's own,
 and calls from several threads run concurrently up to the pool's size. Nothing in the saver
 orders them: the fence in the database refuses a stale put, as it does for async callers.

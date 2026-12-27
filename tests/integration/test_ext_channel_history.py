@@ -434,7 +434,7 @@ class _GatedState(TypedDict):
 async def test_base_put_and_get_complete_while_a_history_replay_is_in_progress(
     saver: AsyncOpenPostgresCheckpointer,
 ) -> None:
-    """History decodes and replays off the saver's single codec thread, so a long replay
+    """History decodes and replays off the saver's codec threads, so a long replay
     (here: a reducer held open) does not hold up the base saver's puts and reads."""
     g: Any = StateGraph(_GatedState)
     g.add_node("add", lambda _state: {"items": 1})  # pyright: ignore[reportUnknownLambdaType]

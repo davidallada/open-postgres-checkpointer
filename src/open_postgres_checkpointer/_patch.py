@@ -74,8 +74,8 @@ class PatchConfig:
     ``1 / patch_fraction`` times the value's raw size)."""
     compression_level: int = COMPRESSION_LEVEL
     """zstd level, 1 to 22, of the full copies a put stores (default 3). A higher level
-    stores less and compresses slower: `aput` waits for it on the saver's one codec
-    thread, which its other puts and reads share. Patches do not depend on it, and the
+    stores less and compresses slower: `aput` waits for it on a codec thread of the
+    saver, which its other puts and reads share. Patches do not depend on it, and the
     saver's pending writes stay at level 3
     ([ADR-0053](adr/0053-full-copy-compression-level.md))."""
 

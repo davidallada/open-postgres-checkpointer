@@ -134,8 +134,8 @@ async def aget_latest_tuples(
     )
     if not rows:
         return {}
-    # Not the saver's single codec thread: decoding many threads would hold up every
-    # concurrent put and read; unprimed, _load_page touches no saver state.
+    # Not a codec thread of the saver: decoding many threads would hold up the puts and
+    # reads that share it; unprimed, _load_page touches no saver state.
     tuples, _ = await asyncio.to_thread(
         without_stop_iteration,
         lambda: saver._load_page(rows),  # pyright: ignore[reportPrivateUsage]
