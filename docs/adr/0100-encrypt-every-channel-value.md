@@ -8,11 +8,12 @@
 ## Context
 
 LangGraph's `EncryptedSerializer` encrypts what goes through the serializer. As upstream does, `aput` keeps a channel's
-short text, numbers and booleans in the checkpoint's own JSON, which does not. So an application that turned encryption
+text, numbers and booleans in the checkpoint's own JSON, which does not. So an application that turned encryption
 on still stored a name, an e-mail address or an amount readable, and nothing told it
 ([langgraph#10150](https://github.com/langchain-ai/langgraph/issues/10150), open on 2026-12-27). Pending writes were
-always encrypted, and a text of 1,024 characters or more since
-[ADR-0096](0096-a-long-text-is-a-value-of-its-own.md).
+always encrypted. Since [ADR-0096](0096-a-long-text-is-a-value-of-its-own.md) (1.6.0) so was a text of 1,024 characters
+or more, but not from a saver that holds no full copies, nor one larger than the base cache, nor one that the thread's
+older checkpoints already held.
 
 ## Decision
 
@@ -20,12 +21,17 @@ When the saver's serializer is an `EncryptedSerializer`, or a subclass of it, ev
 is stored as a list is: serialized, so encrypted, in `checkpoint_blobs` under the channel's version. The JSON names
 none of them. `None` stays there.
 
-- A save sends these values also when they did not change, unless the saver knows them to be stored: the thread's earlier
-  checkpoints may hold them only in the JSON. A version that is stored already is left as it is.
+- A save that does not change such a value sends it only when the parent does not have it stored: a parent written
+  before may hold it only in its JSON. The saver remembers for the last 4,096 checkpoints it read or stored which
+  values are, by version, type and `hash`. It reads a parent it does not remember.
 - They are stored as the serializer gives them, without compression or a patch, which encrypted data does not gain from.
-- A value whose channel has no version is refused with a `CheckpointerError`, and nothing of the checkpoint is stored:
-  no reader would find it. LangGraph gives every channel with a value a version.
-- An enum and a very large `int` are stored as the text or number that the JSON would have given back.
+- An `int` of more than 64 bits, which LangGraph's serializer refuses, is encrypted as JSON text, under the type `json`
+  that the serializer still reads. An enum is stored as its text or number, as in the JSON.
+- **A value that was changed under a version that is stored is refused** with a `CheckpointerError`, and nothing of the
+  checkpoint is stored. So is a value whose channel has no version: no reader would find it. LangGraph gives every
+  value a version, and every change a new one.
+- Where a checkpoint's JSON has a value beside a stored number or boolean, a read takes the JSON's, as ADR-0096 does
+  for text. A thread's older checkpoints so keep the value they were given.
 
 ## Alternatives considered
 
@@ -35,6 +41,9 @@ none of them. `None` stays there.
 - **An option** — rejected: no one who asks for encryption wants part of the values readable.
 - **Recognize any serializer that encrypts** — not possible: the protocol does not say so. A serializer of your own has
   to be an `EncryptedSerializer`, whose cipher you can write yourself.
+- **Send every value at each save**, and let the database skip those it has — rejected: it encrypts them all each time,
+  and a value changed under its version is lost without an error.
+- **Keep a value changed under its version in the JSON**, as ADR-0096 does — rejected: it would be readable.
 
 ## Consequences
 
@@ -43,12 +52,17 @@ none of them. `None` stays there.
 - Thread IDs, namespaces, channel names, versions and metadata stay readable. Put nothing private into them.
 - Upstream reads these values, from a full-copies saver or after `rehydrate`, and so does every release of ours. When
   one of them saves the thread again, it stores them readable again.
-- A save has one more row for each such channel that changed, and sends the unchanged ones to be compared by key.
+- A save has one more row for each such channel that changed. The first save on a parent the saver has not read costs a
+  read; LangGraph reads the parent anyway.
 - SQL that reads such a value from `checkpoint -> 'channel_values'` no longer finds it. `aget_channel_values` returns it.
-- As for a list, a script that changes such a value in a stored checkpoint has to give the channel a new version.
-  Without one, the value that was stored first is read.
+- **With such a serializer, a script that changes a text or number in a stored checkpoint has to give the channel a new
+  version.** ADR-0096 lets it keep the version. A channel of your own that returns another value when it is loaded than
+  the one it saved is refused too. So is the next run on a thread whose text was changed that way under an earlier
+  release, until `graph.update_state` has set the text once. The change goes unnoticed only where the saver has neither
+  read nor stored the checkpoint that is saved again, and its parent has another version: the first value then stays.
 
 ## References
 
-- Step 1 of `aput` and `_plain` in `src/open_postgres_checkpointer/aio.py`
+- Step 1 of `aput`, `_encrypted_ids` and `_dump_scalar` in `src/open_postgres_checkpointer/aio.py`; `BaseCache.scalars`
+  in `_patch.py`
 - `tests/integration/test_encrypted_values.py`

@@ -512,6 +512,24 @@ _NO_REPEATS: Final = Repeats()
 TextId = tuple[str, int]
 
 
+#: A text, number or boolean that is stored encrypted: its version, its type and its `hash`.
+ScalarId = tuple[str, type, int]
+
+#: The checkpoints whose encrypted scalars a saver remembers: a few hundred bytes for each. One
+#: that is forgotten costs the next put on it a read.
+_SCALARS_HELD: Final = 4096
+
+
+def is_scalar(value: object) -> bool:
+    """Whether ``value`` is a text, number or boolean, as JSON gives one back."""
+    return type(value) in {str, int, float, bool}
+
+
+def scalar_id(version: str, value: str | float) -> ScalarId:
+    """``True``, ``1`` and ``1.0`` are equal and have one `hash`, so the type counts too."""
+    return version, type(value), hash(value)
+
+
 @dataclass(frozen=True, slots=True)
 class Base:
     """A full copy the writer patches against: its version, raw-prefix ``ZstdDict``, serde
@@ -554,6 +572,8 @@ class Base:
 
 #: A channel of one thread and namespace: ``(thread_id, checkpoint_ns, channel)``.
 ChannelKey = tuple[str, str, str]
+#: ``(thread_id, checkpoint_ns, checkpoint_id)``
+CheckpointKey = tuple[str, str, str]
 
 
 class BaseCache:
@@ -565,6 +585,9 @@ class BaseCache:
     ``min_base_bytes`` is held at all. Used from the event loop only, which is also the one
     thread that writes the ``hits``, ``misses`` and ``evictions`` counters, so they need no
     lock.
+
+    For an encrypting serializer it also holds, per checkpoint, which texts, numbers and
+    booleans are stored (`scalars`, ADR-0100), whatever ``bound`` is.
     """
 
     def __init__(self, bound: int, *, min_base_bytes: int) -> None:
@@ -580,6 +603,9 @@ class BaseCache:
         self._bases: OrderedDict[ChannelKey, Base] = OrderedDict()
         # O(1) lookup of cached bases per (thread_id, checkpoint_ns) for warm reads.
         self._by_scope: dict[tuple[str, str], dict[str, Base]] = {}
+        self._scalars: OrderedDict[CheckpointKey, Mapping[str, ScalarId]] = (
+            OrderedDict()
+        )
 
     def get(self, key: ChannelKey) -> Base | None:
         """The base held for ``key``, now the most recently used; None when none is held."""
@@ -633,6 +659,18 @@ class BaseCache:
         if base is not None and base.version == version:
             self._hold(key, replace(base, text=text))
 
+    def scalars(self, key: CheckpointKey) -> Mapping[str, ScalarId] | None:
+        """The encrypted scalars known to be stored for a checkpoint's versions, by channel;
+        None when that is not known."""
+        return self._scalars.get(key)
+
+    def note_scalars(self, key: CheckpointKey, ids: Mapping[str, ScalarId]) -> None:
+        """Remember what `scalars` returns for ``key``."""
+        self._scalars[key] = ids
+        self._scalars.move_to_end(key)
+        if len(self._scalars) > _SCALARS_HELD:
+            self._scalars.popitem(last=False)
+
     def _hold(self, key: ChannelKey, base: Base) -> None:
         self._bases[key] = self._by_scope[key[0], key[1]][key[2]] = base
 
@@ -652,15 +690,18 @@ class BaseCache:
                 del self._by_scope[scope]
 
     def drop_threads(self, thread_ids: AbstractSet[str]) -> None:
-        """Forget every base held for a thread in ``thread_ids``."""
+        """Forget every base and scalar held for a thread in ``thread_ids``."""
         if not thread_ids:
             return
         for scope in [s for s in self._by_scope if s[0] in thread_ids]:
             for channel in list(self._by_scope[scope]):
                 self.drop((*scope, channel))
+        for key in [k for k in self._scalars if k[0] in thread_ids]:
+            del self._scalars[key]
 
     def clear(self) -> None:
-        """Forget every base."""
+        """Forget every base, and every scalar."""
+        self._scalars.clear()
         self._bases.clear()
         self._by_scope.clear()
         self.held = 0

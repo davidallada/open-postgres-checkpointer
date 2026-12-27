@@ -473,6 +473,30 @@ _ONE_BY_ONE = (
 )
 
 
+async def test_a_loop_does_not_give_the_target_its_own_value(
+    ours: AsyncOpenPostgresCheckpointer, db: str
+) -> None:
+    """The way back to the target, 5 -> 9 -> 7 -> 5, is read as one stretch."""
+    for cid, parent, values in (
+        ("5", "9", '{"a": 1}'),
+        ("9", "7", "{}"),
+        ("7", "5", "{}"),
+    ):
+        await execute(
+            db,
+            """INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id, checkpoint)
+               VALUES ('t', %s, %s, jsonb_build_object(
+                   'channel_versions', '{"a": "1"}'::jsonb, 'channel_values', %s::jsonb))""",
+            [cid, parent, values],
+        )
+
+    history = await ours.aget_delta_channel_history(
+        config=config("t", "5"), channels=["a"]
+    )
+
+    assert history == {"a": {"writes": []}}
+
+
 async def test_history_of_random_threads_is_a_walk_from_parent_to_parent(
     ours: AsyncOpenPostgresCheckpointer, db: str
 ) -> None:

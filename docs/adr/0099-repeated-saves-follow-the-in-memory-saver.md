@@ -31,8 +31,11 @@ All four were open upstream on 2026-12-27.
   keeps the stored one.
 - A delta history follows parents of any ID, and ends where the chain ends or loops. So do
   `ext.aget_channel_history` and the walk that tells a prune what to keep.
-- A shallow fork and a rewind still end their walk at a parent newer than its start. A thread's latest checkpoint is the
-  one with the highest ID: in a fork that would be this parent and not the fork point, and a rewind deletes it.
+- A fork, with or without its history, and a rewind still end their walk at a parent newer than its start. A thread's
+  latest checkpoint is the one with the highest ID: in a fork that would be this parent and not the fork point, and a
+  rewind deletes it. So in a fork at such a checkpoint a `DeltaChannel` holds only the updates since that parent, where
+  its source now has them all. A rewind that would cut one off is refused with an error, as before. `acopy_thread`
+  copies the whole thread.
 
 ## Alternatives considered
 
@@ -49,6 +52,8 @@ All four were open upstream on 2026-12-27.
 - Threads already stored are read by the new rule: a history that ended early is now whole, unless a prune has already
   deleted its older part.
 - A put that gives a stored checkpoint another parent now changes the thread's history. Upstream ignores it.
+- A prune takes the parent from a checkpoint whose parent it deletes. A put of that checkpoint under its old config
+  names the deleted parent again. Its history ends there all the same.
 - The planner has to expect the walk to end about as early as before. With a plain `<>` it expected no walk to end, and
   a delta history was planned again at each read (57 of the first 60, `measured`), so the statement says the same as
   `greatest(next_id, target) > least(next_id, target)`.

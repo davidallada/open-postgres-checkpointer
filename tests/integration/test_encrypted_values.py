@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import operator
 import os
 from contextlib import asynccontextmanager
 from enum import IntEnum, StrEnum
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -173,7 +174,7 @@ async def test_a_thread_saved_readable_before_loses_nothing(db: str) -> None:
     )
 
     assert before == _FROM_JSON
-    assert got == [_VALUES, _VALUES, {**_VALUES, "short": "readable-new"}]
+    assert got == [_FROM_JSON, _FROM_JSON, {**_FROM_JSON, "short": "readable-new"}]
     # the old row stays as it is; a new one names no value but the empty one
     assert "short" in inline["1"]
     assert inline["2"] == inline["3"] == {"none": None}
@@ -197,16 +198,17 @@ async def test_every_reader_and_a_fork_return_the_values(db: str) -> None:
 
 
 async def test_upstream_reads_them_after_a_rollback(db: str) -> None:
+    values = {**_VALUES, "large": 2**70}
     async with _saver(db) as saver:
-        await _put(saver, "1", _VALUES)
-        await _put(saver, "2", _VALUES, parent="1", new=())
+        await _put(saver, "1", values)
+        await _put(saver, "2", values, parent="1", new=())
     await rehydrate(db)
     async with AsyncPostgresSaver.from_conn_string(db, serde=_SERDE) as upstream:
         got = [
             t.checkpoint["channel_values"] async for t in upstream.alist(config("t"))
         ]
 
-    assert got == [_VALUES] * 2
+    assert got == [values] * 2
 
 
 async def test_an_enum_reads_back_as_the_text_or_number_it_is(db: str) -> None:
@@ -281,12 +283,175 @@ async def test_a_graph_with_an_interrupt_goes_on_encrypted(db: str) -> None:
     assert [r for r in await _readable(db) if "readable" in r] == []
 
 
-async def test_a_changed_value_is_new_under_its_version_only(db: str) -> None:
-    """As for a list, and as in LangGraph's in-memory saver: a version has one value."""
+@pytest.mark.parametrize("cold", [False, True], ids=["same-saver", "another-saver"])
+@pytest.mark.parametrize("again", [False, True], ids=["next", "saved-again"])
+async def test_a_value_changed_under_its_version_is_refused(
+    db: str, cold: bool, again: bool
+) -> None:
+    """A version is stored once, so the change could only be lost, or stored readable."""
     async with _saver(db) as saver:
-        await _put(saver, "1", {"a": "readable-1"})
-        await _put(saver, "2", {"a": "readable-2"}, parent="1", new=())
+        await _put(saver, "1", {"a": "readable-1", "n": 1})
+    async with _saver(db) as saver:
+        if not cold:
+            await _values(saver)
+        with pytest.raises(CheckpointerError, match="'n' changed, but its version did"):
+            await saver.aput(
+                config("t", "1"),
+                new_checkpoint(
+                    "1" if again else "2",
+                    {"a": "readable-1", "n": True},  # equal to 1, but not the same
+                    {"a": "1", "n": "1"},
+                ),
+                META,
+                {},
+            )
         got = await _values(saver)
-    await execute(db, "DELETE FROM checkpoints WHERE checkpoint_id = '2'")
 
-    assert got == {"a": "readable-1"}
+    assert got == {"a": "readable-1", "n": 1}
+    assert await fetch(db, "SELECT checkpoint_id FROM checkpoints") == [("1",)]
+
+
+async def test_a_first_checkpoint_saved_again_changed_is_refused(db: str) -> None:
+    async with _saver(db) as saver:
+        await _put(saver, "1", {"n": 1})
+        await _put(saver, "1", {"n": 1})  # a retry
+        with pytest.raises(CheckpointerError, match="'n' changed, but its version did"):
+            await _put(saver, "1", {"n": 2})
+        assert await _values(saver) == {"n": 1}
+
+
+async def test_an_update_goes_on_from_a_text_changed_under_its_version(db: str) -> None:
+    """Releases before this one kept such a change in the checkpoint's JSON, beside the text
+    that is stored for the version."""
+
+    class State(TypedDict):
+        text: str
+        count: int
+
+    def step(state: State) -> dict[str, Any]:
+        return {"count": state["count"] + 1}
+
+    builder: Any = StateGraph(State)
+    builder.add_node("step", step)
+    builder.add_edge(START, "step")
+    builder.add_edge("step", END)
+    changed = "readable-changed " * 100
+    async with _saver(db) as saver:
+        graph = builder.compile(checkpointer=saver)
+        await graph.ainvoke({"text": "readable " * 200, "count": 0}, config("t"))
+    await execute(
+        db,
+        """UPDATE checkpoints SET checkpoint = jsonb_set(checkpoint,
+               '{channel_values,text}', to_jsonb(repeat('readable-changed ', 100)))
+           WHERE checkpoint -> 'channel_versions' ? 'text'""",
+    )
+    async with _saver(db) as saver:
+        graph = builder.compile(checkpointer=saver)
+        before = await _values(saver)
+        with pytest.raises(CheckpointerError, match="'text' changed, but its version"):
+            await graph.ainvoke({"count": 5}, config("t"))
+        await graph.aupdate_state(config("t"), {"text": before["text"]})
+        out = await graph.ainvoke({"count": 5}, config("t"))
+
+    assert before["text"] == changed
+    assert out == {"text": changed, "count": 6}
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        2**63,
+        2**64 - 1,
+        2**64,
+        -(2**63),
+        -(2**63) - 1,
+        2 * 10**19,
+        10**23,
+        2**70,
+        10**400,
+    ],
+)
+async def test_an_int_of_any_size_reads_back_as_it_is(db: str, number: int) -> None:
+    """LangGraph's serializer takes none of more than 64 bits."""
+    async with _saver(db, encrypted=False) as old:
+        await _put(old, "1", {"old": number})
+    async with _saver(db) as saver:
+        await _values(saver)
+        await _put(saver, "2", {"old": number, "new": number}, parent="1", new=("new",))
+    async with _saver(db) as fresh:
+        got = await _values(fresh)
+    ((inline,),) = await fetch(
+        db,
+        "SELECT checkpoint -> 'channel_values' FROM checkpoints WHERE checkpoint_id = '2'",
+    )
+
+    assert {k: (type(v), v) for k, v in got.items()} == {
+        "old": (int, number),
+        "new": (int, number),
+    }
+    assert inline == {}
+
+
+async def test_a_sum_grows_past_64_bits(db: str) -> None:
+    class State(TypedDict):
+        total: Annotated[int, operator.add]
+
+    def step(_: State) -> dict[str, Any]:
+        return {"total": 7 * 10**18}
+
+    builder: Any = StateGraph(State)
+    builder.add_node("step", step)
+    builder.add_edge(START, "step")
+    builder.add_edge("step", END)
+    out: Any = None
+    for _ in range(3):
+        async with _saver(db) as saver:
+            out = await builder.compile(checkpointer=saver).ainvoke(
+                {"total": 0}, config("t")
+            )
+
+    assert out == {"total": 21 * 10**18}
+
+
+async def test_an_older_checkpoint_keeps_the_number_in_its_row(db: str) -> None:
+    """Its version is stored later, with the value that a later checkpoint had for it."""
+    async with _saver(db, encrypted=False) as old:
+        await _put(old, "1", {"n": 1, "text": "readable-1"})
+    async with _saver(db) as saver:
+        # as a channel that turns its value into another one when it is loaded
+        later = {"n": 2, "text": "readable-2"}
+        await _put(saver, "2", later, parent="1", new=())
+    async with _saver(db) as fresh:
+        got = [await _values(fresh, i) for i in ("1", "2")]
+        some = await aget_channel_values(fresh, config("t", "1"), ["n", "text"])
+        history = [
+            e.value
+            async for e in aget_channel_history(
+                fresh, {"configurable": {"thread_id": "t", "checkpoint_id": "1"}}, "n"
+            )
+        ]
+
+    assert got == [{"n": 1, "text": "readable-1"}, later]
+    assert some == got[0]
+    assert history == [1]
+
+
+async def test_an_unchanged_value_is_encrypted_once(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _saver(db) as saver:
+        await _put(saver, "1", _VALUES)
+    seen: list[bytes] = []
+    encrypt = _Cipher.encrypt
+
+    def counting(self: _Cipher, plaintext: bytes) -> tuple[str, bytes]:
+        seen.append(plaintext)
+        return encrypt(self, plaintext)
+
+    monkeypatch.setattr(_Cipher, "encrypt", counting)
+    async with _saver(db) as saver:
+        for i in range(2, 5):
+            values = {**_VALUES, "number": i}
+            await _put(saver, str(i), values, parent=str(i - 1), new=("number",))
+
+    assert len(seen) == 3

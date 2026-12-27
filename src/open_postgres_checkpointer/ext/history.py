@@ -13,6 +13,7 @@ from langgraph.checkpoint.serde.types import (
     _DeltaSnapshot,  # pyright: ignore[reportPrivateUsage]
 )
 
+from open_postgres_checkpointer import _patch
 from open_postgres_checkpointer._errors import without_stop_iteration
 from open_postgres_checkpointer._twins import iterate_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
     from langgraph.checkpoint.serde.types import ChannelProtocol
     from psycopg.rows import DictRow
 
-    from open_postgres_checkpointer import _patch
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
@@ -172,8 +172,8 @@ def _decode_channel_history(
                     raise ValueError(needs_spec)
                 is_delta_channel = True
                 return
-            # as in core's `_load_tuple`, the row's own value beside a stored text wins
-            if row["has_inline"] and (not found_blob or type(val) is str):
+            # as in core's `_load_tuple`, the row's own value beside a stored scalar wins
+            if row["has_inline"] and (not found_blob or _patch.is_scalar(val)):
                 val = row["inline"]
             elif not found_blob:
                 continue
@@ -214,7 +214,7 @@ def _decode_channel_history(
             return False, None
         found_blob, blob_val = _load_blob(ver)
         # the rule of `_plain_entries`, but a null is no seed
-        if row["inline"] is not None and (not found_blob or type(blob_val) is str):
+        if row["inline"] is not None and (not found_blob or _patch.is_scalar(blob_val)):
             return True, row["inline"]
         return found_blob, blob_val
 

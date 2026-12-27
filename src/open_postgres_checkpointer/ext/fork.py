@@ -26,7 +26,9 @@ async def afork_thread(
     Copies the root parent chain from `checkpoint_id` back to the root checkpoint in one
     snapshot statement, dropping any checkpoints newer than `checkpoint_id` and any
     sibling branches. Copies patches as patches (with their base rows) and carries full
-    `DeltaChannel` ancestor chains. When `include_subgraphs=True` (default), also copies
+    `DeltaChannel` ancestor chains, with one exception: the chain ends at a parent whose ID is
+    higher than `checkpoint_id`, as a host whose clock is behind leaves one, because the fork
+    would go on from that parent. A `DeltaChannel` then holds only the updates since. When `include_subgraphs=True` (default), also copies
     each subgraph checkpoint that a copied root checkpoint started, in every namespace
     and at every depth, with that checkpoint's own ancestors in its namespace. A
     subgraph checkpoint names the root checkpoint its task ran from; when that one was

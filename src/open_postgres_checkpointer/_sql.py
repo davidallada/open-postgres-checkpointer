@@ -565,6 +565,8 @@ FROM gate
 # other keeps its first value, as in LangGraph's in-memory saver. The upsert is for calls with
 # a special channel. Upstream overwrites only when every write of the call is one
 # (langgraph-checkpoint-postgres 3.3.0, `aput_writes`), and keeps the first `task_path`.
+# Not one statement for every call: DO UPDATE locks a row that is there already even where its
+# WHERE is false, and DO NOTHING does not.
 _OVERWRITE: LiteralString = """DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type,
         blob = EXCLUDED.blob, task_path = EXCLUDED.task_path
     WHERE EXCLUDED.idx < 0"""
@@ -841,8 +843,10 @@ def walk_sql(anchor: LiteralString, *, stop: LiteralString = "") -> LiteralStrin
     most once, so it never passes the count. From its
     first repeated checkpoint, a looping walk's rows only repeat earlier checkpoints.
 
-    Lifecycle (``RETAIN_CHAINS_SQL``) keeps every checkpoint it visits, and adds ``stop``, a
-    further condition on the row ``w`` a hop starts from. Delta history walks the same chain by
+    Lifecycle (``RETAIN_CHAINS_SQL``) keeps every checkpoint it visits. ``stop`` is a further
+    condition on the row ``w`` a hop starts from: lifecycle's ends a walk that met another, and
+    a shallow fork's and a rewind's one at a parent newer than its start, which they do not
+    keep. Delta history walks the same chain by
     the same rules, but several checkpoints at a time (`delta_history_sql`).
     """
     # True when checkpoint `c` holds a value for channel `ch`: the seed rule above. OFFSET 0
@@ -947,7 +951,7 @@ AS (
     ) j
     CROSS JOIN LATERAL (
         WITH page AS MATERIALIZED (
-            SELECT *, bool_and(id IS NOT DISTINCT FROM child_parent)
+            SELECT *, bool_and(id IS NOT DISTINCT FROM child_parent AND id <> w.target)
                       OVER (ORDER BY n ROWS UNBOUNDED PRECEDING) AS linked
             FROM (
                 SELECT *, row_number() OVER newest AS n,
