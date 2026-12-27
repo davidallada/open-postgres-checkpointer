@@ -352,7 +352,6 @@ async def test_an_insert_just_before_the_delete_statement_keeps_the_thread(
     db: str,
 ) -> None:
     """After the head row is locked, upstream can still commit a row."""
-    from psycopg import AsyncCursor
 
     class Racing(AsyncCursor[Any]):
         async def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:

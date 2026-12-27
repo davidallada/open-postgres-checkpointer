@@ -24,7 +24,6 @@ from open_postgres_checkpointer import (
     OpenPostgresCheckpointer,
     PatchError,
 )
-from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.ext import (
     ArchiveReport,
     aarchive_expired,
@@ -46,6 +45,7 @@ from ._lifecycle import (
     run_opc,
 )
 from .conftest import saver_with_cursor
+from .test_archive import _archive
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -370,14 +370,7 @@ async def test_opc_archive_leaves_no_file_when_the_directory_sync_fails(
     monkeypatch.setattr(os, "fsync", fsync)
     async with asyncio.timeout(_HANG):
         with pytest.raises(OSError, match="I/O error"):
-            await cli_module._archive(
-                db,
-                older_than=HOUR,
-                output_dir=str(tmp_path),
-                metadata_filter=None,
-                max_threads=None,
-                conn_kwargs=None,
-            )
+            await _archive(db, tmp_path)
 
     assert await root_ids(db, "t") == ["01"]
     assert list(tmp_path.iterdir()) == []
