@@ -637,13 +637,9 @@ def _format_usage(report: Mapping[str, Any]) -> str:
 
     def sizes(usage: Mapping[str, Mapping[str, int]]) -> str:
         return ", ".join(
-            f"{label} {size['rows']:,} ({size['bytes']:,} bytes)"
-            for kind, label in (
-                ("plain", "plain"),
-                ("full_copy", "full copy"),
-                ("patch", "patch"),
-            )
-            if (size := usage[kind])["rows"]
+            f"{kind.replace('_', ' ')} {size['rows']:,} ({size['bytes']:,} bytes)"
+            for kind, size in usage.items()
+            if size["rows"]
         )
 
     lines: list[str] = []
@@ -772,15 +768,12 @@ async def _threads(
     conn_string: str,
     *,
     metadata_filter: dict[str, Any] | None,
-    before: tuple[str, str] | None,
+    before: RunnableConfig | None,
     limit: int,
     conn_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.listing import alist_threads
 
-    cursor: RunnableConfig | None = None
-    if before is not None:
-        cursor = {"configurable": {"checkpoint_id": before[0], "thread_id": before[1]}}
     async with _open_saver(conn_string, conn_kwargs) as saver:
         threads = [
             {
@@ -791,7 +784,7 @@ async def _threads(
             }
             # one more than asked for tells whether others remain
             async for info in alist_threads(
-                saver, filter=metadata_filter, before=cursor, limit=limit + 1
+                saver, filter=metadata_filter, before=before, limit=limit + 1
             )
             for latest in [info.config.get("configurable", {})]
         ]
@@ -1992,12 +1985,17 @@ def _run_status(args: argparse.Namespace) -> None:
 def _run_threads(args: argparse.Namespace) -> None:
     parser: argparse.ArgumentParser = args.parser
     _console.require_positive(args, parser, "limit")
-    before: tuple[str, str] | None = None
+    before: RunnableConfig | None = None
     if args.before is not None:
         try:
             match json.loads(args.before):
                 case [str(checkpoint_id), str(thread_id)] if checkpoint_id:
-                    before = (checkpoint_id, thread_id)
+                    before = {
+                        "configurable": {
+                            "checkpoint_id": checkpoint_id,
+                            "thread_id": thread_id,
+                        }
+                    }
                 case _:
                     raise ValueError
         except ValueError:
