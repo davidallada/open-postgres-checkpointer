@@ -6,6 +6,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The docs say that `langgraph-checkpoint-postgres` 3.2.1, not 3.3.0, was the first release whose async saver
+  holds no saver-wide lock on a pool. The known limits say which figures were measured against 3.2.0.
+
 ### Security
 
 - With LangGraph's `EncryptedSerializer`, short text, numbers and booleans of a channel are encrypted too. They were
