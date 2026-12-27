@@ -242,7 +242,10 @@ async def _read_channel_values(
         decode = partial(_decode_channel_values, saver, checkpoint_ns, rows, held)
         if on_thread is not None:
             return await on_thread(decode)
-        size = sum(base.raw_len for base in held.values()) + _patch.rows_size(rows)
+        named = {(r["channel"], r["version"]) for r in rows if r["kind"] == "c"}
+        size = _patch.rows_size(
+            r for r in rows if (r["channel"], r["version"]) in named
+        )
         return await saver._on_codec_thread(decode, size=size)  # pyright: ignore[reportPrivateUsage]
 
     return await read_with_held_bases(saver, thread_ids, checkpoint_ns, channels, read)

@@ -6,21 +6,24 @@ from __future__ import annotations
 import asyncio
 import random
 import threading
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
 
 import pytest
 from langgraph.channels.delta import DeltaChannel
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.serde.types import TASKS
 from langgraph.graph import END, START, StateGraph
 
 from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer, aio
 from open_postgres_checkpointer.ext import aget_channel_values
 
 from ._lifecycle import (
+    META,
     collect,
     config,
     execute,
     flatten_writes,
+    new_checkpoint,
     put_checkpoint,
     put_values,
 )
@@ -169,6 +172,31 @@ async def test_small_conversations_need_one_thread(
     assert not ours._codec_state.large_lane.executor._threads
 
 
+async def test_the_full_copy_of_a_patch_makes_no_conversation_large(
+    db: str, ours: AsyncOpenPostgresCheckpointer
+) -> None:
+    """The value and the full copy that it is a patch of have 1.9 MB together."""
+    value = random.Random(1).randbytes(470_000).hex()
+    last = await put_checkpoint(ours, config("t"), "01", [value])
+    assert await ours.aget_tuple(last) is not None
+    last = await put_checkpoint(ours, last, "02", [value, "2"])
+    await put_values(ours, "t", "03", {}, parent="02")
+    assert ours.stats().patch_writes == 1
+
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as other:
+        for saver in (ours, other):  # the other one holds no full copy at first
+            for i in ("02", "01"):
+                assert await aget_channel_values(saver, config("t", i), ["m"])
+                assert await saver.aget_tuple(config("t", i)) is not None
+            assert len(await collect(saver.alist(config("t")))) == 3
+            history = await saver.aget_delta_channel_history(
+                config=config("t", "03"), channels=["m"]
+            )
+            assert history["m"].get("seed") == [value, "2"]
+            assert not saver._codec_state.large
+            assert not saver._codec_state.large_lane.executor._threads
+
+
 @pytest.fixture
 def went_to_large(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """For each codec job, whether it went to the thread for large conversations."""
@@ -222,6 +250,22 @@ async def test_large_pending_writes_go_by_their_own_size(
     await ours.aput_writes(last, [("m", _LARGE)], "task")
     assert went_to_large == [True]
     assert not ours._codec_state.large
+
+
+async def test_large_pending_sends_of_an_old_checkpoint_count(
+    ours: AsyncOpenPostgresCheckpointer, went_to_large: list[bool]
+) -> None:
+    """Before format v4 a checkpoint had them as its parent's writes."""
+    parent = await put_checkpoint(ours, config("t"), "01", ["small"])
+    await ours.aput_writes(parent, [(TASKS, _LARGE)], "task")
+    old = new_checkpoint("02", {}, {}) | {"v": 3}
+    child = await ours.aput(parent, cast("Any", old), META, {})
+    went_to_large.clear()
+
+    got = await ours.aget_tuple(child)
+    assert got is not None
+    assert got.checkpoint["channel_values"] == {TASKS: [_LARGE]}
+    assert went_to_large == [True]
 
 
 async def test_a_checkpoint_of_many_channels_is_listed_as_a_large_one(

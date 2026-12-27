@@ -256,11 +256,9 @@ def raw_len(typ: str, blob: bytes) -> int:
     return len(blob)
 
 
-def rows_size(
-    rows: Iterable[Mapping[str, Any]], typ: str = "type", blob: str = "blob"
-) -> int:
-    """The serialized bytes of the stored values in two columns of a statement's rows."""
-    return sum(raw_len(r[typ], r[blob]) for r in rows if r[blob] is not None)
+def rows_size(rows: Iterable[Mapping[str, Any]]) -> int:
+    """The serialized bytes of the stored values in a statement's rows."""
+    return sum(raw_len(r["type"], r["blob"]) for r in rows if r["blob"] is not None)
 
 
 def decode(
