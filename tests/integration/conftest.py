@@ -157,8 +157,9 @@ async def counted_saver(
 
 
 # `TranscriptChannel` is not supported (docs/compatibility.md). A saver that detects it
-# fails the equality below until it is taken out of this set.
-_UNSUPPORTED = frozenset({Capability.TRANSCRIPT})
+# fails the equality below until it is taken out of this set. By its value: conformance 0.0.2
+# does not know it.
+_UNSUPPORTED = frozenset({"transcript"})
 
 
 async def assert_conformance(
@@ -176,9 +177,8 @@ async def assert_conformance(
         assert report.passed_all_base()
         return
     # passed_all() skips a capability it did not detect: a lost override would pass
-    assert {c for c, r in report.results.items() if r.detected} == {
-        c.value for c in Capability if c not in _UNSUPPORTED
-    }
+    detected = {c for c, r in report.results.items() if r.detected}
+    assert detected == {c.value for c in Capability} - _UNSUPPORTED
     assert report.passed_all()
 
 
