@@ -275,14 +275,19 @@ patches AS (
     JOIN unnest((SELECT %(patch_channels)s::text[]), %(base_versions)s::text[],
                 %(base_xids)s::text[]) AS p(channel, base, xid) ON p.channel = b.channel
 ),
+-- Saved again, a checkpoint takes the parent this put names. One that edits a stored
+-- checkpoint names none, or the checkpoint itself: the parent then stays. Parameters and not
+-- EXCLUDED, whose length would take the statement past what psycopg remembers (`shorten`)
 checkpoint AS (
-    INSERT INTO checkpoints
+    INSERT INTO checkpoints AS c
         (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint, metadata)
     SELECT %(thread_id)s, %(checkpoint_ns)s, %(checkpoint_id)s, %(parent_checkpoint_id)s,
            %(checkpoint)s, %(metadata)s
     WHERE (SELECT go FROM gate)
     ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id)
-    DO UPDATE SET checkpoint = EXCLUDED.checkpoint, metadata = EXCLUDED.metadata
+    DO UPDATE SET checkpoint = %(checkpoint)s, metadata = %(metadata)s,
+        parent_checkpoint_id = coalesce(
+            nullif(%(parent_checkpoint_id)s, %(checkpoint_id)s), c.parent_checkpoint_id)
 )
 SELECT channel, version, pg_current_xact_id()::xid::text AS xid, NULL AS refusal FROM blobs
 UNION ALL
@@ -556,9 +561,13 @@ FROM gate
 """  # noqa: S608 -- interpolates only this module's fixed fragments
 
 
-# Upstream overwrites only when every write is a special channel (langgraph-checkpoint-postgres
-# 3.2.0, langgraph/checkpoint/postgres/aio.py:328-332).
-_OVERWRITE: LiteralString = "DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type, blob = EXCLUDED.blob"
+# Saved again, a write to a special channel, whose index is negative, is replaced and any
+# other keeps its first value, as in LangGraph's in-memory saver. The upsert is for calls with
+# a special channel. Upstream overwrites only when every write of the call is one
+# (langgraph-checkpoint-postgres 3.3.0, `aput_writes`), and keeps the first `task_path`.
+_OVERWRITE: LiteralString = """DO UPDATE SET channel = EXCLUDED.channel, type = EXCLUDED.type,
+        blob = EXCLUDED.blob, task_path = EXCLUDED.task_path
+    WHERE EXCLUDED.idx < 0"""
 UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(_OVERWRITE)
 INSERT_WRITES_SQL: LiteralString = _put_writes_sql("DO NOTHING")
 GENERATION_0_UPSERT_WRITES_SQL: LiteralString = _put_writes_sql(
@@ -822,9 +831,10 @@ def walk_sql(anchor: LiteralString, *, stop: LiteralString = "") -> LiteralStrin
     (``langgraph/checkpoint/postgres/base.py:616-678``): a stored value that is not
     ``empty``, else a non-null value inline in the checkpoint.
 
-    The walk stops when every channel is seeded, the chain ends, or the next ancestor is
-    newer than the start (upstream pages downwards from the target and never reaches it).
-    A chain that loops back (only reused checkpoint ids make one; upstream's walk never
+    The walk stops when every channel is seeded, the chain ends, or it comes back to the
+    start. It follows a parent that is newer than its child, as LangGraph's in-memory saver
+    does; upstream pages downwards from the target and never reaches one.
+    A chain that loops elsewhere (only reused checkpoint ids make one; upstream's walk never
     returns there) ends at a depth of 256 or the thread's checkpoint count, whichever is
     larger: the count is only taken once a walk passes 256 hops, so a normal walk never
     scans the thread's checkpoints. A chain that does not loop visits each checkpoint at
@@ -860,9 +870,7 @@ WITH RECURSIVE walk(checkpoint_ns, depth, checkpoint_id, parent_checkpoint_id, r
         FROM checkpoints
         WHERE thread_id = %(thread_id)s AND checkpoint_ns = w.checkpoint_ns
           AND checkpoint_id = w.parent_checkpoint_id
-          -- upstream's walk pages downwards from the target, so it never reaches a newer
-          -- ancestor (an overwritten checkpoint can name one as its parent)
-          AND checkpoint_id <= w.target
+          AND checkpoint_id <> w.target
         LIMIT 1
     ) c
     WHERE cardinality(w.remaining) > 0
@@ -978,10 +986,10 @@ AS (
         FROM page WHERE linked
     ) r
     WHERE cardinality(w.remaining) > 0 AND r.ids IS NOT NULL
-      -- upstream's walk pages downwards from the target, so it never reaches a newer
-      -- ancestor (an overwritten checkpoint can name one as its parent). Back at the target,
-      -- the rest would only repeat
-      AND w.next_id < w.target AND (w.jumps = 0 OR w.next_id <> w.mark)
+      -- back at the target, the rest would only repeat. This is `next_id <> target`, which the
+      -- planner would expect to end no walk
+      AND greatest(w.next_id, w.target) > least(w.next_id, w.target)
+      AND (w.jumps = 0 OR w.next_id <> w.mark)
 ), again AS (
     SELECT min(depth) AS depth
     FROM (SELECT start + n AS depth, row_number() OVER (PARTITION BY id ORDER BY start) AS visit
@@ -1256,20 +1264,14 @@ _RETAIN_ANCHOR: LiteralString = f"""
     WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'"""  # noqa: S608 -- this module's fixed fragments
 
 # Kept checkpoints share history, so a walk ends at another one that looks for every
-# channel it still needs: that one's walk covers the rest. Not in a namespace where some
-# parent is not older than its child: the older walk stops at an ancestor newer than its
-# start, so it can fall short of the newer one's. The kept keys are one jsonb object and
-# those namespaces one array, each built once; a hashed subquery would be scanned at every
-# hop when it outgrew work_mem.
+# channel it still needs: that one's walk covers the rest. The kept keys are one jsonb
+# object, built once; a hashed subquery would be scanned at every hop when it outgrew work_mem.
 _RETAIN_MERGE: LiteralString = f"""
       AND NOT (
           w.depth > 0
           AND (SELECT jsonb_object_agg(jsonb_build_array(ns, id)::text, true)
                FROM unnest(%(kept_ns)s::text[], %(kept_ids)s::text[]) AS k(ns, id))
               ? jsonb_build_array(w.checkpoint_ns, w.checkpoint_id)::text
-          AND w.checkpoint_ns <> ALL (ARRAY(
-              SELECT DISTINCT checkpoint_ns FROM checkpoints
-              WHERE thread_id = %(thread_id)s AND parent_checkpoint_id >= checkpoint_id))
           AND EXISTS (
               SELECT 1 FROM checkpoints c
               WHERE c.thread_id = %(thread_id)s AND c.checkpoint_ns = w.checkpoint_ns

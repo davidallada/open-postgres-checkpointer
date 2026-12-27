@@ -147,8 +147,7 @@ root_walk(depth, checkpoint_id, parent_checkpoint_id) AS (
         SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
         WHERE thread_id = %(source)s AND checkpoint_ns = ''
           AND checkpoint_id = w.parent_checkpoint_id
-          -- base's lineage rule: an overwritten checkpoint can name a newer one as its
-          -- parent, which upstream's walk, paging downwards from the target, never reaches
+          -- not a newer parent (`_OLDER_PARENTS`)
           AND checkpoint_id <= %(checkpoint_id)s
         LIMIT 1
     ) c
@@ -302,11 +301,17 @@ _SHALLOW_STARTS: LiteralString = """starts AS MATERIALIZED (
        OR c.metadata -> 'parents' ->> '' = %(checkpoint_id)s
 )"""
 
+# `walk_sql`'s `stop` for a walk that must not go on to a parent newer than its start, as a
+# lagging clock leaves one. A thread's latest checkpoint is the one with the highest id: in a
+# fork that would be this parent and not the fork point, and a rewind deletes it.
+_OLDER_PARENTS: LiteralString = " AND w.parent_checkpoint_id <= w.target"
+
 # The ancestors each start's DeltaChannel history walks through, for the channels core's
-# RETAIN_CHAINS_SQL walks for, by the same rule. Core's walk names the source thread
-# `%(thread_id)s`.
+# RETAIN_CHAINS_SQL walks for, by the same rule, but for `_OLDER_PARENTS`. Core's walk names
+# the source thread `%(thread_id)s`.
 _SHALLOW_WALK: LiteralString = (
-    _core_sql.walk_sql("""
+    _core_sql.walk_sql(
+        """
     SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
            ARRAY(SELECT ch
                  FROM jsonb_object_keys(c.metadata -> 'counters_since_delta_snapshot') ch
@@ -316,7 +321,9 @@ _SHALLOW_WALK: LiteralString = (
     JOIN checkpoints c
       ON c.thread_id = %(thread_id)s AND c.checkpoint_ns = s.checkpoint_ns
      AND c.checkpoint_id = s.checkpoint_id
-    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'""")
+    WHERE jsonb_typeof(c.metadata -> 'counters_since_delta_snapshot') = 'object'""",
+        stop=_OLDER_PARENTS,
+    )
     .strip()
     .removeprefix("WITH RECURSIVE ")
 )
@@ -431,6 +438,13 @@ _REPLAYED_CHANNELS: LiteralString = f"""ARRAY(
                            AND p.channel = b.channel AND p.version = b.version))
                    OFFSET 0))"""  # noqa: S608 -- core's and this module's fixed fragments
 
+_REWIND_ANCHOR: LiteralString = f"""
+    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
+           {_REPLAYED_CHANNELS},
+           c.checkpoint_id
+    FROM ({_REWIND_TIPS}
+    ) c"""  # noqa: S608 -- core's and this module's fixed fragments
+
 # Rewrites the tips and the ancestors their DeltaChannel history walks through with what
 # they hold. A prune takes no head lock, and one whose snapshot is older than this
 # transaction keeps the newest checkpoints, which the rewind deletes, and deletes these; now
@@ -444,12 +458,7 @@ _REPLAYED_CHANNELS: LiteralString = f"""ARRAY(
 #   parent though it is not of that subgraph's first run. In a first run `__start__` gets
 #   version 1 with the input and 2 when it is read; every later run gives it a higher one.
 REWIND_HOLD_SQL: LiteralString = (
-    _core_sql.walk_sql(f"""
-    SELECT c.checkpoint_ns, 0, c.checkpoint_id, c.parent_checkpoint_id,
-           {_REPLAYED_CHANNELS},
-           c.checkpoint_id
-    FROM ({_REWIND_TIPS}
-    ) c""")  # noqa: S608 -- core's and this module's fixed fragments
+    _core_sql.walk_sql(_REWIND_ANCHOR, stop=_OLDER_PARENTS)  # noqa: S608 -- as above
     + f""", needed AS MATERIALIZED (
     SELECT DISTINCT checkpoint_ns, checkpoint_id FROM walk
 ),
@@ -577,9 +586,7 @@ WITH RECURSIVE walk(depth, checkpoint_id, parent_checkpoint_id, target) AS (
         SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints
         WHERE thread_id = %(thread_id)s AND checkpoint_ns = %(checkpoint_ns)s
           AND checkpoint_id = w.parent_checkpoint_id
-          -- as the base lineage walk (`_sql.py`): upstream never reaches an ancestor
-          -- newer than the target, which an overwritten checkpoint can name as its parent
-          AND checkpoint_id <= w.target
+          AND checkpoint_id <> w.target  -- a loop: the rest would only repeat
         LIMIT 1
     ) c
     WHERE w.parent_checkpoint_id IS NOT NULL

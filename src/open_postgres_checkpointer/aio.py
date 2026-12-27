@@ -1426,15 +1426,13 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """
         if not writes:
             return
-        upsert = all(channel in WRITES_IDX_MAP for channel, _ in writes)
-        # Upstream runs one statement per write, so a repeated index ends as the last
-        # write when it overwrites and the first when it does not; one statement may
-        # not touch a row twice, so the same choice is made here.
-        by_idx: dict[int, tuple[str, Any]] = {}
-        for position, (channel, value) in enumerate(writes):
-            idx = WRITES_IDX_MAP.get(channel, position)
-            if upsert or idx not in by_idx:
-                by_idx[idx] = (channel, value)
+        upsert = any(channel in WRITES_IDX_MAP for channel, _ in writes)
+        # A special channel has one index, so its last write counts. Upstream sends one
+        # statement per write; one statement may not touch a row twice.
+        by_idx = {
+            WRITES_IDX_MAP.get(channel, position): (channel, value)
+            for position, (channel, value) in enumerate(writes)
+        }
 
         # Each write in upstream's exact form, serialized on the event loop;
         # only compressing a large call's writes goes to the codec thread (ADR-0049).

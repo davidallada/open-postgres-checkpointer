@@ -400,6 +400,13 @@ such check, and hangs under gevent on those later releases. A few partial patche
   `thread_id` of its own.
 - **Text with a NUL, `NaN` and infinities.** A channel can hold them. Upstream's saver fails to store
   them as a plain channel's value ([ADR-0086](adr/0086-values-jsonb-refuses-go-to-blobs.md)).
+- **A call that repeats an earlier one.** When a task saves its writes again, the new resume value, interrupt or error
+  counts, also beside writes to other channels, and a checkpoint saved again under another parent moves there.
+  Upstream's saver keeps the first ones, without an error. A script that changes a stored checkpoint and saves it
+  under the config it read keeps the checkpoint's parent, as with upstream
+  ([ADR-0099](adr/0099-repeated-saves-follow-the-in-memory-saver.md)).
+- **A checkpoint whose ID is lower than its parent's**, as a host whose clock is behind leaves one. A `DeltaChannel`
+  keeps its whole history. Upstream's saver ends it there, without an error (the same ADR).
 - **Sync calls on the async saver.** A plain `def` node or tool of an async graph can call
   `subgraph.invoke()`, and `asyncio.to_thread(graph.get_state, config)` works, as with
   `AsyncPostgresSaver`. On the event loop's own thread every synchronous method raises

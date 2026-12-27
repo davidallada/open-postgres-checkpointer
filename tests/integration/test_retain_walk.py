@@ -176,8 +176,8 @@ async def test_a_walk_goes_past_a_kept_checkpoint_whose_counters_are_no_object(
 async def test_a_walk_goes_past_a_kept_checkpoint_whose_parent_is_newer(
     db: str,
 ) -> None:
-    """3 → 1 → 2 → 0: the walk from 1 stops at 2, newer than itself; the one from 3 goes
-    on to 0."""
+    """3 → 1 → 2 → 0: the walk from 3 may end at 1, whose own goes on past 2, newer than
+    itself, to 0."""
     async with await AsyncConnection.connect(db, autocommit=True) as conn:
         for number, parent in ((0, None), (1, 2), (2, 0), (3, 1)):
             await _checkpoint(

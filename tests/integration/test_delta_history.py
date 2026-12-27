@@ -444,7 +444,7 @@ class _RandomThread:
         target's own writes are pending ones, also where a loop comes back to it."""
         rows: set[tuple[Any, ...]] = set()
         remaining, seen, cid = set(self.channels), {target}, self.parents[target]
-        while remaining and cid in self.parents and cid <= target and cid not in seen:
+        while remaining and cid in self.parents and cid not in seen:
             depth = len(seen)
             seen.add(cid)
             for ch in tuple(remaining):

@@ -6,6 +6,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- When a task saves its writes again, a new resume value, interrupt or error is kept also when the same call writes to
+  other channels. The first one stayed, without an error
+  ([langgraph#10077](https://github.com/langchain-ai/langgraph/issues/10077)).
+- A checkpoint saved again under another parent takes that parent, and a repeated special write its new place in the
+  order. The first ones stayed ([langgraph#10078](https://github.com/langchain-ai/langgraph/issues/10078)). A put that
+  names no parent, or the checkpoint itself, keeps the stored parent.
+- A `DeltaChannel` keeps its whole history when a parent has a higher ID than its child, as a host whose clock is behind
+  leaves one. The history ended there without an error, and a prune then deleted the rest
+  ([langgraph#10250](https://github.com/langchain-ai/langgraph/issues/10250)). `ext.aget_channel_history` goes on there
+  too. `langgraph-checkpoint-postgres` still does all three
+  ([ADR-0099](docs/adr/0099-repeated-saves-follow-the-in-memory-saver.md)).
+
 ## [1.6.1] - 2026-12-27
 
 ### Changed
