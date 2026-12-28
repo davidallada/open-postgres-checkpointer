@@ -1,0 +1,107 @@
+server: PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit | default_toast_compression=pglz
+pool size: 8 connections on every arm
+ours base cache: 67,108,864 bytes
+EMPTY upstream                 schema bytes after setup + VACUUM=131,072
+EMPTY upstream pipeline        schema bytes after setup + VACUUM=131,072
+
+## 4. Deep history — 700 steps of ~300 B, read at depths (0, 100, 500, 1000, 1100, 2000) and the oldest
+b4-plain                 upstream steps=700   total=    39,378,944 above-empty=    39,247,872 used-above-empty=    38,572,320 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2416640, 'checkpoint_blobs': 35848192, 'checkpoint_writes': 1056768} aput p50/p95=3.34/9.06ms get p50/p95=6.97/7.90ms state p50/p95=6.88/7.73ms client cpu/step p50/p95=8.92/14.73ms
+    b4-plain upstream: rss growth=32.8MB roundtrip=ok
+    b4-plain upstream: depth depth=0 messages=700 get p50/p95=7.68/11.63ms state p50/p95=7.35/9.59ms ok
+    b4-plain upstream: depth depth=100 messages=666 get p50/p95=7.13/7.89ms state p50/p95=7.22/8.88ms ok
+    b4-plain upstream: depth depth=500 messages=533 get p50/p95=5.48/9.09ms state p50/p95=5.62/6.37ms ok
+    b4-plain upstream: depth depth=1000 messages=366 get p50/p95=4.20/4.34ms state p50/p95=4.18/4.51ms ok
+    b4-plain upstream: depth depth=1100 messages=333 get p50/p95=3.99/4.30ms state p50/p95=3.95/4.51ms ok
+    b4-plain upstream: depth depth=2000 messages=33 get p50/p95=1.33/1.48ms state p50/p95=1.46/1.55ms ok
+    b4-plain upstream: depth depth=2099 messages=0 get p50/p95=1.07/1.20ms state p50/p95=1.18/1.37ms ok
+    b4-plain upstream: random state p50/p95=4.83/6.96ms ok
+    b4-plain upstream: fork from depth=2097 ainvoke=18ms fork-head state p50/p95=0.99/1.43ms ok
+b4-plain                 upstream pipeline steps=700   total=    39,223,296 above-empty=    39,092,224 used-above-empty=    38,555,552 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2392064, 'checkpoint_blobs': 35708928, 'checkpoint_writes': 1064960} aput p50/p95=3.72/8.80ms get p50/p95=6.67/8.08ms state p50/p95=6.50/9.27ms client cpu/step p50/p95=8.43/14.36ms
+    b4-plain upstream pipeline: rss growth=2.8MB roundtrip=ok
+    b4-plain upstream pipeline: depth depth=0 messages=700 get p50/p95=6.56/8.42ms state p50/p95=6.70/9.02ms ok
+    b4-plain upstream pipeline: depth depth=100 messages=666 get p50/p95=6.67/8.59ms state p50/p95=6.99/9.53ms ok
+    b4-plain upstream pipeline: depth depth=500 messages=533 get p50/p95=5.37/8.45ms state p50/p95=5.37/6.86ms ok
+    b4-plain upstream pipeline: depth depth=1000 messages=366 get p50/p95=3.85/4.31ms state p50/p95=3.96/4.20ms ok
+    b4-plain upstream pipeline: depth depth=1100 messages=333 get p50/p95=3.57/3.78ms state p50/p95=3.70/4.18ms ok
+    b4-plain upstream pipeline: depth depth=2000 messages=33 get p50/p95=1.21/1.34ms state p50/p95=1.35/1.48ms ok
+    b4-plain upstream pipeline: depth depth=2099 messages=0 get p50/p95=0.92/0.97ms state p50/p95=1.07/1.09ms ok
+    b4-plain upstream pipeline: random state p50/p95=4.43/6.40ms ok
+    b4-plain upstream pipeline: fork from depth=2097 ainvoke=19ms fork-head state p50/p95=0.88/0.94ms ok
+b4-delta                 upstream steps=700   total=     4,341,760 above-empty=     4,210,688 used-above-empty=     4,007,840 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2506752, 'checkpoint_blobs': 737280, 'checkpoint_writes': 1040384} aput p50/p95=1.78/4.22ms get p50/p95=7.00/9.30ms state p50/p95=6.60/10.01ms client cpu/step p50/p95=12.24/19.49ms
+    b4-delta upstream: rss growth=6.9MB roundtrip=ok
+    b4-delta upstream: depth depth=0 messages=700 get p50/p95=7.40/10.88ms state p50/p95=7.25/10.60ms ok
+    b4-delta upstream: depth depth=100 messages=666 get p50/p95=1.16/1.71ms state p50/p95=17.59/22.67ms ok
+    b4-delta upstream: depth depth=500 messages=533 get p50/p95=1.06/1.21ms state p50/p95=12.11/14.27ms ok
+    b4-delta upstream: depth depth=1000 messages=366 get p50/p95=1.12/1.26ms state p50/p95=12.02/15.02ms ok
+    b4-delta upstream: depth depth=1100 messages=333 get p50/p95=0.99/1.16ms state p50/p95=9.30/12.17ms ok
+    b4-delta upstream: depth depth=2000 messages=33 get p50/p95=0.94/1.07ms state p50/p95=3.81/4.84ms ok
+    b4-delta upstream: depth depth=2099 messages=0 get p50/p95=0.91/1.28ms state p50/p95=1.05/1.30ms ok
+    b4-delta upstream: at_snapshot depth=900 messages=400 get p50/p95=4.54/5.18ms state p50/p95=4.38/6.05ms ok
+    b4-delta upstream: before_snapshot depth=901 messages=399 get p50/p95=1.12/1.53ms state p50/p95=14.48/17.33ms ok
+    b4-delta upstream: random state p50/p95=13.46/17.96ms ok
+    b4-delta upstream: fork from depth=2097 ainvoke=18ms fork-head state p50/p95=13.40/15.09ms ok
+b4-delta                 upstream pipeline steps=700   total=     4,186,112 above-empty=     4,055,040 used-above-empty=     3,989,728 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2392064, 'checkpoint_blobs': 679936, 'checkpoint_writes': 1056768} aput p50/p95=2.94/4.32ms get p50/p95=6.79/7.59ms state p50/p95=6.91/9.89ms client cpu/step p50/p95=12.06/19.59ms
+    b4-delta upstream pipeline: rss growth=2.3MB roundtrip=ok
+    b4-delta upstream pipeline: depth depth=0 messages=700 get p50/p95=6.55/8.15ms state p50/p95=6.72/7.35ms ok
+    b4-delta upstream pipeline: depth depth=100 messages=666 get p50/p95=1.02/1.28ms state p50/p95=15.68/20.15ms ok
+    b4-delta upstream pipeline: depth depth=500 messages=533 get p50/p95=0.99/1.63ms state p50/p95=11.27/16.96ms ok
+    b4-delta upstream pipeline: depth depth=1000 messages=366 get p50/p95=0.96/1.22ms state p50/p95=11.02/12.32ms ok
+    b4-delta upstream pipeline: depth depth=1100 messages=333 get p50/p95=0.93/1.11ms state p50/p95=8.80/10.29ms ok
+    b4-delta upstream pipeline: depth depth=2000 messages=33 get p50/p95=0.83/0.90ms state p50/p95=3.29/4.49ms ok
+    b4-delta upstream pipeline: depth depth=2099 messages=0 get p50/p95=0.82/1.07ms state p50/p95=0.96/1.18ms ok
+    b4-delta upstream pipeline: at_snapshot depth=900 messages=400 get p50/p95=3.91/5.68ms state p50/p95=3.83/4.81ms ok
+    b4-delta upstream pipeline: before_snapshot depth=901 messages=399 get p50/p95=1.01/1.90ms state p50/p95=15.04/18.11ms ok
+    b4-delta upstream pipeline: random state p50/p95=11.65/19.50ms ok
+    b4-delta upstream pipeline: fork from depth=2097 ainvoke=19ms fork-head state p50/p95=9.16/12.76ms ok
+b4-delta-snap5           upstream steps=700   total=    11,083,776 above-empty=    10,952,704 used-above-empty=    10,663,616 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2498560, 'checkpoint_blobs': 7462912, 'checkpoint_writes': 1064960} aput p50/p95=2.21/6.41ms get p50/p95=7.05/10.09ms state p50/p95=7.77/8.95ms client cpu/step p50/p95=11.13/19.10ms
+    b4-delta-snap5 upstream: rss growth=10.2MB roundtrip=ok
+    b4-delta-snap5 upstream: depth depth=0 messages=700 get p50/p95=8.76/12.15ms state p50/p95=9.01/14.23ms ok
+    b4-delta-snap5 upstream: depth depth=100 messages=666 get p50/p95=1.48/1.92ms state p50/p95=14.43/19.06ms ok
+    b4-delta-snap5 upstream: depth depth=500 messages=533 get p50/p95=1.22/1.73ms state p50/p95=11.88/17.27ms ok
+    b4-delta-snap5 upstream: depth depth=1000 messages=366 get p50/p95=1.19/1.54ms state p50/p95=9.24/14.73ms ok
+    b4-delta-snap5 upstream: depth depth=1100 messages=333 get p50/p95=1.10/2.11ms state p50/p95=9.16/12.96ms ok
+    b4-delta-snap5 upstream: depth depth=2000 messages=33 get p50/p95=1.21/1.91ms state p50/p95=3.51/5.05ms ok
+    b4-delta-snap5 upstream: depth depth=2099 messages=0 get p50/p95=0.96/1.23ms state p50/p95=1.07/1.38ms ok
+    b4-delta-snap5 upstream: at_snapshot depth=1050 messages=350 get p50/p95=4.53/6.78ms state p50/p95=4.62/6.55ms ok
+    b4-delta-snap5 upstream: before_snapshot depth=1051 messages=349 get p50/p95=2.67/6.65ms state p50/p95=16.56/33.41ms ok
+    b4-delta-snap5 upstream: random state p50/p95=22.14/35.72ms ok
+    b4-delta-snap5 upstream: fork from depth=2097 ainvoke=23ms fork-head state p50/p95=13.91/19.26ms ok
+b4-delta-snap5           upstream pipeline steps=700   total=    10,944,512 above-empty=    10,813,440 used-above-empty=    10,655,104 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2392064, 'checkpoint_blobs': 7438336, 'checkpoint_writes': 1056768} aput p50/p95=4.02/7.85ms get p50/p95=6.86/10.75ms state p50/p95=8.53/10.01ms client cpu/step p50/p95=12.86/19.83ms
+    b4-delta-snap5 upstream pipeline: rss growth=2.8MB roundtrip=ok
+    b4-delta-snap5 upstream pipeline: depth depth=0 messages=700 get p50/p95=7.62/10.93ms state p50/p95=7.59/13.16ms ok
+    b4-delta-snap5 upstream pipeline: depth depth=100 messages=666 get p50/p95=1.20/1.52ms state p50/p95=12.01/13.99ms ok
+    b4-delta-snap5 upstream pipeline: depth depth=500 messages=533 get p50/p95=1.39/1.85ms state p50/p95=12.19/15.56ms ok
+    b4-delta-snap5 upstream pipeline: depth depth=1000 messages=366 get p50/p95=1.10/1.67ms state p50/p95=8.71/15.12ms ok
+    b4-delta-snap5 upstream pipeline: depth depth=1100 messages=333 get p50/p95=1.04/1.30ms state p50/p95=9.19/10.66ms ok
+    b4-delta-snap5 upstream pipeline: depth depth=2000 messages=33 get p50/p95=1.01/1.30ms state p50/p95=3.32/3.70ms ok
+    b4-delta-snap5 upstream pipeline: depth depth=2099 messages=0 get p50/p95=0.88/0.99ms state p50/p95=1.07/1.25ms ok
+    b4-delta-snap5 upstream pipeline: at_snapshot depth=1050 messages=350 get p50/p95=3.38/3.90ms state p50/p95=3.56/3.80ms ok
+    b4-delta-snap5 upstream pipeline: before_snapshot depth=1051 messages=349 get p50/p95=1.09/1.56ms state p50/p95=9.29/11.55ms ok
+    b4-delta-snap5 upstream pipeline: random state p50/p95=8.63/11.76ms ok
+    b4-delta-snap5 upstream pipeline: fork from depth=2097 ainvoke=21ms fork-head state p50/p95=10.30/13.24ms ok
+b4-delta-snap1000        upstream steps=700   total=     3,899,392 above-empty=     3,768,320 used-above-empty=     3,573,408 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2531328, 'checkpoint_blobs': 262144, 'checkpoint_writes': 1048576} aput p50/p95=2.47/6.60ms get p50/p95=0.82/1.05ms state p50/p95=68.17/83.64ms client cpu/step p50/p95=25.73/65.01ms
+    b4-delta-snap1000 upstream: rss growth=0.3MB roundtrip=ok
+    b4-delta-snap1000 upstream: no snapshot in the thread, so no snapshot pair
+    b4-delta-snap1000 upstream: depth depth=0 messages=700 get p50/p95=1.54/4.02ms state p50/p95=68.91/103.38ms ok
+    b4-delta-snap1000 upstream: depth depth=100 messages=666 get p50/p95=1.71/2.36ms state p50/p95=66.60/84.35ms ok
+    b4-delta-snap1000 upstream: depth depth=500 messages=533 get p50/p95=1.57/2.03ms state p50/p95=52.60/70.26ms ok
+    b4-delta-snap1000 upstream: depth depth=1000 messages=366 get p50/p95=1.55/1.86ms state p50/p95=31.34/38.28ms ok
+    b4-delta-snap1000 upstream: depth depth=1100 messages=333 get p50/p95=1.33/1.73ms state p50/p95=29.30/34.80ms ok
+    b4-delta-snap1000 upstream: depth depth=2000 messages=33 get p50/p95=1.11/1.39ms state p50/p95=4.90/5.61ms ok
+    b4-delta-snap1000 upstream: depth depth=2099 messages=0 get p50/p95=1.23/2.11ms state p50/p95=1.54/3.38ms ok
+    b4-delta-snap1000 upstream: random state p50/p95=36.92/73.18ms ok
+    b4-delta-snap1000 upstream: fork from depth=2097 ainvoke=14ms fork-head state p50/p95=14.00/18.66ms ok
+b4-delta-snap1000        upstream pipeline steps=700   total=     3,751,936 above-empty=     3,620,864 used-above-empty=     3,555,424 per-table={'checkpoint_migrations': 57344, 'checkpoints': 2392064, 'checkpoint_blobs': 237568, 'checkpoint_writes': 1064960} aput p50/p95=3.66/5.88ms get p50/p95=0.72/0.82ms state p50/p95=64.58/79.36ms client cpu/step p50/p95=23.32/53.46ms
+    b4-delta-snap1000 upstream pipeline: rss growth=1.1MB roundtrip=ok
+    b4-delta-snap1000 upstream pipeline: no snapshot in the thread, so no snapshot pair
+    b4-delta-snap1000 upstream pipeline: depth depth=0 messages=700 get p50/p95=1.26/1.63ms state p50/p95=63.73/76.45ms ok
+    b4-delta-snap1000 upstream pipeline: depth depth=100 messages=666 get p50/p95=1.58/2.01ms state p50/p95=59.56/66.60ms ok
+    b4-delta-snap1000 upstream pipeline: depth depth=500 messages=533 get p50/p95=1.39/1.88ms state p50/p95=46.60/57.45ms ok
+    b4-delta-snap1000 upstream pipeline: depth depth=1000 messages=366 get p50/p95=1.32/1.74ms state p50/p95=25.81/33.08ms ok
+    b4-delta-snap1000 upstream pipeline: depth depth=1100 messages=333 get p50/p95=1.37/1.83ms state p50/p95=25.47/33.32ms ok
+    b4-delta-snap1000 upstream pipeline: depth depth=2000 messages=33 get p50/p95=1.05/1.37ms state p50/p95=4.44/5.31ms ok
+    b4-delta-snap1000 upstream pipeline: depth depth=2099 messages=0 get p50/p95=0.89/1.12ms state p50/p95=1.04/1.25ms ok
+    b4-delta-snap1000 upstream pipeline: random state p50/p95=34.39/54.91ms ok
+    b4-delta-snap1000 upstream pipeline: fork from depth=2097 ainvoke=15ms fork-head state p50/p95=8.50/10.77ms ok
+
+wall: 199s

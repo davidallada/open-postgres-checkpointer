@@ -13,14 +13,15 @@ It ships an async saver, a sync saver and a thread listing function
 ([ADR-0025](adr/0025-thread-listing-only.md)).
 
 Upstream rewrites every changed value in full at every step, so a list that grows by one item per
-step costs O(N²) bytes. Numbers below were measured before the first release with the harnesses in
-`benchmarks/` on PostgreSQL 16, unless marked as estimated:
+step costs O(N²) bytes. The row on patch storage is from 2026-12-27, against upstream 3.3.0
+([results](design/results-1-7-0.md)); the other two were measured before the first release. All with the
+harnesses in `benchmarks/` on PostgreSQL 16:
 
 | Approach | Disk against upstream | Write time | Needs a graph change |
 |---|---|---|---|
 | Compression in the serde | ~18% smaller | about equal | No |
 | Upstream's `DeltaChannel` | ~18× smaller on append-only message graphs | faster on large lists | Yes, per channel; marked beta upstream |
-| Patch storage (this saver) | 6.9× smaller on 400-step chat; 4.0× / 5.7× / 12.5× on 1 / 3 / 10 MB threads | comparable or faster on warm pools | No |
+| Patch storage (this saver) | 9.7× smaller on a 400-turn chat; 26× on 5,000 steps; 3.7× / 7.0× / 14.1× on 1 / 3 / 10 MB threads | 0.13×–0.43× (median), on 5,000 steps 0.96× (p95 0.35×) | No |
 
 Patch storage is the only lever that is both large and automatic, and it applies to any value, not
 only to channels that have a reducer, so it is on by default
@@ -266,10 +267,10 @@ on that loop's own thread and stop waiting when the loop stops
    whose base the read did not provide are not patched.
 2. **Upstream changes its storage between minor releases.** 3.2.0 changed write ordering and added
    `prune`. The migration-head check and the weekly `upstream-drift` workflow are the guards.
-3. **Against `DeltaChannel`, we roughly tie on disk.** On a 400-step `DeltaChannel` graph this
-   saver uses ~0.95× upstream 3.2.0's disk (and ~0.83× at 10 MB). Against 3.3.0 only a 100-turn thread
-   was measured, at 1.16× ([against upstream 3.3.0](design/upstream-3-3-0.md)). The main gain on `DeltaChannel`
-   threads is that `prune` and deletion work.
+3. **Against `DeltaChannel`, we roughly tie on disk and are slower.** Against 3.3.0 this saver takes
+   1.17–1.19× the disk on a 100-turn `DeltaChannel` thread, 0.94× at 400 turns, 0.68× at 5,000 steps and 0.78× on a 10 MB one. A
+   `put` takes 1.1–1.8× the time, which is 0.3–1.6 ms ([results](design/results-1-7-0.md)). The main gain on
+   `DeltaChannel` threads is that `prune` and thinning work.
 4. **Memory in workers that hold many large threads.** The base cache bounds the bytes it accounts
    for, not the process's RSS; the allocator may keep freed buffers
    ([ADR-0011](adr/0011-allocator-settings.md), [ADR-0032](adr/0032-base-cache-default.md)). On 50

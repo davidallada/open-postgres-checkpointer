@@ -1,0 +1,29 @@
+server: PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit | default_toast_compression=pglz
+EMPTY upstream                 schema bytes after setup + VACUUM=131,072
+EMPTY upstream pipeline        schema bytes after setup + VACUUM=131,072
+
+## Growth to ~1 MB, one saver for every run
+conversation: 12 runs, 40 messages
+LARGE agent-plain-1MB-warm upstream  runs=12 total=    10,076,160 above-empty=     9,945,088 per-table={'checkpoint_migrations': 57344, 'checkpoints': 147456, 'checkpoint_blobs': 9199616, 'checkpoint_writes': 671744} aput p50/p95=17.11/36.01ms get p50/p95=8.31/11.96ms client cpu/run p50/p95=16.92/38.64ms rss growth=22.8MB seed=1s roundtrip=ok
+LARGE agent-delta-1MB-warm upstream  runs=12 total=     1,007,616 above-empty=       876,544 per-table={'checkpoint_migrations': 57344, 'checkpoints': 163840, 'checkpoint_blobs': 114688, 'checkpoint_writes': 671744} aput p50/p95=2.64/7.60ms get p50/p95=0.75/0.92ms client cpu/run p50/p95=11.85/16.75ms rss growth=8.0MB seed=0s roundtrip=ok
+LARGE agent-plain-1MB-warm upstream pipeline runs=12 total=     9,986,048 above-empty=     9,854,976 per-table={'checkpoint_migrations': 57344, 'checkpoints': 131072, 'checkpoint_blobs': 9158656, 'checkpoint_writes': 638976} aput p50/p95=17.05/48.45ms get p50/p95=8.16/12.18ms client cpu/run p50/p95=14.78/25.73ms rss growth=15.4MB seed=1s roundtrip=ok
+LARGE agent-delta-1MB-warm upstream pipeline runs=12 total=       933,888 above-empty=       802,816 per-table={'checkpoint_migrations': 57344, 'checkpoints': 139264, 'checkpoint_blobs': 98304, 'checkpoint_writes': 638976} aput p50/p95=2.83/14.21ms get p50/p95=0.51/0.72ms client cpu/run p50/p95=10.18/15.83ms rss growth=6.1MB seed=0s roundtrip=ok
+
+## Growth to ~3 MB, one saver for every run
+conversation: 23 runs, 104 messages
+LARGE agent-plain-3MB-warm upstream  runs=23 total=    68,534,272 above-empty=    68,403,200 per-table={'checkpoint_migrations': 57344, 'checkpoints': 245760, 'checkpoint_blobs': 66617344, 'checkpoint_writes': 1613824} aput p50/p95=30.31/158.80ms get p50/p95=22.65/36.26ms client cpu/run p50/p95=35.96/145.00ms rss growth=78.4MB seed=8s roundtrip=ok
+LARGE agent-delta-3MB-warm upstream  runs=23 total=     3,317,760 above-empty=     3,186,688 per-table={'checkpoint_migrations': 57344, 'checkpoints': 253952, 'checkpoint_blobs': 1409024, 'checkpoint_writes': 1597440} aput p50/p95=2.87/6.72ms get p50/p95=0.56/0.71ms client cpu/run p50/p95=16.67/24.88ms rss growth=33.2MB seed=1s roundtrip=ok
+LARGE agent-plain-3MB-warm upstream pipeline runs=23 total=    68,435,968 above-empty=    68,304,896 per-table={'checkpoint_migrations': 57344, 'checkpoints': 221184, 'checkpoint_blobs': 66584576, 'checkpoint_writes': 1572864} aput p50/p95=34.57/99.78ms get p50/p95=20.08/28.70ms client cpu/run p50/p95=25.63/54.09ms rss growth=37.8MB seed=6s roundtrip=ok
+LARGE agent-delta-3MB-warm upstream pipeline runs=23 total=     3,252,224 above-empty=     3,121,152 per-table={'checkpoint_migrations': 57344, 'checkpoints': 221184, 'checkpoint_blobs': 1400832, 'checkpoint_writes': 1572864} aput p50/p95=3.48/26.62ms get p50/p95=0.55/0.70ms client cpu/run p50/p95=15.92/36.75ms rss growth=29.9MB seed=2s roundtrip=ok
+
+## Growth to ~10 MB, one saver for every run
+conversation: 88 runs, 326 messages
+LARGE agent-plain-10MB-warm upstream  runs=88 total=   859,684,864 above-empty=   859,553,792 per-table={'checkpoint_migrations': 57344, 'checkpoints': 606208, 'checkpoint_blobs': 852664320, 'checkpoint_writes': 6356992} aput p50/p95=92.24/390.88ms get p50/p95=56.66/59.63ms client cpu/run p50/p95=83.92/286.15ms rss growth=334.8MB seed=70s roundtrip=ok
+LARGE agent-delta-10MB-warm upstream  runs=88 total=    19,316,736 above-empty=    19,185,664 per-table={'checkpoint_migrations': 57344, 'checkpoints': 614400, 'checkpoint_blobs': 12304384, 'checkpoint_writes': 6340608} aput p50/p95=1.94/5.65ms get p50/p95=0.62/0.80ms client cpu/run p50/p95=19.69/33.84ms rss growth=268.7MB seed=4s roundtrip=ok
+LARGE agent-plain-10MB-warm upstream pipeline runs=88 total=   859,611,136 above-empty=   859,480,064 per-table={'checkpoint_migrations': 57344, 'checkpoints': 573440, 'checkpoint_blobs': 852680704, 'checkpoint_writes': 6299648} aput p50/p95=87.33/275.48ms get p50/p95=56.47/62.22ms client cpu/run p50/p95=34.24/98.05ms rss growth=193.5MB seed=50s roundtrip=ok
+LARGE agent-delta-10MB-warm upstream pipeline runs=88 total=    19,234,816 above-empty=    19,103,744 per-table={'checkpoint_migrations': 57344, 'checkpoints': 589824, 'checkpoint_blobs': 12288000, 'checkpoint_writes': 6299648} aput p50/p95=2.36/9.81ms get p50/p95=0.39/0.42ms client cpu/run p50/p95=19.33/31.97ms rss growth=203.7MB seed=4s roundtrip=ok
+
+## Memory bound — 50 threads of ~1 MB in interleaved rounds, one saver
+MEM upstream     K=50 rss growth=65.9MB aput p50/p95=12.38/29.76ms roundtrip=ok(50 threads)
+
+wall: 227s

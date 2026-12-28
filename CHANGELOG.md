@@ -8,15 +8,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `saver.on_connection(conn)` lends the async saver a connection you hold, for as long as a block lasts. In a
-  transaction of yours, `adelete_thread`, `acopy_thread`, `ext.afork_thread` and saves commit or roll back with your own
-  rows. Such a saver shares the first one's threads and base cache, so one for each run or request costs next to nothing
-  ([ADR-0102](docs/adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
 - `schema="tenant_a"` on both savers, `rehydrate`, `compact` and `calibrate`, and `--schema` on the `opc` commands, name
   the schema the tables are in. Async savers for several schemas can share one pool, also behind PgBouncer in transaction
   mode, where a `search_path` does not hold
   ([langgraph#7345](https://github.com/langchain-ai/langgraph/issues/7345)). `setup()` creates the schema if it is
   missing. Without the setting nothing changes ([ADR-0105](docs/adr/0105-schema-setting.md)).
+
+## [1.7.0] - 2026-12-28
+
+### Added
+
+- `saver.on_connection(conn)` lends the async saver a connection you hold, for as long as a block lasts. In a
+  transaction of yours, `adelete_thread`, `acopy_thread`, `ext.afork_thread` and saves commit or roll back with your own
+  rows. Such a saver shares the first one's threads and base cache, so one for each run or request costs next to nothing
+  ([ADR-0102](docs/adr/0102-a-saver-on-a-connection-the-caller-holds.md)).
 
 ### Changed
 
@@ -26,8 +31,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   conversation starts no second thread and works as before. A serializer of your own can now be asked to load or save two
   values at the same time
   ([ADR-0101](docs/adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)).
-- The docs say that `langgraph-checkpoint-postgres` 3.2.1, not 3.3.0, was the first release whose async saver
-  holds no saver-wide lock on a pool. The known limits say which figures were measured against 3.2.0.
+- The README and the docs quote figures measured against `langgraph-checkpoint-postgres` 3.3.0, also where that saver is
+  faster ([results](docs/design/results-1-7-0.md)). They say that 3.2.1, not 3.3.0, was the first release whose async
+  saver holds no saver-wide lock on a pool.
 
 ### Security
 
@@ -1043,7 +1049,8 @@ Found by review before the first release; no published version had them.
   transaction that locks the thread's head row first and deletes in a snapshot taken after the
   lock, at one more round trip per thread.
 
-[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.2...v1.5.3
