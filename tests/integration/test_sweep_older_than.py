@@ -8,7 +8,9 @@ import json
 import logging
 import shlex
 import sys
+from dataclasses import replace
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -23,6 +25,7 @@ from open_postgres_checkpointer import (
 from open_postgres_checkpointer import cli as cli_module
 from open_postgres_checkpointer.ext import (
     AgeSweepReport,
+    age,
     aseed_thread_heads,
     asweep_older_than,
     sweep_older_than,
@@ -262,24 +265,116 @@ async def test_the_sync_twin_passes_every_argument_on(
     for thread in ("a", "b", "c", "d"):
         await _age(db, thread, [("", "03")])
 
-    def sweep() -> AgeSweepReport:
+    def sweep() -> list[AgeSweepReport]:
         with OpenPostgresCheckpointer.from_conn_string(db) as saver:
-            return sweep_older_than(
-                saver,
-                _MONTH,
-                keep_last=2,
-                filter={"tenant": "y"},
-                max_threads=1,
-                after_thread="a",
-            )
+            return [
+                sweep_older_than(
+                    saver,
+                    _MONTH,
+                    keep_last=2,
+                    filter={"tenant": "y"},
+                    max_threads=1,
+                    after_thread="a",
+                    dry_run=dry_run,
+                )
+                for dry_run in (True, False)
+            ]
 
-    assert await asyncio.to_thread(sweep) == AgeSweepReport(
+    planned, report = await asyncio.to_thread(sweep)
+
+    assert report == AgeSweepReport(
         threads=1, deleted=1, failed=0, more=True, last_thread_id="c"
     )
+    assert planned == report
     assert await root_ids(db, "c") == ["02", "03"]
 
 
 # ── opc prune ───────────────────────────────────────────────────────────────────────
+
+
+async def _prune(uri: str, **options: Any) -> cli_module._PruneSummary:
+    """``opc prune --older-than 30d`` in this process, so that a test can shrink its batches."""
+    defaults: dict[str, Any] = {
+        "keep_last": 1,
+        "thread_ids": None,
+        "metadata_filter": None,
+        "max_threads": None,
+        "after_thread": None,
+        "dry_run": False,
+        "conn_kwargs": None,
+    }
+    return await cli_module._prune(uri, older_than=_MONTH, **{**defaults, **options})
+
+
+async def test_opc_prune_run_again_with_a_small_limit_reaches_every_thread(
+    ours: AsyncOpenPostgresCheckpointer, db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scheduled job starts at the first thread each time. Threads pruned before, one with
+    nothing old and one that fails on every run come first, and none uses up the limit."""
+    old = [f"t{i}" for i in range(7)]
+    await _daily(ours, db, "bad", *old)
+    await _break_ts(db, "bad")
+    await put_checkpoint(ours, config("a-young"), "01")
+    monkeypatch.setattr(cli_module, "DEFAULT_SWEEP_BATCH_SIZE", 3)
+
+    runs: list[cli_module._PruneSummary] = []
+    while not runs or runs[-1].more:
+        planned = await _prune(db, max_threads=2, dry_run=True)
+        runs.append(await _prune(db, max_threads=2))
+        assert planned == replace(runs[-1], dry_run=True)
+        assert len(runs) <= 4
+
+    assert [(r.deleted, r.last_thread_id) for r in runs] == [
+        (4, "t1"),
+        (4, "t3"),
+        (4, "t5"),
+        (2, "t6"),
+    ]
+    assert {r.failed for r in runs} == {1}
+    assert [await root_ids(db, t) for t in old] == [["03"]] * 7
+
+
+async def test_opc_prune_goes_on_from_its_cursor_without_skipping_a_thread(
+    ours: AsyncOpenPostgresCheckpointer, db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The limit is reached in the middle of a batch, at its end and at the last thread."""
+    threads = ["", "a", "b", "c", "d"]
+    await _daily(ours, db, *threads)
+    monkeypatch.setattr(cli_module, "DEFAULT_SWEEP_BATCH_SIZE", 3)
+
+    after: str | None = None
+    for thread in threads:
+        run = await _prune(db, max_threads=1, after_thread=after)
+        after = run.last_thread_id
+        assert (after, run.threads, run.deleted) == (thread, 1, 2)
+        assert run.more == (thread != "d")
+
+    assert [await root_ids(db, t) for t in threads] == [["03"]] * 5
+
+
+async def test_opc_prune_picks_its_threads_a_batch_at_a_time_also_with_a_limit(
+    ours: AsyncOpenPostgresCheckpointer, db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _daily(ours, db, *"abcdef")
+    await _prune(db, max_threads=5)
+    asked: list[int] = []
+    pick = age.pick_page
+
+    async def counted(
+        saver: AsyncOpenPostgresCheckpointer,
+        metadata_filter: dict[str, Any] | None,
+        max_threads: int,
+        after_thread: str | None,
+    ) -> tuple[list[str], bool]:
+        asked.append(max_threads)
+        return await pick(saver, metadata_filter, max_threads, after_thread)
+
+    monkeypatch.setattr(age, "pick_page", counted)
+
+    run = await _prune(db, max_threads=1)
+
+    assert (run.threads, run.deleted, run.more) == (6, 2, False)
+    assert asked == [cli_module.DEFAULT_SWEEP_BATCH_SIZE]
 
 
 async def test_opc_prune_goes_on_from_its_hint_also_past_an_empty_thread_id(
@@ -305,6 +400,7 @@ async def test_opc_prune_goes_on_from_its_hint_also_past_an_empty_thread_id(
         "more": True,
         "batches": 1,
         "last_thread_id": "-it's 1",
+        "dry_run": False,
     }
     assert await root_ids(db, "t2") == ["01", "02", "03"]
 
@@ -316,16 +412,7 @@ async def test_opc_prune_reports_a_failed_thread_and_exits_0(
     await _break_ts(db, "bad")
     monkeypatch.setattr(cli_module, "DEFAULT_SWEEP_BATCH_SIZE", 2)
 
-    summary = await cli_module._prune(
-        db,
-        older_than=_MONTH,
-        keep_last=2,
-        thread_ids=None,
-        metadata_filter=None,
-        max_threads=3,
-        after_thread=None,
-        conn_kwargs=None,
-    )
+    summary = await _prune(db, keep_last=2, max_threads=2)
     assert (summary.threads, summary.deleted, summary.failed) == (2, 2, 1)
     assert (summary.batches, summary.more, summary.last_thread_id) == (2, True, "c")
 
@@ -353,6 +440,7 @@ async def test_opc_prune_takes_a_filter_or_named_threads(
         "more": False,
         "batches": 1,
         "last_thread_id": "absent",
+        "dry_run": False,
     }
     left = [len(await root_ids(db, t)) for t in ("a", "b", "c", "d")]
     assert left == [3, 3, 1, 3]

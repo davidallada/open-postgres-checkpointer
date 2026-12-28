@@ -18,7 +18,7 @@ from open_postgres_checkpointer.ext._arguments import (
     distinct,
     non_negative,
 )
-from open_postgres_checkpointer.ext.retention import pick_threads, prune_each
+from open_postgres_checkpointer.ext.retention import pick_threads, prune_each, retain
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -35,7 +35,7 @@ _log = logging.getLogger(__name__)
 @dataclass(frozen=True, slots=True)
 class AgeSweepReport:
     """What one [`asweep_older_than`][open_postgres_checkpointer.ext.asweep_older_than] call
-    did."""
+    did, or with `dry_run=True` would do."""
 
     threads: int
     """Threads pruned, also those that had nothing to delete."""
@@ -145,17 +145,33 @@ async def aprune_older_than(
     at_least_one("keep_last", keep_last)
     deleted = 0
     for thread_id in unique:
-        rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
-            _ext_sql.OLD_CHECKPOINTS_SQL, {"thread_id": thread_id, "age": age}
-        )
-        if not rows:
-            continue
-        old = {(r["checkpoint_ns"], r["checkpoint_id"]) for r in rows}
-        saver._shared_cache.drop_threads({thread_id})  # pyright: ignore[reportPrivateUsage]
-        deleted += await saver._retain(  # pyright: ignore[reportPrivateUsage]
-            thread_id, partial(_keep, old=old, keep_last=keep_last)
+        deleted += await _prune_thread(
+            saver, thread_id, age, keep_last=keep_last, dry_run=False
         )
     return deleted
+
+
+async def _prune_thread(
+    saver: AsyncOpenPostgresCheckpointer,
+    thread_id: str,
+    age: timedelta,
+    *,
+    keep_last: int,
+    dry_run: bool,
+) -> int:
+    """`aprune_older_than` for one thread or, with ``dry_run``, only its count."""
+    rows = await saver._fetch(  # pyright: ignore[reportPrivateUsage]
+        _ext_sql.OLD_CHECKPOINTS_SQL, {"thread_id": thread_id, "age": age}
+    )
+    if not rows:
+        return 0
+    old = {(r["checkpoint_ns"], r["checkpoint_id"]) for r in rows}
+    return await retain(
+        saver,
+        thread_id,
+        partial(_keep, old=old, keep_last=keep_last),
+        dry_run=dry_run,
+    )
 
 
 def prune_older_than(
@@ -175,27 +191,47 @@ async def sweep_threads(
     age: timedelta,
     *,
     keep_last: int,
+    dry_run: bool,
 ) -> AgeSweepReport:
-    """`aprune_older_than` for each of ``thread_ids``, counting one that fails and going on."""
-    deleted = 0
-
-    async def prune(thread_id: str) -> None:
-        nonlocal deleted
-        deleted += await aprune_older_than(saver, [thread_id], age, keep_last=keep_last)
-
+    """`aprune_older_than` for each of ``thread_ids``, counting one that fails and going on.
+    The caller checks ``age`` and ``keep_last``."""
     pruned = await prune_each(
         thread_ids,
-        prune,
+        lambda thread_id: _prune_thread(
+            saver, thread_id, age, keep_last=keep_last, dry_run=dry_run
+        ),
         lambda thread_id, e: _log.warning(
-            "thread %r was not pruned by age: %s", thread_id, e
+            "thread %r %s pruned by age: %s",
+            thread_id,
+            "would not be" if dry_run else "was not",
+            e,
         ),
     )
     return AgeSweepReport(
         threads=len(pruned),
-        deleted=deleted,
+        deleted=sum(pruned.values()),
         failed=len(thread_ids) - len(pruned),
         more=False,
         last_thread_id=thread_ids[-1] if thread_ids else None,
+    )
+
+
+async def pick_page(
+    saver: AsyncOpenPostgresCheckpointer,
+    filter: dict[str, Any] | None,  # noqa: A002 -- alist's name
+    max_threads: int,
+    after_thread: str | None,
+) -> tuple[list[str], bool]:
+    """The first ``max_threads`` threads to visit after ``after_thread``, and whether more
+    follow."""
+    return await pick_threads(
+        saver,
+        _ext_sql.AGE_SWEEP_THREADS_SQL,
+        {
+            "after_thread": after_thread,
+            "filter": Jsonb(filter or {}),  # every metadata object contains {}
+        },
+        max_threads,
     )
 
 
@@ -207,6 +243,7 @@ async def asweep_older_than(
     filter: dict[str, Any] | None = None,  # noqa: A002 -- alist's name
     max_threads: int = 100,
     after_thread: str | None = None,
+    dry_run: bool = False,
 ) -> AgeSweepReport:
     """Delete the checkpoints older than `age` of every thread, idle or in use, as
     [`aprune_older_than`][open_postgres_checkpointer.ext.aprune_older_than] does for the threads
@@ -231,6 +268,12 @@ async def asweep_older_than(
         report = await asweep_older_than(saver, age, after_thread=report.last_thread_id)
     ```
 
+    With `dry_run=True` the call changes nothing and locks no row, and reports what it would
+    delete at that moment. It takes the same steps up to the delete, so a thread that cannot be
+    read is counted in `failed` as well. It does not see what only the delete runs into: another
+    transaction on the thread, a foreign key of a table of your own, a timeout, or a damaged
+    value that nothing before the delete reads.
+
     Not visited: a thread `langgraph-checkpoint-postgres` created after `setup()` ran and this
     saver never wrote to, until `aseed_thread_heads` has run; and a thread with no root
     checkpoint.
@@ -243,22 +286,17 @@ async def asweep_older_than(
             as `alist_threads` matches.
         max_threads: Most threads to visit in this call.
         after_thread: Start after this thread: the last call's `last_thread_id`.
+        dry_run: Report what the call would delete, and delete nothing.
 
     Raises:
         ValueError: `age` is negative, or `keep_last` or `max_threads` is below 1.
     """
     non_negative("age", age)
     at_least_one("keep_last", keep_last)
-    picked, more = await pick_threads(
-        saver,
-        _ext_sql.AGE_SWEEP_THREADS_SQL,
-        {
-            "after_thread": after_thread,
-            "filter": Jsonb(filter or {}),  # every metadata object contains {}
-        },
-        max_threads,
+    picked, more = await pick_page(saver, filter, max_threads, after_thread)
+    report = await sweep_threads(
+        saver, picked, age, keep_last=keep_last, dry_run=dry_run
     )
-    report = await sweep_threads(saver, picked, age, keep_last=keep_last)
     return replace(report, more=more)
 
 
@@ -270,6 +308,7 @@ def sweep_older_than(
     filter: dict[str, Any] | None = None,  # noqa: A002 -- list's name
     max_threads: int = 100,
     after_thread: str | None = None,
+    dry_run: bool = False,
 ) -> AgeSweepReport:
     """[`asweep_older_than`][open_postgres_checkpointer.ext.asweep_older_than] for the sync saver."""
     return run_twin(
@@ -280,4 +319,5 @@ def sweep_older_than(
         filter=filter,
         max_threads=max_threads,
         after_thread=after_thread,
+        dry_run=dry_run,
     )

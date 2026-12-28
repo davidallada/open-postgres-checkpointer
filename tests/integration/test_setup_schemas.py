@@ -603,12 +603,12 @@ async def _assert_repaired(fresh_db: str, app_uri: str, path_uri: str) -> None:
     """The patched thread reads, takes a patch more, and ``setup()`` has nothing to refuse."""
     assert await _tables(fresh_db) == {"public": _ALL}
     async with AsyncOpenPostgresCheckpointer.from_conn_string(path_uri) as saver:
+        await saver.setup()
         assert await all_read_back(saver, "ours") == 4
         last = await saver.aget_tuple(config("ours"))
         assert last is not None
         await put_step(saver, last.config, 5, step_value(5))
         assert saver.stats().patch_writes == 1
-        await saver.setup()
         assert await all_read_back(saver, "ours") == 5
         assert (await aget_status(saver)).failures == ()
     assert await _tables(fresh_db) == {"public": _ALL}
@@ -643,6 +643,7 @@ async def _second_start_of_1_4_0(app_uri: str, *, goes_on_at: str) -> None:
     there. It served a new thread, and one whose history had disappeared."""
     await _migrate_to(app_uri, _migrations.HEAD + 1, 0)
     async with AsyncOpenPostgresCheckpointer.from_conn_string(app_uri) as served:
+        served._codec_state.migrations_checked = True  # its setup() returned
         assert await served.aget_tuple(config("t")) is None
         await put_values(served, "t", goes_on_at, {"m": ["hello again"]})
         await grow(served, "since", 3)

@@ -74,7 +74,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0016](0016-no-run-id-index.md) | No index on the run id | Accepted |
 | [0017](0017-fence-scope.md) | Fence scope and what the loser sees | Accepted (amended by [ADR-0074](0074-fence-by-what-the-run-saw.md)) |
 | [0018](0018-fence-token.md) | The fence token | Accepted |
-| [0019](0019-expiry-model.md) | Expiry by inactivity on the database clock | Accepted |
+| [0019](0019-expiry-model.md) | Expiry by inactivity on the database clock | Accepted (amended by [ADR-0106](0106-a-thread-with-its-own-expiry-period.md)) |
 | [0020](0020-head-rows-for-upstream-threads.md) | Head rows for threads only upstream wrote | Accepted |
 | [0021](0021-rehydrate-keeps-head-rows.md) | `rehydrate` leaves head rows in place | Accepted |
 | [0022](0022-head-rows-every-mode.md) | Head rows are written in every mode | Accepted |
@@ -106,7 +106,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0048](0048-k32-concurrency-bar.md) | The K=32 concurrency bar compares with upstream | Accepted |
 | [0049](0049-small-pending-writes-on-the-event-loop.md) | Small pending writes serialize and compress on the event loop | Accepted |
 | [0050](0050-in-place-compaction.md) | In-place compaction of existing upstream history (`opc compact`) | Accepted (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
-| [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Accepted |
+| [0051](0051-retention-by-metadata-and-thinning.md) | Retention by metadata filter, and thinning idle threads | Accepted (amended by [ADR-0106](0106-a-thread-with-its-own-expiry-period.md)) |
 | [0052](0052-streamed-export-bundle.md) | A streamed export bundle (format version 2) | Accepted |
 | [0053](0053-full-copy-compression-level.md) | The zstd level of full copies is a `PatchConfig` field | Accepted |
 | [0054](0054-fork-without-history.md) | A fork without history keeps what `aprune` keeps | Accepted |
@@ -114,7 +114,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0056](0056-verify-stored-values.md) | A read-only check of every stored value (`opc verify`) | Accepted |
 | [0057](0057-database-status.md) | A read-only database status, and what makes it fail | Accepted |
 | [0058](0058-thread-usage.md) | Rows and stored bytes per thread and channel | Accepted |
-| [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Accepted |
+| [0059](0059-destructive-commands.md) | How the commands that delete are confirmed | Accepted (superseded in part by [ADR-0104](0104-dry-run-for-thin-and-prune.md)) |
 | [0060](0060-interrupt-inbox.md) | Interrupted threads and thread statuses follow LangGraph's task rule | Accepted |
 | [0061](0061-checkpoint-timeline.md) | Listing a thread's checkpoints without their values | Accepted |
 | [0062](0062-rewind-thread.md) | Rewind a thread in place by deleting what came after | Accepted |
@@ -124,7 +124,7 @@ record three earlier decisions that had no number. The design and its current st
 | [0066](0066-seed-thread-heads.md) | A command seeds head rows for threads upstream created after `setup()` | Accepted |
 | [0068](0068-prune-by-age.md) | Deleting checkpoints by age | Accepted |
 | [0069](0069-branch-configs-carry-the-token.md) | The configs of `aget_branches` carry the fence token | Accepted |
-| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Accepted (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md)) |
+| [0070](0070-sweep-by-age.md) | A sweep that deletes old checkpoints of every thread | Accepted (amended by [ADR-0079](0079-thinning-goes-on-after-a-timeout.md), superseded in part by [ADR-0104](0104-dry-run-for-thin-and-prune.md)) |
 | [0071](0071-thread-digest.md) | A digest of a thread's content (`opc digest`) | Accepted |
 | [0072](0072-steps-without-state.md) | What each node wrote, step by step, without the state | Accepted |
 | [0073](0073-delete-threads-by-metadata.md) | Delete every thread with a checkpoint whose metadata matches | Accepted (amended by [ADR-0087](0087-bulk-commands-go-on-past-a-thread.md)) |
@@ -157,3 +157,5 @@ record three earlier decisions that had no number. The design and its current st
 | [0101](0101-large-conversations-have-a-codec-thread-of-their-own.md) | Large conversations have a codec thread of their own | Accepted |
 | [0102](0102-a-saver-on-a-connection-the-caller-holds.md) | A saver on a connection the caller holds | Accepted |
 | [0103](0103-print-the-setup-sql.md) | A command prints the SQL that `setup()` runs | Accepted |
+| [0104](0104-dry-run-for-thin-and-prune.md) | A dry run for thinning and pruning by age, and a limit that reaches every thread | Accepted |
+| [0106](0106-a-thread-with-its-own-expiry-period.md) | A thread can have an expiry period of its own | Accepted |

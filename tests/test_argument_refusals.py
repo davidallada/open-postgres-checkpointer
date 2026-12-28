@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 
 from open_postgres_checkpointer import OpenPostgresCheckpointer
-from open_postgres_checkpointer.ext import aseed_thread_heads
+from open_postgres_checkpointer.ext import aseed_thread_heads, aset_expiry
 
 from .conftest import OpenPool, stub_saver
 
@@ -69,3 +69,11 @@ async def test_seeding_heads_refuses_max_threads_below_one(max_threads: int) -> 
     async with stub_saver() as saver:
         with pytest.raises(ValueError, match="max_threads must be at least 1"):
             await aseed_thread_heads(saver, max_threads=max_threads)
+
+
+async def test_setting_an_expiry_refuses_a_str_or_a_negative_period() -> None:
+    async with stub_saver() as saver:
+        with pytest.raises(TypeError, match="not a str"):
+            await aset_expiry(saver, "t", None)
+        with pytest.raises(ValueError, match="idle_for must be non-negative"):
+            await aset_expiry(saver, ["t"], timedelta(seconds=-1))

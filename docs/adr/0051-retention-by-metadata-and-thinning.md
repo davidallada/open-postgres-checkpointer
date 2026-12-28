@@ -1,6 +1,7 @@
 # ADR-0051 — Retention by metadata filter, and thinning idle threads
 
-- **Status:** Accepted
+- **Status:** Accepted (one point later amended: a column holds a thread's own period, by
+  [ADR-0106](0106-a-thread-with-its-own-expiry-period.md))
 - **Date:** 2026-12-21
 - **Supersedes:** _none_ (extends [ADR-0019](0019-expiry-model.md))
 - **Authors:** project maintainers

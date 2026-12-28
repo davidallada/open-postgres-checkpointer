@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, LiteralString
 
 import pytest
@@ -27,6 +28,7 @@ from psycopg_pool import AsyncConnectionPool
 from open_postgres_checkpointer import _migrations
 from open_postgres_checkpointer._errors import MigrationError
 from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
+from open_postgres_checkpointer.ext import aset_expiry
 
 from ._lifecycle import (
     INSERT_BLOB,
@@ -40,7 +42,10 @@ from ._lifecycle import (
     login_role,
     opc_ledger,
     partition,
+    put_step,
+    read_config,
     schema_of,
+    step_value,
     wait_for_lock,
 )
 from .conftest import _new_database
@@ -753,6 +758,63 @@ async def test_setup_completes_after_one_stopped_before_a_version_was_recorded(
         await saver.aput(T_CONFIG, empty_checkpoint(), {}, {})
 
     assert await opc_ledger(fresh_db) == list(range(_migrations.OPC_HEAD + 1))
+
+
+def _at_version_9(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Until undone, this saver knows its migrations as the releases before version 10 did."""
+    monkeypatch.setattr(_migrations, "OPC_MIGRATIONS", _migrations.OPC_MIGRATIONS[:10])
+    monkeypatch.setattr(_migrations, "OPC_HEAD", 9)
+
+
+_HEAD_TABLE: LiteralString = """SELECT pg_relation_filenode('opc_thread_head'),
+    array_agg((thread_id, head_id, seq, touched_at, claim_id, claim_seq)::text)
+    FROM opc_thread_head"""
+
+
+async def test_setup_adds_the_expiry_period_to_a_version_9_database_in_place(
+    fresh_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The table is not rewritten, so the change takes as long with a million threads."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(fresh_db) as saver:
+        with monkeypatch.context() as earlier:
+            _at_version_9(earlier)
+            await saver.setup()
+            await grow(saver, "t", 3)
+        assert await opc_ledger(fresh_db) == list(range(10))
+        before = await fetch(fresh_db, _HEAD_TABLE)
+
+        await saver.setup()
+
+        assert await fetch(fresh_db, _HEAD_TABLE) == before
+        assert await aset_expiry(saver, ["t"], timedelta.max) == ["t"]
+        assert await all_read_back(saver, "t") == 3
+
+
+async def test_periods_outlast_going_back_to_version_9_as_documented(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """docs/rollback.md: once version 10 is taken out of the ledger, an earlier release works
+    on the database, and the next upgrade finds the periods."""
+    connect = AsyncOpenPostgresCheckpointer.from_conn_string
+    async with connect(db) as saver:
+        await grow(saver, "t", 3)
+        await aset_expiry(saver, ["t"], timedelta.max)
+    with monkeypatch.context() as earlier:
+        _at_version_9(earlier)
+        async with connect(db) as saver:
+            with pytest.raises(MigrationError, match="Upgrade before using it here"):
+                await saver.setup()
+            await execute(db, "DELETE FROM opc_migrations WHERE v = 10")
+            await saver.setup()
+            await put_step(saver, await read_config(saver, "t"), 4, step_value(4))
+
+    async with connect(db) as saver:
+        await saver.setup()
+
+        assert await all_read_back(saver, "t") == 4
+        assert await fetch(db, "SELECT idle_for FROM opc_thread_head") == [
+            (timedelta.max,)
+        ]
 
 
 async def test_first_operation_refuses_a_database_never_set_up(fresh_db: str) -> None:

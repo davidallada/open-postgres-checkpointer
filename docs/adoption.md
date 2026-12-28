@@ -575,8 +575,8 @@ such check, and hangs under gevent on those later releases. A few partial patche
 
   **A period per tenant.** Pass `filter` to sweep only threads whose latest root checkpoint's
   metadata contains it, as `alist_threads` matches. The key must be in config `metadata` on every
-  run. A sweep without `filter` takes every idle thread, so once one tenant needs a longer period,
-  filter every sweep:
+  run. A sweep without `filter` takes the idle threads of every tenant, so once one tenant needs a
+  longer period, filter every sweep:
 
   ```python
   from datetime import timedelta
@@ -585,6 +585,37 @@ such check, and hangs under gevent on those later releases. A few partial patche
       while (await saver.asweep_expired(idle_for, filter={"plan": plan})).more:
           pass
   ```
+
+  **A period for one thread.** `ext.aset_expiry(saver, thread_ids, idle_for)` (or `set_expiry` for the
+  sync saver) gives threads a period of their own. Every sweep, with or without `filter`, and
+  `ext.aarchive_expired` then go by that one instead of the one they are called with, whether it is
+  shorter or longer. `timedelta.max` keeps a thread for good, and `None` takes its period away:
+
+  ```python
+  from datetime import timedelta
+
+  from open_postgres_checkpointer.ext import aset_expiry
+
+  await graph.ainvoke(inputs, {"configurable": {"thread_id": thread_id}})
+  await aset_expiry(saver, [thread_id], timedelta.max)  # after its first run
+  ```
+
+  It returns the threads it reached. One without a row in `opc_thread_head` cannot have a period: it was
+  not saved yet or was deleted, or `langgraph-checkpoint-postgres` created it after `setup()`
+  (`opc seed-heads` gives it a row). Setting a period does not count as activity, and does not disturb
+  a run. A copy, a fork or an import starts without one. A thread that upstream's `delete_thread` deleted
+  and a run starts again under the same ID still has the old one, since that delete leaves the row. Thinning and pruning go on as before, also on a
+  thread that is kept for good. To see which threads have a period:
+
+  ```sql
+  SELECT thread_id, idle_for FROM opc_thread_head WHERE idle_for IS NOT NULL;
+  ```
+
+  To delete only threads with a period of their own, sweep with `asweep_expired(timedelta.max)`. During
+  a rolling deploy, set the first period once every process runs the new release: an earlier one that is
+  still running does not know the periods, neither when it sweeps nor when it copies or imports onto a row
+  that upstream's `delete_thread` left
+  ([ADR-0106](adr/0106-a-thread-with-its-own-expiry-period.md)).
 - **Retention.** `aprune(thread_ids)` keeps the latest checkpoint per namespace, as upstream's
   does, and works on `DeltaChannel` threads; `keep_last=N` keeps the latest `N` and each run's
   latest instead. `adelete_for_runs(run_ids)` deletes the checkpoints of given runs, and
@@ -617,6 +648,10 @@ such check, and hangs under gevent on those later releases. A few partial patche
   is also logged ([ADR-0070](adr/0070-sweep-by-age.md),
   [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)).
 
+  With `dry_run=True` the call reports the same numbers, deletes nothing and locks no row. It goes on
+  from the same cursor, so the loop above works for it too. It does not see what only a delete runs
+  into, such as a foreign key of a table of your own ([ADR-0104](adr/0104-dry-run-for-thin-and-prune.md)).
+
   The age is counted from the time the client stored in the checkpoint: one whose client clock ran
   behind is deleted early by as much, and a copied thread keeps the original times.
 
@@ -642,6 +677,9 @@ such check, and hangs under gevent on those later releases. A few partial patche
           saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
       )
   ```
+
+  `report.deleted` is how many checkpoints the call deleted. `dry_run=True` works as in
+  `asweep_older_than`.
 - **Forking.** `ext.afork_thread(saver, source, target, checkpoint_id=...)` starts a new thread from a
   checkpoint. If an interrupt at that checkpoint was already answered, the fork holds the old answer,
   and `Command(resume=...)` returns it. To be asked again, first run the fork from that checkpoint:
@@ -909,7 +947,8 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   drained or `--max-threads` is reached (`--batch-size`, `--max-threads`, `--dry-run`, `--json`,
   `--prepare-threshold {N|none}`). Accepts durations like `30d`, `12h`, `45m`, `90s`, `1d12h`,
   or positive integer seconds. `m` is minutes and there is no unit for months, so an uppercase
-  `M` is refused: write six months as `180d`. `--filter '{"tenant": "a"}'` sweeps only threads
+  `M` is refused: write six months as `180d`. A thread with a period of its own
+  (`ext.aset_expiry`) goes by that one, also in `opc archive`. `--filter '{"tenant": "a"}'` sweeps only threads
   whose latest root checkpoint's metadata contains the object. `{}`, a second `--filter`
   and a key given twice are refused: put every key in one object. So are `NaN`, `Infinity` and more
   than 100 levels of nesting, for every command that takes `--filter`.
@@ -918,10 +957,11 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   `--prepare-threshold {N|none}`).
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
-  `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
-- `opc prune --older-than DURATION [CONNINFO]` — loops `ext.asweep_older_than` over every thread, idle
-  or in use, deleting the checkpoints older than that (`--keep-last`, `--filter` or `--thread-id`,
-  `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
+  `--after-thread`, `--dry-run`, `--json`, `--prepare-threshold {N|none}`).
+- `opc prune --older-than DURATION [CONNINFO]` — goes through every thread, idle or in use, as
+  `ext.asweep_older_than` does, deleting the checkpoints older than that (`--keep-last`, `--filter` or
+  `--thread-id`, `--max-threads`, `--after-thread`, `--dry-run`, `--json`,
+  `--prepare-threshold {N|none}`).
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
   prints how many rows each thread has, deletes nothing and exits with code 2; with `--dry-run`
@@ -1091,7 +1131,7 @@ Preview what a schedule would delete without mutating anything using
 is omitted); `more=true` means additional idle threads remain beyond those.
 
 For a period per tenant or plan, run one job for each, every one with its own `--filter`: a sweep
-without it takes every idle thread.
+without it takes the idle threads of all of them.
 
 ```yaml
 command: ["opc", "sweep", "--older-than", "30d", "--filter", '{"plan": "free"}', "--json"]
@@ -1106,7 +1146,8 @@ threads in daily use, run this from the `CronJob` above:
 command: ["opc", "prune", "--older-than", "30d", "--json"]
 ```
 
-It deletes as soon as it runs. No thread is deleted whole: each keeps its latest `--keep-last`
+It deletes as soon as it runs. To see first how many checkpoints it would delete, add `--dry-run`: it goes
+through the same threads and deletes nothing. No thread is deleted whole: each keeps its latest `--keep-last`
 checkpoints (1 by default) and what the kept ones need. `--older-than` needs a unit: a plain number,
 which the other commands read as seconds, is refused. `--thread-id` prunes only the threads you name.
 
@@ -1117,8 +1158,14 @@ named on stderr with the reason. Any other error,
 such as a lost connection or a cancel with `pg_cancel_backend`, ends the run with exit code 1 and no
 summary. So does a `statement_timeout` on a server whose `lc_messages` is not English, since only the
 message tells it from a cancel. What the run had pruned stays pruned; running it again is safe and
-starts from the first thread. For the same reason, leave `--max-threads` out of a scheduled job: the
-last threads would never be reached.
+starts from the first thread.
+
+`--max-threads N` ends a run once it has deleted something from `N` threads. Threads with nothing to
+delete and threads that failed do not count, so a scheduled job with a limit passes the threads that
+earlier runs pruned and reaches the last ones, as long as it prunes threads faster than they get old
+checkpoints. The limit bounds from how many threads a run deletes, not how long it takes: each run reads
+the threads it passes again. To go on from where a run stopped instead, pass the `--after-thread`
+argument it prints (`last_thread_id` with `--json`).
 
 Pruning can delete the checkpoint whose metadata names a user, and deleting that account's threads by
 metadata then no longer finds the thread. "Closing an account" in
@@ -1132,7 +1179,8 @@ To thin idle threads on a schedule, use the `CronJob` above with this command:
 command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
 ```
 
-`opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
+`opc thin` deletes history as soon as it runs; with `--dry-run` it only counts what it would delete. It goes
+through the threads in `thread_id` order,
 100 to a batch, and tries each once. Threads whose prune failed, also by running into the server's
 `statement_timeout` or `lock_timeout`, are counted in `failed`, leave the exit code at 0, and are tried
 again by the next run. One that ran into a timeout, that a foreign key of a table of your own refers to,
@@ -1253,7 +1301,8 @@ opc export "$DB_URI" --thread-id t1 --output - | opc import "$DB_URI" --input - 
 - **The bundle** is format version 2 ([ADR-0052](adr/0052-streamed-export-bundle.md)): plain upstream
   rows as one zstd stream, written and read in memory that does not grow with the thread. `opc import`
   and `opc inspect` also read version 1 files, written by `ThreadExport.to_bytes()`, which they hold
-  in memory whole.
+  in memory whole. A bundle does not hold the thread's own expiry period: set it again after an import
+  with `ext.aset_expiry`.
 - **Export** writes to a temporary file beside `FILE` and renames it once the bundle is complete, so a
   failed export leaves nothing under that name. An existing file is replaced only with `--force`. The
   file is readable by its owner only (mode `0600`), since it holds the thread's messages in the clear.
@@ -1636,10 +1685,10 @@ What the saver stores beside upstream's rows:
 - **Tables.** `opc_blob_patch` names each patch's base, which is always a full copy, so a read
   applies at most one patch (index `opc_blob_patch_base`). `opc_patching_off` holds `rehydrate`'s
   switch. `opc_thread_head` and the sequence `opc_head_seq` hold each thread's head and
-  generation, for `ThreadConflictError` and expiry. The partial index
+  generation, for `ThreadConflictError` and expiry, and its own expiry period if it has one. The partial index
   `opc_checkpoints_root_latest` on `checkpoints` serves thread listing.
 - **Migration ledger.** Our tables come from our own migrations, recorded in `opc_migrations`
-  (version 9 in this release). Upstream's ledger, `checkpoint_migrations`, records only
+  (version 10 in this release). Upstream's ledger, `checkpoint_migrations`, records only
   upstream's migrations.
 
 **What a version promises.** From 1.0.0 on, the stored format (the type tags, the frames and
@@ -1671,7 +1720,8 @@ operation and raises `MigrationError` when either records a version newer than i
 earlier release refuses a database that a later release's `setup()` has migrated instead of
 writing into tables it does not know. It also raises when the database is behind, until
 `setup()` brings it to its head. A saver checks once, so a process already running when the
-ledger moves keeps running.
+ledger moves keeps running. To go back, see
+[Going back to an earlier release](rollback.md#going-back-to-an-earlier-release).
 
 **Mixed versions during a rolling deploy.** A release that adds a migration: run its `setup()`
 once, from one process, then replace the replicas; until a replica is replaced, a restart of it

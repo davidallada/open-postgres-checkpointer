@@ -186,6 +186,9 @@ ON CONFLICT (thread_id) DO NOTHING""",
     """ALTER TABLE opc_thread_head
     ADD COLUMN IF NOT EXISTS claim_id text,
     ADD COLUMN IF NOT EXISTS claim_seq bigint""",
+    # Version 10 (ADR-0106): how long the thread may be idle, where it has a period of its own;
+    # NULL is the sweep call's. No default, so no row is rewritten, and no index, as above.
+    "ALTER TABLE opc_thread_head ADD COLUMN IF NOT EXISTS idle_for interval",
 )
 #: The newest version of ours that this saver knows. A database whose ``opc_migrations``
 #: records a higher one is refused.
