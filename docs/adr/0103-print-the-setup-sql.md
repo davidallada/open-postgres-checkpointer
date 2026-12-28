@@ -36,9 +36,12 @@ apply the schema themselves. The statements were only in `_migrations.py`.
 
 ## Consequences
 
-- The script is safe to run blind on an empty database or upstream's. Elsewhere the reader of the
-  docs decides.
+- The script is safe to run blind on an empty database only. On any other, upstream's too, whoever
+  runs it has to rule out the cases in the docs first: an index that an interrupted run left invalid
+  stays so, and its version is recorded.
 - It has no lock timeout, so on a database in use it can hold others up.
+- It takes no migration lock, so two runs at once can leave such an index as well. A lock in the
+  script would not help: a session that waits for one holds up `CREATE INDEX CONCURRENTLY`.
 
 ## References
 

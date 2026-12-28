@@ -734,6 +734,7 @@ _SCRIPT_HEADER: Final = f"""\
 -- Run each statement on its own, not in a transaction block: CREATE INDEX CONCURRENTLY
 -- cannot run in one. Stop at the first error, or a failed version is recorded as applied:
 --     psql -X -v ON_ERROR_STOP=1 -f <this file>
+-- Run it alone, not beside setup() or a second copy of this script.
 -- The tables go to the first schema of the search_path. When to call setup() instead:
 -- https://davidallada.github.io/open-postgres-checkpointer/adoption/#applying-the-sql-yourself
 
@@ -746,8 +747,8 @@ def _ledger_row(ledger: str, version: int) -> str:
 
 def setup_script() -> str:
     """The statements :func:`migrate` sends an empty database, as a script for somebody to
-    run. Each version is followed by its ledger row. A blank line ends each statement, and
-    only that, so a tool can split the script there.
+    run. Each version is followed by its ledger row. A ``;`` before a blank line ends each
+    statement, and is nowhere else, so a tool can split the script there.
 
     Unlike :func:`migrate`, which reads the heads first, the script is run blind, so a
     ledger row that is there already must not fail.

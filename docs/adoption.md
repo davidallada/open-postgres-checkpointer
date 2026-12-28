@@ -150,14 +150,17 @@ psql -X -v ON_ERROR_STOP=1 -f checkpointer.sql "$DB_URI"
 
 Afterwards `setup()` finds nothing to do, also as a role that may not create anything; grant that role
 [what an application needs](#an-application-role-beside-the-owner). The script may be run again, and
-on a database that upstream's `setup()` made. Each run gives a head row to every thread that has
-none, as `opc seed-heads` does. Whatever runs the script has to:
+on a database that upstream's `setup()` made, if none of the cases below applies. Each run gives a
+head row to every thread that has none, as `opc seed-heads` does, and builds an index that you
+dropped once more. Whatever runs the script has to:
 
 - send one statement at a time, outside a transaction block, since `CREATE INDEX CONCURRENTLY` cannot
   run in one;
 - stop at the first error, or a version that failed is recorded as applied;
 - have the schema meant for the tables first in its `search_path`;
-- not run it while a `setup()` runs, ours or upstream's: the script does not take the migration lock.
+- run it alone, not beside a `setup()`, ours or upstream's, or a second copy of the script, as two
+  deploy jobs would. It does not take the migration lock, and two runs at once can leave an invalid
+  index whose version is recorded.
 
 With Alembic, leave its transaction and split the script after each statement, which is where a `;`
 is followed by a blank line:
@@ -184,12 +187,12 @@ The script checks nothing about the database. Call `setup()` instead when:
 - **Savers are using the database.** `setup()` waits at most a second for a table lock, then tries
   again. The script waits as long as the server lets it, and reads and writes queue behind it, also
   for a statement that changes nothing.
-- **A run stopped while building an index.** That leaves an invalid index, which `setup()` drops and
+- **A run stopped while building an index,** also one of upstream's `setup()`. That leaves an invalid index, which `setup()` drops and
   builds again. The script keeps it and records its version, after which `setup()` leaves it too;
   [`opc status`](#checking-a-database-opc-status) reports it.
 - **`opc_migrations` records version 7,** from an earlier release. Version 8 replaces an index of the
-  same name, which the script keeps in its old shape.
-- **You partitioned `checkpoints`.** Postgres refuses `CREATE INDEX CONCURRENTLY` there.
+  same name, which the script keeps in its old shape. Nothing reports that afterwards.
+- **You partitioned one of upstream's tables.** Postgres refuses `CREATE INDEX CONCURRENTLY` there.
 - **The `search_path` finds the tables in a later schema, or in several.** The script would make new,
   empty tables in the first one, which hide the threads
   ([Which schema `setup()` uses](#which-schema-setup-uses)).
