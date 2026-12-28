@@ -1,7 +1,9 @@
 # ADR-0070 — A sweep that deletes old checkpoints of every thread
 
 - **Status:** Accepted (one point later amended: `asweep_thin` goes on after a timeout too, by
-  [ADR-0079](0079-thinning-goes-on-after-a-timeout.md))
+  [ADR-0079](0079-thinning-goes-on-after-a-timeout.md); two later superseded: `opc prune` has a dry run,
+  and its `--max-threads` counts only the threads it deleted from, by
+  [ADR-0104](0104-dry-run-for-thin-and-prune.md))
 - **Date:** 2026-12-23
 - **Supersedes:** _none_ (extends [ADR-0068](0068-prune-by-age.md) and
   [ADR-0059](0059-destructive-commands.md))

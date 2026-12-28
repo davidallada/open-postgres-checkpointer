@@ -614,6 +614,27 @@ async def fetch(
         return await cur.fetchall()
 
 
+async def every_row(uri: str) -> dict[str, list[tuple[Any, ...]]]:
+    """Every row of every table, each with the transaction that wrote it, so that a row written
+    again with the same values differs; and how far each sequence is."""
+    tables = await fetch(
+        uri, "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+    )
+    rows = {
+        name: await fetch(
+            uri,
+            sql.SQL("SELECT r.xmin::text, r::text FROM {} r ORDER BY 2").format(
+                sql.Identifier(name)
+            ),
+        )
+        for (name,) in tables
+    }
+    rows["sequences"] = await fetch(
+        uri, "SELECT sequencename, last_value FROM pg_sequences ORDER BY 1"
+    )
+    return rows
+
+
 async def ours_in(uri: str) -> tuple[int, int]:
     """The stored values and the pending writes in our encoding, counted by the server."""
     ((values, writes),) = await fetch(

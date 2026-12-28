@@ -1,6 +1,7 @@
 # Rolling back
 
-How to return a database to upstream's `langgraph-checkpoint-postgres` saver. Adopting it is
+How to return a database to upstream's `langgraph-checkpoint-postgres` saver, or to
+[an earlier release](#going-back-to-an-earlier-release) of this one. Adopting it is
 [Adopting the saver](adoption.md).
 
 ## Before patches were turned on
@@ -117,3 +118,35 @@ DROP SEQUENCE IF EXISTS opc_head_seq;
 
 Upstream's saver never reads these, so leaving them costs only their disk; the index on
 `checkpoints` also costs a little on each root `put` until it is dropped.
+
+## Going back to an earlier release
+
+This is about an earlier release of this saver, not upstream's. Once the `setup()` of a release with a
+new migration has run, every earlier release refuses the database: a new process gets `MigrationError`
+at its first operation, and a scheduled `opc sweep` exits with 1 and deletes nothing. The migration can
+be taken out of the ledger again. For migration 10, which added the column `idle_for` to `opc_thread_head`
+([ADR-0106](adr/0106-a-thread-with-its-own-expiry-period.md)), these steps go back to any release from
+1.1.0 on:
+
+1. **Stop the jobs that sweep or archive** if a thread has an expiry period of its own. An earlier
+   release judges every thread by the period it is called with, so it deletes those you set to be kept.
+   This lists them:
+
+   ```sql
+   SELECT thread_id, idle_for FROM opc_thread_head WHERE idle_for IS NOT NULL;
+   ```
+
+2. **Stop every process of the newer release.** One that starts later and calls `setup()` records the
+   migration again.
+3. **Take it out of the ledger**, as the owner of the tables:
+
+   ```sql
+   DELETE FROM opc_migrations WHERE v = 10;
+   ```
+
+4. **Start the earlier release.** Start its sweeps again only if they may take the threads from step 1, or
+   with a `filter` that leaves those out.
+
+Leave the column: the earlier release never reads it, and after the next upgrade `setup()` finds it with
+the periods still set. To drop it instead, run `ALTER TABLE opc_thread_head DROP COLUMN idle_for;` after
+step 3.

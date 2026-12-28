@@ -292,7 +292,7 @@ flowchart TB
         TH["opc_thread_head (fillfactor = 70, no secondary indexes)
         PK: thread_id
         head_id TEXT | seq BIGINT (opc_head_seq) | touched_at TIMESTAMPTZ
-        claim_id TEXT | claim_seq BIGINT"]
+        claim_id TEXT | claim_seq BIGINT | idle_for INTERVAL"]
         PO["opc_patching_off
         single-row switch set by rehydrate"]
     end
@@ -555,7 +555,8 @@ to application-level hope.
   thread or serde ([thread-listing.md](design/thread-listing.md),
   [ADR-0040](adr/0040-listing-index-tie-breaker.md)).
 - **Idle-thread expiry (`asweep_expired`):** Finds threads whose `opc_thread_head.touched_at` is
-  older than `idle_for` on the database clock, locks each candidate in its own `READ COMMITTED`
+  older than the thread's own period (`ext.aset_expiry`,
+  [ADR-0106](adr/0106-a-thread-with-its-own-expiry-period.md)) or else `idle_for` on the database clock, locks each candidate in its own `READ COMMITTED`
   transaction with `FOR UPDATE SKIP LOCKED` (never blocking active puts; subgraph puts and writes,
   and root writes without a `read_id`, take `FOR KEY SHARE` on the head row so they cannot race a
   sweep, while a fenced root write updates the row's claim), and in a second statement
@@ -569,7 +570,9 @@ to application-level hope.
   head row is left alone so that `asweep_expired` still deletes it on time.
 - **Pruning by age (`ext.asweep_older_than`):** Goes through every thread with a head row, idle or
   not, by its primary key from a cursor, and on each deletes the checkpoints whose `ts` is older than
-  the age, with the same transaction as `aprune` ([ADR-0070](adr/0070-sweep-by-age.md)).
+  the age, with the same transaction as `aprune` ([ADR-0070](adr/0070-sweep-by-age.md)). With
+  `dry_run=True` this sweep and thinning end each thread's transaction before its first write and count
+  the checkpoints it would have deleted ([ADR-0104](adr/0104-dry-run-for-thin-and-prune.md)).
 - **Archiving (`ext.aarchive_expired`):** Picks threads as `asweep_expired` does, reads the `xmin`
   of each of a thread's rows, exports it, reading the bundle back as an import does, and once the
   bundle is stored deletes the thread in one

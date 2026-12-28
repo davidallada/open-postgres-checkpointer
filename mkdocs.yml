@@ -50,6 +50,7 @@ plugins:
 
 nav:
   - Home: index.md
+  - When you need it: when-to-use.md
   - How it works: how-it-works.md
   - Guides:
       - Quickstart: quickstart.md

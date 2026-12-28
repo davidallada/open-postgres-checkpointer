@@ -1,6 +1,7 @@
 # ADR-0019 — Expiry by inactivity on the database clock
 
-- **Status:** Accepted
+- **Status:** Accepted (one point later amended: a thread can have a period of its own, by
+  [ADR-0106](0106-a-thread-with-its-own-expiry-period.md))
 - **Date:** 2026-11-13
 - **Supersedes:** _none_
 - **Authors:** project maintainers

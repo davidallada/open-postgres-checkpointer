@@ -14,6 +14,8 @@ from open_postgres_checkpointer.ext import _sql as _ext_sql
 from open_postgres_checkpointer.ext.retention import pick_threads, prune_each
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
 
@@ -127,7 +129,7 @@ async def adelete_threads_matching(
         msg = f"filter or after_thread holds a value Postgres cannot store: {e}"
         raise ValueError(msg) from e
     # 2. Delete each on its own, so one that fails does not keep the others.
-    deleted = picked
+    deleted: Collection[str] = picked
     if not dry_run:
         deleted = await prune_each(
             picked,

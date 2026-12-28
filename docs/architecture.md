@@ -44,12 +44,13 @@ upstream on disk by construction.
 | `delete_for_runs` | Ships |
 | Second-writer fence | Ships |
 | Thread expiry and a sweeper method the application calls | Ships |
-| Expiry by metadata filter; thinning idle threads (`open_postgres_checkpointer.ext.asweep_thin`) | Ships ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)) |
+| Expiry by metadata filter; thinning idle threads (`open_postgres_checkpointer.ext.asweep_thin`) | Ships ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md), [ADR-0104](adr/0104-dry-run-for-thin-and-prune.md)) |
+| An expiry period of a thread's own (`open_postgres_checkpointer.ext.aset_expiry`) | Ships ([ADR-0106](adr/0106-a-thread-with-its-own-expiry-period.md)) |
 | Head rows for threads upstream created after `setup()` (`open_postgres_checkpointer.ext.aseed_thread_heads`, `opc seed-heads`) | Ships ([ADR-0066](adr/0066-seed-thread-heads.md)) |
 | Deleting every thread with matching metadata (`open_postgres_checkpointer.ext.adelete_threads_matching`) | Ships ([ADR-0073](adr/0073-delete-threads-by-metadata.md)) |
 | Archiving idle threads before their deletion (`open_postgres_checkpointer.ext.aarchive_expired`) | Ships ([ADR-0065](adr/0065-archive-then-delete.md)) |
 | Delete a thread's checkpoints older than an age (`open_postgres_checkpointer.ext.aprune_older_than`) | Ships ([ADR-0068](adr/0068-prune-by-age.md)) |
-| Delete every thread's checkpoints older than an age (`open_postgres_checkpointer.ext.asweep_older_than`, `opc prune`) | Ships ([ADR-0070](adr/0070-sweep-by-age.md)) |
+| Delete every thread's checkpoints older than an age (`open_postgres_checkpointer.ext.asweep_older_than`, `opc prune`) | Ships ([ADR-0070](adr/0070-sweep-by-age.md), [ADR-0104](adr/0104-dry-run-for-thin-and-prune.md)) |
 | List threads with a metadata filter (`alist_threads`) | Ships |
 | Threads waiting on an interrupt; status of given threads (`open_postgres_checkpointer.ext`: `alist_interrupted_threads`, `aget_thread_statuses`) | Ships ([ADR-0060](adr/0060-interrupt-inbox.md)) |
 | Sync saver (`OpenPostgresCheckpointer`) | Ships |
@@ -66,6 +67,7 @@ upstream on disk by construction.
 | The checkpoint a thread had at a given time (`open_postgres_checkpointer.ext.aget_checkpoint_at`) | Ships ([ADR-0064](adr/0064-checkpoint-at-a-time.md)) |
 | Rewinding a thread to an earlier checkpoint, in place (`open_postgres_checkpointer.ext.arewind_thread`) | Ships ([ADR-0062](adr/0062-rewind-thread.md)) |
 | Saves, deletes and copies on a connection the caller holds, also in its transaction (`saver.on_connection(conn)`) | Ships ([ADR-0102](adr/0102-a-saver-on-a-connection-the-caller-holds.md)) |
+| The SQL of `setup()`, to apply with another tool (`opc setup --print-sql`) | Ships ([ADR-0103](adr/0103-print-the-setup-sql.md)) |
 | Savers for several schemas on one pool, also through PgBouncer in transaction mode (`schema=`, `--schema`) | Ships ([ADR-0105](adr/0105-schema-setting.md)) |
 | Messages of a thread, paged; channels changed between two checkpoints | Not shipped: recipes on `aget_state` / `aget_tuple` ([ADR-0044](adr/0044-ext-module.md), which keeps [ADR-0025](adr/0025-thread-listing-only.md)'s reasons) |
 
@@ -79,8 +81,8 @@ projection, run leases, a Redis relay and a blob cache ([ADR-0039](adr/0039-out-
   upstream's version numbers (head is 9 in `langgraph-checkpoint-postgres` 3.2.0 and 3.3.0). At start-up the
   saver checks the recorded head and refuses a head it does not know.
 - **Our tables**, tracked in a migration ledger of our own: `opc_blob_patch` (which stored value is
-  a patch, and against which full copy), `opc_thread_head` (fence generation, head checkpoint and
-  last-write time per thread) and `opc_patching_off` (the switch `rehydrate` sets).
+  a patch, and against which full copy), `opc_thread_head` (fence generation, head checkpoint,
+  last-write time and own expiry period per thread) and `opc_patching_off` (the switch `rehydrate` sets).
 - **Patches live in upstream's `checkpoint_blobs`** under the type tag `opc:zstd-patch:<type>`, and
   saver-compressed full copies under `opc:zstd:<type>`. The side table's foreign key to the base row
   is `DEFERRABLE INITIALLY DEFERRED`; an immediate key would make upstream's `delete_thread` fail on
@@ -206,8 +208,9 @@ refused ([ADR-0062](adr/0062-rewind-thread.md)).
 ## 8. Fence and expiry
 
 Both live in one row per thread, `opc_thread_head`, keyed by `thread_id`: the root namespace's head
-checkpoint id, a generation drawn from one global sequence, and the time of the last write on the
-database's clock ([fence and expiry design](design/fence-and-expiry.md)).
+checkpoint id, a generation drawn from one global sequence, the time of the last write on the
+database's clock, and the thread's own expiry period if it has one
+([fence and expiry design](design/fence-and-expiry.md)).
 
 - **Fence.** Every root read puts a token `[thread_id, generation, checkpoint_id]` in the
   returned configs ([ADR-0018](adr/0018-fence-token.md)); `aget_tuple` appends a per-read
@@ -237,7 +240,9 @@ database's clock ([fence and expiry design](design/fence-and-expiry.md)).
   updates stay HOT ([ADR-0024](adr/0024-no-head-time-index.md)). With `filter`, only threads whose
   latest root checkpoint's metadata contains it are candidates, so each tenant can have its own
   period; `ext.asweep_thin` prunes idle threads instead of deleting them and never writes their
-  head rows ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)).
+  head rows ([ADR-0051](adr/0051-retention-by-metadata-and-thinning.md)). A thread that
+  `ext.aset_expiry` gave a period of its own is judged by that one instead, by the sweep and the archive
+  but not by thinning ([ADR-0106](adr/0106-a-thread-with-its-own-expiry-period.md)).
 - **Adopted databases.** `setup()` backfills a head row per existing thread; a thread upstream
   creates later gets one on our first write ([ADR-0020](adr/0020-head-rows-for-upstream-threads.md)).
   Head rows are written in every mode, and `rehydrate` leaves them

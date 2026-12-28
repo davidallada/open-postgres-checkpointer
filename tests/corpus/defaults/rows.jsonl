@@ -137,6 +137,7 @@
 {"base_version": "00000000000000000000000000000022.0.8676027754927809", "channel": "messages", "checkpoint_ns": "", "kind": "opc_blob_patch", "thread_id": "pin-defaults", "version": "00000000000000000000000000000023.0.32520436274739006"}
 {"base_version": "00000000000000000000000000000022.0.8676027754927809", "channel": "messages", "checkpoint_ns": "", "kind": "opc_blob_patch", "thread_id": "pin-defaults", "version": "00000000000000000000000000000024.0.19106709150239054"}
 {"kind": "opc_migrations", "v": 0}
+{"kind": "opc_migrations", "v": 10}
 {"kind": "opc_migrations", "v": 1}
 {"kind": "opc_migrations", "v": 2}
 {"kind": "opc_migrations", "v": 3}
@@ -146,4 +147,4 @@
 {"kind": "opc_migrations", "v": 7}
 {"kind": "opc_migrations", "v": 8}
 {"kind": "opc_migrations", "v": 9}
-{"claim_id": null, "claim_seq": null, "head_id": "1ef00000-0000-6000-8000-000000000024", "kind": "opc_thread_head", "seq": 24, "thread_id": "pin-defaults", "touched_at": "<clock>"}
+{"claim_id": null, "claim_seq": null, "head_id": "1ef00000-0000-6000-8000-000000000024", "idle_for": null, "kind": "opc_thread_head", "seq": 24, "thread_id": "pin-defaults", "touched_at": "<clock>"}

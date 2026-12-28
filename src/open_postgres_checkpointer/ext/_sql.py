@@ -912,7 +912,8 @@ FROM unnest(
 
 # The head as COPY_THREAD_SQL picks it: max() in the database's collation, over the rows
 # the statements before this one inserted. now() is when the transaction began, which can be
-# long ago for a bundle that arrived slowly.
+# long ago for a bundle that arrived slowly. A row upstream's delete left here can hold that
+# thread's own expiry period.
 IMPORT_HEAD_SQL: LiteralString = """
 INSERT INTO opc_thread_head (thread_id, head_id, seq, touched_at)
 SELECT %(target)s,
@@ -920,14 +921,28 @@ SELECT %(target)s,
         WHERE thread_id = %(target)s AND checkpoint_ns = ''),
        nextval('opc_head_seq'), clock_timestamp()
 ON CONFLICT (thread_id) DO UPDATE
-SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = EXCLUDED.touched_at
+SET head_id = EXCLUDED.head_id, seq = EXCLUDED.seq, touched_at = EXCLUDED.touched_at,
+    idle_for = NULL
+"""
+
+
+# ── aset_expiry ─────────────────────────────────────────────────────────────────────────
+
+# Neither `seq` nor `touched_at`: setting a period is no write to the thread, so every token
+# still matches and the thread is as idle as before. A put that waited for this row lock goes
+# on from the new row version.
+SET_EXPIRY_SQL: LiteralString = """
+UPDATE opc_thread_head SET idle_for = %(idle_for)s
+WHERE thread_id = %(thread_id)s
+RETURNING thread_id
 """
 
 
 # ── asweep_thin ─────────────────────────────────────────────────────────────────────────
 
 
-# The idle threads with more than `keep_last` checkpoints in some namespace. A latest root
+# The idle threads with more than `keep_last` checkpoints in some namespace. By the call's
+# `idle_for` alone: a thread's own period says when it is deleted. A latest root
 # checkpoint newer than the head is upstream's, as in the core's `SWEEP_DELETE_SQL`. The
 # CASE orders the work: outside one, Postgres counts first, reading the whole history of
 # every idle thread and not only of the ones that match.

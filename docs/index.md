@@ -29,6 +29,8 @@ patches on upstream's own tables — with concurrent-run fencing,
 
 ## Start here
 
+- **[When you need this saver, and when not](when-to-use.md)** — a comparison with LangGraph's own saver, and
+  of plain channels, `DeltaChannel` and `TranscriptChannel`.
 - **[Why & How It Works](how-it-works.md)** — upstream's weaknesses, diagrams of how checkpoints
   grow across turns, how our solution fixes each problem, and a deep dive into the optimizations.
 - **[Quickstart](quickstart.md)** — install and basic async/sync usage.

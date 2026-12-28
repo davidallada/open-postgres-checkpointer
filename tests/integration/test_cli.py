@@ -412,6 +412,8 @@ async def test_opc_thin_keeps_the_latest_checkpoints_of_matching_idle_threads(
         "more": False,
         "batches": 1,
         "last_thread_id": "a-idle",
+        "deleted": 1,
+        "dry_run": False,
     }
     assert await root_ids(db, "a-idle") == ["02", "03"]
     for untouched in ("a-busy", "b-idle"):
@@ -481,7 +483,11 @@ async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(
 
     first = run_opc(*thin, "--max-threads", "1")
     assert first.returncode == 0, first.stderr
-    assert "Thinned 1 thread(s) in 1 batch(es) (failed=0, more=true)" in first.stdout
+    assert (
+        "Thinned 1 thread(s) in 1 batch(es), deleting 1 checkpoint(s) "
+        + "(failed=0, more=true)."
+        in first.stdout
+    )
     assert await root_ids(db, "-it's 1") == ["02"]
     assert await root_ids(db, "t2") == ["01", "02"]
 
@@ -497,7 +503,7 @@ async def test_opc_thin_stops_at_max_threads_and_its_hint_resumes_the_pass(
 
     rest = run_opc(*thin, hint)
     assert rest.returncode == 0, rest.stderr
-    assert "Thinned 1 thread(s) in 1 batch(es) (failed=0, more=false)" in rest.stdout
+    assert "(failed=0, more=false)." in rest.stdout
     assert "--after-thread" not in rest.stdout
     assert await root_ids(db, "t2") == ["02"]
 
@@ -535,6 +541,7 @@ async def test_opc_thin_tries_a_thread_it_cannot_prune_once(
         metadata_filter=None,
         max_threads=max_threads,
         after_thread=None,
+        dry_run=False,
         conn_kwargs=None,
     )
 

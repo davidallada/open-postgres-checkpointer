@@ -38,6 +38,8 @@ sequence with that schema. The session's `search_path` is neither used nor chang
   needs `CREATE` on the database also when there is nothing to create.
 - **A name over 63 bytes is refused.** Postgres would cut it short, and two tenants could then share a
   schema.
+- **`opc setup --print-sql --schema NAME` is refused.** The script
+  ([ADR-0103](0103-print-the-setup-sql.md)) goes to the first schema of the `search_path` it is run with.
 
 ## Alternatives considered
 
