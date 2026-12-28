@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-28
+
 ### Added
 
 - `opc thin --dry-run` and `opc prune --dry-run`, and `dry_run=True` on `ext.asweep_thin`, `ext.asweep_older_than` and
@@ -1071,7 +1073,8 @@ Found by review before the first release; no published version had them.
   transaction that locks the thread's head row first and deletes in a snapshot taken after the
   lock, at one more round trip per thread.
 
-[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.3...v1.6.0
