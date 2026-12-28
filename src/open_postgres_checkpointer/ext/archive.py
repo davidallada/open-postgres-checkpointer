@@ -90,8 +90,8 @@ class ArchiveReport:
     """Threads whose bundle was written and which were then deleted, longest idle first."""
     kept: tuple[str, ...]
     """Threads not archived: a write was running, something changed since the export began
-    (the thread was deleted, for example), or a root checkpoint is newer than the head
-    (`langgraph-checkpoint-postgres` wrote it)."""
+    (the thread was deleted or given a longer period, for example), or a root checkpoint is
+    newer than the head (`langgraph-checkpoint-postgres` wrote it)."""
     failed: tuple[str, ...]
     """Threads left whole because a stored value could not be read or the bundle lacks a
     stored row, as with a damaged index (`PatchError`), an import
@@ -112,8 +112,9 @@ async def aarchive_expired(
     filter: dict[str, Any] | None = None,  # noqa: A002 -- alist's name
     max_threads: int = 100,
 ) -> ArchiveReport:
-    """Archive each thread that `asweep_expired` counts as idle for `idle_for`, then delete
-    it, if nothing was written to it since its export began.
+    """Archive each thread that `asweep_expired(idle_for)` would take, then delete it, if
+    nothing was written to it since its export began. As there, a thread with a period of its
+    own ([`aset_expiry`][open_postgres_checkpointer.ext.aset_expiry]) goes by that one.
 
     For each thread, longest idle first, it awaits `write(thread_id, chunks)` with the
     thread's version 2 bundle, as
@@ -146,7 +147,7 @@ async def aarchive_expired(
 
     Args:
         saver: Checkpointer whose database to archive from.
-        idle_for: How long a thread must have gone without a put.
+        idle_for: How long a thread without a period of its own must have gone without a put.
         write: Stores one bundle durably.
         discard: Removes the bundle `write` stored for a thread that was then kept.
         filter: Only threads whose latest root checkpoint's metadata contains it (`@>`),

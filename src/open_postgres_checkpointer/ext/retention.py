@@ -119,13 +119,15 @@ async def asweep_thin(
     after_thread: str | None = None,
     dry_run: bool = False,
 ) -> ThinReport:
-    """Prune each thread that `asweep_expired` counts as idle for `idle_for`, on the
-    database's clock, down to its latest `keep_last` checkpoints.
+    """Prune each thread that has been idle for `idle_for`, on the database's clock and from
+    where `asweep_expired` counts, down to its latest `keep_last` checkpoints.
 
     Each thread goes as `saver.aprune([thread_id], keep_last=keep_last)` does, in its own
     transaction: per namespace it keeps the latest `keep_last` checkpoints, the latest of
     each run, and what those read. The latest state stays whole, so the thread can go on.
     Thinning is not activity: `asweep_expired` still deletes the thread when it would have.
+    A period that [`aset_expiry`][open_postgres_checkpointer.ext.aset_expiry] gave a thread
+    says when it is deleted, not when it is thinned: here every thread goes by `idle_for`.
 
     A thread with at most `keep_last` checkpoints in every namespace is not picked, so a
     pass costs little once the idle threads are thinned. A thinned thread that keeps more,

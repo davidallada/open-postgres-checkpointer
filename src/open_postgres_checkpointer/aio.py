@@ -41,8 +41,8 @@ Terms
   ``rehydrate`` has run. Patches already stored are still read.
 - **head row** (``opc_thread_head``): one row per thread with the thread's latest root
   checkpoint id, a *generation* number (``seq`` in the code) that changes each time that
-  head moves, and the time of the last write. It serves the fence and expiry
-  (``asweep_expired``).
+  head moves, the time of the last write, and the thread's own expiry period if it has one.
+  It serves the fence and expiry (``asweep_expired``).
 - **token**: what every read hands out with the configs it returns: the thread, the head
   row's generation at the read, and the checkpoint id read. LangGraph passes it on to every
   put of the run.
@@ -309,8 +309,9 @@ class SweepReport:
     swept: int
     """Threads deleted."""
     skipped: int
-    """Candidates left alone: a put held the head row, or the thread was written,
-    deleted or re-created since it was picked, or upstream wrote a newer checkpoint."""
+    """Candidates left alone: a put held the head row, or the thread was written, deleted,
+    re-created or given a longer period since it was picked, or upstream wrote a newer
+    checkpoint."""
     failed: int
     """Candidates whose delete failed; the next call tries them again. Either another
     transaction got in the way (``SerializationFailure`` or ``DeadlockDetected``: a prune of
@@ -2371,7 +2372,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         It skips, without waiting, a thread that:
 
         - a put is writing;
-        - was written, deleted or re-created since this call picked it;
+        - was written, deleted, re-created or given a longer period since this call picked it;
         - holds a root checkpoint newer than its head (`langgraph-checkpoint-postgres`
           wrote it, or puts committed out of id order). The thread's head moves to that
           checkpoint, and the thread is counted idle from now.
@@ -2381,6 +2382,10 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         candidates, so one sweep per tenant or plan gives each its own `idle_for`. A
         thread whose latest root checkpoint lacks the key, or that has none, is left
         alone. A sweep without `filter` takes every idle thread, whatever its metadata.
+
+        A thread that [`aset_expiry`][open_postgres_checkpointer.ext.aset_expiry] gave a
+        period of its own is judged by that one instead of `idle_for`, with or without
+        `filter`. With `idle_for=timedelta.max` a sweep takes no other threads.
 
         With `dry_run=True` the call locks nothing and changes nothing. It reports the
         same candidates: `swept` counts those a sweep would delete, `skipped` those
