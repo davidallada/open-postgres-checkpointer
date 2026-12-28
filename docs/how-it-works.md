@@ -27,46 +27,38 @@ weaknesses.
 
 | Upstream weakness (`langgraph-checkpoint-postgres` 3.3.0) | Production impact | How Open Postgres Checkpointer solves it |
 |---|---|---|
-| **1. O(N²) disk & WAL amplification on plain channels** — every step rewrites every changed channel blob in full. | A 5,000-step conversation takes **1.79 GB** on disk; a 10 MB agent thread rewrites 10 MB on every step. | Stores changed blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy, with automatic rebasing. Cuts plain-graph disk **4.0×–12.5×** with zero graph changes. |
-| **2. `DeltaChannel` is opt-in, changes semantics, and cannot be pruned** — `aprune(keep_latest)` raises `NotImplementedError` on any `DeltaChannel` thread. | Rewriting graphs per channel is invasive; `_messages_delta_reducer` is not `add_messages` (an unknown-id remove passes silently); old history can never be pruned without deleting the whole thread. | Works automatically on plain graphs *and* supports `DeltaChannel` threads fully: patches their snapshots (**0.65×** disk at 5,000 steps), compresses writes, and **prunes them safely** by preserving snapshot ancestor chains. |
-| **3. One saver-wide lock around every operation** — up to 3.2.0 on every saver. 3.2.1 dropped it from the async saver on an `AsyncConnectionPool`; the sync `PostgresSaver` (on a pool too) and a saver on a single connection still hold it. | Where it is held, one DB operation at a time per saver. On 3.2.0's async saver one 50 MB put stalled tiny threads behind it (**2,968 ms** p95 vs. **764 ms** with ours). | No saver-wide lock on the async or the sync saver: one pooled autocommit connection per call (against 3.2.0 at 8 / 32 concurrent threads, **1.74× / 1.82×** the turns/s on a plain graph and **1.34× / 1.16×** on a `DeltaChannel` graph, and **2.0×–2.3×** faster on 100-thread bursts; against 3.3.0 on a pool, no lead: 0.87×–1.03×). |
+| **1. O(N²) disk & WAL amplification on plain channels** — every step rewrites every changed channel blob in full. | A 5,000-step conversation takes **1.79 GB** on disk; a 10 MB agent thread rewrites 10 MB on every step. | Stores changed blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy, with automatic rebasing. Cuts the disk of growing plain-graph threads **3×–26×** with zero graph changes; that 5,000-step conversation takes 70 MB. |
+| **2. `DeltaChannel` is opt-in, changes semantics, and cannot be pruned** — `aprune(keep_latest)` raises `NotImplementedError` on any `DeltaChannel` thread. | Rewriting graphs per channel is invasive; `_messages_delta_reducer` is not `add_messages` (an unknown-id remove passes silently); old history can never be pruned without deleting the whole thread. | Works automatically on plain graphs *and* supports `DeltaChannel` threads fully: patches their snapshots (**0.68×** disk at 5,000 steps), compresses writes, and **prunes them safely** by preserving snapshot ancestor chains. |
+| **3. One saver-wide lock around every operation** — up to 3.2.0 on every saver. 3.2.1 dropped it from the async saver on an `AsyncConnectionPool`; the sync `PostgresSaver` (on a pool too) and a saver on a single connection still hold it. | Where it is held, one DB operation at a time per saver. | No saver-wide lock on the async or the sync saver: one pooled autocommit connection per call. At 8 concurrent threads the sync saver does **1.41×** the turns/s of 3.3.0's, and the async saver **1.98×** those of 3.3.0's on one connection. Against 3.3.0's async saver on a pool there is no lead: 0.98× on a plain graph, 0.85× on a `DeltaChannel` graph. |
 | **4. One statement per value** — `aput` sends one `INSERT` per changed blob, then the checkpoint's; `aput_writes` one per write. They share one pipeline, so a call is one round trip and atomic. | Postgres runs each statement on its own, and nothing in them can refuse a stale writer. | Fuses fence check, blob inserts, patch side rows, checkpoint upsert, and head update into **one atomic SQL statement** using binary `bytea[]` arrays (`unnest`). Same for `aput_writes`. |
 | **5. Redundant blob reads in `alist`** — `SELECT_SQL` aggregates `checkpoint_blobs` inside a correlated subquery per checkpoint row. | An unchanged 1 MB channel referenced by 50 checkpoints is transferred and deserialized 50 times. | Deduplicates `(thread_id, checkpoint_ns, channel, version)` across each 100-row page in SQL (`SELECT DISTINCT`) and decodes shared values **once per page**. |
 | **6. No concurrent-run protection (silent thread forks)** — two overlapping `ainvoke` calls on one `thread_id` both commit and interleave. | Double-clicks, webhook retries, or worker timeouts silently fork and corrupt conversation history. | Built-in **optimistic second-writer fence** (`opc_thread_head` + `__opc_head` token) checked inside `PUT_SQL` and, for root pending writes, inside the `aput_writes` statement. The losing run writes nothing and raises `ThreadConflictError`. |
-| **7. Missing operational & lifecycle primitives** — no thinning (`keep_last`), no `delete_for_runs`, no idle-thread expiry, no `copy_thread`, no thread listing, no concurrency-safe `setup()`. | Teams build fragile ad-hoc SQL jobs that race live runs or accidentally break `DeltaChannel` replay. | Ships `aprune(..., keep_last=N)`, `adelete_for_runs`, `asweep_expired`, `acopy_thread`, `alist_threads` (with partial index), and advisory-locked `setup()`. |
+| **7. Missing operational & lifecycle primitives** — it deletes a thread or prunes one to its latest checkpoint, but has no thinning (`keep_last`), no `delete_for_runs`, no idle-thread expiry, no `copy_thread`, no thread listing, no concurrency-safe `setup()`. | Teams build fragile ad-hoc SQL jobs that race live runs or accidentally break `DeltaChannel` replay. | Ships `aprune(..., keep_last=N)`, `adelete_for_runs`, `asweep_expired`, `acopy_thread`, `alist_threads` (with partial index), and advisory-locked `setup()`. |
 | **8. Event-loop blocking & thread-pool allocator bloat** — `_load_blobs` runs synchronously on the event loop; writes fan out over Python's default thread pool. | Deserializing large channels stalls all async tasks; multi-thread allocations fragment glibc arenas. | Runs the base saver's serde, zstd compression, patching, and decoding on **one dedicated codec thread** per saver (`opc-codec`), and those of large conversations on a second one (`opc-codec-large`). |
-| **9. Uncompressed pending writes** — task outputs in `checkpoint_writes` are stored raw. | Fan-out workflows (e.g., 50 `Send` workers) spend 69–74% of total disk on uncompressed writes. | Compresses pending writes ≥ 256 B with zstd (`opc:zstd:`) when smaller, cutting fan-out write storage by up to **22%**. |
+| **9. Uncompressed pending writes** — task outputs in `checkpoint_writes` are stored raw. | Fan-out workflows (e.g., 50 `Send` workers on a `DeltaChannel`) spend 68% of total disk on uncompressed writes. | Compresses pending writes ≥ 256 B with zstd (`opc:zstd:`) when smaller, cutting fan-out write storage by up to **22%**. |
 
 ### Headline benchmark results
 
-Measured before release against upstream **3.2.0** on an uncontended benchmark host (PostgreSQL 16,
-8 pool connections per arm; disk is bytes above each arm's empty schema after `VACUUM`, including all `opc_*` side tables
-and indexes; full results in [core-set-results.md](design/core-set-results.md)):
+Measured on 2026-12-27 with the code of 1.7.0 against upstream **3.3.0**: PostgreSQL 16, 8 pool connections per arm. Disk is
+bytes above each arm's empty schema after `VACUUM`, including all `opc_*` side tables and indexes. Below 1× is less disk or less
+time than upstream. All tables and runs: [results-1-7-0.md](design/results-1-7-0.md).
 
-| Workload | Disk vs. upstream 3.2.0 | Latency / throughput vs. upstream 3.2.0 |
+| Workload | Disk vs. upstream 3.3.0 | Latency / throughput vs. upstream 3.3.0 |
 |---|---|---|
-| 400-step chat (plain graph) | **6.9× smaller** | `put` p50 **0.41×** (2.4× faster) |
-| 5,000-step thread (plain graph) | **10.1× smaller** (177 MB vs. 1,792 MB) | `put` p95 **0.53×** (36.9 ms vs. 69.9 ms) |
-| 5,000-step thread (`DeltaChannel`) | **0.65×** (28.5 MB vs. 43.5 MB) | `put` p50 **0.54×** (1.60 ms vs. 2.99 ms) |
-| Agent thread growing to 1 / 3 / 10 MB (plain) | **4.0× / 5.7× / 12.5× smaller** | `put` p50 **0.43× / 0.34× / 0.15×** |
-| 8 / 32 concurrent threads on one saver (plain) | — | `put` p50 **0.53× / 0.47×**; **1.7× / 1.6×** turns/s |
-| 100 concurrent mice + 50 MB elephant (plain) | **2.1× smaller** (43.9 MB vs. 92.2 MB) | Mouse step p95 **764 ms vs. 2,968 ms** (**3.9×** lower) |
-| Deep `DeltaChannel` fork read | **0.45×–1.01×** | Fork head read **6–7× faster** |
-| Supervisor + 50 `Send` workers (plain / `DeltaChannel`) | **0.50× / 0.77×** (with compressed writes) | Plain `put` p50 **25.2 ms vs. 143.8 ms** (**5.7×** faster) |
+| 400-turn chat (plain graph) | **9.7× smaller** (6.8 MB vs. 66.1 MB) | `put` p50 **0.43×** (5.6 ms vs. 13.1 ms) |
+| 5,000-step thread (plain graph) | **26× smaller** (70 MB vs. 1.79 GB) | `put` p50 0.96×, p95 **0.35×** (21 ms vs. 61 ms); `get_tuple` p50 0.86× |
+| 5,000-step thread (`DeltaChannel`) | **0.68×** (29.8 MB vs. 43.5 MB) | `put` p50 1.13×, p95 1.00×; `get_tuple` p50 0.78× |
+| Agent thread growing to 1 / 3 / 10 MB (plain) | **3.7× / 7.0× / 14.1× smaller** | `put` p50 **0.42× / 0.25× / 0.13×**, `get_tuple` p50 **0.30× / 0.35× / 0.12×** |
+| Agent thread growing to 1 / 3 / 10 MB (`DeltaChannel`) | 0.94× / 0.86× / 0.78× | `put` p50 1.78× / 1.29× / 1.28×, `get_tuple` p50 1.77× / 1.76× / 2.14× |
+| 8 / 32 concurrent threads on one saver, on a pool (plain) | — | 0.98× / 0.98× turns/s |
+| 8 / 32 concurrent threads on one saver, on a pool (`DeltaChannel`) | — | 0.85× / 0.85× turns/s |
+| 100 small threads beside a 50 MB conversation (plain) | **2.3× smaller** (40.1 MB vs. 92.5 MB) | Step of a small thread, p95: **0.87×** (727 ms vs. 837 ms) |
+| Head of a fork on a `DeltaChannel` thread | 0.48×–1.05× | `get_state` p50 **0.16×–0.19×** (2.2 ms vs. 11.5–14.1 ms) |
+| Supervisor + 50 `Send` workers (plain / `DeltaChannel`) | **0.50× / 0.78×** | `put` p50 **0.28×** / 1.44×; client CPU per step 2.04× / 1.39× |
 
-> **These latencies include 3.2.0's lock.** Wherever calls overlapped (concurrent threads, mice and
-> elephant, `Send` workers), upstream's time includes the wait for its saver-wide lock (nearly all
-> of its `put` time at 8 and 32 threads). Single-thread p95 can include it too: LangGraph runs
-> `aput_writes` in the background, so one can hold the lock when an `aput` starts. Since 3.2.1
-> upstream takes no lock on a pool, so do not read these latencies as ratios against 3.2.1 or later.
-> A saver from `AsyncPostgresSaver.from_conn_string` still locks: it opens a single connection.
-> Against 3.3.0 on a pool, 8 / 32 concurrent threads give 0.99× / 1.03× upstream's turns/s on a
-> plain graph and 0.97× / 0.87× on a `DeltaChannel` graph ([upstream-3-3-0.md](design/upstream-3-3-0.md)).
-
-> **Honest trade-off:** On a `DeltaChannel` graph with a *brand-new* connection pool, our larger
-> `PUT_SQL` statement pays ~1–1.5 ms more Postgres planning time on the first few puts; on a
-> long-lived warm pool (how production workers run), `DeltaChannel` `put` p50 is **0.72–1.16×**
-> upstream's ([put-planning-cold-pools.md](design/put-planning-cold-pools.md)). Also, once patches
+> **Honest trade-off:** On a `DeltaChannel` graph upstream's saver is faster, because it has only the new messages of a step to
+> write. Our `put` takes 0.3–1.6 ms longer there, and about 1–1.5 ms more again on a *brand-new* connection, where Postgres first
+> plans our larger statement ([put-planning-cold-pools.md](design/put-planning-cold-pools.md)). Also, once patches
 > are enabled, upstream's saver cannot read patched threads — see [Adopting the saver](adoption.md)
 > for zero-downtime rolling deploys and [Rolling back](rollback.md) for online rollback via
 > `rehydrate`.
@@ -770,7 +762,7 @@ query plans:
   fetching all pending writes and seeds (resolving patched snapshots too) in one SQL round trip.
   Uses a fast `depth < 256` cycle guard (falling back to a single uncorrelated count only past depth
   256) instead of SQL `CYCLE` path arrays. On forked threads, this makes `DeltaChannel` reads
-  **6–7× faster** than upstream 3.2.0's 1,024-row paged scan.
+  **5–6× faster** than upstream 3.3.0's 1,024-row paged scan.
 - **HOT (Heap-Only Tuple) updates on `opc_thread_head`:** `opc_thread_head` is created with
   `WITH (fillfactor = 70)` and **no secondary indexes** (not even on `touched_at`,
   [ADR-0024](adr/0024-no-head-time-index.md)). Because no indexed column changes on `head_id` / `seq`

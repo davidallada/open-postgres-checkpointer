@@ -1,0 +1,23 @@
+server: PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit | default_toast_compression=pglz
+pool size: 8 connections on every arm
+ours base cache: 67,108,864 bytes
+EMPTY upstream                 schema bytes after setup + VACUUM=131,072
+EMPTY upstream pipeline        schema bytes after setup + VACUUM=131,072
+
+## 3. Long thread — 2000 steps of ~300 B, every 500
+b3-delta                 upstream steps=500   total=     3,153,920 above-empty=     3,022,848 used-above-empty=     2,857,344 per-table={'checkpoint_migrations': 57344, 'checkpoints': 1826816, 'checkpoint_blobs': 483328, 'checkpoint_writes': 786432} aput p50/p95=2.18/5.42ms get p50/p95=7.08/9.33ms state p50/p95=6.16/7.73ms client cpu/step p50/p95=12.34/20.92ms
+b3-delta                 upstream steps=1000  total=     6,242,304 above-empty=     6,111,232 used-above-empty=     5,856,640 per-table={'checkpoint_migrations': 57344, 'checkpoints': 3555328, 'checkpoint_blobs': 1171456, 'checkpoint_writes': 1458176} aput p50/p95=2.04/5.36ms get p50/p95=9.13/13.81ms state p50/p95=9.18/10.14ms client cpu/step p50/p95=19.08/28.79ms
+b3-delta                 upstream steps=1500  total=     9,764,864 above-empty=     9,633,792 used-above-empty=     9,246,336 per-table={'checkpoint_migrations': 57344, 'checkpoints': 5283840, 'checkpoint_blobs': 2269184, 'checkpoint_writes': 2154496} aput p50/p95=1.92/4.86ms get p50/p95=16.33/34.38ms state p50/p95=14.19/17.52ms client cpu/step p50/p95=24.64/37.26ms
+b3-delta                 upstream steps=2000  total=    13,484,032 above-empty=    13,352,960 used-above-empty=    12,952,288 per-table={'checkpoint_migrations': 57344, 'checkpoints': 6987776, 'checkpoint_blobs': 3612672, 'checkpoint_writes': 2826240} aput p50/p95=2.24/6.30ms get p50/p95=21.73/29.55ms state p50/p95=24.10/29.09ms client cpu/step p50/p95=34.92/59.86ms
+    b3-delta upstream: alist whole thread 6000 checkpoints 5,522ms page p50/p95=88.79/125.62ms client cpu=1,724ms rss growth=4.6MB
+    b3-delta upstream: aget_state_history whole thread 6000 checkpoints 185,177ms page p50/p95=3040.45/5474.93ms client cpu=151,996ms rss growth=610.0MB
+    b3-delta upstream: rss growth=65.7MB roundtrip=ok
+b3-delta                 upstream pipeline steps=500   total=     3,047,424 above-empty=     2,916,352 used-above-empty=     2,856,768 per-table={'checkpoint_migrations': 57344, 'checkpoints': 1736704, 'checkpoint_blobs': 458752, 'checkpoint_writes': 794624} aput p50/p95=3.82/6.55ms get p50/p95=5.76/10.22ms state p50/p95=5.11/5.73ms client cpu/step p50/p95=12.88/22.27ms
+b3-delta                 upstream pipeline steps=1000  total=     6,062,080 above-empty=     5,931,008 used-above-empty=     5,839,552 per-table={'checkpoint_migrations': 57344, 'checkpoints': 3375104, 'checkpoint_blobs': 1138688, 'checkpoint_writes': 1490944} aput p50/p95=3.83/5.92ms get p50/p95=8.86/13.85ms state p50/p95=9.95/15.24ms client cpu/step p50/p95=20.79/30.91ms
+b3-delta                 upstream pipeline steps=1500  total=     9,478,144 above-empty=     9,347,072 used-above-empty=     9,213,152 per-table={'checkpoint_migrations': 57344, 'checkpoints': 5029888, 'checkpoint_blobs': 2203648, 'checkpoint_writes': 2187264} aput p50/p95=3.51/5.08ms get p50/p95=12.75/14.94ms state p50/p95=13.08/14.59ms client cpu/step p50/p95=24.88/34.95ms
+b3-delta                 upstream pipeline steps=2000  total=    13,197,312 above-empty=    13,066,240 used-above-empty=    12,903,200 per-table={'checkpoint_migrations': 57344, 'checkpoints': 6668288, 'checkpoint_blobs': 3588096, 'checkpoint_writes': 2883584} aput p50/p95=3.82/7.36ms get p50/p95=18.10/21.30ms state p50/p95=19.64/28.73ms client cpu/step p50/p95=33.69/58.90ms
+    b3-delta upstream pipeline: alist whole thread 6000 checkpoints 4,561ms page p50/p95=72.12/102.09ms client cpu=1,436ms rss growth=4.3MB
+    b3-delta upstream pipeline: aget_state_history whole thread 6000 checkpoints 149,888ms page p50/p95=2320.16/4571.52ms client cpu=128,380ms rss growth=607.3MB
+    b3-delta upstream pipeline: rss growth=-0.2MB roundtrip=ok
+
+wall: 505s
