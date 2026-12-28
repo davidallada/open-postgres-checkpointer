@@ -1,5 +1,8 @@
 # Against upstream 3.3.0
 
+**Superseded by [results-1-7-0.md](results-1-7-0.md)** (1.7.0, all workloads, 400 turns). This note shows what changed from
+3.2.0 to 3.3.0.
+
 **Status: measured 2026-12-23** on our code before 1.5.1; [After ADR-0075](#after-adr-0075) has the
 current figures. Upstream 3.3.0's async saver takes no saver-wide lock on a pool
 (`langgraph/checkpoint/postgres/aio.py:430-433`). This note measures what is left of our lead under
