@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `opc thin --dry-run` and `opc prune --dry-run`, and `dry_run=True` on `ext.asweep_thin`, `ext.asweep_older_than` and
+  their sync twins, report how many checkpoints a run would delete, and delete nothing. They take the steps of the real
+  run up to its delete and lock no row. `ThinReport.deleted` and the output of `opc thin` give that number for real runs
+  too ([ADR-0104](docs/adr/0104-dry-run-for-thin-and-prune.md)).
 - `ext.aset_expiry(saver, thread_ids, idle_for)` (sync: `set_expiry`) gives threads an expiry period of their own.
   `asweep_expired`, `ext.aarchive_expired`, `opc sweep` and `opc archive` go by it instead of the one they are called
   with. `timedelta.max` keeps a thread for good, and `None` takes its period away. **This release adds a migration**
@@ -15,6 +19,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the database when they start; [Going back to an earlier release](docs/rollback.md#going-back-to-an-earlier-release)
   has the steps. Set the first period once every process of the application and every sweep job runs this release
   ([ADR-0106](docs/adr/0106-a-thread-with-its-own-expiry-period.md)).
+
+### Changed
+
+- `opc prune --max-threads N` ends once it has deleted something from `N` threads. It counted every thread it visited, so
+  a scheduled job with a limit pruned the same first threads each time and never reached the last ones. A run with a
+  limit can now visit every thread, so the limit no longer bounds how long it takes. `max_threads` of
+  `ext.asweep_older_than` still counts the threads visited
+  ([ADR-0104](docs/adr/0104-dry-run-for-thin-and-prune.md)).
 
 ## [1.7.0] - 2026-12-28
 

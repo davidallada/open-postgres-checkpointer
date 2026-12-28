@@ -585,6 +585,10 @@ such check, and hangs under gevent on those later releases. A few partial patche
   is also logged ([ADR-0070](adr/0070-sweep-by-age.md),
   [ADR-0087](adr/0087-bulk-commands-go-on-past-a-thread.md)).
 
+  With `dry_run=True` the call reports the same numbers, deletes nothing and locks no row. It goes on
+  from the same cursor, so the loop above works for it too. It does not see what only a delete runs
+  into, such as a foreign key of a table of your own ([ADR-0104](adr/0104-dry-run-for-thin-and-prune.md)).
+
   The age is counted from the time the client stored in the checkpoint: one whose client clock ran
   behind is deleted early by as much, and a copied thread keeps the original times.
 
@@ -610,6 +614,9 @@ such check, and hangs under gevent on those later releases. A few partial patche
           saver, timedelta(days=7), keep_last=1, after_thread=report.last_thread_id
       )
   ```
+
+  `report.deleted` is how many checkpoints the call deleted. `dry_run=True` works as in
+  `asweep_older_than`.
 - **Forking.** `ext.afork_thread(saver, source, target, checkpoint_id=...)` starts a new thread from a
   checkpoint. If an interrupt at that checkpoint was already answered, the fork holds the old answer,
   and `Command(resume=...)` returns it. To be asked again, first run the fork from that checkpoint:
@@ -886,10 +893,11 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   `--prepare-threshold {N|none}`).
 - `opc thin --older-than DURATION --keep-last N [CONNINFO]` — loops `ext.asweep_thin` over the
   idle threads, keeping each one's latest `N` checkpoints (`--filter`, `--max-threads`,
-  `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
-- `opc prune --older-than DURATION [CONNINFO]` — loops `ext.asweep_older_than` over every thread, idle
-  or in use, deleting the checkpoints older than that (`--keep-last`, `--filter` or `--thread-id`,
-  `--max-threads`, `--after-thread`, `--json`, `--prepare-threshold {N|none}`). It has no dry run.
+  `--after-thread`, `--dry-run`, `--json`, `--prepare-threshold {N|none}`).
+- `opc prune --older-than DURATION [CONNINFO]` — goes through every thread, idle or in use, as
+  `ext.asweep_older_than` does, deleting the checkpoints older than that (`--keep-last`, `--filter` or
+  `--thread-id`, `--max-threads`, `--after-thread`, `--dry-run`, `--json`,
+  `--prepare-threshold {N|none}`).
 - `opc delete --thread-id ID [--thread-id ID ...] --yes [CONNINFO]` — deletes the named threads,
   idle or not, in one transaction (`--json`, `--prepare-threshold {N|none}`). Without `--yes` it
   prints how many rows each thread has, deletes nothing and exits with code 2; with `--dry-run`
@@ -1074,7 +1082,8 @@ threads in daily use, run this from the `CronJob` above:
 command: ["opc", "prune", "--older-than", "30d", "--json"]
 ```
 
-It deletes as soon as it runs. No thread is deleted whole: each keeps its latest `--keep-last`
+It deletes as soon as it runs. To see first how many checkpoints it would delete, add `--dry-run`: it goes
+through the same threads and deletes nothing. No thread is deleted whole: each keeps its latest `--keep-last`
 checkpoints (1 by default) and what the kept ones need. `--older-than` needs a unit: a plain number,
 which the other commands read as seconds, is refused. `--thread-id` prunes only the threads you name.
 
@@ -1085,8 +1094,14 @@ named on stderr with the reason. Any other error,
 such as a lost connection or a cancel with `pg_cancel_backend`, ends the run with exit code 1 and no
 summary. So does a `statement_timeout` on a server whose `lc_messages` is not English, since only the
 message tells it from a cancel. What the run had pruned stays pruned; running it again is safe and
-starts from the first thread. For the same reason, leave `--max-threads` out of a scheduled job: the
-last threads would never be reached.
+starts from the first thread.
+
+`--max-threads N` ends a run once it has deleted something from `N` threads. Threads with nothing to
+delete and threads that failed do not count, so a scheduled job with a limit passes the threads that
+earlier runs pruned and reaches the last ones, as long as it prunes threads faster than they get old
+checkpoints. The limit bounds from how many threads a run deletes, not how long it takes: each run reads
+the threads it passes again. To go on from where a run stopped instead, pass the `--after-thread`
+argument it prints (`last_thread_id` with `--json`).
 
 Pruning can delete the checkpoint whose metadata names a user, and deleting that account's threads by
 metadata then no longer finds the thread. "Closing an account" in
@@ -1100,7 +1115,8 @@ To thin idle threads on a schedule, use the `CronJob` above with this command:
 command: ["opc", "thin", "--older-than", "7d", "--keep-last", "5", "--json"]
 ```
 
-`opc thin` deletes history as soon as it runs. It goes through the threads in `thread_id` order,
+`opc thin` deletes history as soon as it runs; with `--dry-run` it only counts what it would delete. It goes
+through the threads in `thread_id` order,
 100 to a batch, and tries each once. Threads whose prune failed, also by running into the server's
 `statement_timeout` or `lock_timeout`, are counted in `failed`, leave the exit code at 0, and are tried
 again by the next run. One that ran into a timeout, that a foreign key of a table of your own refers to,

@@ -1,6 +1,7 @@
 # ADR-0059 — How the commands that delete are confirmed
 
-- **Status:** Accepted
+- **Status:** Accepted (one point later superseded: `opc thin` has a dry run, by
+  [ADR-0104](0104-dry-run-for-thin-and-prune.md))
 - **Date:** 2026-12-23
 - **Supersedes:** _none_ (extends [ADR-0051](0051-retention-by-metadata-and-thinning.md))
 - **Authors:** project maintainers

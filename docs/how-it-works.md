@@ -570,7 +570,9 @@ to application-level hope.
   head row is left alone so that `asweep_expired` still deletes it on time.
 - **Pruning by age (`ext.asweep_older_than`):** Goes through every thread with a head row, idle or
   not, by its primary key from a cursor, and on each deletes the checkpoints whose `ts` is older than
-  the age, with the same transaction as `aprune` ([ADR-0070](adr/0070-sweep-by-age.md)).
+  the age, with the same transaction as `aprune` ([ADR-0070](adr/0070-sweep-by-age.md)). With
+  `dry_run=True` this sweep and thinning end each thread's transaction before its first write and count
+  the checkpoints it would have deleted ([ADR-0104](adr/0104-dry-run-for-thin-and-prune.md)).
 - **Archiving (`ext.aarchive_expired`):** Picks threads as `asweep_expired` does, reads the `xmin`
   of each of a thread's rows, exports it, reading the bundle back as an import does, and once the
   bundle is stored deletes the thread in one
