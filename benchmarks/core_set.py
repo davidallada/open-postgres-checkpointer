@@ -1,10 +1,11 @@
 """Core-set benchmarks 1-9: chat, change modes, history, fleet, concurrency, supervisor, retention, and small values.
 
-Every benchmark runs the benchmark rule's arms: ``upstream`` and ``ours`` (``_greenfield.ARMS``), each
-on a graph whose ``messages`` channel is plain ``add_messages`` (``plain``) and on the same
-graph with a ``DeltaChannel`` (``delta``); every arm on a pool of ``POOL_SIZE`` connections
-per saver. In 1-4 and 7-9, one thread per arm, one saver held for the whole thread; only 6
-and 8's ``racing`` variant are concurrent. Each step is one ``ainvoke`` whose node applies
+Every benchmark runs the benchmark rule's arms: ``upstream``, ``upstream pipeline`` and
+``ours`` (``_greenfield.ARMS``), each on a graph whose ``messages`` channel is plain
+``add_messages`` (``plain``) and on the same graph with a ``DeltaChannel`` (``delta``);
+every arm on a pool of ``POOL_SIZE`` connections per saver, but ``upstream pipeline`` on its
+one connection. In 1-4 and 7-9, one thread per arm, one saver held for the whole thread; only
+6 and 8's ``racing`` variant are concurrent. Each step is one ``ainvoke`` whose node applies
 that step's update to ``messages`` through the channel's reducer (in 7 and 9, the graph's own
 channels), so a channel is written once per step; the input
 is only the step number. Recorded at each measurement point: bytes per table and index after
@@ -129,7 +130,7 @@ if TYPE_CHECKING:
 
 HARNESS = "core_set.py"
 MB = 1 << 20
-ARMS = ("upstream", "ours")
+ARMS = ("upstream", "upstream pipeline", "ours")
 MODES = ("append", "summarise", "rewrite", "scattered", "oscillate", "encrypted")
 MSG_BYTES = 400  # benchmark 2's messages and summaries
 LONG_MSG_BYTES = 300
@@ -1081,7 +1082,7 @@ async def retention(
         for kind in ("plain", "delta"):
             for name in _arms(kind):
                 wl = f"b8-{kind}-{variant}"
-                if variant == "keep-last-3" and name == "upstream":
+                if variant == "keep-last-3" and name != "ours":
                     gf.emit(
                         f"{wl:<24} {name:<8} SKIPPED: upstream's aprune has no keep_last"
                     )
