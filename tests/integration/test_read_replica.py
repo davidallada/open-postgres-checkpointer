@@ -28,6 +28,7 @@ from open_postgres_checkpointer.ext import (
     averify,
 )
 
+from . import _schema_mode
 from ._lifecycle import (
     META,
     all_read_back,
@@ -97,6 +98,7 @@ def servers() -> Iterator[_Servers]:
             .waiting_for(LogMessageWaitStrategy("ready to accept read-only"))
         )
         primary_uri = pg.get_connection_url(driver=None)
+        asyncio.run(_schema_mode.prepare(primary_uri))
         with standby:
             yield _Servers(
                 primary_uri,

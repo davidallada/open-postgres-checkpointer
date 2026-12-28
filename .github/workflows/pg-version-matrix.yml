@@ -25,7 +25,7 @@ env:
 jobs:
   matrix:
     # `a && '' || b` always yields b ('' is falsy), so test the negation instead.
-    name: postgres ${{ matrix.pg }}${{ !matrix.required && ' (non-blocking)' || '' }}
+    name: postgres ${{ matrix.pg }}${{ matrix.schema && ', schema=' || '' }}${{ !matrix.required && ' (non-blocking)' || '' }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
@@ -40,12 +40,16 @@ jobs:
         include:
           - {pg: "15", required: true}
           - {pg: "16", required: true}
+          # Every saver with `schema=` and a search_path that finds no table (ADR-0105).
+          - {pg: "16", required: true, schema: "1"}
           - {pg: "17", required: false}
           - {pg: "18", required: false}
     env:
       # Read by the postgres_uri fixture (tests/integration/conftest.py) and asserted
       # by tests/integration/test_server_facts.py, so a cell proves it ran on the server it asked for.
       OPC_POSTGRES_VERSION: ${{ matrix.pg }}
+      # Read by tests/integration/_schema_mode.py; empty on the other legs.
+      OPC_TEST_SCHEMA: ${{ matrix.schema }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

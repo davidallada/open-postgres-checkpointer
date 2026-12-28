@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple
 
 from psycopg.rows import dict_row
 
-from open_postgres_checkpointer import _connection, _migrations
+from open_postgres_checkpointer import _connection, _migrations, _schema
 from open_postgres_checkpointer._twins import run_twin
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Mapping, Sequence
+    from collections.abc import (
+        Collection,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from datetime import datetime
 
     from psycopg.rows import DictRow
@@ -90,9 +96,9 @@ _NEEDED_PRIVILEGES: Final = {
     "opc_head_seq": ("USAGE",),
 }
 
-# to_regclass resolves a name through the connection's search_path, as the saver's own
-# statements do. pg_stats shows a role only the tables it can SELECT from, and none whose
-# row security applies to it, so for those "no row" is no answer: NULL.
+# to_regclass resolves a name as the saver's own statements do: through the connection's
+# search_path, or in the saver's schema. pg_stats shows a role only the tables it can SELECT
+# from, and none whose row security applies to it, so for those "no row" is no answer: NULL.
 #
 # A table without rows can have pages: those of deleted rows, until VACUUM truncates them. One
 # that VACUUM or ANALYZE found empty (``reltuples`` 0) may have rows again once it has grown.
@@ -199,7 +205,7 @@ class TableStatus:
 
     name: str
     schema: str
-    """The schema the connection's `search_path` finds it in."""
+    """The saver's `schema`, or the one the connection's `search_path` finds it in."""
     estimated_rows: int | None
     """The planner's estimate, `None` until the first `VACUUM` or `ANALYZE`."""
     dead_rows: int | None
@@ -254,10 +260,13 @@ class DatabaseStatus:
         }
 
 
-def _ledger_finding(ledger: str, version: int | None, head: int) -> StatusFinding:
+def _ledger_finding(
+    ledger: str, version: int | None, head: int, schema: str | None
+) -> StatusFinding:
     if version is None:
+        where = "" if schema is None else f" in the schema {schema!r}"
         return StatusFinding(
-            "ledger_missing", ledger, f"{ledger} does not exist: run setup()"
+            "ledger_missing", ledger, f"{ledger} does not exist{where}: run setup()"
         )
     if version > head:
         return StatusFinding(
@@ -425,6 +434,7 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
     # Not saver._connection: it refuses a database that is behind.
     async with saver.pool.connection() as conn:
         _connection.require_autocommit(conn)
+        conn = _schema.in_schema(conn, saver.schema)
         # The ledgers first: a setup() running meanwhile records a version only after it
         # made the version's objects, so none of them then looks missing.
         upstream = await _migrations._recorded_head(conn, "checkpoint_migrations")  # pyright: ignore[reportPrivateUsage]
@@ -436,7 +446,11 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
             relations = {row["name"]: row for row in await cur.fetchall()}
             await cur.execute(_INDEXES_SQL, {"names": _TABLES})
             indexes = await cur.fetchall()
-            await cur.execute(_FOREIGN_KEYS_SQL, {"names": _TABLES})
+            # pg_get_constraintdef names a key's target alone only if the search_path finds it
+            async with nullcontext() if saver.schema is None else conn.transaction():
+                if saver.schema is not None:
+                    await conn.execute(_migrations.SET_LOCAL_SCHEMA, (saver.schema,))
+                await cur.execute(_FOREIGN_KEYS_SQL, {"names": _TABLES})
             foreign_keys = await cur.fetchall()
             needed = [(n, p) for n, ps in _NEEDED_PRIVILEGES.items() for p in ps]
             await cur.execute(
@@ -461,7 +475,7 @@ async def aget_status(saver: AsyncOpenPostgresCheckpointer) -> DatabaseStatus:
     )
     for ledger, version, head in ledgers:
         if version != head:
-            failures.append(_ledger_finding(ledger, version, head))
+            failures.append(_ledger_finding(ledger, version, head, saver.schema))
         # a newer release may have dropped what this one expects
         recorded[ledger] = -1 if version is None or version > head else version
     existing = {name: row["qualified"] for name, row in relations.items()}

@@ -22,6 +22,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `opc setup --print-sql` prints the SQL that `setup()` runs on an empty database, for a migration tool of your own or
   a review before it runs. It connects to nothing, may be run again, and `setup()` finds nothing to do afterwards
   ([ADR-0103](docs/adr/0103-print-the-setup-sql.md)).
+- `schema="tenant_a"` on both savers, `rehydrate`, `compact` and `calibrate`, and `--schema` on the `opc` commands, name
+  the schema the tables are in. Async savers for several schemas can share one pool, also behind PgBouncer in transaction
+  mode, where a `search_path` does not hold
+  ([langgraph#7345](https://github.com/langchain-ai/langgraph/issues/7345)). `setup()` creates the schema if it is
+  missing. Without the setting nothing changes ([ADR-0105](docs/adr/0105-schema-setting.md)).
 
 ### Changed
 

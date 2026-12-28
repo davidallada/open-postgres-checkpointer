@@ -25,6 +25,7 @@ from open_postgres_checkpointer.aio import _LIST_PAGE_SIZE
 from open_postgres_checkpointer.ext import _sql as ext_sql
 
 from ._lifecycle import T_CONFIG, config, plan_of, put_on_empty, rows_read
+from ._schema_mode import PREFIX
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -54,10 +55,10 @@ async def _plan_counts(conn: AsyncConnection[Any], like: str) -> list[Any]:
     cur = await conn.execute(
         """
         SELECT generic_plans, custom_plans FROM pg_prepared_statements
-        WHERE statement LIKE %s
+        WHERE replace(statement, %s, '') LIKE %s
           AND statement NOT LIKE '%%pg_prepared_statements%%'
         """,
-        (like,),
+        (PREFIX, like),
     )
     return await cur.fetchall()
 

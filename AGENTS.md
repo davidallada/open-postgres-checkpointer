@@ -102,7 +102,8 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
 - `src/open_postgres_checkpointer/` — package source: the async saver (`aio.py`), the sync saver
   that drives it on its own loop (`sync.py`), the two helpers every sync twin of a function runs
   through (`_twins.py`), the async saver's synchronous methods for worker
-  threads (`_bridge.py`), pool setup and connection defaults (`_connection.py`),
+  threads (`_bridge.py`), pool setup and connection defaults (`_connection.py`), what `schema=` does to a
+  statement (`_schema.py`),
   thread listing (`listing.py`), every SQL
   statement it and `rehydrate` send (`_sql.py`), the patch codec and base cache (`_patch.py`),
   the rollback command (`rehydrate.py`), upstream's vendored migrations and our own ledger
@@ -125,7 +126,8 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
 - `tests/` — pytest suite (unit by default; integration tests are marked and deselected unless opted in).
   `tests/corpus/` — rows written by upstream's own saver, with their generator.
   `tests/integration/` — testcontainers Postgres (`OPC_POSTGRES_VERSION`, default 16), upstream's
-  baseline conformance run, the corpus checks, server facts.
+  baseline conformance run, the corpus checks, server facts. `OPC_TEST_SCHEMA=1` runs them with
+  `schema=` on and a `search_path` that finds no table (`_schema_mode.py`).
 - `.wiki/` — internal engineering notes on non-obvious Postgres, psycopg, and LangGraph invariants.
 - `pyproject.toml` — dependencies, dependency groups, and tool config (ruff, pytest, coverage);
   basedpyright's is in `pyrightconfig.json`.

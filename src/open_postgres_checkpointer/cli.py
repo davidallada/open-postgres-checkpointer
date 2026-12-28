@@ -47,7 +47,16 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
+from typing import (
+    IO,
+    TYPE_CHECKING,
+    Any,
+    Final,
+    TypeAlias,
+    TypeVar,
+    Unpack,
+    cast,
+)
 
 import psycopg
 
@@ -335,13 +344,13 @@ def _filter_from_args(
 
 
 def _open_saver(
-    conn_string: str, conn_kwargs: Mapping[str, Any] | None
+    conn_string: str, **connection: Unpack[_console.ConnectionOptions]
 ) -> AbstractAsyncContextManager[AsyncOpenPostgresCheckpointer]:
     """The saver of one command, which runs one statement at a time."""
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
 
     return AsyncOpenPostgresCheckpointer.from_conn_string(
-        conn_string, min_size=1, max_size=1, conn_kwargs=conn_kwargs
+        conn_string, min_size=1, max_size=1, **connection
     )
 
 
@@ -352,9 +361,9 @@ def _batch(size: int, max_threads: int | None, done: int) -> int:
 
 
 async def _setup(
-    conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
+    conn_string: str, **connection: Unpack[_console.ConnectionOptions]
 ) -> dict[str, Any]:
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         await saver.setup()
     return {
         "status": "ok",
@@ -364,11 +373,11 @@ async def _setup(
 
 
 async def _status(
-    conn_string: str, *, conn_kwargs: Mapping[str, Any] | None = None
+    conn_string: str, **connection: Unpack[_console.ConnectionOptions]
 ) -> DatabaseStatus:
     from open_postgres_checkpointer.ext import aget_status
 
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         return await aget_status(saver)
 
 
@@ -442,12 +451,12 @@ async def _sweep(
     max_threads: int | None = None,
     dry_run: bool = False,
     metadata_filter: dict[str, Any] | None = None,
-    conn_kwargs: Mapping[str, Any] | None = None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> SweepSummary:
     if dry_run:
         # previews --max-threads at once, or one batch without it; a sweep takes them all
         batch_size = max_threads = max_threads or batch_size
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         total_swept = 0
         total_skipped = 0
         total_failed = 0
@@ -494,13 +503,13 @@ async def _thin(
     max_threads: int | None,
     after_thread: str | None,
     dry_run: bool,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> _ThinSummary:
     from open_postgres_checkpointer.ext import asweep_thin
 
     thinned = deleted = failed = batches = 0
     last_thread_id = None  # a thread id may be empty, so never tested as a boolean
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         while True:
             # the cursor passes every thread once, also one whose prune failed
             report = await asweep_thin(
@@ -542,7 +551,7 @@ async def _prune(
     max_threads: int | None,
     after_thread: str | None,
     dry_run: bool,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> _PruneSummary:
     from open_postgres_checkpointer.ext import age
 
@@ -552,7 +561,7 @@ async def _prune(
     waiting = deque(dict.fromkeys(thread_ids or ()))
     more = thread_ids is None
     batches = 0 if more else 1
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         # Only a thread that lost something counts: every run starts from the first thread,
         # and those an earlier run pruned would use up the limit before it got further.
         while (waiting or more) and pruned != max_threads:
@@ -598,12 +607,12 @@ async def _delete(
     *,
     thread_ids: Sequence[str],
     yes: bool,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer import _sql
 
     threads: list[dict[str, Any]] = []
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         for thread_id in dict.fromkeys(thread_ids):
             ((rows,),) = await saver._fetch_tuples(  # pyright: ignore[reportPrivateUsage]
                 _sql.COPY_TARGET_ROWS_SQL, {"target": thread_id}
@@ -619,7 +628,7 @@ async def _delete_matching(
     *,
     metadata_filter: dict[str, Any],
     yes: bool,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import adelete_threads_matching
 
@@ -627,7 +636,7 @@ async def _delete_matching(
     failed: list[str] = []
     after: str | None = None
     more = True
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         while more:
             report = await adelete_threads_matching(
                 saver,
@@ -647,11 +656,11 @@ async def _usage(
     *,
     thread_ids: Sequence[str] | None,
     top: int | None,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import usage
 
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         if top is not None:
             thread_ids = await usage.top_threads(saver, top)
         threads = await usage.aget_thread_usage(saver, thread_ids or [])
@@ -747,7 +756,7 @@ async def _archive(
     output_dir: str,
     metadata_filter: dict[str, Any] | None,
     max_threads: int | None,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import archive
 
@@ -761,7 +770,7 @@ async def _archive(
     failed: list[str] = []
     batches = 0
     left_alone: set[str] = set()  # as in _sweep: each thread is tried once
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         while True:
             # one kept or failed stays the longest idle: counted, it would take a place each run
             report = await archive._archive_expired(  # pyright: ignore[reportPrivateUsage]
@@ -797,11 +806,11 @@ async def _threads(
     metadata_filter: dict[str, Any] | None,
     before: RunnableConfig | None,
     limit: int,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.listing import alist_threads
 
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         threads = [
             {
                 "thread_id": latest["thread_id"],
@@ -893,14 +902,14 @@ async def _export(
     thread_id: str,
     output: str,
     force: bool,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import portability
 
     written = 0
     with _bundle_output(output, force=force) as out:
         async with (
-            _open_saver(conn_string, conn_kwargs) as saver,
+            _open_saver(conn_string, **connection) as saver,
             aclosing(portability.aexport_thread_stream(saver, thread_id)) as chunks,
         ):
             async for chunk in chunks:
@@ -921,12 +930,12 @@ async def _import(
     *,
     source: str,
     target_thread_id: str | None,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import portability
 
     with _bundle_input(source) as (version, blocks):
-        async with _open_saver(conn_string, conn_kwargs) as saver:
+        async with _open_saver(conn_string, **connection) as saver:
             if version == 1:
                 thread_id = await portability.aimport_thread(
                     saver,
@@ -1024,13 +1033,13 @@ async def _verify(
     thread_ids: Sequence[str] | None,
     after_thread: str | None,
     max_threads: int | None,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import integrity
 
     threads = values = writes = 0
     problems: list[dict[str, Any]] = []
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         while True:
             report = await integrity.averify(
                 saver,
@@ -1088,7 +1097,7 @@ async def _digest(
     thread_ids: Sequence[str] | None,
     after_thread: str | None,
     max_threads: int | None,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> bool:
     """Print each thread's line as it is known; whether every thread asked for has one."""
     from open_postgres_checkpointer.ext import digest
@@ -1100,7 +1109,7 @@ async def _digest(
         complete = False
         sys.stderr.write(f"opc digest: thread {thread_id!r}: {why}\n")
 
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         done = 0
         more = True
         while more and done != max_threads:
@@ -1717,15 +1726,20 @@ def _forward(subcommand: str, rest: list[str]) -> None:
 def _run_setup(args: argparse.Namespace) -> None:
     if args.print_sql:
         # one given anyway would read as "this is the database the script is for"
-        if args.conninfo or args.prepare_threshold is not None or args.as_json:
+        if (
+            args.conninfo
+            or args.prepare_threshold is not None
+            or args.schema is not None
+            or args.as_json
+        ):
             args.parser.error(
                 "--print-sql connects to nothing and prints SQL: give it no connection "
-                + "string, --prepare-threshold or --json"
+                + "string, --prepare-threshold, --schema or --json"
             )
         sys.stdout.write(_migrations.setup_script())
         return
-    conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
-    result = _run_async(args, _setup(args.conninfo, conn_kwargs=conn_kwargs))
+    connection = _console.connection_options(args, args.parser)
+    result = _run_async(args, _setup(args.conninfo, **connection))
     _print(
         args,
         result,
@@ -1742,7 +1756,7 @@ def _run_sweep(args: argparse.Namespace) -> None:
     older_than = _older_than_from_args(args, parser)
     _console.require_positive(args, parser, "batch_size", "max_threads")
     metadata_filter = _filter_from_args(args, parser)
-    conn_kwargs = _console.conn_kwargs_from_args(args, parser)
+    connection = _console.connection_options(args, parser)
 
     summary = _run_async(
         args,
@@ -1753,7 +1767,7 @@ def _run_sweep(args: argparse.Namespace) -> None:
             max_threads=args.max_threads,
             dry_run=args.dry_run,
             metadata_filter=metadata_filter,
-            conn_kwargs=conn_kwargs,
+            **connection,
         ),
     )
     _print(args, summary.to_dict(), summary.format_text)
@@ -1767,7 +1781,7 @@ def _run_usage(args: argparse.Namespace) -> None:
             args.conninfo,
             thread_ids=args.thread_ids,
             top=args.top,
-            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
+            **_console.connection_options(args, args.parser),
         ),
     )
     _print(args, report, lambda: _format_usage(report))
@@ -1779,13 +1793,13 @@ async def _seed_heads(
     max_threads: int | None,
     after_thread: str | None,
     dry_run: bool,
-    conn_kwargs: Mapping[str, Any] | None,
+    **connection: Unpack[_console.ConnectionOptions],
 ) -> dict[str, Any]:
     from open_postgres_checkpointer.ext import aseed_thread_heads
 
     seeded = asked = 0
     more = True
-    async with _open_saver(conn_string, conn_kwargs) as saver:
+    async with _open_saver(conn_string, **connection) as saver:
         while more and asked != max_threads:
             size = _batch(_SEED_BATCH, max_threads, asked)
             report = await aseed_thread_heads(
@@ -1817,7 +1831,7 @@ def _run_seed_heads(args: argparse.Namespace) -> None:
             max_threads=args.max_threads,
             after_thread=args.after_thread,
             dry_run=args.dry_run,
-            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
+            **_console.connection_options(args, args.parser),
         ),
     )
     did = "Dry run: would seed" if args.dry_run else "Seeded"
@@ -1840,7 +1854,7 @@ def _run_export(args: argparse.Namespace) -> None:
                 thread_id=args.thread_id,
                 output=args.output,
                 force=args.force,
-                conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
+                **_console.connection_options(args, args.parser),
             ),
         )
     text = (
@@ -1860,7 +1874,7 @@ def _run_import(args: argparse.Namespace) -> None:
                 args.conninfo,
                 source=args.input,
                 target_thread_id=args.target_thread_id,
-                conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
+                **_console.connection_options(args, args.parser),
             ),
         )
     _print(args, summary, lambda: summary["thread_id"])
@@ -1881,7 +1895,7 @@ def _run_verify(args: argparse.Namespace) -> None:
             thread_ids=args.thread_ids,
             after_thread=args.after_thread,
             max_threads=args.max_threads,
-            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
+            **_console.connection_options(args, args.parser),
         ),
     )
     _print(
@@ -1903,7 +1917,7 @@ def _run_digest(args: argparse.Namespace) -> None:
             thread_ids=args.thread_ids,
             after_thread=args.after_thread,
             max_threads=args.max_threads,
-            conn_kwargs=_console.conn_kwargs_from_args(args, args.parser),
+            **_console.connection_options(args, args.parser),
         ),
     )
     if not complete:
@@ -1920,7 +1934,7 @@ def _run_archive(args: argparse.Namespace) -> None:
         output_dir=args.output_dir,
         metadata_filter=_filter_from_args(args, parser),
         max_threads=args.max_threads,
-        conn_kwargs=_console.conn_kwargs_from_args(args, parser),
+        **_console.connection_options(args, parser),
     )
     summary = _run_async(args, coro)
     _print(
@@ -1949,7 +1963,7 @@ def _run_thin(args: argparse.Namespace) -> None:
         max_threads=args.max_threads,
         after_thread=args.after_thread,
         dry_run=args.dry_run,
-        conn_kwargs=_console.conn_kwargs_from_args(args, parser),
+        **_console.connection_options(args, parser),
     )
     summary = _run_async(args, coro)
     _print(args, asdict(summary), summary.format_text)
@@ -1974,7 +1988,7 @@ def _run_prune(args: argparse.Namespace) -> None:
         max_threads=args.max_threads,
         after_thread=args.after_thread,
         dry_run=args.dry_run,
-        conn_kwargs=_console.conn_kwargs_from_args(args, parser),
+        **_console.connection_options(args, parser),
     )
     summary = _run_async(args, coro)
     _print(args, asdict(summary), summary.format_text)
@@ -1982,20 +1996,20 @@ def _run_prune(args: argparse.Namespace) -> None:
 
 def _run_delete(args: argparse.Namespace) -> None:
     metadata_filter = _filter_from_args(args, args.parser)
-    conn_kwargs = _console.conn_kwargs_from_args(args, args.parser)
+    connection = _console.connection_options(args, args.parser)
     coro = (
         _delete(
             args.conninfo,
             thread_ids=args.thread_ids,
             yes=args.yes,
-            conn_kwargs=conn_kwargs,
+            **connection,
         )
         if metadata_filter is None
         else _delete_matching(
             args.conninfo,
             metadata_filter=metadata_filter,
             yes=args.yes,
-            conn_kwargs=conn_kwargs,
+            **connection,
         )
     )
     result = _run_async(args, coro)
@@ -2032,9 +2046,7 @@ def _run_delete(args: argparse.Namespace) -> None:
 def _run_status(args: argparse.Namespace) -> None:
     status = _run_async(
         args,
-        _status(
-            args.conninfo, conn_kwargs=_console.conn_kwargs_from_args(args, args.parser)
-        ),
+        _status(args.conninfo, **_console.connection_options(args, args.parser)),
     )
     _print(args, status.to_dict(), lambda: _format_status(status), failed=not status.ok)
     if not status.ok:
@@ -2068,7 +2080,7 @@ def _run_threads(args: argparse.Namespace) -> None:
             metadata_filter=_filter_from_args(args, parser),
             before=before,
             limit=args.limit,
-            conn_kwargs=_console.conn_kwargs_from_args(args, parser),
+            **_console.connection_options(args, parser),
         ),
     )
     if args.as_json:

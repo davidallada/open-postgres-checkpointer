@@ -5,7 +5,8 @@ Two-way compatibility with upstream's `langgraph-checkpoint-postgres` saver is g
 
 - **Adopt in place.** The saver reads every row upstream's saver wrote. Pointing it at an existing
   database needs no data migration, whichever schema of the `search_path` its tables are in
-  ([details](adoption.md#which-schema-setup-uses)). `tests/integration/test_upstream_written.py` checks it
+  ([details](adoption.md#which-schema-setup-uses)), or in the schema you name
+  ([details](adoption.md#a-schema-for-each-tenant)). `tests/integration/test_upstream_written.py` checks it
   against rows upstream's own saver wrote (`tests/corpus/`). Once no replica runs upstream's saver,
   `opc compact` ([ADR-0050](adr/0050-in-place-compaction.md)) can optionally compress that
   pre-existing upstream history in place; every row it rewrites stays reversible by

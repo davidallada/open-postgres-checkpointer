@@ -202,14 +202,14 @@ newer release has migrated. Use the script of the release you run.
 
 ### Which schema `setup()` uses
 
-The saver finds its tables through the connection's `search_path`, as upstream's does. `setup()`
-adds what is missing to the schema where the path finds upstream's tables, also when that is not
+Without [`schema=`](#a-schema-for-each-tenant), the saver finds its tables through the connection's
+`search_path`, as upstream's does. `setup()` adds what is missing to the schema where the path finds upstream's tables, also when that is not
 the path's first schema, and the role needs `CREATE` on that schema. Only when the path finds none
 of them does it create all tables, in the path's first schema.
 
 - **A schema per tenant.** With a path such as `tenant_a, public`, a tenant without tables of its
-  own uses the ones in `public`, if there are any, and shares their threads. To give it its own, run
-  `setup()` once with `tenant_a` alone in the path.
+  own uses the ones in `public`, if there are any, and shares their threads. To give it its own, use
+  [`schema=`](#a-schema-for-each-tenant), or run `setup()` once with `tenant_a` alone in the path.
 - **Upstream's tables in one schema, ours in a later one.** With `tenant_a, public`, upstream's
   tables in `tenant_a` and a database of ours in `public`, `setup()` adds our tables to `tenant_a`.
   Savers of this package that already run on that path have used `public`'s until then, and their
@@ -221,6 +221,47 @@ of them does it create all tables, in the path's first schema.
 - **Upstream's `setup()`** always creates its tables in the path's first schema. On a path that
   finds them in a later one, calling it hides the threads behind new, empty tables. Do not call it
   on such a path.
+
+### A schema for each tenant
+
+With `schema=`, a saver works on the tables in that schema only, and async savers for several schemas
+can share one pool. The sync saver takes it in `from_conn_string`, and always has a pool of its own.
+
+```python
+async with open_pool(DB_URI) as pool:
+    for tenant in ("tenant_a", "tenant_b"):
+        async with AsyncOpenPostgresCheckpointer(pool, schema=tenant) as saver:
+            await saver.setup()  # creates the schema if it is missing
+```
+
+- **The `search_path` plays no part.** Every statement names its tables with the schema, so it does not
+  matter what the path is, and the saver does not change it. This also works
+  [through PgBouncer in transaction mode](#behind-a-connection-pooler), where a `search_path` does not
+  hold. Only `setup()` and `opc status` set one, for single transactions of their own.
+- **It costs some CPU:** about 5 % more on the client for each turn
+  ([measurements](adr/0105-schema-setting.md#measurements)). A `search_path` that does hold, set in the
+  connection string, costs nothing.
+- **`setup()` once for each schema.** The role needs `CREATE` on the database if the schema is missing,
+  and on the schema if tables are missing in it. Until then every call raises `MigrationError`, which
+  names the schema. Tables in another schema are never used in its place.
+- **The name is taken as it is,** also with capitals or spaces: `schema="Tenant A"` is the schema
+  `"Tenant A"`. More than 63 bytes are refused.
+- **`rehydrate`, `compact` and `calibrate` take `schema=` too,** and every `opc` command that connects
+  takes `--schema NAME`. Each works on one schema: run it once for each tenant. In `calibrate`'s
+  `thread_query`, a checkpoint table without a schema of its own is that schema's.
+- **Prepared statements** are separate for each schema. psycopg keeps the 100 used last on a
+  connection. With many tenants on a pool, raise its `prepared_max` in the pool's `configure`, or turn
+  them off with `prepare_threshold=None`.
+- **One saver for each schema** has codec threads and a base cache of its own, of up to `base_cache_bytes`
+  (64 MiB by default). With many tenants in one process, set that lower.
+- **A connection class of your own** must make its cursors with its `cursor_factory`, as psycopg's does.
+  If its `cursor()` returns others, every call raises `PoolConfigError`. An `execute()` that the class
+  overrides is not called: override it on the cursor class, which sees each statement as it is sent. To
+  send one again there, call `super().execute()`, not `self.execute()`.
+- **Triggers you add** to the tables still run with the session's `search_path`.
+
+To use the tables that a `search_path` found until now, pass the name of their schema. Nothing has to
+be moved.
 
 ### Repairing tables split over two schemas
 
@@ -991,6 +1032,9 @@ for schema setup, scheduled thread expiry, calibration, rollback, and moving one
   graphs run, and running it again seeds only what is still missing. Each run passes every thread
   in the database, so do not schedule it with every sweep.
 
+Every command that connects also takes `--schema NAME`, for tables in
+[a schema of their own](#a-schema-for-each-tenant).
+
 All subcommands omit `CONNINFO` by default and authenticate via libpq `PG*` environment variables
 or `.pgpass`, avoiding credentials in process arguments. In a URI, write an `@` in the password or the
 database name as `%40`, and a `/` in the password as `%2F`. libpq would take the rest of such a password
@@ -1610,6 +1654,10 @@ The integration suite (`tests/integration/test_pgbouncer.py`) runs the saver thr
   skips this case on an older one), and fail with `max_prepared_statements = 0`. Not tested:
   older PgBouncer or libpq; there, pass `conn_kwargs={"prepare_threshold": None}`, and
   `--prepare-threshold none` to the commands that connect, `opc rehydrate` and `opc compact` included.
+- **A schema for each tenant.** Pass [`schema=`](#a-schema-for-each-tenant), not a `search_path`: that
+  belongs to the server connection, which serves another client after each transaction. Two savers
+  with different schemas on one pool are tested through PgBouncer, with and without prepared
+  statements. With them, `max_prepared_statements` counts each schema's statements separately.
 - **Run `setup()` on a direct connection.** Its migration lock is a session lock
   ([Advisory locks](#advisory-locks)), and in transaction mode the unlock can reach another
   server connection than the one holding it. When that happens `setup()` logs a warning; the lock
@@ -1749,6 +1797,9 @@ The saver takes two Postgres advisory locks:
   `(1869636468, hashtext(target_thread_id))` (`1869636468` is ASCII `opct`), so copies to one
   target run one at a time. Postgres keeps one-key and two-key advisory locks apart, so the two
   never meet.
+
+Both are for the whole database, not for one schema. With [`schema=`](#a-schema-for-each-tenant), the
+`setup()` calls of two tenants wait for each other, and so do copies to the same thread ID.
 
 `setup()` also needs table locks on a database it has migrations to apply to: creating our side
 table adds foreign keys to `checkpoint_blobs`. Each such statement waits at most 1 second for its

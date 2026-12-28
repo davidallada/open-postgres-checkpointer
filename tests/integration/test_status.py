@@ -45,10 +45,12 @@ from ._lifecycle import (
     execute,
     fetch,
     grow,
+    is_statement,
     partition,
     restore_blobs_table,
     run_opc,
 )
+from ._schema_mode import HOME, SHOWN, skip_if_on
 from .test_setup import _migrate_to
 
 if TYPE_CHECKING:
@@ -91,7 +93,7 @@ async def test_a_migrated_database_is_ready(db: str) -> None:
     assert not status.in_recovery
     assert status.patching_off_since is None
     assert {t.name for t in status.tables} == _ALL_TABLES
-    assert {t.schema for t in status.tables} == {"public"}
+    assert {t.schema for t in status.tables} == {HOME}
 
 
 async def test_an_empty_database_only_lacks_its_ledgers(fresh_db: str) -> None:
@@ -181,7 +183,7 @@ async def test_missing_objects_and_the_statement_that_makes_an_index_again(
         _, found, statement = finding.message.partition(": run ")
         if found:
             assert statement.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS")
-            assert " ON public." in statement
+            assert f" ON {SHOWN}." in statement
             await execute(db, statement)  # pyright: ignore[reportArgumentType]
     status = await _status(db)
     assert {code for code, _ in _found(status.failures)} == {
@@ -236,6 +238,7 @@ def _repair_guide() -> list[LiteralString]:
     return cast("list[LiteralString]", statements)
 
 
+@skip_if_on
 async def test_the_advice_deletes_nothing_beside_another_schemas_values(
     fresh_db: str,
 ) -> None:
@@ -269,6 +272,7 @@ async def test_the_advice_deletes_nothing_beside_another_schemas_values(
         assert await all_read_back(saver, "t") == 5
 
 
+@skip_if_on
 @pytest.mark.parametrize("schema", ["public", "My App"])
 async def test_the_guide_repairs_a_database_pruned_after_the_keys_were_lost(
     fresh_db: str, schema: str
@@ -483,6 +487,7 @@ async def test_statistics_are_asked_for_a_table_that_was_empty_when_analyzed(
     assert ("no_statistics", "checkpoints") in _found((await _status(db)).notes)
 
 
+@skip_if_on
 async def test_tables_are_found_through_the_search_path(db: str) -> None:
     """The saver's tables in a schema of their own, beside a set in ``public`` that is
     broken: only the connection's ``search_path`` says which one it uses."""
@@ -596,7 +601,7 @@ async def test_a_setup_that_ends_between_two_reads_of_the_catalog(
     real = AsyncCursor.execute
 
     async def execute_after_setup(cur: Any, query: Any, *args: Any, **kw: Any) -> Any:
-        if query == _MISSING_PRIVILEGES_SQL:
+        if is_statement(query, _MISSING_PRIVILEGES_SQL):
             async with AsyncOpenPostgresCheckpointer.from_conn_string(
                 fresh_db
             ) as owner:
@@ -692,7 +697,7 @@ async def test_opc_status_exits_1_only_when_a_check_fails(db: str) -> None:
     assert ready.returncode == 0, ready.stderr
     assert ready.stdout.startswith("Ready for this version.\n")
     assert "note: rehydrate turned patching off at " in ready.stdout
-    assert "public.checkpoint_blobs" in ready.stdout
+    assert f"{HOME}.checkpoint_blobs" in ready.stdout
     assert "row bytes" in ready.stdout
 
     await execute(db, "DELETE FROM opc_migrations WHERE v > 3")

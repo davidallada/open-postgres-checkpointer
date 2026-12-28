@@ -1,0 +1,212 @@
+server: PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit | default_toast_compression=pglz
+pool size: 8 connections on every pooled arm
+planner statistics: ANALYZE after each run's first quarter of turns, which are not timed; W-delta-nostats is never analysed (autovacuum off on its tables)
+EMPTY upstream                 schema bytes after setup + VACUUM=131,072
+EMPTY upstream pipeline        schema bytes after setup + VACUUM=131,072
+EMPTY ours                     schema bytes after setup + VACUUM=245,760
+EMPTY ours-core                schema bytes after setup + VACUUM=245,760
+
+## Sequential — one thread, N=100 turns through graph.ainvoke
+W-graph  N=100   rep=0 upstream  total=    5,308,416 blobs=    4,489,216 writes=    352,256 ckpts=   409,600 payload=    4,284,900 toast='pglz' seed=    1.7s puts=225 put_mean=4.47ms put_p50/p95(last50)=5.46/7.20ms get_p50/p95=2.90/3.39ms state_p50/p95=3.20/4.52ms blob_types={'msgpack': 300}
+     aput_writes W-graph N=100 rep=0 upstream: calls=150 wall p50/p95=3.37/6.83ms lock_wait p50/p95=0.00/0.00ms
+W-graph  N=100   rep=0 upstream pipeline total=    5,103,616 blobs=    4,382,720 writes=    286,720 ckpts=   376,832 payload=    4,284,796 toast='pglz' seed=    1.7s puts=225 put_mean=4.75ms put_p50/p95(last50)=4.98/8.90ms get_p50/p95=2.60/2.73ms state_p50/p95=2.92/3.69ms blob_types={'msgpack': 300}
+     aput_writes W-graph N=100 rep=0 upstream pipeline: calls=150 wall p50/p95=4.42/6.50ms lock_wait p50/p95=2.04/3.68ms
+W-graph  N=100   rep=0 ours      total=    1,908,736 blobs=      794,624 writes=    311,296 ckpts=   450,560 payload=      790,940 toast='(none: stored inline, uncompressed)' seed=    1.8s puts=225 put_mean=4.06ms put_p50/p95(last50)=3.91/5.61ms get_p50/p95=3.33/4.46ms state_p50/p95=3.75/4.48ms blob_types={'opc:zstd:msgpack': 123, 'opc:zstd-patch:msgpack': 177}
+     aput_writes W-graph N=100 rep=0 ours: calls=150 wall p50/p95=2.85/4.73ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.73/4.59ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.36ms
+W-graph  N=100   rep=0 ours-core total=    5,464,064 blobs=    4,456,448 writes=    327,680 ckpts=   466,944 payload=    4,284,900 toast='pglz' seed=    1.9s puts=225 put_mean=4.75ms put_p50/p95(last50)=5.16/9.51ms get_p50/p95=2.69/3.09ms state_p50/p95=3.76/5.95ms blob_types={'msgpack': 300}
+     aput_writes W-graph N=100 rep=0 ours-core: calls=150 wall p50/p95=2.85/5.51ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.76/5.40ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.11ms
+SUMMARY seq W-graph  upstream           bytes/upstream=1.000 above-empty/upstream=1.000 aput p50/p95(last50, pooled reps)=5.46/7.20ms p50/upstream=1.00 vs-upstream=~ get p50/p95=2.90/3.39ms client cpu/turn p50=8.22ms rss growth=7.7MB
+SUMMARY seq W-graph  upstream pipeline  bytes/upstream=0.961 above-empty/upstream=0.960 aput p50/p95(last50, pooled reps)=4.98/8.90ms p50/upstream=0.91 vs-upstream=~ get p50/p95=2.60/2.73ms client cpu/turn p50=7.64ms rss growth=1.1MB
+SUMMARY seq W-graph  ours               bytes/upstream=0.360 above-empty/upstream=0.321 aput p50/p95(last50, pooled reps)=3.91/5.61ms p50/upstream=0.72 vs-upstream=1.39x faster get p50/p95=3.33/4.46ms client cpu/turn p50=9.61ms rss growth=4.2MB
+SUMMARY seq W-graph  ours-core          bytes/upstream=1.029 above-empty/upstream=1.008 aput p50/p95(last50, pooled reps)=5.16/9.51ms p50/upstream=0.94 vs-upstream=~ get p50/p95=2.69/3.09ms client cpu/turn p50=8.13ms rss growth=3.7MB
+W-delta  N=100   rep=0 upstream  total=    1,105,920 blobs=      294,912 writes=    311,296 ckpts=   442,368 payload=      480,207 toast='pglz' seed=    1.6s puts=225 put_mean=2.62ms put_p50/p95(last50)=2.04/5.54ms get_p50/p95=2.82/3.07ms state_p50/p95=4.13/5.99ms blob_types={'msgpack': 102}
+     aput_writes W-delta N=100 rep=0 upstream: calls=150 wall p50/p95=3.36/8.06ms lock_wait p50/p95=0.00/0.00ms
+     aget_delta_channel_history W-delta N=100 rep=0 upstream: calls=74 wall p50/p95=3.70/6.73ms lock_wait p50/p95=0.00/0.00ms
+W-delta  N=100   rep=0 ours      total=    1,351,680 blobs=      319,488 writes=    327,680 ckpts=   491,520 payload=      417,570 toast='(none: stored inline, uncompressed)' seed=    2.1s puts=225 put_mean=3.13ms put_p50/p95(last50)=2.46/6.21ms get_p50/p95=3.13/3.87ms state_p50/p95=2.61/2.80ms blob_types={'opc:zstd:msgpack': 102}
+     aput_writes W-delta N=100 rep=0 ours: calls=150 wall p50/p95=2.94/5.06ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.73/4.85ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.13/0.38ms
+     aget_delta_channel_history W-delta N=100 rep=0 ours: calls=74 wall p50/p95=6.00/8.87ms pool_wait p50/p95=0.02/0.03ms statement p50/p95=2.65/4.18ms codec_queue p50/p95=0.08/0.16ms codec_run p50/p95=1.68/3.05ms codec_resume p50/p95=0.13/0.23ms other p50/p95=1.41/2.37ms
+W-delta  N=100   rep=0 ours-core total=    1,384,448 blobs=      335,872 writes=    335,872 ckpts=   499,712 payload=      480,287 toast='pglz' seed=    1.8s puts=225 put_mean=2.97ms put_p50/p95(last50)=2.39/5.95ms get_p50/p95=3.17/4.56ms state_p50/p95=3.29/4.84ms blob_types={'msgpack': 102}
+     aput_writes W-delta N=100 rep=0 ours-core: calls=150 wall p50/p95=2.72/4.71ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.64/4.61ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.12ms
+     aget_delta_channel_history W-delta N=100 rep=0 ours-core: calls=74 wall p50/p95=4.32/6.70ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.81/4.02ms codec_queue p50/p95=0.07/0.14ms codec_run p50/p95=1.39/2.60ms codec_resume p50/p95=0.11/0.21ms other p50/p95=0.04/0.11ms
+SUMMARY seq W-delta  upstream           bytes/upstream=1.000 above-empty/upstream=1.000 aput p50/p95(last50, pooled reps)=2.04/5.54ms p50/upstream=1.00 vs-upstream=~ get p50/p95=2.82/3.07ms client cpu/turn p50=8.41ms rss growth=0.8MB
+SUMMARY seq W-delta  ours               bytes/upstream=1.222 above-empty/upstream=1.134 aput p50/p95(last50, pooled reps)=2.46/6.21ms p50/upstream=1.20 vs-upstream=1.20x slower get p50/p95=3.13/3.87ms client cpu/turn p50=10.31ms rss growth=0.7MB
+SUMMARY seq W-delta  ours-core          bytes/upstream=1.252 above-empty/upstream=1.168 aput p50/p95(last50, pooled reps)=2.39/5.95ms p50/upstream=1.17 vs-upstream=1.17x slower get p50/p95=3.17/4.56ms client cpu/turn p50=8.05ms rss growth=2.2MB
+W-send   N=100   rep=0 upstream  total=   19,791,872 blobs=   18,325,504 writes=    851,968 ckpts=   557,056 payload=   17,850,088 toast='pglz' seed=    3.7s puts=300 put_mean=8.25ms put_p50/p95(last50)=11.45/14.73ms get_p50/p95=7.68/12.71ms state_p50/p95=8.67/15.84ms blob_types={'msgpack': 600}
+     aput_writes W-send N=100 rep=0 upstream: calls=450 wall p50/p95=5.10/9.67ms lock_wait p50/p95=0.00/0.00ms
+W-send   N=100   rep=0 upstream pipeline total=   19,595,264 blobs=   18,219,008 writes=    802,816 ckpts=   516,096 payload=   17,850,168 toast='pglz' seed=    4.5s puts=300 put_mean=10.46ms put_p50/p95(last50)=13.44/23.85ms get_p50/p95=8.57/11.57ms state_p50/p95=9.19/15.49ms blob_types={'msgpack': 600}
+     aput_writes W-send N=100 rep=0 upstream pipeline: calls=450 wall p50/p95=13.28/23.19ms lock_wait p50/p95=10.14/19.61ms
+W-send   N=100   rep=0 ours      total=    3,874,816 blobs=    2,088,960 writes=    737,280 ckpts=   630,784 payload=    2,148,753 toast='(none: stored inline, uncompressed)' seed=    3.5s puts=300 put_mean=6.99ms put_p50/p95(last50)=5.86/14.23ms get_p50/p95=6.98/8.18ms state_p50/p95=7.91/14.52ms blob_types={'opc:zstd:msgpack': 127, 'msgpack': 200, 'opc:zstd-patch:msgpack': 273}
+     aput_writes W-send N=100 rep=0 ours: calls=450 wall p50/p95=4.19/13.60ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=4.00/13.40ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.33ms
+W-send   N=100   rep=0 ours-core total=   19,955,712 blobs=   18,284,544 writes=    835,584 ckpts=   622,592 payload=   17,850,228 toast='pglz' seed=    4.2s puts=300 put_mean=9.43ms put_p50/p95(last50)=12.24/18.95ms get_p50/p95=7.99/11.09ms state_p50/p95=8.75/11.17ms blob_types={'msgpack': 600}
+     aput_writes W-send N=100 rep=0 ours-core: calls=450 wall p50/p95=4.69/12.12ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=4.59/12.02ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.12ms
+SUMMARY seq W-send   upstream           bytes/upstream=1.000 above-empty/upstream=1.000 aput p50/p95(last50, pooled reps)=11.45/14.73ms p50/upstream=1.00 vs-upstream=~ get p50/p95=7.68/12.71ms client cpu/turn p50=21.49ms rss growth=18.2MB
+SUMMARY seq W-send   upstream pipeline  bytes/upstream=0.990 above-empty/upstream=0.990 aput p50/p95(last50, pooled reps)=13.44/23.85ms p50/upstream=1.17 vs-upstream=1.17x slower get p50/p95=8.57/11.57ms client cpu/turn p50=21.53ms rss growth=3.8MB
+SUMMARY seq W-send   ours               bytes/upstream=0.196 above-empty/upstream=0.185 aput p50/p95(last50, pooled reps)=5.86/14.23ms p50/upstream=0.51 vs-upstream=1.95x faster get p50/p95=6.98/8.18ms client cpu/turn p50=24.46ms rss growth=6.1MB
+SUMMARY seq W-send   ours-core          bytes/upstream=1.008 above-empty/upstream=1.002 aput p50/p95(last50, pooled reps)=12.24/18.95ms p50/upstream=1.07 vs-upstream=1.07x slower get p50/p95=7.99/11.09ms client cpu/turn p50=21.99ms rss growth=12.4MB
+W-send-delta N=100   rep=0 upstream  total=    2,187,264 blobs=      606,208 writes=    892,928 ckpts=   630,784 payload=    1,042,063 toast='pglz' seed=    3.0s puts=300 put_mean=3.47ms put_p50/p95(last50)=2.70/7.07ms get_p50/p95=8.95/14.36ms state_p50/p95=9.51/11.92ms blob_types={'msgpack': 303}
+     aput_writes W-send-delta N=100 rep=0 upstream: calls=450 wall p50/p95=4.71/7.85ms lock_wait p50/p95=0.00/0.00ms
+     aget_delta_channel_history W-send-delta N=100 rep=0 upstream: calls=75 wall p50/p95=9.25/16.69ms lock_wait p50/p95=0.00/0.00ms
+W-send-delta N=100   rep=0 ours      total=    2,162,688 blobs=      532,480 writes=    737,280 ckpts=   679,936 payload=      872,490 toast='(none: stored inline, uncompressed)' seed=    3.5s puts=300 put_mean=4.23ms put_p50/p95(last50)=4.18/9.02ms get_p50/p95=7.44/9.33ms state_p50/p95=7.46/12.22ms blob_types={'opc:zstd:msgpack': 103, 'msgpack': 200}
+     aput_writes W-send-delta N=100 rep=0 ours: calls=450 wall p50/p95=3.98/8.14ms pool_wait p50/p95=0.02/0.05ms statement p50/p95=3.81/7.92ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.11/0.29ms
+     aget_delta_channel_history W-send-delta N=100 rep=0 ours: calls=75 wall p50/p95=10.78/17.56ms pool_wait p50/p95=0.02/0.03ms statement p50/p95=3.04/5.45ms codec_queue p50/p95=0.07/0.15ms codec_run p50/p95=5.06/11.07ms codec_resume p50/p95=0.13/0.30ms other p50/p95=2.29/2.84ms
+W-send-delta N=100   rep=0 ours-core total=    2,334,720 blobs=      573,440 writes=    851,968 ckpts=   696,320 payload=    1,042,131 toast='pglz' seed=    3.5s puts=300 put_mean=4.54ms put_p50/p95(last50)=4.18/9.12ms get_p50/p95=7.86/10.23ms state_p50/p95=8.52/12.07ms blob_types={'msgpack': 303}
+     aput_writes W-send-delta N=100 rep=0 ours-core: calls=450 wall p50/p95=4.57/11.08ms pool_wait p50/p95=0.02/0.06ms statement p50/p95=4.48/10.94ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.15ms
+     aget_delta_channel_history W-send-delta N=100 rep=0 ours-core: calls=75 wall p50/p95=8.38/15.90ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=3.63/5.84ms codec_queue p50/p95=0.08/0.18ms codec_run p50/p95=4.17/10.93ms codec_resume p50/p95=0.14/0.26ms other p50/p95=0.10/0.17ms
+SUMMARY seq W-send-delta upstream           bytes/upstream=1.000 above-empty/upstream=1.000 aput p50/p95(last50, pooled reps)=2.70/7.07ms p50/upstream=1.00 vs-upstream=~ get p50/p95=8.95/14.36ms client cpu/turn p50=21.74ms rss growth=4.1MB
+SUMMARY seq W-send-delta ours               bytes/upstream=0.989 above-empty/upstream=0.932 aput p50/p95(last50, pooled reps)=4.18/9.02ms p50/upstream=1.55 vs-upstream=1.55x slower get p50/p95=7.44/9.33ms client cpu/turn p50=23.44ms rss growth=6.2MB
+SUMMARY seq W-send-delta ours-core          bytes/upstream=1.067 above-empty/upstream=1.016 aput p50/p95(last50, pooled reps)=4.18/9.12ms p50/upstream=1.55 vs-upstream=1.55x slower get p50/p95=7.86/10.23ms client cpu/turn p50=21.55ms rss growth=4.5MB
+W-interrupt N=100   rep=0 upstream  total=    5,414,912 blobs=    4,448,256 writes=    417,792 ckpts=   491,520 payload=    4,365,832 toast='pglz' seed=    2.2s puts=225 put_mean=4.63ms put_p50/p95(last50)=4.90/7.88ms get_p50/p95=3.65/4.95ms state_p50/p95=4.33/5.70ms blob_types={'msgpack': 300}
+     aput_writes W-interrupt N=100 rep=0 upstream: calls=300 wall p50/p95=3.02/5.56ms lock_wait p50/p95=0.00/0.00ms
+W-interrupt N=100   rep=0 upstream pipeline total=    5,275,648 blobs=    4,382,720 writes=    385,024 ckpts=   450,560 payload=    4,366,004 toast='pglz' seed=    2.4s puts=225 put_mean=5.00ms put_p50/p95(last50)=5.40/8.40ms get_p50/p95=2.66/2.79ms state_p50/p95=2.99/3.93ms blob_types={'msgpack': 300}
+     aput_writes W-interrupt N=100 rep=0 upstream pipeline: calls=300 wall p50/p95=4.21/8.29ms lock_wait p50/p95=2.12/5.37ms
+W-interrupt N=100   rep=0 ours      total=    2,072,576 blobs=      770,048 writes=    409,600 ckpts=   540,672 payload=      872,052 toast='(none: stored inline, uncompressed)' seed=    2.3s puts=225 put_mean=4.09ms put_p50/p95(last50)=3.64/5.18ms get_p50/p95=3.22/5.46ms state_p50/p95=3.46/5.54ms blob_types={'opc:zstd:msgpack': 123, 'opc:zstd-patch:msgpack': 177}
+     aput_writes W-interrupt N=100 rep=0 ours: calls=300 wall p50/p95=2.61/4.28ms pool_wait p50/p95=0.02/0.05ms statement p50/p95=2.49/4.15ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.10/0.26ms
+W-interrupt N=100   rep=0 ours-core total=    5,660,672 blobs=    4,464,640 writes=    425,984 ckpts=   557,056 payload=    4,365,884 toast='pglz' seed=    2.4s puts=225 put_mean=4.84ms put_p50/p95(last50)=5.16/8.40ms get_p50/p95=3.17/4.36ms state_p50/p95=3.40/6.23ms blob_types={'msgpack': 300}
+     aput_writes W-interrupt N=100 rep=0 ours-core: calls=300 wall p50/p95=2.55/5.06ms pool_wait p50/p95=0.02/0.05ms statement p50/p95=2.49/4.85ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.12ms
+SUMMARY seq W-interrupt upstream           bytes/upstream=1.000 above-empty/upstream=1.000 aput p50/p95(last50, pooled reps)=4.90/7.88ms p50/upstream=1.00 vs-upstream=~ get p50/p95=3.65/4.95ms client cpu/turn p50=12.94ms rss growth=3.3MB
+SUMMARY seq W-interrupt upstream pipeline  bytes/upstream=0.974 above-empty/upstream=0.974 aput p50/p95(last50, pooled reps)=5.40/8.40ms p50/upstream=1.10 vs-upstream=~ get p50/p95=2.66/2.79ms client cpu/turn p50=11.92ms rss growth=2.1MB
+SUMMARY seq W-interrupt ours               bytes/upstream=0.383 above-empty/upstream=0.346 aput p50/p95(last50, pooled reps)=3.64/5.18ms p50/upstream=0.74 vs-upstream=1.35x faster get p50/p95=3.22/5.46ms client cpu/turn p50=13.85ms rss growth=2.7MB
+SUMMARY seq W-interrupt ours-core          bytes/upstream=1.045 above-empty/upstream=1.025 aput p50/p95(last50, pooled reps)=5.16/8.40ms p50/upstream=1.05 vs-upstream=~ get p50/p95=3.17/4.36ms client cpu/turn p50=12.78ms rss growth=3.7MB
+W-interrupt-delta N=100   rep=0 upstream  total=    1,392,640 blobs=      335,872 writes=    434,176 ckpts=   565,248 payload=      561,583 toast='pglz' seed=    2.7s puts=225 put_mean=2.72ms put_p50/p95(last50)=2.13/6.00ms get_p50/p95=2.84/3.98ms state_p50/p95=2.95/3.23ms blob_types={'msgpack': 102}
+     aput_writes W-interrupt-delta N=100 rep=0 upstream: calls=300 wall p50/p95=2.74/4.88ms lock_wait p50/p95=0.00/0.00ms
+     aget_delta_channel_history W-interrupt-delta N=100 rep=0 upstream: calls=149 wall p50/p95=4.26/7.50ms lock_wait p50/p95=0.00/0.00ms
+W-interrupt-delta N=100   rep=0 ours      total=    1,564,672 blobs=      327,680 writes=    409,600 ckpts=   614,400 payload=      498,734 toast='(none: stored inline, uncompressed)' seed=    3.2s puts=225 put_mean=3.31ms put_p50/p95(last50)=2.63/6.07ms get_p50/p95=2.78/3.22ms state_p50/p95=3.02/3.66ms blob_types={'opc:zstd:msgpack': 102}
+     aput_writes W-interrupt-delta N=100 rep=0 ours: calls=300 wall p50/p95=2.55/5.12ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.41/4.83ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.11/0.32ms
+     aget_delta_channel_history W-interrupt-delta N=100 rep=0 ours: calls=149 wall p50/p95=5.62/9.46ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.23/3.91ms codec_queue p50/p95=0.08/0.17ms codec_run p50/p95=1.53/3.64ms codec_resume p50/p95=0.12/0.26ms other p50/p95=1.45/2.17ms
+W-interrupt-delta N=100   rep=0 ours-core total=    1,589,248 blobs=      327,680 writes=    434,176 ckpts=   614,400 payload=      561,411 toast='pglz' seed=    3.0s puts=225 put_mean=3.15ms put_p50/p95(last50)=2.49/6.66ms get_p50/p95=3.07/4.45ms state_p50/p95=3.42/5.36ms blob_types={'msgpack': 102}
+     aput_writes W-interrupt-delta N=100 rep=0 ours-core: calls=300 wall p50/p95=2.28/5.35ms pool_wait p50/p95=0.02/0.05ms statement p50/p95=2.19/5.18ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.07/0.13ms
+     aget_delta_channel_history W-interrupt-delta N=100 rep=0 ours-core: calls=149 wall p50/p95=4.79/9.03ms pool_wait p50/p95=0.02/0.05ms statement p50/p95=2.92/5.24ms codec_queue p50/p95=0.08/0.17ms codec_run p50/p95=1.45/2.85ms codec_resume p50/p95=0.12/0.24ms other p50/p95=0.05/0.12ms
+SUMMARY seq W-interrupt-delta upstream           bytes/upstream=1.000 above-empty/upstream=1.000 aput p50/p95(last50, pooled reps)=2.13/6.00ms p50/upstream=1.00 vs-upstream=~ get p50/p95=2.84/3.98ms client cpu/turn p50=15.42ms rss growth=1.7MB
+SUMMARY seq W-interrupt-delta ours               bytes/upstream=1.124 above-empty/upstream=1.045 aput p50/p95(last50, pooled reps)=2.63/6.07ms p50/upstream=1.23 vs-upstream=~ get p50/p95=2.78/3.22ms client cpu/turn p50=18.50ms rss growth=0.7MB
+SUMMARY seq W-interrupt-delta ours-core          bytes/upstream=1.141 above-empty/upstream=1.065 aput p50/p95(last50, pooled reps)=2.49/6.66ms p50/upstream=1.17 vs-upstream=~ get p50/p95=3.07/4.45ms client cpu/turn p50=15.44ms rss growth=1.7MB
+W-delta-nostats N=100   rep=0 upstream  total=    1,064,960 blobs=      278,528 writes=    303,104 ckpts=   425,984 payload=      480,439 toast='pglz' seed=    1.4s puts=225 put_mean=2.61ms put_p50/p95(last50)=1.96/6.30ms get_p50/p95=2.77/3.88ms state_p50/p95=2.84/3.64ms blob_types={'msgpack': 102}
+     aput_writes W-delta-nostats N=100 rep=0 upstream: calls=150 wall p50/p95=2.82/6.25ms lock_wait p50/p95=0.00/0.00ms
+     aget_delta_channel_history W-delta-nostats N=100 rep=0 upstream: calls=74 wall p50/p95=4.24/7.38ms lock_wait p50/p95=0.00/0.00ms
+W-delta-nostats N=100   rep=0 ours      total=    1,236,992 blobs=      262,144 writes=    278,528 ckpts=   483,328 payload=      417,806 toast='(none: stored inline, uncompressed)' seed=    1.9s puts=225 put_mean=3.01ms put_p50/p95(last50)=2.29/6.41ms get_p50/p95=2.97/4.24ms state_p50/p95=3.00/3.23ms blob_types={'opc:zstd:msgpack': 102}
+     aput_writes W-delta-nostats N=100 rep=0 ours: calls=150 wall p50/p95=2.67/4.97ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.52/4.66ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.38ms
+     aget_delta_channel_history W-delta-nostats N=100 rep=0 ours: calls=74 wall p50/p95=6.30/10.23ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=3.04/5.22ms codec_queue p50/p95=0.08/0.14ms codec_run p50/p95=1.54/2.79ms codec_resume p50/p95=0.12/0.25ms other p50/p95=1.48/2.18ms
+W-delta-nostats N=100   rep=0 ours-core total=    1,302,528 blobs=      286,720 writes=    311,296 ckpts=   491,520 payload=      480,291 toast='pglz' seed=    1.7s puts=225 put_mean=2.94ms put_p50/p95(last50)=2.29/4.95ms get_p50/p95=3.27/3.85ms state_p50/p95=3.79/5.42ms blob_types={'msgpack': 102}
+     aput_writes W-delta-nostats N=100 rep=0 ours-core: calls=150 wall p50/p95=2.66/4.58ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.56/4.48ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.11ms
+     aget_delta_channel_history W-delta-nostats N=100 rep=0 ours-core: calls=74 wall p50/p95=4.29/7.05ms pool_wait p50/p95=0.02/0.03ms statement p50/p95=2.60/4.09ms codec_queue p50/p95=0.07/0.14ms codec_run p50/p95=1.49/2.58ms codec_resume p50/p95=0.12/0.19ms other p50/p95=0.05/0.12ms
+SUMMARY seq W-delta-nostats upstream           bytes/upstream=1.000 above-empty/upstream=1.000 aput p50/p95(last50, pooled reps)=1.96/6.30ms p50/upstream=1.00 vs-upstream=~ get p50/p95=2.77/3.88ms client cpu/turn p50=8.05ms rss growth=1.2MB
+SUMMARY seq W-delta-nostats ours               bytes/upstream=1.162 above-empty/upstream=1.061 aput p50/p95(last50, pooled reps)=2.29/6.41ms p50/upstream=1.17 vs-upstream=~ get p50/p95=2.97/4.24ms client cpu/turn p50=9.75ms rss growth=1.3MB
+SUMMARY seq W-delta-nostats ours-core          bytes/upstream=1.223 above-empty/upstream=1.132 aput p50/p95(last50, pooled reps)=2.29/4.95ms p50/upstream=1.17 vs-upstream=~ get p50/p95=3.27/3.85ms client cpu/turn p50=8.29ms rss growth=2.4MB
+
+## Concurrent — K threads on one saver, 100 turns each (1 repetitions, arms interleaved inside each)
+CONC W-graph  K=1   rep=0 upstream           turns/s=    62.3 aput p50/p95=3.90/6.54ms lock wait p50/p95=0.00/0.00ms client cpu/turn=8.57ms rss growth=2.9MB puts=225 roundtrip=ok(1 threads)
+     aput_writes W-graph K=1 rep=0 upstream: calls=150 wall p50/p95=3.19/5.43ms lock_wait p50/p95=0.00/0.00ms
+CONC W-graph  K=1   rep=0 upstream pipeline  turns/s=    55.9 aput p50/p95=4.18/7.88ms lock wait p50/p95=0.00/3.43ms client cpu/turn=8.04ms rss growth=1.5MB puts=225 roundtrip=ok(1 threads)
+     aput_writes W-graph K=1 rep=0 upstream pipeline: calls=150 wall p50/p95=4.36/9.28ms lock_wait p50/p95=2.11/4.26ms
+CONC W-graph  K=1   rep=0 ours               turns/s=    63.7 aput p50/p95=3.55/6.36ms client cpu/turn=9.30ms rss growth=0.9MB puts=225 roundtrip=ok(1 threads)
+     split W-graph K=1 rep=0 ours: pool_wait p50/p95=0.02/0.05ms statement p50/p95=2.28/4.18ms codec_queue p50/p95=0.10/0.77ms codec_run p50/p95=0.63/1.43ms codec_resume p50/p95=0.14/0.96ms other p50/p95=0.08/0.17ms
+     aput_writes W-graph K=1 rep=0 ours: calls=150 wall p50/p95=2.99/5.88ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.84/5.72ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.35ms
+CONC W-graph  K=1   rep=0 ours-core          turns/s=    55.0 aput p50/p95=4.41/7.44ms client cpu/turn=8.75ms rss growth=2.5MB puts=225 roundtrip=ok(1 threads)
+     split W-graph K=1 rep=0 ours-core: pool_wait p50/p95=0.02/0.05ms statement p50/p95=3.48/6.12ms codec_queue p50/p95=0.10/1.02ms codec_run p50/p95=0.40/0.84ms codec_resume p50/p95=0.14/0.82ms other p50/p95=0.07/0.15ms
+     aput_writes W-graph K=1 rep=0 ours-core: calls=150 wall p50/p95=2.85/5.73ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.75/5.61ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.13ms
+CONC W-delta  K=1   rep=0 upstream           turns/s=    70.4 aput p50/p95=1.77/5.39ms lock wait p50/p95=0.00/0.00ms client cpu/turn=8.66ms rss growth=1.0MB puts=225 roundtrip=ok(1 threads)
+     aput_writes W-delta K=1 rep=0 upstream: calls=150 wall p50/p95=3.20/5.24ms lock_wait p50/p95=0.00/0.00ms
+     aget_delta_channel_history W-delta K=1 rep=0 upstream: calls=74 wall p50/p95=3.79/6.23ms lock_wait p50/p95=0.00/0.00ms
+CONC W-delta  K=1   rep=0 ours               turns/s=    54.2 aput p50/p95=2.39/6.06ms client cpu/turn=10.24ms rss growth=2.0MB puts=225 roundtrip=ok(1 threads)
+     split W-delta K=1 rep=0 ours: pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.15/4.22ms codec_queue p50/p95=0.00/0.82ms codec_run p50/p95=0.00/0.29ms codec_resume p50/p95=0.00/0.92ms other p50/p95=0.06/0.12ms
+     aput_writes W-delta K=1 rep=0 ours: calls=150 wall p50/p95=2.76/4.83ms pool_wait p50/p95=0.02/0.05ms statement p50/p95=2.62/4.68ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.30ms
+     aget_delta_channel_history W-delta K=1 rep=0 ours: calls=74 wall p50/p95=5.79/9.08ms pool_wait p50/p95=0.02/0.03ms statement p50/p95=2.74/4.46ms codec_queue p50/p95=0.07/0.16ms codec_run p50/p95=1.49/3.92ms codec_resume p50/p95=0.12/0.24ms other p50/p95=1.33/2.09ms
+CONC W-delta  K=1   rep=0 ours-core          turns/s=    58.7 aput p50/p95=2.50/5.78ms client cpu/turn=8.96ms rss growth=1.7MB puts=225 roundtrip=ok(1 threads)
+     split W-delta K=1 rep=0 ours-core: pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.24/4.62ms codec_queue p50/p95=0.00/1.05ms codec_run p50/p95=0.00/0.07ms codec_resume p50/p95=0.00/0.78ms other p50/p95=0.05/0.13ms
+     aput_writes W-delta K=1 rep=0 ours-core: calls=150 wall p50/p95=2.77/5.59ms pool_wait p50/p95=0.02/0.04ms statement p50/p95=2.68/5.49ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.14ms
+     aget_delta_channel_history W-delta K=1 rep=0 ours-core: calls=74 wall p50/p95=4.72/7.25ms pool_wait p50/p95=0.02/0.05ms statement p50/p95=2.85/4.32ms codec_queue p50/p95=0.08/0.14ms codec_run p50/p95=1.48/3.07ms codec_resume p50/p95=0.12/0.23ms other p50/p95=0.05/0.11ms
+LAG  W-graph  K=1   upstream pipeline  loop lag p50/p95=0.22/2.24ms (a run that reports nothing else)
+LAG  W-graph  K=1   ours               loop lag p50/p95=0.29/2.68ms (a run that reports nothing else)
+LAG  W-graph  K=1   ours-core          loop lag p50/p95=0.20/2.05ms (a run that reports nothing else)
+LAG  W-graph  K=1   upstream           loop lag p50/p95=0.24/2.25ms (a run that reports nothing else)
+LAG  W-delta  K=1   ours               loop lag p50/p95=0.38/3.08ms (a run that reports nothing else)
+LAG  W-delta  K=1   ours-core          loop lag p50/p95=0.35/3.34ms (a run that reports nothing else)
+LAG  W-delta  K=1   upstream           loop lag p50/p95=0.35/3.24ms (a run that reports nothing else)
+CONC-MEDIAN W-graph  K=1   upstream           aput p50 per rep=3.90ms median=3.90ms
+CONC-MEDIAN W-graph  K=1   upstream pipeline  aput p50 per rep=4.18ms median=4.18ms
+CONC-MEDIAN W-graph  K=1   ours               aput p50 per rep=3.55ms median=3.55ms
+CONC-MEDIAN W-graph  K=1   ours-core          aput p50 per rep=4.41ms median=4.41ms
+CONC-MEDIAN W-delta  K=1   upstream           aput p50 per rep=1.77ms median=1.77ms
+CONC-MEDIAN W-delta  K=1   ours               aput p50 per rep=2.39ms median=2.39ms
+CONC-MEDIAN W-delta  K=1   ours-core          aput p50 per rep=2.50ms median=2.50ms
+CONC W-graph  K=8   rep=0 upstream           turns/s=   113.1 aput p50/p95=14.54/26.80ms lock wait p50/p95=0.00/0.00ms client cpu/turn=8.91ms rss growth=26.5MB puts=1800 roundtrip=ok(8 threads)
+     aput_writes W-graph K=8 rep=0 upstream: calls=1200 wall p50/p95=13.73/25.07ms lock_wait p50/p95=0.00/0.00ms
+CONC W-graph  K=8   rep=0 upstream pipeline  turns/s=    50.4 aput p50/p95=37.75/63.82ms lock wait p50/p95=33.79/58.93ms client cpu/turn=9.05ms rss growth=4.8MB puts=1800 roundtrip=ok(8 threads)
+     aput_writes W-graph K=8 rep=0 upstream pipeline: calls=1200 wall p50/p95=37.16/63.27ms lock_wait p50/p95=33.73/59.17ms
+CONC W-graph  K=8   rep=0 ours               turns/s=    95.9 aput p50/p95=15.24/35.16ms client cpu/turn=11.04ms rss growth=9.6MB puts=1800 roundtrip=ok(8 threads)
+     split W-graph K=8 rep=0 ours: pool_wait p50/p95=0.02/2.51ms statement p50/p95=7.91/22.47ms codec_queue p50/p95=1.04/8.15ms codec_run p50/p95=1.02/2.86ms codec_resume p50/p95=3.49/8.68ms other p50/p95=0.09/0.16ms
+     aput_writes W-graph K=8 rep=0 ours: calls=1200 wall p50/p95=8.83/24.21ms pool_wait p50/p95=0.02/3.96ms statement p50/p95=8.16/22.95ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.14/0.93ms
+CONC W-graph  K=8   rep=0 ours-core          turns/s=   104.9 aput p50/p95=14.70/28.36ms client cpu/turn=9.55ms rss growth=11.4MB puts=1800 roundtrip=ok(8 threads)
+     split W-graph K=8 rep=0 ours-core: pool_wait p50/p95=0.02/3.16ms statement p50/p95=9.04/19.99ms codec_queue p50/p95=0.64/3.56ms codec_run p50/p95=0.43/0.94ms codec_resume p50/p95=3.19/7.58ms other p50/p95=0.07/0.13ms
+     aput_writes W-graph K=8 rep=0 ours-core: calls=1200 wall p50/p95=8.49/23.38ms pool_wait p50/p95=0.02/4.50ms statement p50/p95=7.93/18.93ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.13ms
+CONC W-delta  K=8   rep=0 upstream           turns/s=   112.4 aput p50/p95=8.77/19.69ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.06ms rss growth=6.2MB puts=1800 roundtrip=ok(8 threads)
+     aput_writes W-delta K=8 rep=0 upstream: calls=1200 wall p50/p95=10.75/21.08ms lock_wait p50/p95=0.00/0.00ms
+     aget_delta_channel_history W-delta K=8 rep=0 upstream: calls=592 wall p50/p95=17.01/30.82ms lock_wait p50/p95=0.00/0.00ms
+CONC W-delta  K=8   rep=0 ours               turns/s=    96.4 aput p50/p95=9.46/22.15ms client cpu/turn=10.61ms rss growth=5.8MB puts=1800 roundtrip=ok(8 threads)
+     split W-delta K=8 rep=0 ours: pool_wait p50/p95=0.02/3.40ms statement p50/p95=7.01/16.23ms codec_queue p50/p95=0.00/1.50ms codec_run p50/p95=0.00/0.82ms codec_resume p50/p95=0.00/7.12ms other p50/p95=0.06/0.11ms
+     aput_writes W-delta K=8 rep=0 ours: calls=1200 wall p50/p95=7.12/18.05ms pool_wait p50/p95=0.02/3.17ms statement p50/p95=6.74/16.24ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.38ms
+     aget_delta_channel_history W-delta K=8 rep=0 ours: calls=592 wall p50/p95=18.95/36.08ms pool_wait p50/p95=0.02/3.64ms statement p50/p95=10.04/24.11ms codec_queue p50/p95=0.22/1.52ms codec_run p50/p95=2.04/5.54ms codec_resume p50/p95=3.42/9.56ms other p50/p95=1.60/2.97ms
+CONC W-delta  K=8   rep=0 ours-core          turns/s=   112.6 aput p50/p95=8.77/19.32ms client cpu/turn=8.99ms rss growth=6.4MB puts=1800 roundtrip=ok(8 threads)
+     split W-delta K=8 rep=0 ours-core: pool_wait p50/p95=0.02/2.42ms statement p50/p95=6.41/14.97ms codec_queue p50/p95=0.00/2.08ms codec_run p50/p95=0.00/0.07ms codec_resume p50/p95=0.00/6.18ms other p50/p95=0.05/0.11ms
+     aput_writes W-delta K=8 rep=0 ours-core: calls=1200 wall p50/p95=6.84/15.98ms pool_wait p50/p95=0.02/3.08ms statement p50/p95=6.23/14.96ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.12ms
+     aget_delta_channel_history W-delta K=8 rep=0 ours-core: calls=592 wall p50/p95=15.15/29.79ms pool_wait p50/p95=0.02/2.31ms statement p50/p95=8.56/19.20ms codec_queue p50/p95=0.31/2.54ms codec_run p50/p95=1.60/3.76ms codec_resume p50/p95=2.86/8.03ms other p50/p95=0.06/0.12ms
+LAG  W-graph  K=8   upstream pipeline  loop lag p50/p95=0.27/2.29ms (a run that reports nothing else)
+LAG  W-graph  K=8   ours               loop lag p50/p95=4.88/13.00ms (a run that reports nothing else)
+LAG  W-graph  K=8   ours-core          loop lag p50/p95=5.01/11.92ms (a run that reports nothing else)
+LAG  W-graph  K=8   upstream           loop lag p50/p95=4.57/11.54ms (a run that reports nothing else)
+LAG  W-delta  K=8   ours               loop lag p50/p95=5.21/14.39ms (a run that reports nothing else)
+LAG  W-delta  K=8   ours-core          loop lag p50/p95=4.02/12.30ms (a run that reports nothing else)
+LAG  W-delta  K=8   upstream           loop lag p50/p95=3.41/14.07ms (a run that reports nothing else)
+CONC-MEDIAN W-graph  K=8   upstream           aput p50 per rep=14.54ms median=14.54ms
+CONC-MEDIAN W-graph  K=8   upstream pipeline  aput p50 per rep=37.75ms median=37.75ms
+CONC-MEDIAN W-graph  K=8   ours               aput p50 per rep=15.24ms median=15.24ms
+CONC-MEDIAN W-graph  K=8   ours-core          aput p50 per rep=14.70ms median=14.70ms
+CONC-MEDIAN W-delta  K=8   upstream           aput p50 per rep=8.77ms median=8.77ms
+CONC-MEDIAN W-delta  K=8   ours               aput p50 per rep=9.46ms median=9.46ms
+CONC-MEDIAN W-delta  K=8   ours-core          aput p50 per rep=8.77ms median=8.77ms
+CONC W-graph  K=32  rep=0 upstream           turns/s=   104.0 aput p50/p95=67.10/122.78ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.37ms rss growth=55.9MB puts=7200 roundtrip=ok(32 threads)
+     aput_writes W-graph K=32 rep=0 upstream: calls=4800 wall p50/p95=64.31/134.10ms lock_wait p50/p95=0.00/0.00ms
+CONC W-graph  K=32  rep=0 upstream pipeline  turns/s=    57.9 aput p50/p95=136.40/180.14ms lock wait p50/p95=133.01/175.61ms client cpu/turn=8.24ms rss growth=12.9MB puts=7200 roundtrip=ok(32 threads)
+     aput_writes W-graph K=32 rep=0 upstream pipeline: calls=4800 wall p50/p95=134.92/289.35ms lock_wait p50/p95=131.92/284.38ms
+CONC W-graph  K=32  rep=0 ours               turns/s=   108.0 aput p50/p95=59.30/104.80ms client cpu/turn=9.89ms rss growth=27.9MB puts=7200 roundtrip=ok(32 threads)
+     split W-graph K=32 rep=0 ours: pool_wait p50/p95=43.60/75.35ms statement p50/p95=7.76/17.00ms codec_queue p50/p95=0.56/7.54ms codec_run p50/p95=0.84/2.68ms codec_resume p50/p95=4.59/12.74ms other p50/p95=0.08/0.13ms
+     aput_writes W-graph K=32 rep=0 ours: calls=4800 wall p50/p95=65.62/96.45ms pool_wait p50/p95=57.10/83.09ms statement p50/p95=7.70/18.50ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.70ms
+CONC W-graph  K=32  rep=0 ours-core          turns/s=   111.2 aput p50/p95=63.87/92.58ms client cpu/turn=9.07ms rss growth=26.4MB puts=7200 roundtrip=ok(32 threads)
+     split W-graph K=32 rep=0 ours-core: pool_wait p50/p95=47.72/70.56ms statement p50/p95=9.38/17.25ms codec_queue p50/p95=0.37/3.14ms codec_run p50/p95=0.40/0.90ms codec_resume p50/p95=3.87/9.19ms other p50/p95=0.07/0.11ms
+     aput_writes W-graph K=32 rep=0 ours-core: calls=4800 wall p50/p95=59.49/85.24ms pool_wait p50/p95=50.45/72.55ms statement p50/p95=8.26/16.18ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.05/0.10ms
+CONC W-delta  K=32  rep=0 upstream           turns/s=   110.0 aput p50/p95=39.41/92.21ms lock wait p50/p95=0.00/0.00ms client cpu/turn=9.24ms rss growth=12.9MB puts=7200 roundtrip=ok(32 threads)
+     aput_writes W-delta K=32 rep=0 upstream: calls=4800 wall p50/p95=53.68/97.37ms lock_wait p50/p95=0.00/0.00ms
+     aget_delta_channel_history W-delta K=32 rep=0 upstream: calls=2368 wall p50/p95=77.98/204.75ms lock_wait p50/p95=0.00/0.00ms
+CONC W-delta  K=32  rep=0 ours               turns/s=    89.2 aput p50/p95=52.11/154.81ms client cpu/turn=11.30ms rss growth=16.5MB puts=7200 roundtrip=ok(32 threads)
+     split W-delta K=32 rep=0 ours: pool_wait p50/p95=38.51/126.52ms statement p50/p95=6.33/23.07ms codec_queue p50/p95=0.00/3.97ms codec_run p50/p95=0.00/0.46ms codec_resume p50/p95=0.00/14.98ms other p50/p95=0.06/0.11ms
+     aput_writes W-delta K=32 rep=0 ours: calls=4800 wall p50/p95=62.51/147.47ms pool_wait p50/p95=56.34/132.25ms statement p50/p95=4.79/17.83ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.12/0.35ms
+     aget_delta_channel_history W-delta K=32 rep=0 ours: calls=2368 wall p50/p95=80.65/227.54ms pool_wait p50/p95=40.04/115.89ms statement p50/p95=22.90/56.22ms codec_queue p50/p95=0.12/3.70ms codec_run p50/p95=2.14/7.48ms codec_resume p50/p95=6.90/19.76ms other p50/p95=1.62/3.37ms
+CONC W-delta  K=32  rep=0 ours-core          turns/s=    99.6 aput p50/p95=50.88/128.53ms client cpu/turn=9.91ms rss growth=14.7MB puts=7200 roundtrip=ok(32 threads)
+     split W-delta K=32 rep=0 ours-core: pool_wait p50/p95=37.88/103.01ms statement p50/p95=5.77/24.18ms codec_queue p50/p95=0.00/4.32ms codec_run p50/p95=0.00/0.07ms codec_resume p50/p95=0.00/17.08ms other p50/p95=0.06/0.11ms
+     aput_writes W-delta K=32 rep=0 ours-core: calls=4800 wall p50/p95=54.62/117.22ms pool_wait p50/p95=48.17/106.68ms statement p50/p95=4.68/14.95ms codec_queue p50/p95=0.00/0.00ms codec_run p50/p95=0.00/0.00ms codec_resume p50/p95=0.00/0.00ms other p50/p95=0.06/0.11ms
+     aget_delta_channel_history W-delta K=32 rep=0 ours-core: calls=2368 wall p50/p95=69.61/163.72ms pool_wait p50/p95=34.43/90.72ms statement p50/p95=19.26/39.47ms codec_queue p50/p95=0.15/5.29ms codec_run p50/p95=1.64/4.82ms codec_resume p50/p95=6.71/22.17ms other p50/p95=0.06/0.12ms
+LAG  W-graph  K=32  upstream pipeline  loop lag p50/p95=0.28/2.24ms (a run that reports nothing else)
+LAG  W-graph  K=32  ours               loop lag p50/p95=7.05/16.90ms (a run that reports nothing else)
+LAG  W-graph  K=32  ours-core          loop lag p50/p95=6.64/14.77ms (a run that reports nothing else)
+LAG  W-graph  K=32  upstream           loop lag p50/p95=3.43/13.06ms (a run that reports nothing else)
+LAG  W-delta  K=32  ours               loop lag p50/p95=3.13/23.40ms (a run that reports nothing else)
+LAG  W-delta  K=32  ours-core          loop lag p50/p95=2.33/18.94ms (a run that reports nothing else)
+LAG  W-delta  K=32  upstream           loop lag p50/p95=2.22/18.86ms (a run that reports nothing else)
+CONC-MEDIAN W-graph  K=32  upstream           aput p50 per rep=67.10ms median=67.10ms
+CONC-MEDIAN W-graph  K=32  upstream pipeline  aput p50 per rep=136.40ms median=136.40ms
+CONC-MEDIAN W-graph  K=32  ours               aput p50 per rep=59.30ms median=59.30ms
+CONC-MEDIAN W-graph  K=32  ours-core          aput p50 per rep=63.87ms median=63.87ms
+CONC-MEDIAN W-delta  K=32  upstream           aput p50 per rep=39.41ms median=39.41ms
+CONC-MEDIAN W-delta  K=32  ours               aput p50 per rep=52.11ms median=52.11ms
+CONC-MEDIAN W-delta  K=32  ours-core          aput p50 per rep=50.88ms median=50.88ms
+
+## Sync savers — graph.invoke on the plain graph from plain threads: one thread of N turns, then K threads of 100 turns each on one saver
+SYNC W-graph N=100   rep=0 upstream sync  puts=225 put p50/p95(last50)=5.37/10.81ms get p50/p95=3.03/4.83ms
+SYNC W-graph N=100   rep=0 ours sync      puts=225 put p50/p95(last50)=4.40/11.08ms get p50/p95=3.86/5.07ms
+SUMMARY sync-seq W-graph upstream sync  put p50/p95(last50, pooled reps)=5.37/10.81ms p50/upstream sync=1.00 vs-upstream sync=~ get p50/p95=3.03/4.83ms
+SUMMARY sync-seq W-graph ours sync      put p50/p95(last50, pooled reps)=4.40/11.08ms p50/upstream sync=0.82 vs-upstream sync=~ get p50/p95=3.86/5.07ms
+SYNC-CONC W-graph K=1   rep=0 upstream sync  turns/s=    46.5 put p50/p95=4.45/11.13ms puts=225 roundtrip=ok(1 threads)
+SYNC-CONC W-graph K=1   rep=0 ours sync      turns/s=    47.6 put p50/p95=4.08/9.44ms puts=225 roundtrip=ok(1 threads)
+SYNC-CONC W-graph K=8   rep=0 upstream sync  turns/s=    52.0 put p50/p95=37.47/48.21ms puts=1800 roundtrip=ok(8 threads)
+SYNC-CONC W-graph K=8   rep=0 ours sync      turns/s=    74.2 put p50/p95=19.61/41.33ms puts=1800 roundtrip=ok(8 threads)
+
+wall: 723s

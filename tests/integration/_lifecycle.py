@@ -47,6 +47,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from open_postgres_checkpointer import _sql
 
+from . import _schema_mode
 from .conftest import _MESSAGES_DELTA_REDUCER, saver_with_cursor
 
 if TYPE_CHECKING:
@@ -575,7 +576,8 @@ async def cancel_a_delete_once(uri: str, thread: str) -> None:
     await execute(uri, "CREATE SEQUENCE test_deletes")
     await execute(
         uri,
-        """CREATE FUNCTION test_cancel() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        """CREATE FUNCTION test_cancel() RETURNS trigger LANGUAGE plpgsql
+           SET search_path FROM CURRENT AS $$ BEGIN
                IF nextval('test_deletes') = 1 THEN
                    PERFORM pg_cancel_backend(pg_backend_pid()), pg_sleep(30);
                END IF;
@@ -724,7 +726,7 @@ async def schema_of(uri: str) -> dict[str, list[tuple[Any, ...]]]:
         columns = await conn.execute(
             """SELECT table_name, column_name, ordinal_position, data_type,
                       is_nullable, column_default
-               FROM information_schema.columns WHERE table_schema = 'public'
+               FROM information_schema.columns WHERE table_schema = current_schema()
                ORDER BY 1, 3"""
         )
         # indisvalid: a CREATE INDEX CONCURRENTLY that loses a race can leave its index
@@ -733,21 +735,21 @@ async def schema_of(uri: str) -> dict[str, list[tuple[Any, ...]]]:
             """SELECT x.indexname, x.indexdef, i.indisvalid
                FROM pg_indexes x
                JOIN pg_index i ON i.indexrelid = format('%I.%I', x.schemaname, x.indexname)::regclass
-               WHERE x.schemaname = 'public' ORDER BY 1"""
+               WHERE x.schemaname = current_schema() ORDER BY 1"""
         )
         constraints = await conn.execute(
             """SELECT r.relname, c.conname, pg_get_constraintdef(c.oid), c.convalidated
                FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid
-               WHERE c.connamespace = 'public'::regnamespace ORDER BY 1, 2"""
+               WHERE c.connamespace = quote_ident(current_schema())::regnamespace ORDER BY 1, 2"""
         )
         sequences = await conn.execute(
             """SELECT sequencename, data_type::text, start_value, increment_by,
                       min_value, max_value, cycle
-               FROM pg_sequences WHERE schemaname = 'public' ORDER BY 1"""
+               FROM pg_sequences WHERE schemaname = current_schema() ORDER BY 1"""
         )
         storage = await conn.execute(
             """SELECT relname, reloptions FROM pg_class
-               WHERE relnamespace = 'public'::regnamespace AND reloptions IS NOT NULL
+               WHERE relnamespace = quote_ident(current_schema())::regnamespace AND reloptions IS NOT NULL
                ORDER BY 1"""
         )
         ledger = await conn.execute("SELECT v FROM checkpoint_migrations ORDER BY v")
@@ -787,8 +789,8 @@ async def wait_for_lock(
         query, params = (
             """SELECT 1 FROM pg_stat_activity
                WHERE wait_event_type = 'Lock' AND datname = current_database()
-                 AND query LIKE %s""",
-            (f"%{marker}%",),
+                 AND replace(query, %s, '') LIKE %s""",
+            (_schema_mode.PREFIX, f"%{marker}%"),
         )
     async with (
         asyncio.timeout(30),  # a hang guard, not a latency claim
@@ -945,7 +947,8 @@ def is_statement(query: Query, statement: str) -> bool:
     """Whether ``query``, as a cursor gets it, is ``statement``. The saver shortens most
     statements before it sends them."""
     shortened, _ = _sql._shortened(cast("LiteralString", statement))
-    return query in (statement, shortened)
+    forms = (statement, shortened)
+    return query in (*forms, *map(_schema_mode.sent, forms))
 
 
 @asynccontextmanager
@@ -1127,6 +1130,7 @@ def run_opc(
     timeout: float = 60,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``python -m {module}`` as a real CLI subprocess."""
+    args, env = _schema_mode.cli(args, env)
     return subprocess.run(  # noqa: S603 -- fixed sys.executable + test arguments
         [sys.executable, "-m", module, *args],
         check=False,

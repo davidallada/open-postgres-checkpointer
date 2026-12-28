@@ -166,6 +166,7 @@ def test_cli_forwards_arguments_and_supports_json(
         thread_ids: Any = None,
         dry_run: bool = False,
         conn_kwargs: Any = None,
+        schema: str | None = None,
     ) -> compact_module.CompactReport:
         seen.append(
             {
@@ -177,6 +178,7 @@ def test_cli_forwards_arguments_and_supports_json(
                 "thread_ids": thread_ids,
                 "dry_run": dry_run,
                 "conn_kwargs": conn_kwargs,
+                "schema": schema,
             }
         )
         return expected
@@ -194,6 +196,8 @@ def test_cli_forwards_arguments_and_supports_json(
             "t0",
             "--min-compress-bytes",
             "2048",
+            "--schema",
+            "tenant_a",
             "--json",
         ]
     )
@@ -208,6 +212,7 @@ def test_cli_forwards_arguments_and_supports_json(
         "thread_ids": None,
         "dry_run": True,
         "conn_kwargs": None,
+        "schema": "tenant_a",
     }
     parsed = json.loads(capsys.readouterr().out)
     assert parsed == expected.to_dict()
@@ -273,6 +278,7 @@ def test_compact_sync_forwards_arguments(monkeypatch: pytest.MonkeyPatch) -> Non
         "thread_ids": None,
         "dry_run": True,
         "conn_kwargs": {"application_name": "sync-compact"},
+        "schema": "tenant_a",
     }
 
     report = compact_module.compact_sync("postgresql://fake", **arguments)

@@ -37,6 +37,7 @@ from open_postgres_checkpointer import AsyncOpenPostgresCheckpointer
 from open_postgres_checkpointer.aio import HEAD_TOKEN_KEY
 
 from ..corpus._rows import CORPUS
+from . import _schema_mode
 
 if TYPE_CHECKING:
     import asyncio
@@ -77,6 +78,12 @@ def without_token(read: _Read) -> _Read:
     )
 
 
+@pytest.fixture(scope="session", autouse=_schema_mode.ON)
+def schema_mode() -> Iterator[None]:
+    """Run every test with ``schema=`` on, when ``OPC_TEST_SCHEMA=1`` asks for it."""
+    yield from _schema_mode.patched()
+
+
 @pytest.fixture(scope="session")
 def postgres_container() -> Iterator[PostgresContainer]:
     """Start a throwaway PostgreSQL container once per session.
@@ -92,7 +99,7 @@ def postgres_container() -> Iterator[PostgresContainer]:
     # fsync=off: each test drops its database, which makes the server write everything to disk,
     # and nothing here outlives a crash. Not synchronous_commit=off, which changes plans.
     with PostgresContainer(f"postgres:{version}").with_command(
-        ["-c", "fsync=off"]
+        ["-c", "fsync=off", *_schema_mode.SERVER_ARGS]
     ) as pg:
         yield pg
 
@@ -332,7 +339,9 @@ async def _new_database(
             )
         )
         try:
-            yield make_conninfo(postgres_uri, dbname=name)
+            uri = make_conninfo(postgres_uri, dbname=name)
+            await _schema_mode.prepare(uri)
+            yield uri
         finally:
             await admin.execute(
                 sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))

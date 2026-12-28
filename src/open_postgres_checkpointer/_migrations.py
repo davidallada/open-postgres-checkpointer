@@ -22,6 +22,7 @@ from psycopg.errors import (
     DuplicateObject,
     DuplicateTable,
     FeatureNotSupported,
+    InsufficientPrivilege,
     InternalError_,
     LockNotAvailable,
     UndefinedTable,
@@ -199,17 +200,25 @@ _OPC_CONCURRENT_INDEXES: Final = _concurrent_indexes(OPC_MIGRATIONS)
 _OPC_INDEX_REQUIRED_DEF: Final = {8: "(checkpoint_id DESC, thread_id DESC)"}
 
 
-def _tables(migrations: Iterable[str]) -> tuple[str, ...]:
-    """The tables a migration list creates."""
+def _created(
+    migrations: Iterable[str], kind: Literal["TABLE", "SEQUENCE"]
+) -> tuple[str, ...]:
+    """The tables or sequences a migration list creates."""
     return tuple(
         match[1]
         for statement in migrations
-        if (match := re.search(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", statement))
+        if (match := re.search(rf"CREATE {kind} IF NOT EXISTS\s+(\w+)", statement))
     )
 
 
-_UPSTREAM_TABLES: Final = _tables(MIGRATIONS)
-_OPC_TABLES: Final = _tables(OPC_MIGRATIONS)
+_UPSTREAM_TABLES: Final = _created(MIGRATIONS, "TABLE")
+_OPC_TABLES: Final = _created(OPC_MIGRATIONS, "TABLE")
+#: Every table and sequence the statements of this package name.
+RELATIONS: Final = (
+    *_UPSTREAM_TABLES,
+    *_OPC_TABLES,
+    *_created(OPC_MIGRATIONS, "SEQUENCE"),
+)
 
 # Serialises our own concurrent setup() calls (replicas booting together would otherwise
 # race on CREATE TABLE IF NOT EXISTS and on the ledger's primary key). Upstream's setup()
@@ -239,8 +248,8 @@ _RACE_ERRORS: Final = (
 # lets the queue drain (ADR-0043). SET LOCAL, in the statement's own transaction: nothing
 # to reset on a pooled connection.
 _SET_DDL_LOCK_TIMEOUT: Final[LiteralString] = "SET LOCAL lock_timeout = '1s'"
-# Also for the statement's own transaction only: the one schema it reads and creates in.
-_SET_DDL_SCHEMA: Final[LiteralString] = (
+#: Also for the statement's own transaction only: the one schema it reads and creates in.
+SET_LOCAL_SCHEMA: Final[LiteralString] = (
     "SELECT set_config('search_path', quote_ident(%s), true)"
 )
 _LOCK_BUSY_PAUSE_S: Final = 2.0
@@ -270,7 +279,7 @@ async def _apply(
     async with conn.transaction():
         await conn.execute(_SET_DDL_LOCK_TIMEOUT)
         if schema is not None:
-            await conn.execute(_SET_DDL_SCHEMA, (schema,))
+            await conn.execute(SET_LOCAL_SCHEMA, (schema,))
         await conn.execute(statement, params)
 
 
@@ -414,6 +423,17 @@ def _refuse_newer(upstream_head: int | None, opc_head: int | None) -> None:
         raise MigrationError(msg)
 
 
+def _schema_of(conn: AsyncConnection[Any]) -> str | None:
+    """The ``schema=`` that ``conn`` names tables with (``_schema.in_schema``)."""
+    return getattr(conn, "opc_schema", None)
+
+
+def _place(conn: AsyncConnection[Any]) -> str:
+    """Where a message says that ``conn`` found no table."""
+    schema = _schema_of(conn)
+    return "this database" if schema is None else f"the schema {schema!r}"
+
+
 async def _required_heads(conn: AsyncConnection[Any]) -> tuple[int, int]:
     """The heads both ledgers record. Raises ``MigrationError`` when one is missing or ahead
     of the head this saver knows."""
@@ -424,7 +444,7 @@ async def _required_heads(conn: AsyncConnection[Any]) -> tuple[int, int]:
         head = await _recorded_head(conn, ledger)
         if head is None:
             msg = (
-                f"{ledger} does not exist: this database was never set up by this saver. "
+                f"{ledger} does not exist: {_place(conn)} was never set up by this saver. "
                 "Call the saver's setup() once (it runs langgraph-checkpoint-postgres's "
                 "migrations, then adds this saver's tables)."
             )
@@ -534,6 +554,26 @@ async def _build_our_index(
         raise MigrationError(msg) from exc
 
 
+async def _create_schema(conn: AsyncConnection[Any], schema: str) -> None:
+    """Create ``schema`` if it is missing. Looked up first: ``IF NOT EXISTS`` needs ``CREATE``
+    on the database also for a schema that is there."""
+    async with conn.cursor(row_factory=tuple_row) as cur:
+        await cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,))
+        if await cur.fetchone() is not None:
+            return
+        try:
+            await cur.execute(
+                sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema))
+            )
+        except InsufficientPrivilege as exc:
+            msg = (
+                f"the schema {schema!r} does not exist, and this role may not create it: "
+                "it has no CREATE privilege on the database. Create the schema first, "
+                "owned by this role, or run setup() with a role that may"
+            )
+            raise MigrationError(msg) from exc
+
+
 async def migrate(conn: AsyncConnection[Any]) -> None:
     """Apply upstream's migrations past its recorded head, as its ``setup()`` does, then ours.
 
@@ -544,6 +584,9 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
     finds none. It raises ``MigrationError`` when a ledger is ahead of this saver, when the
     tables a migration needs are in several schemas, or when the lock wait or the retries
     pass ``_LOCK_WAIT_S``.
+
+    On a connection for one schema (``_schema.in_schema``) only that schema's tables count,
+    whatever the ``search_path``, and it is created when it is missing.
 
     ``conn`` must be in autocommit: ``CREATE INDEX CONCURRENTLY`` cannot run in a
     transaction block.
@@ -623,7 +666,10 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                 # 3a. Create both ledgers if missing, then read their heads. The schema is
                 #     looked up under the lock, as a setup() we waited for may have made
                 #     the tables; once a table is in it, the path finds that one first.
-                schema = _schema_to_name(await _find(conn))
+                only_schema = _schema_of(conn)
+                if only_schema is not None:
+                    await _create_schema(conn, only_schema)
+                schema = _schema_to_name(await _find(conn)) or only_schema
                 await _apply(conn, MIGRATIONS[0], schema=schema)
                 await _apply(conn, OPC_MIGRATIONS[0], schema=schema)
                 upstream_head, opc_head = await _required_heads(conn)
@@ -801,7 +847,7 @@ async def check_calibrate_schema(conn: AsyncConnection[Any]) -> bool:
     if upstream_head is None:
         msg = (
             "checkpoint_migrations does not exist: no LangGraph checkpoint tables "
-            "were found in this database."
+            f"were found in {_place(conn)}."
         )
         raise MigrationError(msg)
     opc_head = await _recorded_head(conn, "opc_migrations")

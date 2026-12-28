@@ -35,12 +35,13 @@ from ._lifecycle import (
     put_values,
     step_value,
 )
+from ._schema_mode import skip_if_on
 from .test_setup import _migrate_to
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, skip_if_on]
 
 _UPSTREAMS = {
     "checkpoint_blobs",
