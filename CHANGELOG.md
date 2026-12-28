@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-28
+
 ### Added
 
 - `saver.on_connection(conn)` lends the async saver a connection you hold, for as long as a block lasts. In a
@@ -1039,7 +1041,8 @@ Found by review before the first release; no published version had them.
   transaction that locks the thread's head row first and deletes in a snapshot taken after the
   lock, at one more round trip per thread.
 
-[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/davidallada/open-postgres-checkpointer/compare/v1.5.2...v1.5.3
