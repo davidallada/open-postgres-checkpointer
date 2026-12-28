@@ -897,6 +897,13 @@ async def elephant_and_mice(
             for name in _arms(kind):
                 wl = f"b6-{kind}-{variant}"
                 arm = gf.ARMS[name]
+                if variant == "elephant" and arm.pipeline:
+                    # upstream 3.3.0 with psycopg 3.3.10: 10 MB returned, 50 MB did not
+                    gf.emit(
+                        f"{wl:<24} {name:<8} SKIPPED: a put of 50 MB never returns in "
+                        "pipeline mode"
+                    )
+                    continue
                 uri = await gf.new_db(base_uri, _db(wl, name))
                 spans: list[tuple[float, float]] = []  # each mouse step's ainvoke
                 big_spans: list[tuple[float, float]] = []
