@@ -156,5 +156,6 @@ record three earlier decisions that had no number. The design and its current st
 | [0100](0100-encrypt-every-channel-value.md) | With an encrypting serializer, every channel value is encrypted | Accepted |
 | [0101](0101-large-conversations-have-a-codec-thread-of-their-own.md) | Large conversations have a codec thread of their own | Accepted |
 | [0102](0102-a-saver-on-a-connection-the-caller-holds.md) | A saver on a connection the caller holds | Accepted |
+| [0103](0103-print-the-setup-sql.md) | A command prints the SQL that `setup()` runs | Accepted |
 | [0104](0104-dry-run-for-thin-and-prune.md) | A dry run for thinning and pruning by age, and a limit that reaches every thread | Accepted |
 | [0106](0106-a-thread-with-its-own-expiry-period.md) | A thread can have an expiry period of its own | Accepted |

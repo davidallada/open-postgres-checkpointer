@@ -19,6 +19,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the database when they start; [Going back to an earlier release](docs/rollback.md#going-back-to-an-earlier-release)
   has the steps. Set the first period once every process of the application and every sweep job runs this release
   ([ADR-0106](docs/adr/0106-a-thread-with-its-own-expiry-period.md)).
+- `opc setup --print-sql` prints the SQL that `setup()` runs on an empty database, for a migration tool of your own or
+  a review before it runs. It connects to nothing, may be run again, and `setup()` finds nothing to do afterwards
+  ([ADR-0103](docs/adr/0103-print-the-setup-sql.md)).
 
 ### Changed
 

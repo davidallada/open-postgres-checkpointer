@@ -182,6 +182,30 @@ def test_cli_setup_errors_warnings_and_interrupt(
         assert err.startswith("opc setup:")
 
 
+@pytest.mark.usefixtures("no_connection")
+def test_cli_setup_print_sql_connects_to_nothing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli_module.main(["setup", "--print-sql"])
+
+    assert capsys.readouterr().out == _migrations.setup_script()
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [["dbname=app password=hunter2"], ["--prepare-threshold", "none"], ["--json"]],
+    ids=["conninfo", "prepare-threshold", "json"],
+)
+def test_cli_setup_print_sql_refuses_what_it_would_ignore(
+    capsys: pytest.CaptureFixture[str], argument: list[str]
+) -> None:
+    assert exit_code(cli_module.main, ["setup", "--print-sql", *argument]) == 2
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "hunter2" not in err
+
+
 # ── opc sweep ───────────────────────────────────────────────────────────────────────────
 
 

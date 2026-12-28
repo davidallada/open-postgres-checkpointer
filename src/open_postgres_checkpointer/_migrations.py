@@ -29,6 +29,7 @@ from psycopg.errors import (
 )
 from psycopg.rows import tuple_row
 
+from open_postgres_checkpointer.__version__ import __version__
 from open_postgres_checkpointer._errors import MigrationError
 
 if TYPE_CHECKING:
@@ -729,6 +730,41 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                 conn.pgconn.finish()
                 if exiting_normally:
                     raise
+
+
+_SCRIPT_HEADER: Final = f"""\
+-- What setup() of open-postgres-checkpointer {__version__} runs on an empty database.
+-- Run each statement on its own, not in a transaction block: CREATE INDEX CONCURRENTLY
+-- cannot run in one. Stop at the first error, or a failed version is recorded as applied:
+--     psql -X -v ON_ERROR_STOP=1 -f <this file>
+-- Run it alone, not beside setup() or a second copy of this script.
+-- The tables go to the first schema of the search_path. When to call setup() instead:
+-- https://davidallada.github.io/open-postgres-checkpointer/adoption/#applying-the-sql-yourself
+
+"""
+
+
+def _ledger_row(ledger: str, version: int) -> str:
+    return f"INSERT INTO {ledger} (v) VALUES ({version}) ON CONFLICT (v) DO NOTHING"  # noqa: S608 -- our names and numbers
+
+
+def setup_script() -> str:
+    """The statements :func:`migrate` sends an empty database, as a script for somebody to
+    run. Each version is followed by its ledger row. A ``;`` before a blank line ends each
+    statement, and is nowhere else, so a tool can split the script there.
+
+    Unlike :func:`migrate`, which reads the heads first, the script is run blind, so a
+    ledger row that is there already must not fail.
+    """
+    ledgers = (
+        ("checkpoint_migrations", MIGRATIONS),
+        ("opc_migrations", OPC_MIGRATIONS),
+    )
+    return _SCRIPT_HEADER + "\n".join(
+        f"{migration.strip().removesuffix(';')};\n\n{_ledger_row(ledger, version)};\n"
+        for ledger, migrations in ledgers
+        for version, migration in enumerate(migrations)
+    )
 
 
 async def check_head(conn: AsyncConnection[Any]) -> None:
