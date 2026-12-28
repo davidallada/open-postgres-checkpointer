@@ -49,6 +49,39 @@ sequence with that schema. The session's `search_path` is neither used nor chang
 - **A placeholder for the schema in every statement** — rejected: it changes each of them, and one that
   is forgotten reads another tenant's tables without an error.
 
+## Measurements
+
+`921412e` (main, without the setting) and `a4fbf48` (with it), on an isolated machine of 13 cores with PostgreSQL 16.
+
+**Without `schema=` no slowdown shows.** The added step returns the connection it was given, in 63 ns (`measured`),
+where a save takes over 2 ms.
+
+- **Four-arm case,** twice for each commit in turns (ledger `benchmarks/results/2026-12-28-*-schema-ab1` and
+  `-schema-ab2`). Between two runs upstream's arms moved by more than a factor of two, on code that is the
+  same in both. So each of our figures was divided by upstream's of the same run, and then the new commit's by the old
+  one's. The medians over the 28 sequential and 24 concurrent cells: `put` p50 0.95 and 1.01, `get_tuple` p50 1.09, client CPU 1.05, turns per
+  second 1.03, disk 1.00. The middle half of the cells spans 0.87 to 1.23 in these, so they rule out only a large change.
+- **Fresh processes in turns,** 14 to 20 rounds a case, with a second copy of the old commit as a control
+  (`measured`, scratch runs outside the ledger). These show smaller differences. Mean change of the turns per second against
+  the old commit, with its standard error:
+
+| Workload, threads | Our saver writes | Control | Without `schema=` | With `schema=` |
+|---|---|---|---|---|
+| `W-graph`, 1 | patches | −3.0 % (1.7) | −4.7 % (2.9) | −5.0 % (3.2) |
+| | full copies only | −0.3 % (4.1) | −2.6 % (4.0) | +0.8 % (3.9) |
+| `W-graph`, 8 | patches | −2.2 % (4.5) | +2.4 % (5.3) | −5.6 % (5.6) |
+| | full copies only | +2.7 % (4.8) | +1.7 % (6.0) | −1.2 % (5.4) |
+| `W-delta`, 1 | patches | +2.7 % (3.3) | +1.4 % (3.8) | −1.0 % (4.0) |
+| | full copies only | +3.4 % (4.5) | −1.1 % (2.4) | +0.9 % (4.3) |
+| `W-delta`, 8 | patches | +0.0 % (2.6) | +1.0 % (2.6) | −1.1 % (2.7) |
+| | full copies only | −0.2 % (3.4) | +0.3 % (2.8) | −5.4 % (2.6) |
+| **Mean** | | +0.4 % | −0.2 % | −2.2 % |
+| **Mean, client CPU per turn** | | +1.3 % | +2.0 % | +5.0 % |
+
+**With `schema=` a turn costs about 5 % more client CPU:** each statement goes through a cursor of ours, and is
+longer with the schema in it (`inferred`). `W-delta` with one thread was measured twice; the first time the control was
+26 % (21) off, so that one does not count.
+
 ## Consequences
 
 - A connection has prepared statements for each schema it served. psycopg keeps 100 for a connection.

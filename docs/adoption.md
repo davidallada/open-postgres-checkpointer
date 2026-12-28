@@ -238,6 +238,9 @@ async with open_pool(DB_URI) as pool:
   matter what the path is, and the saver does not change it. This also works
   [through PgBouncer in transaction mode](#behind-a-connection-pooler), where a `search_path` does not
   hold. Only `setup()` and `opc status` set one, for single transactions of their own.
+- **It costs some CPU:** about 5 % more on the client for each turn
+  ([measurements](adr/0105-schema-setting.md#measurements)). A `search_path` that does hold, set in the
+  connection string, costs nothing.
 - **`setup()` once for each schema.** The role needs `CREATE` on the database if the schema is missing,
   and on the schema if tables are missing in it. Until then every call raises `MigrationError`, which
   names the schema. Tables in another schema are never used in its place.
