@@ -163,7 +163,7 @@ def test_core_set_measures_the_empty_schema_of_selected_arms_only(
 def test_core_set_long_kinds_runs_only_those_threads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Benchmark 3 splits into one process per graph and arm, so a fan-out can run each alone."""
+    """Benchmark 3 splits into one process per graph and saver, so a fan-out can run each alone."""
     ran: list[tuple[str, str]] = []
 
     async def thread(_uri: str, wl: str, name: str, *_args: Any, **_kw: Any) -> None:
@@ -176,10 +176,16 @@ def test_core_set_long_kinds_runs_only_those_threads(
     monkeypatch.setattr(core_set, "thread", thread)
     monkeypatch.setattr(gf, "drop_db", drop_db)
     asyncio.run(
-        core_set.long_thread("postgresql://x", 2, 1, ["mixed"], {"upstream": 0})
+        core_set.long_thread(
+            "postgresql://x",
+            2,
+            1,
+            ["mixed"],
+            {"upstream": 0, "upstream pipeline": 0},
+        )
     )
 
-    assert ran == [("b3-mixed", "upstream")]
+    assert ran == [("b3-mixed", "upstream"), ("b3-mixed", "upstream pipeline")]
 
 
 @pytest.mark.parametrize("size", [32, 38, 40, 263, 265, 65544, 65547])

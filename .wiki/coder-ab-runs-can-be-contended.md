@@ -5,13 +5,13 @@ description: just bench-ab on a Coder workspace can table contended runs; one co
 tags: [benchmarks]
 triggers:
   commands: [just bench-ab, benchmarks/_ab.py]
-generated: {by: okf-wiki/unknown, at: 2026-12-27T21:13:30Z}
+generated: {by: okf-wiki/unknown, at: 2026-12-27T22:47:09Z}
 verified:
-  - {by: okf-wiki/unknown, at: 2026-12-25T07:11:54Z, commit: f90a235b0e1f}
   - {by: okf-wiki/unknown, at: 2026-12-25T07:12:12Z, commit: f90a235b0e1f}
   - {by: okf-wiki/unknown, at: 2026-12-25T20:22:28Z, commit: b8e04e16731f}
   - {by: okf-wiki/unknown, at: 2026-12-25T20:22:37Z, commit: b8e04e16731f}
   - {by: okf-wiki/unknown, at: 2026-12-27T21:13:30Z, commit: 4b83a725ffc2}
+  - {by: okf-wiki/unknown, at: 2026-12-27T22:47:09Z, commit: 44963b26608f}
 sources:
   - {id: s1, resource: benchmarks/_ab.py, title: "bench-ab runs base, fix, base, fix and tables every run it is given"}
   - {id: s2, resource: https://github.com/davidallada/open-postgres-checkpointer/pull/138, title: "PR 138 branch feat/compression-level, _ab.md of deac8ae against 19522ce"}
@@ -19,6 +19,8 @@ sources:
   - {id: s4, resource: fix/warm-patch-base, title: uncommitted measurements of 2026-12-25 on a Coder workspace; the script ships in that branch's pull request}
   - {id: s5, resource: "uncommitted measurements of 2026-12-25 on an idle 13-core Coder workspace, PostgreSQL 16, Python 3.13", title: "process-to-process spread of one commit, 200-round starts and 12 whole starts"}
   - {id: s6, resource: "uncommitted measurements of 2026-12-27 on one 13-core Coder workspace, PostgreSQL 16, Python 3.13, base 6f0ea73 (1.6.1) against the same commit in a second checkout", title: "put p50 of one commit against itself over 12, 16 and 45 rounds, a fresh process per copy each round; noise of the host, no claim about the saver"}
+  - {id: s7, resource: benchmarks/results/2026-12-27-2edac3e-held-ab2/_ab.md, title: "four-arm pair of 2026-12-27, contended=false on all four runs; CONC K=8 and K=32 rows move by 42 % in opposite directions"}
+  - {id: s8, resource: https://github.com/davidallada/open-postgres-checkpointer/pull/273, title: "PR 273 body: 14 rounds of 50 turns of the K=8 cell, a fresh process per side, control copy; the 8 and 32 thread four-arm cells say nothing"}
 ---
 
 # A/B runs on a Coder workspace can still be contended; check each run before quoting
@@ -49,6 +51,11 @@ geometric means over all workloads[^s4]. Neither run was flagged contended.
   reads, and the upstream arm does not cancel that out[^s4].
 - Pinning does not help. Observed: a fixed Python loop pinned to one vCPU took 19 to 51 ms within
   seconds, on every one of the 16 vCPUs[^s4].
+- observed: a concurrency cell can read 42 % apart between two uncontended pairs with non-overlapping
+  ranges, with LangGraph's unchanged saver moving too. On 2026-12-27 `CONC W-delta K=32` upstream read
+  104.4 against 73.4 turns/s, and `CONC W-delta K=8` ours-core 127.35 against 73.65, both with `contended=false`
+  and neither marked noise in the table[^s7]. The PR's own reading is that the 8 and 32 thread cells say
+  nothing[^s8].
 
 ## What works
 
@@ -80,6 +87,12 @@ geometric means over all workloads[^s4]. Neither run was flagged contended.
   compare base with base in alternating blocks; if those differ, the host gives no verdict.
 - Use the upstream arm to tell host drift from a real change; upstream runs none of our code. For the
   threshold and sampling, see [dev-host-benchmarks-io-contended](./dev-host-benchmarks-io-contended.md).
+- Check a concurrency cell alone before believing it. `concurrent(base_uri, {workload: (arm, ...)}, k, steps, reps)`
+  in `benchmarks/four_arm.py` runs one workload, thread count and arm list on the server at `base_uri`.
+  Import the checkout's own `benchmarks` directory with its `src` first on `PYTHONPATH`, so harness and saver
+  are one commit. It runs `reps + 1` times and reports only loop lag for the last. Repeat in alternating
+  fresh-process rounds with a control, as above: on 2026-12-27 the K=8 repeat's control moved -1.7 % (1.1)
+  against the branch's -2.6 % (1.6)[^s8]. The rounds script is not in the repository.
 
 ## Why
 
@@ -95,3 +108,4 @@ geometric means over all workloads[^s4]. Neither run was flagged contended.
 
 - `benchmarks/_ab.py` :: `summarize`
 - `benchmarks/_facts.py` :: `"contended": (io_peak is not None and io_peak >= IO_FULL_LIMIT)`
+- `benchmarks/four_arm.py` :: `concurrent`

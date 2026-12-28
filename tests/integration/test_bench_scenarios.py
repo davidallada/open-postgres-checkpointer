@@ -211,6 +211,7 @@ async def test_core_set_racing_pruner_stops_once_upstream_refuses(
     monkeypatch.setattr(AsyncPostgresSaver, "aprune", counted_aprune)
     monkeypatch.setattr(core_set, "asyncio", _CountingAsyncio())
     monkeypatch.setattr(core_set, "RETAIN_VARIANTS", ("racing",))
+    monkeypatch.setattr(core_set, "ARMS", ("upstream",))
     monkeypatch.setattr(core_set, "_SELECTED", frozenset({"upstream-delta"}))
     await core_set.retention(postgres_uri, 20, {"upstream": _NO_SCHEMA})
     assert refused[0], "upstream's aprune never refused the DeltaChannel thread"

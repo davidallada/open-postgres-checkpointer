@@ -7,7 +7,7 @@
 [![Typed](https://img.shields.io/badge/typing-typed-blue.svg)](https://typing.python.org/en/latest/spec/distributing.html#packaging-type-information)
 [![Docs](https://img.shields.io/badge/docs-mkdocs-blue.svg)](https://davidallada.github.io/open-postgres-checkpointer/)
 
-**A drop-in LangGraph PostgreSQL checkpointer on upstream's own tables — with 4×–12.5× smaller disk on plain graphs, a fence against two runs forking one thread, and production thread & retention primitives.**
+**A drop-in LangGraph PostgreSQL checkpointer on upstream's own tables — with 3×–26× less disk for growing threads on plain graphs, a fence against two runs forking one thread, and production thread & retention primitives.**
 
 [Documentation](https://davidallada.github.io/open-postgres-checkpointer/) · [Why & How It Works](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/how-it-works.md) · [Quickstart](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/quickstart.md) · [Benchmarks](#benchmarks) · [Changelog](https://github.com/davidallada/open-postgres-checkpointer/blob/main/CHANGELOG.md)
 
@@ -17,26 +17,24 @@
 
 ## Top Improvements over `langgraph-checkpoint-postgres`
 
-1. **4×–12.5× smaller disk with zero graph changes** — Upstream rewrites every changed channel value in full at every step (O(N²) disk and WAL growth). We store changed channel blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy (at most 1 hop to read, auto-rebased) and zstd-compress pending writes ≥ 256 B when smaller: **6.9× smaller** on 400-step chat and **4.0× / 5.7× / 12.5× smaller** on 1 / 3 / 10 MB plain agent threads.
-2. **Single-statement atomic writes, no saver-wide lock** — Each call takes its own pooled connection, and the fence check, blobs, patches, checkpoint and head update go in **one atomic SQL statement** with binary `bytea[]` arrays; upstream pipelines one statement per blob or write. What that means for speed depends on the upstream saver you compare with ([measurements](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/upstream-3-3-0.md)):
-   - **Sync saver:** upstream 3.3.0's `PostgresSaver` holds one lock, on a pool too. Ours does **1.47×** its turns/s with 8 threads at once.
-   - **Async saver on one connection**, which is what upstream's `from_conn_string` opens: upstream 3.3.0 holds one lock. Ours, on a pool of 8, does **1.78× / 1.90×** the turns/s of its pipeline mode at 8 / 32 threads.
-   - **Async saver on a pool:** upstream takes no lock since 3.2.1, and we have no lead: **0.99× / 1.03×** its turns/s at 8 / 32 threads on a plain graph, **0.97× / 0.87×** on a `DeltaChannel` graph. Up to 3.2.0 it held one lock, and ours did **1.74× / 1.82×** its turns/s on a plain graph and **1.34× / 1.16×** on a `DeltaChannel` graph.
+1. **3×–26× less disk for growing threads, with zero graph changes** — Upstream rewrites every changed channel value in full at every step (O(N²) disk and WAL growth). We store changed channel blobs ≥ 1 KiB as flat **zstd-prefix patches** against an earlier full copy (at most 1 hop to read, auto-rebased) and zstd-compress pending writes ≥ 256 B when smaller: **3.1× / 9.7× smaller** on a chat of 100 / 400 turns, **26× smaller** on a thread of 5,000 steps and **3.7× / 7.0× / 14.1× smaller** on plain agent threads of 1 / 3 / 10 MB, where a save also takes 0.42× / 0.25× / 0.13× the time ([measurements](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/results-1-7-0.md)).
+2. **Single-statement atomic writes, no saver-wide lock** — Each call takes its own pooled connection, and the fence check, blobs, patches, checkpoint and head update go in **one atomic SQL statement** with binary `bytea[]` arrays; upstream pipelines one statement per blob or write. What that means for speed depends on the upstream saver you compare with ([measurements against 3.3.0](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/results-1-7-0.md)):
+   - **Sync saver:** upstream's `PostgresSaver` holds one lock, on a pool too. Ours does **1.41×** its turns/s with 8 threads at once.
+   - **Async saver on one connection**, which is what upstream's `from_conn_string` opens: upstream holds one lock. Ours, on a pool of 8, does **1.98× / 1.86×** the turns/s of its pipeline mode at 8 / 32 threads.
+   - **Async saver on a pool:** upstream takes no lock since 3.2.1. On a plain graph we are level (**0.98×** its turns/s at 8 and at 32 threads). On a `DeltaChannel` graph we are slower (**0.85×**).
 3. **Optimistic concurrency fence (no silent thread forks)** — Two overlapping runs on the same `thread_id` (double-clicks, webhook retries, worker timeouts) silently fork history upstream. Here, every read embeds a generation token checked inside `put`; the stale writer writes nothing and raises `ThreadConflictError`. A thread's first turn has nothing to read yet, so [a second run that starts before it has ended is not always caught](docs/adoption.md#behaviour-that-differs-from-upstreams-saver).
-4. **Production retention, `DeltaChannel` pruning, & thread operations** — Ships what upstream leaves to manual SQL: `aprune` / `prune` that **works on `DeltaChannel` threads** (upstream raises `NotImplementedError`), history thinning (`keep_last=N`), batched idle-thread expiry (`asweep_expired` / `sweep_expired`), run-scoped cleanup (`adelete_for_runs` / `delete_for_runs`), single-statement thread cloning (`acopy_thread` / `copy_thread`), indexed metadata-filtered thread listing (`alist_threads` / `list_threads`), and advisory-locked `setup()`.
+4. **Production retention, `DeltaChannel` pruning, & thread operations** — Upstream 3.3.0 can delete a thread, or prune one to its latest checkpoint if it has no `DeltaChannel`. Ours adds `aprune` / `prune` that **works on `DeltaChannel` threads** (upstream raises `NotImplementedError`), history thinning (`keep_last=N`), batched idle-thread expiry (`asweep_expired` / `sweep_expired`), run-scoped cleanup (`adelete_for_runs` / `delete_for_runs`), single-statement thread cloning (`acopy_thread` / `copy_thread`), indexed metadata-filtered thread listing (`alist_threads` / `list_threads`), and advisory-locked `setup()`.
 5. **Off-event-loop codec & deduplicated reads** — The base saver's checkpoint serialization, zstd compression, patching, and decoding run on a dedicated codec thread per saver, and on a second one for conversations of 1 MiB or more, so small ones do not wait for them ([ADR-0101](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adr/0101-large-conversations-have-a-codec-thread-of-their-own.md)). There is no event-loop blocking and no thread-pool allocator fragmentation. Pending writes serialize on the event loop at any size and compress there up to 64 KiB (never hopping in `full_copies_only` mode; [ADR-0049](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adr/0049-small-pending-writes-on-the-event-loop.md)). `alist` deduplicates shared blobs **once per page**, warm `aget_tuple` skips base-blob wire fetches via an LRU `BaseCache`, and `DeltaChannel` history walks the real parent chain.
 6. **Adopt in place, roll out safely, roll back online** — Implements `BaseCheckpointSaver` directly on upstream's existing four tables and reads every row upstream wrote with **no data migration**. Roll out with zero downtime via `full_copies_only=True`, fail loudly if upstream ever touches a patched thread, and roll back online in resumable, memory-bounded batches with `opc-rehydrate`.
 
 ### Side-by-side vs. upstream (`langgraph-checkpoint-postgres` 3.3.0)
 
-The measured ratios are against 3.2.0 unless they name 3.3.0.
-
 | Capability | `langgraph-checkpoint-postgres` | `open-postgres-checkpointer` |
 |---|---|---|
-| **Disk on plain graphs** | O(N²) full rewrites every step | **4.0×–12.5× smaller** via flat zstd-prefix patches (no graph changes) |
+| **Disk on plain graphs** | O(N²) full rewrites every step | **3×–26× smaller** for growing threads via flat zstd-prefix patches (no graph changes) |
 | **Pending writes** | Stored uncompressed | zstd-compressed ≥ 256 B when smaller |
-| **Concurrency, async saver on a pool** | No saver-wide lock since 3.2.1 (one `asyncio.Lock` up to 3.2.0) | No saver-wide lock (at 8 / 32 concurrent threads **1.74× / 1.82×** the turns/s of 3.2.0 on a plain graph and **1.34× / 1.16×** on a `DeltaChannel` graph; of 3.3.0, 0.99× / 1.03× and 0.97× / 0.87×) |
-| **Concurrency, sync saver** | One `threading.Lock` per saver, on a pool too | No saver-wide lock; calls from many threads share the pool (**1.47×** the turns/s of 3.3.0 at 8 threads) |
+| **Concurrency, async saver on a pool** | No saver-wide lock since 3.2.1 (one `asyncio.Lock` up to 3.2.0) | No saver-wide lock (at 8 / 32 concurrent threads 0.98× / 0.98× the turns/s on a plain graph, 0.85× / 0.85× on a `DeltaChannel` graph) |
+| **Concurrency, sync saver** | One `threading.Lock` per saver, on a pool too | No saver-wide lock; calls from many threads share the pool (**1.41×** the turns/s at 8 threads) |
 | **Write path** | One statement per blob or write, plus the checkpoint, in one atomic pipeline | **One atomic statement** with binary `bytea[]` arrays + dedicated codec thread |
 | **Read path** | Re-fetches unchanged blobs per row in `alist` | Deduplicated `alist` per page + wire-skip `BaseCache` |
 | **Racing writers on one thread** | Silently forks history | **Optimistic fence** raises `ThreadConflictError` (once the thread's first turn has ended) |
@@ -165,22 +163,23 @@ checkpoint_blobs
 
 ## Benchmarks
 
-Measured before the first release on an uncontended benchmark host with PostgreSQL 16 and 8 pool connections per arm. Disk is bytes above each arm's empty schema after `VACUUM`, including our side tables and indexes. Ratios are against upstream's `AsyncPostgresSaver` from `langgraph-checkpoint-postgres` **3.2.0**, which held one saver-wide lock; 3.2.1 dropped it on a pool, so the concurrent rows against 3.3.0 are separate:
+Measured on 2026-12-27 with the code of 1.7.0 against `langgraph-checkpoint-postgres` **3.3.0**: PostgreSQL 16, 8 pool connections per arm, on a Coder workspace with nothing else running. Disk is bytes above each arm's empty schema after `VACUUM`, including our side tables and indexes. Below 1× is less disk or less time than upstream:
 
-| Workload | Disk vs. upstream | `put` p50 vs. upstream |
-|---|---|---|
-| 400-step chat, plain graph | **6.9× smaller** | **0.41×** |
-| 400-step chat, `DeltaChannel` graph | **0.95×** | 0.97× |
-| Agent thread growing to 1 / 3 / 10 MB, plain graph | **4.0× / 5.7× / 12.5× smaller** | **0.43× / 0.34× / 0.15×** |
-| Agent thread growing to 1 / 3 / 10 MB, `DeltaChannel` graph | **1.06×** / 0.93× / 0.84× | **1.39× / 1.81× / 1.76×** *(cold pool)* |
-| 8 / 32 concurrent threads, plain graph, against 3.2.0 | — | **0.45× / 0.47×** (**1.74× / 1.82×** turns/s) |
-| 8 / 32 concurrent threads, `DeltaChannel` graph, against 3.2.0 | — | **0.43× / 0.81×** (**1.34× / 1.16×** turns/s) |
-| 8 / 32 concurrent threads, plain graph, against **3.3.0** | — | 0.90× / 0.75× (0.99× / 1.03× turns/s) |
-| 8 / 32 concurrent threads, `DeltaChannel` graph, against **3.3.0** | — | 0.79× / 0.66× (0.97× / 0.87× turns/s) |
+| Workload | Disk | `put` p50 | `get_tuple` p50 |
+|---|---|---|---|
+| 400-turn chat, plain graph | **0.10×** (9.7× smaller) | **0.43×** | 0.80× |
+| 400-turn chat, `DeltaChannel` graph | 0.94× | 1.38× | 0.84× |
+| 5,000 steps of about 300 B, plain graph | **0.04×** (26× smaller) | 0.96× (p95 **0.35×**) | 0.86× |
+| 5,000 steps of about 300 B, `DeltaChannel` graph | 0.68× | 1.13× (p95 1.00×) | 0.78× |
+| Agent thread growing to 1 / 3 / 10 MB, plain graph | **0.27× / 0.14× / 0.07×** (3.7× / 7.0× / 14.1× smaller) | **0.42× / 0.25× / 0.13×** | **0.30× / 0.35× / 0.12×** |
+| Agent thread growing to 1 / 3 / 10 MB, `DeltaChannel` graph | 0.94× / 0.86× / 0.78× | 1.78× / 1.29× / 1.28× | 1.77× / 1.76× / 2.14× |
 
-The concurrent rows and the 400-step `DeltaChannel` row were measured on 2026-12-23 ([runs and tables](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/upstream-3-3-0.md)). The rows against 3.3.0 are from 2026-12-24 and include the changes after 1.5.1 ([ADR-0075](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adr/0075-delta-history-client-cpu.md)); 1.5.1 itself did 0.74×–0.93× on the same host. Our own concurrency bar asks for at least 1× the turns/s, and three of these four cells miss it.
+| Threads at once on one saver | 1 | 8 | 32 |
+|---|---|---|---|
+| Turns/s, plain graph | 1.05× | 0.98× | 0.98× |
+| Turns/s, `DeltaChannel` graph | 0.75× | 0.85× | 0.85× |
 
-> **Note on the cold-pool `DeltaChannel` cells:** Bold cells exceed the [acceptance bars](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md#acceptance-bars) (`DeltaChannel` disk ≤ 1.05×, `put` p50 ≤ 1.25×) on a brand-new connection pool because the larger `put` statement (which also maintains `opc_thread_head` and the listing index) costs more to plan on first execution ([analysis](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/put-planning-cold-pools.md)). On a warm long-lived pool, the same `DeltaChannel` puts measure **0.72×–1.16×** upstream ([ADR-0030](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/adr/0030-large-thread-put-bar-pool.md)).
+**On a `DeltaChannel` graph upstream is faster.** It writes only the new messages of a step there, so there is little left to save. Our `put` takes 0.3–1.6 ms longer, and on the agent threads our `get_tuple` takes 0.4–0.7 ms longer. A short thread also takes more disk with ours: 1.17–1.19× at 100 turns. The cells with 8 and 32 threads vary by up to 40 % from run to run. [All figures, with the runs they come from](https://github.com/davidallada/open-postgres-checkpointer/blob/main/docs/design/results-1-7-0.md).
 
 Reproduce locally with [benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md):
 
