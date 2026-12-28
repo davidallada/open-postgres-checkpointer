@@ -8,15 +8,15 @@ patches on upstream's own tables — with concurrent-run fencing,
 
 ## Why switch from `langgraph-checkpoint-postgres`?
 
-- **4.0×–12.5× less disk with zero graph changes:** Instead of rewriting every growing channel (like
+- **3×–26× less disk for growing threads, with zero graph changes:** Instead of rewriting every growing channel (like
   `messages`) in full at every step (O(N²)), values ≥ 1 KiB are stored as flat zstd-prefix
-  patches against an earlier full copy — **6.9× smaller** on a 400-step chat and **10.1× smaller**
-  on a 5,000-step thread.
+  patches against an earlier full copy — **9.7× smaller** on a 400-turn chat and **26× smaller**
+  on a 5,000-step thread ([measurements against 3.3.0](design/results-1-7-0.md)).
 - **No saver-wide lock, async or sync:** Every operation takes its own pooled connection. Upstream
-  3.3.0's sync saver still holds one lock (ours does **1.47×** its turns/sec with 8 threads at once),
+  3.3.0's sync saver still holds one lock (ours does **1.41×** its turns/sec with 8 threads at once),
   and so does its async saver on a single connection, which is what `from_conn_string` opens. On a
-  pool its async saver takes none since 3.2.1, and there we have no lead: **0.87×–1.03×** its
-  turns/sec at 8–32 threads ([measurements](design/upstream-3-3-0.md)).
+  pool its async saver takes none since 3.2.1. There we are level on a plain graph (**0.98×** its
+  turns/sec at 8 and 32 threads) and slower on a `DeltaChannel` graph (**0.85×**).
 - **Optimistic concurrent-run fencing:** Two overlapping runs on the same `thread_id` cannot
   silently fork history — the losing writer writes nothing and raises `ThreadConflictError`. The
   exception is [a new thread's first turn](adoption.md#behaviour-that-differs-from-upstreams-saver).

@@ -12,7 +12,8 @@ decision records in [Decisions](../adr/README.md).
 | [Patch write and read paths](patch-write-path.md) | Patch wire format, zstd parameters, base cache, and `rehydrate` |
 | [Second-writer fence and thread expiry](fence-and-expiry.md) | Optimistic concurrency token (`opc_thread_head`) and idle-thread sweeper |
 | [Thread listing](thread-listing.md) | `alist_threads` pagination, metadata filter, and partial index rationale |
-| [Core-set benchmark results](core-set-results.md) | Measurements across chat, fleet, large-thread, retention, and subgraph workloads |
+| [1.7.0 against LangGraph's saver 3.3.0](results-1-7-0.md) | The current figures: disk, latency, throughput and CPU on every workload |
+| [Core-set benchmark results](core-set-results.md) | The same workloads before the first release, against 3.2.0, with fleet and retention |
 | [Cold-pool `put` planning cost](put-planning-cold-pools.md) | Why a fresh pool pays Postgres planning time on `DeltaChannel` puts |
 | [Concurrent `put` profile](concurrent-put-profile.md) | Where time is spent under 8-thread concurrency on one event loop |
 | [Optimization backlog](optimization-backlog.md) | Flagged performance/allocation candidates, items to confirm, and ruled-out ideas |

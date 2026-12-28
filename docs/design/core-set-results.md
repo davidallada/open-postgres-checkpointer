@@ -1,5 +1,8 @@
 # Core-set benchmarks 1–9 — results
 
+**From before the first release, against upstream 3.2.0.** Current figures, against 3.3.0:
+[results-1-7-0.md](results-1-7-0.md).
+
 Benchmarks 1–9 of the core benchmark set, run with `benchmarks/core_set.py`
 on dedicated hosts (4 CPU, 8 GB, Postgres 16, pool of 8 on every arm; `measured`, recorded in
 each run's `_env.json` and `.out`). Every run below
