@@ -54,7 +54,7 @@ BOUNDS_MB = (16, 64, 256)
 SERDE = JsonPlusSerializer()
 ARMS = tuple(
     (name, delta)
-    for name in ("upstream", "ours", "ours-core")
+    for name in ("upstream", "upstream pipeline", "ours", "ours-core")
     for delta in (False, True)
 )
 _cell = functools.partial(gf.cell, HARNESS)

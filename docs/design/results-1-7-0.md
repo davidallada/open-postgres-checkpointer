@@ -18,7 +18,8 @@
 
 PostgreSQL 16 with its default compression, 8 pool connections on every arm, a Coder workspace with 13 CPUs and 12 GB with
 nothing else running. Each run is from a clean commit and records `contended: false`; the workspace does not show the
-host's IO pressure. The harness runs four arms, and LangGraph's pipeline mode where that exists. "Ours" is this saver with
+host's IO pressure. The harness runs four arms, and LangGraph's saver in pipeline mode too
+([below](#langgraphs-pipeline-mode)); the tables compare with its pool. "Ours" is this saver with
 its defaults.
 
 - **Ratios are ours divided by LangGraph's:** below 1× is less disk or less time. For turns a second, above 1× is faster.
@@ -44,8 +45,6 @@ Medians of three repetitions; latencies are those of the last 50 saves.
 | Chat with 4 `Send` workers | `DeltaChannel` | 8.9 MB | 7.2 MB | 0.80× | 2.86 → 3.88 ms (1.36×) | 1.07× | 29.50 → 24.53 ms (0.83×) | 0.72× | 1.05× |
 | Chat with an interrupt | `DeltaChannel` | 4.3 MB | 4.1 MB | 0.96× | 1.71 → 2.24 ms (1.31×) | 1.05× | 9.35 → 8.03 ms (0.86×) | 0.82× | 0.98× |
 | Chat, tables never analysed | `DeltaChannel` | 3.5 MB | 3.2 MB | 0.94× | 1.74 → 2.32 ms (1.33×) | 1.06× | 9.57 → 8.48 ms (0.89×) | 0.91× | 0.96× |
-
-LangGraph's pipeline mode, on one connection, saves at 1.01–1.17× the time of its pool here.
 
 **A shorter thread gains less.** At 100 turns, plain chat takes 0.32× the disk and 0.80× the `put` p50, and the `DeltaChannel`
 chat 1.17–1.19× the disk: a side row and an index entry for each checkpoint weigh more than what is saved.
@@ -167,6 +166,31 @@ Ours compresses and patches here, and that costs the client CPU: twice as much p
 | 200 channels of 64 B, 20 change a step | 10.10 → 10.31 MB (1.02×) | 3.37 → 3.94 ms (1.17×) | 3.67 → 5.35 ms (1.46×) |
 | 50 channels of 300 B, all change | 26.14 → 21.36 MB (0.82×) | 4.21 → 3.98 ms (0.95×) | 2.03 → 2.00 ms (0.99×) |
 
+## LangGraph's pipeline mode
+
+Pipeline mode works on one connection only, so calls that come at the same time wait for each other. The table divides it by
+LangGraph's saver on a pool of 8 in the same run: below 1× pipeline mode is faster. The runs of 400 turns have three repetitions, the others
+one. Disk is about the same (0.92–1.00×).
+
+| Workload | `put` p50 | `put` p95 | `get_tuple` p50 | Client CPU |
+|---|---|---|---|---|
+| 400 turns: chat, `Send`, interrupt; plain | 1.01–1.17× | 1.09–1.46× | 0.87–1.27× | 0.97–1.14× |
+| 2,000 steps of about 300 B, plain | 1.00× | 0.97× | 0.98× | 0.97× |
+| 2,000 steps of about 300 B, `DeltaChannel` | 1.71× | 1.17× | 0.83× | 0.96× |
+| Agent threads of 1, 3 and 10 MB, plain | 0.95–1.14× | 0.63–1.35× | 0.89–1.00× | 0.41–0.87× |
+| Agent threads of 1, 3 and 10 MB, `DeltaChannel` | 1.07–1.22× | 1.74–3.96× | 0.63–0.98× | 0.86–0.98× |
+| 100 small threads at once, plain | 2.40× | 2.27× |  |  |
+| 100 small threads at once, `DeltaChannel` | 2.65× | 2.66× |  |  |
+| Supervisor, plain | 1.20× | 1.53× | 1.00× | 0.91× |
+| Supervisor, `DeltaChannel` | 1.59× | 0.85× | 0.84× | 0.93× |
+| Small values | 1.02–1.57× | 0.96–1.24× | 0.74–1.03× | 0.92–0.99× |
+
+- **It loads some threads faster:** agent threads on a `DeltaChannel`, and the head of a fork there, where `get_state` takes 0.61–0.74× the
+  pool's time. Ours is still 4–5× faster on that head, instead of 5–6×.
+- **It takes much less client CPU on large plain values:** 0.41× on the thread of 10 MB. Ours takes 1.34× the CPU of the pool there.
+- **There is no figure for the 50 MB conversation.** With one value of 50 MB, LangGraph's `put` never returned in this mode, also when nothing
+  else ran (psycopg 3.3.10). One of 10 MB did.
+
 ## Runs
 
 All in `benchmarks/results/`: [`four-arm`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-four-arm), [`large`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-large),
@@ -174,5 +198,6 @@ All in `benchmarks/results/`: [`four-arm`](https://github.com/davidallada/open-p
 [`history`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-history), [`small-values`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-small-values),
 [`core-b3-plain`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-core-b3-plain) and [`core-b3-delta`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-28-2edac3e-core-b3-delta). The two other runs
 of the concurrent cells, and the 100-turn figures, are [`held-ab1`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-held-ab1) and
-[`held-ab2`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-held-ab2). To repeat one: `just bench-case <name>`
+[`held-ab2`](https://github.com/davidallada/open-postgres-checkpointer/tree/main/benchmarks/results/2026-12-27-2edac3e-held-ab2). Pipeline mode: the directories named
+`2026-12-28-*-pipeline-*`, run on 2026-12-28 (UTC) with the same version of LangGraph's saver. To repeat one: `just bench-case <name>`
 ([benchmarks/README.md](https://github.com/davidallada/open-postgres-checkpointer/blob/main/benchmarks/README.md)).
