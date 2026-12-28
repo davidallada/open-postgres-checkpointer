@@ -6,6 +6,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `opc thin --dry-run` and `opc prune --dry-run`, and `dry_run=True` on `ext.asweep_thin`, `ext.asweep_older_than` and
+  their sync twins, report how many checkpoints a run would delete, and delete nothing. They take the steps of the real
+  run up to its delete and lock no row. `ThinReport.deleted` and the output of `opc thin` give that number for real runs
+  too ([ADR-0104](docs/adr/0104-dry-run-for-thin-and-prune.md)).
+
+### Changed
+
+- `opc prune --max-threads N` ends once it has deleted something from `N` threads. It counted every thread it visited, so
+  a scheduled job with a limit pruned the same first threads each time and never reached the last ones. A run with a
+  limit can now visit every thread, so the limit no longer bounds how long it takes. `max_threads` of
+  `ext.asweep_older_than` still counts the threads visited
+  ([ADR-0104](docs/adr/0104-dry-run-for-thin-and-prune.md)).
+
 ## [1.7.0] - 2026-12-28
 
 ### Added
