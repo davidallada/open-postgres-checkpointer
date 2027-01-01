@@ -20,3 +20,12 @@ indent_style = tab
 
 [justfile]
 indent_size = 4
+
+# shfmt takes its settings from here, and only while it is run without formatting flags.
+# [[shell]] is its own section name for every shell script, .devcontainer/initialize included.
+[[shell]]
+case_indent = true
+binary_next_line = true
+
+[*.sh]
+language_dialect = bash
