@@ -45,7 +45,7 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     )
 
     with pytest.raises(dataclasses.FrozenInstanceError):
-        report.threads_compacted = 99  # type: ignore[misc]
+        report.threads_compacted = 99  # pyright: ignore[reportAttributeAccessIssue]
 
     assert report.bytes_saved == 80_000
     payload = report.to_dict()
@@ -321,7 +321,7 @@ async def test_compact_thread_counts_compacted_when_later_batch_is_busy(
 
     counts = compact_module._Counts()
     await compact_module._compact_thread(
-        _FakeConn(),  # type: ignore[arg-type]
+        _FakeConn(),  # pyright: ignore[reportArgumentType]
         "t-busy-2",
         config=_patch.DEFAULT_PATCH_CONFIG,
         batch_bytes=1024,
