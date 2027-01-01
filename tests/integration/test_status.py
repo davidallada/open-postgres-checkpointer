@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -18,6 +19,7 @@ from psycopg.errors import (
     DuplicateTable,
     ForeignKeyViolation,
     InsufficientPrivilege,
+    LockNotAvailable,
 )
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -242,6 +244,12 @@ async def test_the_guide_adds_a_key_back_while_savers_write(db: str) -> None:
     await restore_blobs_table(db)
     add, validate = _guide_sql("#### Adding a foreign key while savers write\n")
 
+    async with await AsyncConnection.connect(db) as conn:
+        await conn.execute("UPDATE checkpoint_blobs SET type = type")
+        # every save waits behind the step while it waits
+        async with asyncio.timeout(30):
+            with pytest.raises(LockNotAvailable):
+                await execute(db, add)
     await execute(db, add)
     assert len((await _status(db)).failures) == 2  # not validated is not enough
     async with (

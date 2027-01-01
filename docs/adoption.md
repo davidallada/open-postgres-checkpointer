@@ -1070,6 +1070,7 @@ table that saves cannot wait for, add the keys in two steps, each in a transacti
 both keys; leave out one that `opc status` does not report, and name the schema as its message does:
 
 ```sql
+SET lock_timeout = '1s';
 ALTER TABLE opc_blob_patch
     ADD CONSTRAINT opc_blob_patch_row_key
         FOREIGN KEY (thread_id, checkpoint_ns, channel, version)
@@ -1086,10 +1087,12 @@ ALTER TABLE opc_blob_patch
     VALIDATE CONSTRAINT opc_blob_patch_base_key;
 ```
 
-The first step blocks writes only for a moment once it has its lock, and the second, which reads the
-rows, does not block them. Add two missing keys together: with the base's alone, a delete fails. If
-Postgres refuses the second step, the keys stay, unchecked. Drop both with `DROP CONSTRAINT`, and go on
-below.
+The first step waits for every open transaction that wrote to one of the two tables, and every save
+waits behind it. Hence the `lock_timeout`: after a second the step fails and changes nothing. Run it again
+until it gets its lock, which it then holds only for a moment. The second step, which reads the rows, does
+not block writes. Add two missing keys together: with the base's alone, a delete fails. If a row breaks
+a key, the second step fails and the keys you added stay, unchecked. Drop those with `DROP CONSTRAINT`,
+and go on below.
 
 #### Repairing after the foreign keys were lost
 
@@ -1675,8 +1678,9 @@ AsyncOpenPostgresCheckpointer.from_conn_string(
 )
 ```
 
-- A call that runs into one raises psycopg's `QueryCanceled` or `LockNotAvailable` and stores nothing
-  of that call. The saver goes on working.
+- A save that runs into one raises psycopg's `QueryCanceled` or `LockNotAvailable` and stores nothing.
+  The saver goes on working. A prune of many threads raises too, and the threads before stay pruned. A
+  sweep counts the thread in `failed` and goes on.
 - `options` here replaces one in the connection string: put everything in one of the two.
 - **Behind PgBouncer, set them for the role** (`ALTER ROLE app SET statement_timeout = '30s'`). It
   refuses a connection that names them in `options`.
