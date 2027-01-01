@@ -32,7 +32,7 @@ jobs:
           fetch-depth: 0  # the gitleaks-history step scans every commit, not just the tip
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
       # --frozen installs what uv.lock says, without checking it against pyproject.toml or
       # rewriting it mid-run. ci.yml's `uv lock --check` is what fails on a stale lock.
       - run: uv run --frozen pre-commit run --all-files --show-diff-on-failure

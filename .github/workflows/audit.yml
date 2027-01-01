@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
       # --no-dev: only gate on vulnerabilities reachable in shipped deps.
       # --frozen, not --locked: ci.yml already gates lock freshness, and re-locking
       # here fails (--locked) or rewrites uv.lock under the runner's mirror index.
