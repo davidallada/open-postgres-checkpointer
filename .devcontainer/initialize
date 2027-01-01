@@ -193,6 +193,9 @@ source_header="# source-cksum: $( { cat "$0"; printf '%s' "$host_config"; } | ck
 if [ "$(head -n 1 "$gitconfig_host" 2>/dev/null || true)" != "$source_header" ]; then
     gitconfig_tmp=$(mktemp)
     trap 'rm -f "$gitconfig_tmp"' EXIT
+    # dash skips the EXIT trap when a signal ends the script; an explicit exit runs it.
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     chmod 600 "$gitconfig_tmp"
     printf '%s\n' "$source_header" > "$gitconfig_tmp"
 
