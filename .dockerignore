@@ -1,0 +1,5 @@
+# No build uses this directory as its context today; one that does must not copy in the history.
+.git
+.gitignore
+.gitattributes
+.github
