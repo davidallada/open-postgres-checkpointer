@@ -18,7 +18,7 @@ from langgraph._internal import _serde
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg import AsyncConnection, OperationalError, capabilities
-from psycopg.errors import QueryCanceled
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg_pool import AsyncConnectionPool, AsyncNullConnectionPool, PoolClosed
 
 from open_postgres_checkpointer import (
@@ -48,6 +48,7 @@ from ._lifecycle import (
     execute,
     exit_code_in_fork,
     fetch,
+    grow,
     install_barrier,
     listing_index_valid,
     messages,
@@ -697,6 +698,20 @@ async def test_a_statement_timeout_fails_an_operation_atomically(
         await operation(saver)
 
     assert {thread: await counts(db, thread) for thread in ("t", "dst")} != before
+
+
+async def test_a_lock_timeout_fails_a_save_and_the_saver_goes_on(db: str) -> None:
+    """As docs/adoption.md says under "Limiting how long a call can take"."""
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, max_size=1, conn_kwargs={"options": "-c lock_timeout=200"}
+    ) as saver:
+        async with await AsyncConnection.connect(db) as holder:
+            await holder.execute("LOCK TABLE checkpoint_blobs")
+            with pytest.raises(LockNotAvailable):
+                await grow(saver, "t", 1)
+        assert not any((await counts(db, "t")).values())
+        await grow(saver, "t", 1)
+    assert (await counts(db, "t"))["checkpoints"] == 1
 
 
 async def test_setup_clears_and_restores_short_statement_timeout_across_lock_wait(

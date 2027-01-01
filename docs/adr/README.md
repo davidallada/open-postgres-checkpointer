@@ -160,3 +160,4 @@ record three earlier decisions that had no number. The design and its current st
 | [0104](0104-dry-run-for-thin-and-prune.md) | A dry run for thinning and pruning by age, and a limit that reaches every thread | Accepted |
 | [0105](0105-schema-setting.md) | A `schema=` setting that names the tables' schema in every statement | Accepted |
 | [0106](0106-a-thread-with-its-own-expiry-period.md) | A thread can have an expiry period of its own | Accepted |
+| [0107](0107-no-default-statement-limits.md) | The saver sets no statement, lock or transaction timeout by default | Accepted |

@@ -6,6 +6,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ext.aimport_thread_stream` closes the async generator it reads when the import fails. An
+  `ext.aexport_thread_stream` passed to it kept its pooled connection and its snapshot until Python's garbage collector
+  ran.
+
+### Documentation
+
+- How to limit the time a call can take with `statement_timeout` and `lock_timeout`, and why the saver sets neither
+  ([ADR-0107](docs/adr/0107-no-default-statement-limits.md)).
+- How to add a lost foreign key back while savers go on writing.
+
 ## [1.8.0] - 2026-12-28
 
 ### Added
