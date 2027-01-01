@@ -42,7 +42,16 @@ import logging
 import sys
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Literal, LiteralString, NamedTuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    LiteralString,
+    NamedTuple,
+    assert_never,
+    cast,
+)
 
 from psycopg import AsyncConnection
 from psycopg.rows import dict_row, tuple_row
@@ -455,8 +464,10 @@ async def rehydrate(
                         report.patches += len(batch)
                     elif counter == "full_copies":
                         report.full_copies += len(batch)
-                    else:
+                    elif counter == "writes":
                         report.writes += len(batch)
+                    else:
+                        assert_never(counter)
                     if not dry_run:
                         await rewrite(conn, batch)
                         report.batches += 1

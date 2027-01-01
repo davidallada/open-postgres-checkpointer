@@ -7,7 +7,7 @@ import hashlib
 import json
 import struct
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, assert_never
 
 from psycopg.rows import dict_row
 from psycopg.types.json import set_json_loads
@@ -45,37 +45,40 @@ def _row_hash(row: ExportedCheckpoint | ExportedBlob | ExportedWrite) -> bytes:
     """SHA-256 of one row: its table, then each column after its length, so no two rows
     give the same bytes. A NULL is one byte no length starts with."""
     fields: tuple[str | bytes | None, ...]
-    if isinstance(row, portability.ExportedCheckpoint):
-        fields = (
-            "checkpoint",
-            row.checkpoint_ns,
-            row.checkpoint_id,
-            row.parent_checkpoint_id,
-            row.type,
-            _json(row.checkpoint),
-            _json(row.metadata),
-        )
-    elif isinstance(row, portability.ExportedBlob):
-        fields = (
-            "blob",
-            row.checkpoint_ns,
-            row.channel,
-            row.version,
-            row.type,
-            row.blob,
-        )
-    else:
-        fields = (
-            "write",
-            row.checkpoint_ns,
-            row.checkpoint_id,
-            row.task_id,
-            row.task_path,
-            str(row.idx),
-            row.channel,
-            row.type,
-            row.blob,
-        )
+    match row:
+        case portability.ExportedCheckpoint():
+            fields = (
+                "checkpoint",
+                row.checkpoint_ns,
+                row.checkpoint_id,
+                row.parent_checkpoint_id,
+                row.type,
+                _json(row.checkpoint),
+                _json(row.metadata),
+            )
+        case portability.ExportedBlob():
+            fields = (
+                "blob",
+                row.checkpoint_ns,
+                row.channel,
+                row.version,
+                row.type,
+                row.blob,
+            )
+        case portability.ExportedWrite():
+            fields = (
+                "write",
+                row.checkpoint_ns,
+                row.checkpoint_id,
+                row.task_id,
+                row.task_path,
+                str(row.idx),
+                row.channel,
+                row.type,
+                row.blob,
+            )
+        case _:
+            assert_never(row)
     out = hashlib.sha256()
     for field in fields:
         if field is None:
