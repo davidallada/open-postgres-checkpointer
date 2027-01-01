@@ -68,7 +68,7 @@ fi
 # ("gitdir: /abs/parent/.git/worktrees/<name>") into the parent repository —
 # a path outside the workspace bind mount. Git inside the container therefore
 # dies during repository discovery with "fatal: not a git repository: (null)",
-# and onCreateCommand exits 128 before anything else runs.
+# and postCreateCommand exits 128 before anything else runs.
 #
 # devcontainer.json mounts are static and cannot branch on host state, so this
 # script always produces the same two paths and devcontainer.json always mounts

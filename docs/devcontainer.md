@@ -157,7 +157,7 @@ contain host secrets while the socket is present. It stays because integration t
 In a linked worktree (`git worktree add ../feature-x`), `.git` is a *file* holding an
 absolute pointer into the parent repository's `.git/worktrees/<name>` — a path outside
 the workspace bind mount. Git inside the container would die during repository
-discovery and `onCreateCommand` would exit 128 before anything else ran.
+discovery and `postCreateCommand` would exit 128 before anything else ran.
 
 `devcontainer.json` mounts cannot branch on host state, so `.devcontainer/initialize`
 runs on the host first and always produces the same two paths:
