@@ -535,7 +535,7 @@ async def change_modes(
         if mode == "encrypted" and importlib.util.find_spec("Crypto") is None:
             gf.emit(
                 "SKIPPED: pycryptodome is not installed; EncryptedSerializer's only"
-                " cipher needs it (run with `uv run --with pycryptodome`)"
+                " cipher needs it (`just sync` installs it)"
             )
             continue
         updates = change_updates(mode, steps, k)

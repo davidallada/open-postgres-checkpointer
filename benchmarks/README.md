@@ -187,8 +187,8 @@ of a commit without it, subtracted the empty schema's free space twice from
 `used_bytes_above_empty_schema` (and `core_set.py`'s printed `used-above-empty`): those figures
 are lower than today's by that free space (about 8 KB for upstream and 16 KB for ours on
 Postgres 16), so don't compare old and new ones byte for byte.
-`core_set.py`'s `encrypted` change mode needs pycryptodome, which is not a
-project dependency (`uv run --with pycryptodome …`), and is skipped without it.
+`core_set.py`'s `encrypted` change mode needs pycryptodome, from the
+`bench` dependency group (`just sync` installs every group), and is skipped without it.
 
 ## Running a harness by name
 

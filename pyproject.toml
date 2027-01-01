@@ -118,6 +118,10 @@ lint = [
 type = [
     "basedpyright>=1.20",
 ]
+# Only for core_set.py's `encrypted` mode: langgraph's EncryptedSerializer has no other cipher.
+bench = [
+    "pycryptodome>=4.7",
+]
 docs = [
     "mkdocs-material>=9.5",
     "mkdocstrings[python]>=0.26",
