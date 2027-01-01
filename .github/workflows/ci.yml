@@ -19,6 +19,8 @@ concurrency:
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
+  # uv's own interpreter on every runner, not one its image happens to have.
+  UV_PYTHON_PREFERENCE: only-managed
 
 # `-n 4` where the integration tier runs: one process for each vCPU of the runner, each with
 # a Postgres container of its own. The unit tier alone needs a minute in one process.
