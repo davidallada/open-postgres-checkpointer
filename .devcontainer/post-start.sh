@@ -13,7 +13,7 @@ uv sync --locked --all-groups ||
 # Docker Desktop VM state, not the container's. Root-owned only: on a native Linux
 # engine the socket IS the host's, and a chown there takes the agent away from the
 # host user. /ssh-agent.sock, not $SSH_AUTH_SOCK: VS Code points that at its own.
-if [ -S /ssh-agent.sock ] && [ "$(id -u)" != 0 ] && [ "$(stat -c %u /ssh-agent.sock)" = 0 ]; then
+if [[ -S /ssh-agent.sock && "$(id -u)" != 0 && "$(stat -c %u /ssh-agent.sock)" == 0 ]]; then
     sudo chown "$(id -u)" /ssh-agent.sock ||
         echo "WARNING: could not chown /ssh-agent.sock — ssh from this user cannot reach the host agent" >&2
 fi
@@ -21,7 +21,7 @@ fi
 # Warn only. A bind mount re-resolves its source path on every container START, so
 # with a stable host socket path a stop+start heals a dead agent; only a changed
 # path needs a recreate.
-if [ -S "${SSH_AUTH_SOCK:-}" ]; then
+if [[ -S "${SSH_AUTH_SOCK:-}" ]]; then
     ssh_rc=0
     ssh-add -l > /dev/null 2>&1 || ssh_rc=$?
     case "$ssh_rc" in
@@ -38,7 +38,7 @@ if command -v docker > /dev/null 2>&1; then
     # checks below distinguish "the socket was never mounted" from "it is mounted but
     # the daemon does not answer" — the same symptom with two different fixes.
     docker_ok=1
-    if [ ! -S /var/run/docker-host.sock ]; then
+    if [[ ! -S /var/run/docker-host.sock ]]; then
         echo "WARNING: the host docker socket is not mounted into this container" >&2
         echo "  (/var/run/docker-host.sock missing). Is the docker-outside-of-docker" >&2
         echo "  feature still in devcontainer.json, and is a rootful daemon running on" >&2
@@ -55,7 +55,7 @@ if command -v docker > /dev/null 2>&1; then
     # tests are opt-in and deselected from `just test`,
     # so a Docker-less host still gets a fully working container — and a failing
     # postStartCommand would refuse to start it on *every* start, not just the first.
-    if [ "$docker_ok" -eq 0 ]; then
+    if [[ "$docker_ok" -eq 0 ]]; then
         echo "==> Dev container started WITHOUT Docker — integration tests and"
         echo "    testcontainers will fail until the warning above is fixed."
     else

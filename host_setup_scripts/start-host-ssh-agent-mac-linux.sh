@@ -10,18 +10,18 @@ setup_ssh_agent() {
   echo "[setup-ssh-agent] Checking for existing agent..."
 
   # Clean up stale socket references
-  if [ -n "${SSH_AUTH_SOCK:-}" ] && [ ! -S "$SSH_AUTH_SOCK" ]; then
+  if [[ -n "${SSH_AUTH_SOCK:-}" && ! -S "$SSH_AUTH_SOCK" ]]; then
     echo "[setup-ssh-agent] Stale SSH_AUTH_SOCK detected, unsetting..."
     unset SSH_AUTH_SOCK SSH_AGENT_PID
   fi
 
   # Try reattaching to a persisted agent
-  if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -f "$agent_env" ]; then
+  if [[ -z "${SSH_AUTH_SOCK:-}" && -f "$agent_env" ]]; then
     echo "[setup-ssh-agent] Found persisted agent env, reattaching..."
     # shellcheck source=/dev/null
     . "$agent_env" >/dev/null
     # Validate the reattached socket is still alive
-    if [ -n "${SSH_AUTH_SOCK:-}" ] && [ ! -S "$SSH_AUTH_SOCK" ]; then
+    if [[ -n "${SSH_AUTH_SOCK:-}" && ! -S "$SSH_AUTH_SOCK" ]]; then
       echo "[setup-ssh-agent] Persisted agent is dead, cleaning up..."
       unset SSH_AUTH_SOCK SSH_AGENT_PID
       rm -f "$agent_env"
@@ -33,13 +33,13 @@ setup_ssh_agent() {
   ssh-add -l >/dev/null 2>&1 || agent_status=$?
 
   # 0 = agent running with keys
-  if [ "$agent_status" -eq 0 ]; then
+  if [[ "$agent_status" -eq 0 ]]; then
     echo "[setup-ssh-agent] Agent already running with keys."
     return 0
   fi
 
   # 2 = no agent contactable — start one
-  if [ "$agent_status" -eq 2 ]; then
+  if [[ "$agent_status" -eq 2 ]]; then
     echo "[setup-ssh-agent] No agent found, starting one..."
     local agent_out
     agent_out=$(ssh-agent -s) || { echo "[setup-ssh-agent] Failed to start ssh-agent."; return 1; }
@@ -58,7 +58,7 @@ setup_ssh_agent() {
 
   # 1 = agent running, no keys loaded (or we just started a fresh agent)
   echo "[setup-ssh-agent] Adding key(s) (lifetime=${lifetime}s)..."
-  if [ -n "$key" ]; then
+  if [[ -n "$key" ]]; then
     ssh-add -t "$lifetime" "$key" || { echo "[setup-ssh-agent] Failed to add key: $key"; return 1; }
   else
     ssh-add -t "$lifetime" || { echo "[setup-ssh-agent] Failed to add key(s)."; return 1; }

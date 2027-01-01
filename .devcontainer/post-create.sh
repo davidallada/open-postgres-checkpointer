@@ -6,7 +6,7 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
 echo "==> Configuring git defaults..."
-if [ -f /home/vscode/.gitconfig.host ]; then
+if [[ -f /home/vscode/.gitconfig.host ]]; then
     git config --global include.path /home/vscode/.gitconfig.host
 fi
 # Warn, never fail: a host with no identity configured should still get a
@@ -20,7 +20,9 @@ git config --global --includes --get core.autocrlf &>/dev/null || git config --g
 git config --global --includes --get core.eol &>/dev/null || git config --global core.eol lf
 git config --global --includes --get init.defaultBranch &>/dev/null || git config --global init.defaultBranch main
 git config --global --includes --get core.editor &>/dev/null || git config --global core.editor "vim"
-git config --global --get-all safe.directory 2>/dev/null | grep -Fxq '*' ||
+# Not a pipe: under pipefail, grep -q can end git early, and the failed pipeline
+# would add a second '*'.
+grep -Fxq '*' < <(git config --global --get-all safe.directory 2>/dev/null) ||
     git config --global --add safe.directory '*'
 # The container mounts the git common dir but not the host paths the sibling
 # worktrees live at, so a linked worktree that is alive and well on the host still
@@ -35,12 +37,12 @@ chmod 700 ~/.ssh
 # hosts the host machine already trusts come from its read-only known_hosts, and
 # github.com from the pinned /etc/ssh/ssh_known_hosts. Written once: the volume
 # persists, so later hand edits are kept.
-if [ ! -e ~/.ssh/config ]; then
+if [[ ! -e ~/.ssh/config ]]; then
     printf 'UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts.host\n' > ~/.ssh/config
     chmod 600 ~/.ssh/config
 fi
 # Warn, never fail: VS Code forwards its own agent regardless of this one.
-[ -S /ssh-agent.sock ] ||
+[[ -S /ssh-agent.sock ]] ||
     echo "post-create: WARNING no host SSH agent mounted (SSH_AUTH_SOCK unset on the host at create time) — ssh from devcontainer exec / the CLI has no key. Start one on the host (host_setup_scripts/) and rerun devcontainer up --remove-existing-container" >&2
 
 echo "==> Verifying git works in this workspace..."
@@ -74,7 +76,7 @@ echo "==> Installing pre-commit hooks..."
 # and the hooks live in the shared common dir, not `./.git/hooks`.
 hooks_dir=$(git rev-parse --path-format=absolute --git-path hooks)
 # mkdir because a clone made with an empty git template has no hooks dir yet.
-if ! mkdir -p "$hooks_dir" || [ ! -w "$hooks_dir" ]; then
+if ! mkdir -p "$hooks_dir" || [[ ! -w "$hooks_dir" ]]; then
     echo "post-create: $hooks_dir is not writable (uid mismatch between host and container user; see docs/devcontainer.md)" >&2
     exit 1
 fi
