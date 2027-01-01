@@ -13,6 +13,11 @@ concurrency:
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
+  # Refuses a dependency without a wheel: building one runs its code. This project is
+  # still built.
+  UV_NO_BUILD: "1"
+  # uv's own interpreter on every runner, not one its image happens to have.
+  UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
   pre-commit:
@@ -40,6 +45,7 @@ jobs:
       # digest-pinned image in .github/gitleaks.Dockerfile (Dependabot bumps it).
       - name: gitleaks (every commit)
         run: |
-          image=$(sed -n 's/^FROM //p' .github/gitleaks.Dockerfile)
-          docker run --rm --network none -v "$PWD:/repo" "$image" \
+          image=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' .github/gitleaks.Dockerfile)
+          # As the checkout's owner: the image names no user, so it would run as root.
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo" "$image" \
             git --redact --verbose /repo

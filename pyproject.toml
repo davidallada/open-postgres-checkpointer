@@ -130,6 +130,16 @@ required-version = ">=0.11.3"
 # Resolver-side 7-day release cooldown matching .github/dependabot.yml (UVP-075).
 # Use exclude-newer-package = { pkg = false } temporarily for urgent security fixes.
 exclude-newer = "7 days"
+# uv.lock does not hold what a build installs, so a new major version would reach a release
+# build unreviewed. hatchling builds this project; wheel builds psycopg-c (the `c` extra),
+# which pins its own setuptools exactly.
+build-constraint-dependencies = ["hatchling<2", "wheel<1"]
+# The version is read from __version__.py (see [tool.hatch.version]); without it here, an
+# installed copy keeps the old version after a bump.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/open_postgres_checkpointer/__version__.py" },
+]
 
 [tool.ruff]
 target-version = "py311"

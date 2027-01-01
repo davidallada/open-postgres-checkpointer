@@ -51,9 +51,11 @@ environment reaches your shell:
 Run these locally before pushing — CI runs the same checks:
 
 ```bash
+just lock-check  # uv.lock matches pyproject.toml
 just lint        # ruff check
 just fmt-check   # ruff format --check
 just typecheck   # basedpyright (strict)
+just bench-check # the benchmark ledger matches its schema
 just test        # pytest
 just coverage    # unit and integration tiers with the fail-under gate (needs Docker)
 just docs        # strict docs build (CI runs it when docs or src change)

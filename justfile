@@ -13,6 +13,10 @@ install: sync
 sync:
     uv sync --locked --all-groups
 
+# Check that uv.lock matches pyproject.toml.
+lock-check:
+    uv lock --check
+
 # Run unit tests.
 test:
     uv run pytest
@@ -47,8 +51,8 @@ fmt-check:
 typecheck:
     uv run basedpyright
 
-# Run the fast local gate (lint, format check, types, unit tests).
-check: lint fmt-check typecheck test
+# Run the fast local gate (lock, lint, format check, types, benchmark ledger, unit tests).
+check: lock-check lint fmt-check typecheck bench-check test
 
 # Run all pre-commit hooks.
 pre-commit:
@@ -61,20 +65,23 @@ build:
 # Run a named benchmark case and print a summary (benchmarks/README.md): `--list` lists
 # them; args after `--` go to the harness. Needs Docker or DATABASE_URI; no ledger
 # unless --ledger.
+[positional-arguments]
 bench-case *args:
-    @uv run python benchmarks/run_all.py --case {{args}}
+    @uv run python benchmarks/run_all.py --case "$@"
 
 # Run the benchmark harnesses and write a results ledger (benchmarks/README.md): no
 # args = the four-arm case, `all` = everything, a name = one harness, `--list` = list them.
 # Needs a Docker daemon; each run writes benchmarks/results/<date>-<sha>/.
+[positional-arguments]
 bench *args:
-    @uv run python benchmarks/run_all.py --ledger {{args}}
+    @uv run python benchmarks/run_all.py --ledger "$@"
 
 # A/B two commits (benchmarks/README.md): the four-arm case on a clean clone of each, run
 # base, fix, base, fix into the ledger, then one table of every repetition (also written
 # to the last run's _ab.md). `--summarize <dir>...` tables existing runs. Needs Docker.
+[positional-arguments]
 bench-ab *args:
-    @uv run python benchmarks/_ab.py {{args}}
+    @uv run python benchmarks/_ab.py "$@"
 
 # Validate every committed run record under benchmarks/results/ against its schema. Runs no
 # benchmark and needs no database, so CI catches a drifted record without Postgres.

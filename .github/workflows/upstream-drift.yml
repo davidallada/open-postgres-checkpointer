@@ -17,6 +17,12 @@ concurrency:
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
+  # Refuses a dependency without a wheel: building one runs its code. This project is
+  # still built. `uv pip` reads it only from uv 0.14 on, so those steps pass
+  # --only-binary.
+  UV_NO_BUILD: "1"
+  # uv's own interpreter on every runner, not one its image happens to have.
+  UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
   drift:
@@ -41,6 +47,12 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.13.10"
+      - id: lock
+        name: Check uv.lock is in sync with pyproject.toml
+        # --frozen below does not look, and this workflow can run where ci.yml has not.
+        run: uv lock --check
+        env:
+          UV_DEFAULT_INDEX: ""  # pypi.org, the index the lock records (see ci.yml)
       # Install from the lock, then lift upstream to its newest releases, past the lock
       # and past pyproject's pins: this job exists to see the next release before the
       # pins move. The venv is throwaway; nothing is committed.
@@ -53,7 +65,7 @@ jobs:
       - id: upgrade
         name: Upgrade upstream to its newest releases
         run: >
-          uv pip install --exclude-newer '0 days'
+          uv pip install --exclude-newer '0 days' --only-binary :all:
           -P langgraph -P langgraph-checkpoint -P langgraph-checkpoint-postgres
           -P psycopg -P psycopg-binary -P psycopg-pool -P backports.zstd
           langgraph langgraph-checkpoint langgraph-checkpoint-postgres 'psycopg[binary]'
@@ -96,7 +108,7 @@ jobs:
           tests/integration/test_stored_format.py
           tests/integration/test_upstream_written.py
       - name: Name an install failure
-        if: failure() && (steps.sync.outcome == 'failure' || steps.upgrade.outcome == 'failure' || steps.versions.outcome == 'failure' || steps.imports.outcome == 'failure')
+        if: failure() && (steps.lock.outcome == 'failure' || steps.sync.outcome == 'failure' || steps.upgrade.outcome == 'failure' || steps.versions.outcome == 'failure' || steps.imports.outcome == 'failure')
         run: |
           echo "::error::INSTALL FAILURE, not upstream drift - the throwaway environment did not install or import (see the failed step). No test ran against the newest upstream; fix the job before reading anything into it."
           exit 0

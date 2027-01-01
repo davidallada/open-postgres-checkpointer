@@ -11,6 +11,12 @@ resolution-markers = [
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P7D"
 
+[manifest]
+build-constraints = [
+    { name = "hatchling", specifier = "<2" },
+    { name = "wheel", specifier = "<1" },
+]
+
 [[package]]
 name = "annotated-types"
 version = "0.8.0"
