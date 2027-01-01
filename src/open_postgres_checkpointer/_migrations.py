@@ -755,7 +755,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                     released = await unlock.fetchone() == (True,)
                 if got_lock and not released:
                     msg = (
-                        f"setup() took the migration lock (advisory lock {_LOCK_KEY}) "
+                        "setup() took the migration lock (advisory lock %s) "
                         "but the unlock reached a server connection that does not hold "
                         "it: a transaction-mode pooler such as PgBouncer sent the two "
                         "statements to different server connections. The lock stays "
@@ -764,7 +764,7 @@ async def migrate(conn: AsyncConnection[Any]) -> None:
                         "on a direct connection (docs/adoption.md, 'Behind a connection "
                         "pooler')."
                     )
-                    _log.warning(msg)
+                    _log.warning(msg, _LOCK_KEY)
                 for name, value in prev_timeouts.items():
                     await conn.execute(
                         "SELECT set_config(%s, %s, false)", (name, value)

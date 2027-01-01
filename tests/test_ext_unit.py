@@ -31,6 +31,7 @@ from open_postgres_checkpointer.ext import (
     aimport_thread,
     alist_interrupted_threads,
     aprune_older_than,
+    archive,
     asweep_older_than,
     asweep_thin,
     portability,
@@ -429,3 +430,15 @@ async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None
         async with stub_saver() as saver:
             with pytest.raises(ValueError, match="holds a checkpoint with id"):
                 await aimport_thread(saver, bundle)
+
+
+def test_the_warning_of_a_failed_archive_names_the_code_that_gave_up(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    archive._log_failed("t", ValueError("boom"))
+
+    (record,) = caplog.records
+    assert record.getMessage() == "thread 't' was not archived: boom"
+    assert record.funcName == (
+        "test_the_warning_of_a_failed_archive_names_the_code_that_gave_up"
+    )

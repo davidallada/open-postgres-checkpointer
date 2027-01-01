@@ -267,7 +267,7 @@ async def _archive_expired(
 
 def _log_failed(thread_id: str, error: Exception) -> None:
     # it can fail on every call, and the report names only the thread
-    _log.warning("thread %r was not archived: %s", thread_id, error)
+    _log.warning("thread %r was not archived: %s", thread_id, error, stacklevel=2)
 
 
 async def _write_bundle(
