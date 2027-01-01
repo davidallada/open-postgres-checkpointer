@@ -11,6 +11,7 @@ what runs on it. The sync saver owns its loop, so it has a way in of its own (``
 from __future__ import annotations
 
 import asyncio
+import enum
 import os
 from concurrent.futures import CancelledError, wait
 from contextlib import suppress
@@ -45,10 +46,15 @@ if TYPE_CHECKING:
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
-_DONE: Final = object()
 #: How often a waiting thread checks that the loop still runs. A loop that stops tells
 #: nobody, and a call left on it never returns.
 _LOOP_CHECK_S: Final = 1.0
+
+
+class _End(enum.Enum):
+    """What `anext` returns at the end. An enum, as the type checker tells it from an item."""
+
+    DONE = enum.auto()
 
 
 class Exit(Exception):
@@ -80,12 +86,12 @@ async def next_page(
     page: list[_T] = []
     for _ in range(aio._LIST_PAGE_SIZE):  # pyright: ignore[reportPrivateUsage]
         try:
-            item = await anext(agen, _DONE)
+            item = await anext(agen, _End.DONE)
         except Exception as e:
             return page, True, e
-        if item is _DONE:
+        if item is _End.DONE:
             return page, True, None
-        page.append(cast("_T", item))
+        page.append(item)
     return page, False, None
 
 
