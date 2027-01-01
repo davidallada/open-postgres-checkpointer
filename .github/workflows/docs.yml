@@ -25,7 +25,8 @@ concurrency:
   # Per-ref so PR builds don't queue behind main's deploy; two main runs still
   # serialize, and the github-pages environment serializes deployments itself.
   group: docs-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer push to a pull request replaces its build; a run on main may be deploying.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
