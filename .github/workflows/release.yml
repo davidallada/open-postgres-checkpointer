@@ -200,7 +200,7 @@ jobs:
           path: notes/
       - name: Generate SHA-256 checksums
         run: |
-          (cd dist && sha256sum *.whl *.tar.gz) > dist/SHA256SUMS
+          (cd dist && sha256sum -- *.whl *.tar.gz) > dist/SHA256SUMS
           cat dist/SHA256SUMS
       - name: Create the GitHub Release
         env:
