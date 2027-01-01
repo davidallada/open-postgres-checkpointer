@@ -199,6 +199,16 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+      - name: Export the locked dependencies for the smoke tests
+        # Their versions and hashes, for verify-dist, which has no checkout to read uv.lock from.
+        run: >
+          uv export --frozen --no-default-groups --extra binary --no-emit-project
+          --quiet -o "$RUNNER_TEMP/smoke-requirements.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: smoke-requirements
+          path: ${{ runner.temp }}/smoke-requirements.txt
+          if-no-files-found: error
 
   verify-dist:
     needs: build
@@ -215,16 +225,24 @@ jobs:
         with:
           name: dist
           path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: smoke-requirements
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.13.10"
           python-version: ${{ matrix.python-version }}
+      # Dependencies from the lock, each checked against its hash: a package published an hour
+      # ago does not run in a release. `uv pip check` then holds the file under test to the
+      # dependencies its own metadata declares.
       - name: Smoke-test wheel install (Sync + Async)
         env:
           MATRIX_PYTHON: ${{ matrix.python-version }}
         run: |
           uv venv .venv-wheel
-          uv pip install --python .venv-wheel/bin/python dist/*-py3-none-any.whl "psycopg[binary]"
+          uv pip install --python .venv-wheel/bin/python --require-hashes --only-binary :all: -r smoke-requirements.txt
+          uv pip install --python .venv-wheel/bin/python --no-deps dist/*-py3-none-any.whl
+          uv pip check --python .venv-wheel/bin/python
           .venv-wheel/bin/python - <<'PY'
           import os
           import pathlib
@@ -276,9 +294,13 @@ jobs:
           .venv-wheel/bin/python -m open_postgres_checkpointer.rehydrate --help > /dev/null
       - name: Smoke-test sdist install
         if: matrix.python-version == '3.11'
+        env:
+          UV_NO_BUILD: "0"  # from uv 0.14 on, "1" would refuse our own sdist too
         run: |
           uv venv .venv-sdist
-          uv pip install --python .venv-sdist/bin/python dist/*.tar.gz "psycopg[binary]"
+          uv pip install --python .venv-sdist/bin/python --require-hashes --only-binary :all: -r smoke-requirements.txt
+          uv pip install --python .venv-sdist/bin/python --no-deps dist/*.tar.gz
+          uv pip check --python .venv-sdist/bin/python
           .venv-sdist/bin/python - <<'PY'
           import pathlib
 
