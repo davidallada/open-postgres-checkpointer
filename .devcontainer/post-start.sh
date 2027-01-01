@@ -7,8 +7,8 @@ echo "==> Syncing Python dependencies to uv.lock..."
 # Every start, not just create: the workspace may have been checked out or merged
 # on the host while the container was down. Warn rather than fail — a failing
 # postStartCommand refuses to start the container on every start.
-uv sync --locked --all-groups \
-  || echo "WARNING: uv sync --locked failed — uv.lock is stale or unreadable; run \`uv lock\` and \`just sync\`" >&2
+UV_MALWARE_CHECK=1 uv sync --locked --all-groups \
+  || echo "WARNING: uv sync --locked failed (see above) — for a stale uv.lock run \`uv lock\` and \`just sync\`; without a network the malware check cannot run" >&2
 
 # Docker Desktop presents the bound host socket as root:root 0660, so this user
 # cannot connect until it owns it. Every start, not just create: that ownership is

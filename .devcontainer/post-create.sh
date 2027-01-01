@@ -64,7 +64,9 @@ uv python install --default
 echo "==> Installing Python dependencies (all dependency groups)..."
 # Every group, a superset of what CI syncs, so nothing typechecks red in here and
 # green in CI. --locked: a stale uv.lock fails here instead of being silently re-resolved.
-uv sync --locked --all-groups --compile-bytecode
+# The malware check refuses a known malicious package before it is installed. Set here and
+# in post-start.sh, not in containerEnv: there, every `uv run` would fail without a network.
+UV_MALWARE_CHECK=1 uv sync --locked --all-groups --compile-bytecode
 
 echo "==> Installing just as a uv tool..."
 # The justfile is the documented dev loop, so `just` has to exist in the container

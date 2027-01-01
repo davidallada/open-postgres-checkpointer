@@ -64,7 +64,8 @@ Git over SSH works from both, through your host's SSH agent — see [SSH](#ssh).
 7. **The venv always matches `uv.lock`.** `uv sync --locked --all-groups`
    runs on create (`post-create.sh`), on every start (`post-start.sh`, warn-only)
    and after every checkout/merge (the `uv-sync` pre-commit hook). A stale lock is
-   reported, never silently re-resolved.
+   reported, never silently re-resolved. The syncs on create and on start also refuse
+   packages listed as malware (`UV_MALWARE_CHECK`), which needs a network.
 8. **`python` is the uv-managed interpreter from `.python-version`** — in VS Code and
    under `devcontainer exec`. `post-create.sh` runs `uv python install --default`,
    `remoteEnv` puts `~/.local/bin` first on PATH, and `UV_PYTHON_PREFERENCE=only-managed`
