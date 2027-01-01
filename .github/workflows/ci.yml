@@ -74,7 +74,7 @@ jobs:
       - if: matrix.python-version == '3.11'
         run: just fmt-check
       - name: Type check
-        # pyrightconfig.json pins pythonVersion 3.11, so the result is the same on every
+        # basedpyright's settings pin pythonVersion 3.11, so the result is the same on every
         # leg; on 3.14 the 3.11 branch's backports.zstd is not installed and cannot resolve.
         if: matrix.python-version == '3.13'
         run: just typecheck
