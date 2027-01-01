@@ -162,6 +162,9 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.13.10"
+          # release.yml publishes what this job builds, so nothing an earlier run cached
+          # goes into it. `auto` turns the cache off only for a pushed tag, not a manual run.
+          enable-cache: false
       - name: Build sdist and wheel
         # Pin SOURCE_DATE_EPOCH to the commit timestamp so builds are byte-for-byte reproducible.
         run: |
