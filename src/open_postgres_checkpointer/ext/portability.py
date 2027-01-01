@@ -15,9 +15,9 @@ import json
 import struct
 import sys
 import zlib
-from collections.abc import AsyncIterable
+from collections.abc import AsyncGenerator, AsyncIterable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, fields
 from itertools import groupby
@@ -56,7 +56,6 @@ from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
     from collections.abc import (
-        AsyncGenerator,
         Callable,
         Iterable,
         Iterator,
@@ -1168,8 +1167,17 @@ async def _read_rows(
 
     async def pull() -> AsyncGenerator[bytes]:
         if isinstance(chunks, AsyncIterable):
-            async for chunk in chunks:
-                yield chunk
+            # A generator is closed here, not by the garbage collector: one that is an
+            # export has a pooled connection and its snapshot until then. Anything else,
+            # such as an open file, is the caller's to close.
+            closed_here = (
+                aclosing(cast("AsyncGenerator[bytes]", chunks))
+                if isinstance(chunks, AsyncGenerator)
+                else nullcontext()
+            )
+            async with closed_here:
+                async for chunk in chunks:
+                    yield chunk
             return
         # A file or a generator: it may block, so not on the loop. Nor on one of the loop's
         # own worker threads: a source that is an export needs those to go on, and enough
@@ -1222,6 +1230,7 @@ async def aimport_thread_stream(
     `chunks` is the bundle's bytes in order, split anywhere: the chunks of
     [`aexport_thread_stream`][open_postgres_checkpointer.ext.aexport_thread_stream], or a
     file read in blocks. A plain iterable is read on a worker thread, since it may block.
+    An async generator is closed when the import ends, also when it fails.
     A chunk is held until it is decompressed, so pass blocks and not the whole bundle at
     once. Returns the imported thread ID.
 

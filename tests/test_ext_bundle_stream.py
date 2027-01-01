@@ -273,3 +273,43 @@ async def test_an_iterable_may_block_on_the_loop_when_its_iteration_starts() -> 
 
     with pytest.raises(ValueError, match="invalid export bundle"):
         await _import(Bundle())
+
+
+async def test_a_refused_import_closes_the_generator_it_read() -> None:
+    """An ``aexport_thread_stream`` passed in has a pooled connection and its snapshot until
+    it is closed. The name and the traceback here keep it from the garbage collector."""
+    closed = False
+
+    async def chunks() -> AsyncIterator[bytes]:
+        nonlocal closed
+        try:
+            yield b"not a bundle"
+            yield b"never read"
+        finally:
+            closed = True
+
+    source = chunks()
+    with pytest.raises(ValueError, match="invalid export bundle"):
+        await _import(source)
+    assert closed
+
+
+async def test_a_refused_import_leaves_an_open_stream_to_its_caller() -> None:
+    """Such as an async file or socket that the caller opened, and closes itself."""
+
+    class Stream:
+        closed = False
+
+        def __aiter__(self) -> Stream:
+            return self
+
+        async def __anext__(self) -> bytes:
+            return b"not a bundle"
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Stream()
+    with pytest.raises(ValueError, match="invalid export bundle"):
+        await _import(stream)
+    assert not stream.closed
