@@ -172,6 +172,7 @@ def _git(*args: str, cwd: Path) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=300,  # a checkout of the whole tree on a busy disk
     )
     return proc.stdout.strip()
 

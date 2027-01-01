@@ -30,7 +30,7 @@ _coder_run = importlib.import_module("_coder_run")
 def _repo(tmp_path: Path, run_all: str) -> Path:
     repo = tmp_path / "repo"
     (repo / "benchmarks").mkdir(parents=True)
-    (repo / "benchmarks" / "run_all.py").write_text(run_all)
+    (repo / "benchmarks" / "run_all.py").write_text(run_all, encoding="utf-8")
     subprocess.run(["git", "init", "-q", str(repo)], check=True)  # noqa: S603, S607 — git from PATH
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(repo)]
     subprocess.run([*git, "add", "."], check=True)  # noqa: S603
@@ -64,7 +64,7 @@ def _wait_record(repo: Path, home: Path) -> dict[str, object]:
 def _manifest_with_pid(home: Path, pid: int) -> None:
     state = home / "opc-bench"
     state.mkdir(parents=True)
-    (state / "manifest.json").write_text(json.dumps({"pid": pid}))
+    (state / "manifest.json").write_text(json.dumps({"pid": pid}), encoding="utf-8")
 
 
 #: A runner that prints its arguments and the ledger line run_all.py prints, then fails.
@@ -106,7 +106,10 @@ def test_start_returns_at_once_with_the_manifest(tmp_path: Path) -> None:
         "--tag",
         "x",
     ]
-    assert json.loads((home / "opc-bench" / "manifest.json").read_text()) == manifest
+    assert (
+        json.loads((home / "opc-bench" / "manifest.json").read_text(encoding="utf-8"))
+        == manifest
+    )
     _wait_record(repo, home)
 
 
@@ -121,7 +124,7 @@ def test_exit_record_carries_the_exit_code_and_the_ledger_dir_the_run_printed(
     assert record["ledger_dir"] == str(
         repo / "benchmarks/results/2026-01-01-abc1234-t1"
     )
-    log = (home / "opc-bench" / "run.log").read_text().splitlines()
+    log = (home / "opc-bench" / "run.log").read_text(encoding="utf-8").splitlines()
     assert json.loads(log[0]) == ["--ledger", "--case", "supervisor"]
 
 
@@ -178,8 +181,8 @@ def test_a_run_that_ends_while_its_state_is_read_is_over(
 ) -> None:
     run = subprocess.Popen([sys.executable, "-c", ""])
 
-    def read_text(path: Path) -> str:
-        with path.open() as stat:
+    def read_text(path: Path, encoding: str) -> str:
+        with path.open(encoding=encoding) as stat:
             run.wait()
             return stat.read()
 
@@ -192,7 +195,11 @@ def test_wait_treats_a_zombie_run_as_over(tmp_path: Path) -> None:
     zombie = subprocess.Popen([sys.executable, "-c", ""])
     # Not reaped until after wait: the exited child stays a zombie that os.kill(pid, 0) still finds.
     while (
-        Path(f"/proc/{zombie.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        Path(f"/proc/{zombie.pid}/stat")
+        .read_text(encoding="utf-8")
+        .rsplit(")", 1)[1]
+        .split()[0]
+        != "Z"
     ):
         time.sleep(0.01)
     _manifest_with_pid(tmp_path / "home", zombie.pid)

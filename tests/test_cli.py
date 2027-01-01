@@ -814,7 +814,7 @@ def _unread_stdout() -> Generator[io.TextIOWrapper]:
     unless the command took care of what is left in it."""
     reader, writer = os.pipe()
     os.close(reader)
-    with open(writer, "w") as stdout, redirect_stdout(stdout):  # noqa: PTH123 -- a file descriptor
+    with open(writer, "w", encoding="utf-8") as stdout, redirect_stdout(stdout):  # noqa: PTH123 -- a file descriptor
         yield stdout
 
 
@@ -862,7 +862,10 @@ _needs_dev_full = pytest.mark.skipif(
 
 @contextmanager
 def _full_stdout() -> Generator[io.TextIOWrapper]:
-    with Path("/dev/full").open("w") as stdout, redirect_stdout(stdout):
+    with (
+        Path("/dev/full").open("w", encoding="utf-8") as stdout,
+        redirect_stdout(stdout),
+    ):
         yield stdout
 
 
@@ -946,7 +949,7 @@ def test_output_that_a_full_disk_cuts_short_is_an_error(
     tmp_path: Path, unbuffered: str
 ) -> None:
     """The disk takes a part of the write, which is no error yet."""
-    with (tmp_path / "out").open("w") as out:
+    with (tmp_path / "out").open("w", encoding="utf-8") as out:
         done = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
             [sys.executable, "-c", _CUT_SHORT],
             check=False,

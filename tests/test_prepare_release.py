@@ -29,14 +29,16 @@ def prepare(
         (tmp_path / file).parent.mkdir(parents=True)
         shutil.copy(ROOT / file, tmp_path / file)
     changelog = tmp_path / "CHANGELOG.md"
-    changelog.write_text(f"{heading}\n{unreleased}\n## [1.0.0]\n\n- Old.\n{footer}")
+    changelog.write_text(
+        f"{heading}\n{unreleased}\n## [1.0.0]\n\n- Old.\n{footer}", encoding="utf-8"
+    )
     done = subprocess.run(  # noqa: S603
         ["bash", str(tmp_path / "scripts/prepare-release.sh"), "9.9.9"],  # noqa: S607
         capture_output=True,
         text=True,
         check=False,
     )
-    return done, changelog.read_text()
+    return done, changelog.read_text(encoding="utf-8")
 
 
 def test_a_long_unreleased_section_is_accepted(tmp_path: Path) -> None:
@@ -45,7 +47,7 @@ def test_a_long_unreleased_section_is_accepted(tmp_path: Path) -> None:
     done, changelog = prepare(tmp_path, entries)
 
     assert (done.returncode, done.stdout) == (0, "9.9.9\n"), done.stderr
-    assert '"9.9.9"' in (tmp_path / VERSION_FILE).read_text()
+    assert '"9.9.9"' in (tmp_path / VERSION_FILE).read_text(encoding="utf-8")
     assert changelog.startswith("## [Unreleased]\n\n## [9.9.9] - ")
 
 

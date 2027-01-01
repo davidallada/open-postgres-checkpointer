@@ -154,7 +154,7 @@ def test_every_connection_the_package_takes_is_given_the_schema() -> None:
     (root,) = open_postgres_checkpointer.__path__
     taken = 0
     for path in Path(root).rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 calls = _calls(node)
                 connections = sum(

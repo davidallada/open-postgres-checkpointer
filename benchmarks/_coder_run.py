@@ -48,6 +48,7 @@ def start(args: list[str]) -> int:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30,
     ).stdout.strip()
     workspace_id = os.environ.get("CODER_WORKSPACE_ID")
     manifest = {
@@ -67,7 +68,7 @@ def start(args: list[str]) -> int:
         },
     }
     STATE.mkdir(parents=True, exist_ok=True)
-    with LOG.open("w") as log:
+    with LOG.open("w", encoding="utf-8") as log:
         # Its own session: the run outlives the shell that started it.
         child = subprocess.Popen(  # noqa: S603 — sys.executable and this script
             [sys.executable, __file__, "_run", *manifest["command"]],
@@ -78,14 +79,14 @@ def start(args: list[str]) -> int:
             start_new_session=True,
         )
     manifest["pid"] = child.pid
-    MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n")
-    sys.stdout.write(MANIFEST.read_text())
+    MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    sys.stdout.write(MANIFEST.read_text(encoding="utf-8"))
     return 0
 
 
 def _run(command: list[str]) -> int:
     code = subprocess.run(command, check=False).returncode  # noqa: S603 — the command start built
-    found = _LEDGER_LINE.findall(LOG.read_text(errors="replace"))
+    found = _LEDGER_LINE.findall(LOG.read_text(encoding="utf-8", errors="replace"))
     record = {
         "exit_code": code,
         "finished_at": _now(),
@@ -93,7 +94,7 @@ def _run(command: list[str]) -> int:
     }
     # Written whole or not at all: wait reads it as soon as it exists.
     tmp = EXIT.with_name(EXIT.name + ".tmp")
-    tmp.write_text(json.dumps(record) + "\n")
+    tmp.write_text(json.dumps(record) + "\n", encoding="utf-8")
     tmp.replace(EXIT)
     return 0
 
@@ -101,20 +102,20 @@ def _run(command: list[str]) -> int:
 def _alive(pid: int) -> bool:
     # Linux /proc: a zombie (state Z) has exited but still answers os.kill(pid, 0).
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except (FileNotFoundError, ProcessLookupError):  # the second: gone once opened
         return False
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 def wait(timeout: float) -> int:
-    pid = json.loads(MANIFEST.read_text())["pid"]
+    pid = json.loads(MANIFEST.read_text(encoding="utf-8"))["pid"]
     deadline = time.monotonic() + timeout
     while True:
         # Liveness first: the run writes exit.json before it ends, so a dead pid means it is there now.
         alive = _alive(pid)
         if EXIT.exists():
-            sys.stdout.write(EXIT.read_text())
+            sys.stdout.write(EXIT.read_text(encoding="utf-8"))
             return 0
         if not alive:
             # Killed (an OOM, a lost pod) before it could record its exit: still over.

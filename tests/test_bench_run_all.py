@@ -666,9 +666,11 @@ def _baseline_ledger(tmp_path: Path, **changed: object) -> list[Path]:
         }
         if i == 0:
             record.update(changed)
-        (d / "x.py.json").write_text(json.dumps(record))
-        (d / "x.py.context.json").write_text("{}")
-        (d / "_env.json").write_text(json.dumps({"selection": f"case {case}"}))
+        (d / "x.py.json").write_text(json.dumps(record), encoding="utf-8")
+        (d / "x.py.context.json").write_text("{}", encoding="utf-8")
+        (d / "_env.json").write_text(
+            json.dumps({"selection": f"case {case}"}), encoding="utf-8"
+        )
         dirs.append(d)
     return dirs
 
@@ -704,7 +706,9 @@ def test_check_baseline_names_the_case_from_the_run_not_the_dir(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     dirs = _baseline_ledger(tmp_path)
-    (dirs[0] / "_env.json").write_text(json.dumps({"selection": "case core"}))
+    (dirs[0] / "_env.json").write_text(
+        json.dumps({"selection": "case core"}), encoding="utf-8"
+    )
     assert run_all.check_baseline(dirs) == 1
     out = capsys.readouterr().out
     assert f"PROBLEM {run_all.BASELINE[0]}: no run" in out
@@ -720,10 +724,12 @@ def test_check_baseline_ignores_a_directory_that_is_not_a_baseline_run(
     dirs = _baseline_ledger(tmp_path)
     ab = tmp_path / "2026-12-13-abc1234-ab1"
     ab.mkdir()
-    record = json.loads((dirs[0] / "x.py.json").read_text())
+    record = json.loads((dirs[0] / "x.py.json").read_text(encoding="utf-8"))
     record["cmd"] = run_all._command("four_arm.py", ["--arms", "upstream", "--ks", "1"])
-    (ab / "four_arm.py.json").write_text(json.dumps(record))
-    (ab / "_env.json").write_text(json.dumps({"selection": "case four-arm"}))
+    (ab / "four_arm.py.json").write_text(json.dumps(record), encoding="utf-8")
+    (ab / "_env.json").write_text(
+        json.dumps({"selection": "case four-arm"}), encoding="utf-8"
+    )
     assert run_all.check_baseline([*dirs, ab]) == 0
     assert f"{ab.name}: ignored, ran `" in capsys.readouterr().out
 
@@ -748,7 +754,9 @@ def test_check_baseline_ignores_a_harness_run_by_name(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     dirs = _baseline_ledger(tmp_path)
-    (dirs[0] / "_env.json").write_text(json.dumps({"selection": run_all.BASELINE[0]}))
+    (dirs[0] / "_env.json").write_text(
+        json.dumps({"selection": run_all.BASELINE[0]}), encoding="utf-8"
+    )
     assert run_all.check_baseline(dirs) == 1
     out = capsys.readouterr().out
     assert f"{dirs[0].name}: ignored, not one run of a baseline case" in out
@@ -763,15 +771,16 @@ def test_check_baseline_judges_the_latest_run_of_a_case(
     dirs = _baseline_ledger(tmp_path)
     old = dirs[0].with_name("2026-12-12-abc1234-" + run_all.BASELINE[0])
     dirs[0].rename(old)
-    record = json.loads((old / "x.py.json").read_text())
+    record = json.loads((old / "x.py.json").read_text(encoding="utf-8"))
     (old / "x.py.json").write_text(
         json.dumps(
             {**record, "ts": "2026-12-12T00:00:00+00:00", "host": {"contended": True}}
-        )
+        ),
+        encoding="utf-8",
     )
     rerun = dirs[0]
     shutil.copytree(old, rerun)
-    (rerun / "x.py.json").write_text(json.dumps(record))
+    (rerun / "x.py.json").write_text(json.dumps(record), encoding="utf-8")
     assert run_all.check_baseline([rerun, *dirs[1:], old]) == 0
     assert (
         f"{old.name}: not judged; {run_all.BASELINE[0]} is judged on {rerun.name}"
@@ -786,11 +795,12 @@ def test_check_baseline_keeps_a_good_run_over_a_later_contended_one(
     dirs = _baseline_ledger(tmp_path)
     late = dirs[0].with_name("2026-12-14-abc1234-ab1")
     shutil.copytree(dirs[0], late)
-    record = json.loads((dirs[0] / "x.py.json").read_text())
+    record = json.loads((dirs[0] / "x.py.json").read_text(encoding="utf-8"))
     (late / "x.py.json").write_text(
         json.dumps(
             {**record, "ts": "2026-12-14T00:00:00+00:00", "host": {"contended": True}}
-        )
+        ),
+        encoding="utf-8",
     )
     assert run_all.check_baseline([late, *dirs]) == 0
     assert f"{late.name}: not judged" in capsys.readouterr().out
