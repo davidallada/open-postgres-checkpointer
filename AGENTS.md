@@ -129,8 +129,7 @@ There is no `langgraph/` clone in this repository. Cite upstream by installed pa
   baseline conformance run, the corpus checks, server facts. `OPC_TEST_SCHEMA=1` runs them with
   `schema=` on and a `search_path` that finds no table (`_schema_mode.py`).
 - `.wiki/` — internal engineering notes on non-obvious Postgres, psycopg, and LangGraph invariants.
-- `pyproject.toml` — dependencies, dependency groups, and tool config (ruff, pytest, coverage);
-  basedpyright's is in `pyrightconfig.json`.
+- `pyproject.toml` — dependencies, dependency groups, and tool config (ruff, basedpyright, pytest, coverage).
 - `justfile` — the task runner; every routine command has a recipe.
 - Keep agent instructions in this file: a `CLAUDE.md` or `CLAUDE.local.md` makes Claude Code
   stop reading `AGENTS.md`.

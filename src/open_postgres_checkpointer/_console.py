@@ -17,6 +17,7 @@ from psycopg import Error, ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
 from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._typing import override
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -40,6 +41,7 @@ class ArgumentParser(argparse.ArgumentParser):
 
     _given: Sequence[str] = ()
 
+    @override
     def parse_known_args(  # pyright: ignore[reportIncompatibleMethodOverride]
         self,
         args: Sequence[str] | None = None,
@@ -48,6 +50,7 @@ class ArgumentParser(argparse.ArgumentParser):
         self._given = sys.argv[1:] if args is None else args
         return super().parse_known_args(args, namespace)
 
+    @override
     def error(self, message: str) -> NoReturn:
         for arg in self._given:
             # of ``--option=value``, argparse can quote the value alone

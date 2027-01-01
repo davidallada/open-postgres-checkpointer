@@ -31,6 +31,7 @@ from open_postgres_checkpointer._bridge import drain as _drain
 from open_postgres_checkpointer._bridge import next_page as _next_page
 from open_postgres_checkpointer._connection import new_event_loop
 from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._typing import override
 from open_postgres_checkpointer.aio import (
     DEFAULT_BASE_CACHE_BYTES,
     AsyncOpenPostgresCheckpointer,
@@ -152,6 +153,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
 
     # a property, so that one assigned later reaches the calls too
     @property
+    @override
     def serde(self) -> SerializerProtocol:
         """The serializer of the async saver, on which every call runs."""
         return self._saver.serde
@@ -162,6 +164,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
     ) -> None:
         self._saver.serde = serde
 
+    @override
     def with_allowlist(
         self, extra_allowlist: Collection[tuple[str, ...]]
     ) -> BaseCheckpointSaver[str]:
@@ -308,10 +311,12 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         """[`AsyncOpenPostgresCheckpointer.setup`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.setup]."""
         self._run(self._saver.setup())
 
+    @override
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         """[`AsyncOpenPostgresCheckpointer.aget_tuple`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aget_tuple]."""
         return self._run(self._saver.aget_tuple(config))
 
+    @override
     def list(
         self,
         config: RunnableConfig | None,
@@ -325,6 +330,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             self._saver.alist(config, filter=filter, before=before, limit=limit)
         )
 
+    @override
     def put(
         self,
         config: RunnableConfig,
@@ -335,6 +341,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         """[`AsyncOpenPostgresCheckpointer.aput`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput]."""
         return self._run(self._saver.aput(config, checkpoint, metadata, new_versions))
 
+    @override
     def put_writes(
         self,
         config: RunnableConfig,
@@ -345,10 +352,12 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
         """[`AsyncOpenPostgresCheckpointer.aput_writes`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.aput_writes]."""
         self._run(self._saver.aput_writes(config, writes, task_id, task_path))
 
+    @override
     def delete_thread(self, thread_id: str) -> None:
         """[`AsyncOpenPostgresCheckpointer.adelete_thread`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.adelete_thread]."""
         self._run(self._saver.adelete_thread(thread_id))
 
+    @override
     def prune(
         self,
         thread_ids: Sequence[str],
@@ -361,14 +370,17 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             self._saver.aprune(thread_ids, strategy=strategy, keep_last=keep_last)
         )
 
+    @override
     def delete_for_runs(self, run_ids: Sequence[str]) -> None:
         """[`AsyncOpenPostgresCheckpointer.adelete_for_runs`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.adelete_for_runs]."""
         self._run(self._saver.adelete_for_runs(run_ids))
 
+    @override
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         """[`AsyncOpenPostgresCheckpointer.acopy_thread`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.acopy_thread]."""
         self._run(self._saver.acopy_thread(source_thread_id, target_thread_id))
 
+    @override
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:
@@ -392,6 +404,7 @@ class OpenPostgresCheckpointer(BaseCheckpointSaver[str]):
             )
         )
 
+    @override
     def get_next_version(self, current: str | None, channel: None) -> str:
         """[`AsyncOpenPostgresCheckpointer.get_next_version`][open_postgres_checkpointer.AsyncOpenPostgresCheckpointer.get_next_version]."""
         return self._saver.get_next_version(current, channel)

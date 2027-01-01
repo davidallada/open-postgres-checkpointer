@@ -23,6 +23,7 @@ from psycopg.types.array import ListBinaryDumper
 
 from open_postgres_checkpointer._errors import PoolConfigError
 from open_postgres_checkpointer._migrations import RELATIONS
+from open_postgres_checkpointer._typing import override
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -113,6 +114,7 @@ class _SchemaCursor(AsyncCursor[Any]):
 
     opc_schema: str  # as `quoted` writes it
 
+    @override
     async def execute(  # pyright: ignore[reportIncompatibleMethodOverride]
         self,
         query: str | Composable,

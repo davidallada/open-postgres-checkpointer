@@ -21,7 +21,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, LiteralString, cast
+from typing import TYPE_CHECKING, Any, LiteralString, ParamSpec, TypeVar, cast
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
@@ -60,6 +60,9 @@ if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
 
 pytestmark = pytest.mark.integration
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 
 @pytest.fixture
@@ -641,10 +644,10 @@ def test_early_break_from_sync_iterators_leaves_no_warnings(
     monkeypatch.setattr("open_postgres_checkpointer.aio._LIST_PAGE_SIZE", 1)
     listings: list[AsyncGeneratorType[Any, Any]] = []
 
-    def recorded(real: Callable[..., object]) -> Callable[..., object]:
-        def spy(*args: Any, **kwargs: Any) -> object:
-            listing = cast("AsyncGeneratorType[Any, Any]", real(*args, **kwargs))
-            listings.append(listing)
+    def recorded(real: Callable[_P, _R]) -> Callable[_P, _R]:
+        def spy(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            listing = real(*args, **kwargs)
+            listings.append(cast("AsyncGeneratorType[Any, Any]", listing))
             return listing
 
         return spy

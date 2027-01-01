@@ -22,7 +22,7 @@ from open_postgres_checkpointer.listing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterable, Iterator
 
     from langchain_core.runnables import RunnableConfig
     from psycopg.rows import DictRow
@@ -121,7 +121,7 @@ async def alist_interrupted_threads(
         first = rest
         params |= _cursor(before)
 
-    def decode(rows: list[DictRow]) -> list[InterruptedThread]:
+    def decode(rows: Iterable[DictRow]) -> list[InterruptedThread]:
         threads: list[InterruptedThread] = []
         for row in rows:
             interrupts: list[Any] = []
@@ -135,7 +135,7 @@ async def alist_interrupted_threads(
             )
         return threads
 
-    async def load(rows: list[DictRow]) -> list[InterruptedThread]:
+    async def load(rows: Iterable[DictRow]) -> list[InterruptedThread]:
         # Not the codec thread, as in `aget_latest_tuples`.
         return await asyncio.to_thread(without_stop_iteration, decode, rows)
 

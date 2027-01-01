@@ -46,7 +46,7 @@ def test_sourcing_the_ssh_agent_script_reports_a_key_it_could_not_add(
 
 def test_the_github_settings_dry_run_prints_every_setting(tmp_path: Path) -> None:
     script = ROOT / "scripts/configure-github-repo.sh"
-    settings = set(re.findall(r'"(\w+)":', script.read_text()))
+    settings = set(re.findall(r'"(\w+)":', script.read_text(encoding="utf-8")))
 
     # The function stands in for the GitHub CLI also in the script's own shell.
     printed = bash(

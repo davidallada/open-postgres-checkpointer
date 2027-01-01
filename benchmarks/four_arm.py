@@ -237,22 +237,22 @@ async def concurrent(
                     graph = gf.build_graph(
                         messages, delta=workload == "W-delta"
                     ).compile(checkpointer=saver)
-                    await asyncio.gather(
-                        *(
-                            gf.drive_graph(graph, messages, warm, f"t{t}")
-                            for t in range(k)
-                        )
-                    )
+                    async with asyncio.TaskGroup() as tasks:
+                        for t in range(k):
+                            tasks.create_task(
+                                gf.drive_graph(graph, messages, warm, f"t{t}")
+                            )
                     await gf.start_timing(uri, saver, analysed=True)
                     lag: list[float] = []
                     sampler = asyncio.create_task(_loop_lag(lag)) if lag_run else None
                     c0, t0 = time.process_time(), time.perf_counter()
-                    await asyncio.gather(
-                        *(
-                            gf.drive_graph(graph, messages, steps, f"t{t}", first=warm)
-                            for t in range(k)
-                        )
-                    )
+                    async with asyncio.TaskGroup() as tasks:
+                        for t in range(k):
+                            tasks.create_task(
+                                gf.drive_graph(
+                                    graph, messages, steps, f"t{t}", first=warm
+                                )
+                            )
                     wall = time.perf_counter() - t0
                     if sampler is not None:
                         sampler.cancel()

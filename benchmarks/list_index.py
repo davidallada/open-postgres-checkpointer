@@ -194,12 +194,11 @@ async def concurrent(base_uri: str, k: int, steps: int, reps: int) -> None:
                         messages, delta=workload == "W-delta"
                     ).compile(checkpointer=saver)
                     t0 = time.perf_counter()
-                    await asyncio.gather(
-                        *(
-                            gf.drive_graph(graph, messages, steps, f"t{t}")
-                            for t in range(k)
-                        )
-                    )
+                    async with asyncio.TaskGroup() as tasks:
+                        for t in range(k):
+                            tasks.create_task(
+                                gf.drive_graph(graph, messages, steps, f"t{t}")
+                            )
                     wall = time.perf_counter() - t0
                     puts = list(saver.put_ms)
                 await gf.drop_bench_db(base_uri, f"s6_conc_{workload}_{name}_{k}_{rep}")

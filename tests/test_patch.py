@@ -838,7 +838,7 @@ def test_patch_config_defaults_and_validation() -> None:
         ({"compression_level": None}, "compression_level"),
     ):
         with pytest.raises(ValueError, match=pattern):
-            PatchConfig(**bad_kwargs)  # type: ignore[arg-type]
+            PatchConfig(**bad_kwargs)  # pyright: ignore[reportArgumentType]
 
 
 def test_encode_respects_custom_patch_config() -> None:

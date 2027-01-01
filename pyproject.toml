@@ -86,10 +86,9 @@ dev = [
 test = [
     # >=9: [tool.pytest] below is pytest 9's native-TOML table; older pytest ignores it.
     "pytest>=9",
-    # >=0.24: [tool.pytest] sets asyncio_default_fixture_loop_scope, which older
-    # versions do not define — and strict = true turns an unknown key into a
-    # collection-time error, not a warning.
-    "pytest-asyncio>=0.24",
+    # >=1.4: the first release with the pytest_asyncio_loop_factories hook, which
+    # tests/conftest.py uses on Windows. Older ones refuse a hook they do not define.
+    "pytest-asyncio>=1.4",
     # Shuffles test order per run (with a reproducible seed printed in the header),
     # so a test that only passes because an earlier one left state behind fails
     # here instead of mysteriously in someone else's branch.
@@ -118,6 +117,10 @@ lint = [
 ]
 type = [
     "basedpyright>=1.20",
+]
+# Only for core_set.py's `encrypted` mode: langgraph's EncryptedSerializer has no other cipher.
+bench = [
+    "pycryptodome>=4.7",
 ]
 docs = [
     "mkdocs-material>=9.5",
@@ -165,6 +168,24 @@ ignore = [
 
 [tool.ruff.lint.isort]
 known-first-party = ["open_postgres_checkpointer"]
+
+[tool.basedpyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.11"
+venvPath = "."
+venv = ".venv"
+extraPaths = ["src"]
+include = ["src/open_postgres_checkpointer", "tests"]
+exclude = ["**/__pycache__", "**/.venv"]
+reportMissingTypeStubs = "none"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportUnusedCallResult = "none"
+reportImplicitStringConcatenation = "warning"
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+reportPrivateUsage = "none"
+reportUnusedFunction = "none"
 
 [tool.pytest]
 testpaths = ["tests"]

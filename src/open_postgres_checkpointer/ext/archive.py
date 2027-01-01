@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import psycopg
-from psycopg.rows import DictRow, tuple_row
+from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
 from open_postgres_checkpointer import _connection
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     )
     from datetime import timedelta
     from typing import Protocol
+
+    from psycopg.rows import DictRow
 
     from open_postgres_checkpointer.aio import AsyncOpenPostgresCheckpointer
     from open_postgres_checkpointer.sync import OpenPostgresCheckpointer
@@ -267,7 +269,7 @@ async def _archive_expired(
 
 def _log_failed(thread_id: str, error: Exception) -> None:
     # it can fail on every call, and the report names only the thread
-    _log.warning("thread %r was not archived: %s", thread_id, error)
+    _log.warning("thread %r was not archived: %s", thread_id, error, stacklevel=2)
 
 
 async def _write_bundle(

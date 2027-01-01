@@ -120,7 +120,7 @@ async def _seed_upstream_steps(
             }
             parent = await upstream.aput(
                 parent,
-                cp,  # type: ignore[arg-type]
+                cp,  # pyright: ignore[reportArgumentType]
                 {"source": "loop", "step": i, "parents": {}},
                 {"m": f"{i:032d}.0.0", "__start__": f"{i:032d}.0.1"},
             )

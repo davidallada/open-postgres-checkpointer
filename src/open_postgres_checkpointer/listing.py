@@ -15,7 +15,7 @@ from open_postgres_checkpointer import _sql
 from open_postgres_checkpointer._twins import iterate_twin
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterable, Iterator
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointMetadata
@@ -132,7 +132,7 @@ async def alist_threads(
 
     # 3. Read page by page. ``load`` is async only because the pager awaits it: alist's
     # load decodes values on the codec thread, but a thread's entry holds no value.
-    async def load(rows: list[DictRow]) -> list[ThreadInfo]:
+    async def load(rows: Iterable[DictRow]) -> list[ThreadInfo]:
         return [ThreadInfo(**_thread_fields(row)) for row in rows]
 
     def after(info: ThreadInfo) -> dict[str, Any]:

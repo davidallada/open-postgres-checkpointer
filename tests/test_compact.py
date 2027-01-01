@@ -45,7 +45,7 @@ def test_compact_report_is_frozen_serializable_and_formats_text() -> None:
     )
 
     with pytest.raises(dataclasses.FrozenInstanceError):
-        report.threads_compacted = 99  # type: ignore[misc]
+        report.threads_compacted = 99  # pyright: ignore[reportAttributeAccessIssue]
 
     assert report.bytes_saved == 80_000
     payload = report.to_dict()
@@ -131,16 +131,19 @@ async def test_compact_refuses_invalid_arguments_before_connecting() -> None:
         await compact_module.compact("dbname=x", conn_kwargs={"autocommit": False})
 
 
-def test_cli_rejects_invalid_flags() -> None:
-    for argv in (
+@pytest.mark.parametrize(
+    "argv",
+    [
         ["--batch-bytes", "0"],
         ["--max-threads", "0"],
         ["--after-thread", "t0", "--thread-id", "t1"],
         ["--min-compress-bytes", "-1"],
         ["--min-patch-bytes", "1024"],
         ["--patch-fraction", "0.3"],
-    ):
-        assert exit_code(compact_module.main, argv) == 2
+    ],
+)
+def test_cli_rejects_invalid_flags(argv: list[str]) -> None:
+    assert exit_code(compact_module.main, argv) == 2
 
 
 def test_cli_forwards_arguments_and_supports_json(
@@ -218,17 +221,20 @@ def test_cli_forwards_arguments_and_supports_json(
     assert parsed == expected.to_dict()
 
 
-def test_cli_reports_errors_without_traceback(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    for err in (
+@pytest.mark.parametrize(
+    "err",
+    [
         psycopg.OperationalError("boom"),
         CheckpointerError("opc_patching_off is set"),
         OSError(24, "Too many open files"),
-    ):
-        monkeypatch.setattr(compact_module, "compact", fails_with(err))
-        assert exit_code(compact_module.main, ["dbname=x"]) == 1
-        assert capsys.readouterr().err.startswith(f"compact: {err}")
+    ],
+)
+def test_cli_reports_errors_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], err: Exception
+) -> None:
+    monkeypatch.setattr(compact_module, "compact", fails_with(err))
+    assert exit_code(compact_module.main, ["dbname=x"]) == 1
+    assert capsys.readouterr().err.startswith(f"compact: {err}")
 
 
 def test_cli_interrupted_exits_130_with_resume_note(
@@ -321,7 +327,7 @@ async def test_compact_thread_counts_compacted_when_later_batch_is_busy(
 
     counts = compact_module._Counts()
     await compact_module._compact_thread(
-        _FakeConn(),  # type: ignore[arg-type]
+        _FakeConn(),  # pyright: ignore[reportArgumentType]
         "t-busy-2",
         config=_patch.DEFAULT_PATCH_CONFIG,
         batch_bytes=1024,

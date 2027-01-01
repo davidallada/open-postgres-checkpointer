@@ -160,6 +160,7 @@ from open_postgres_checkpointer._errors import (
     without_stop_iteration,
 )
 from open_postgres_checkpointer._migrations import check_head, migrate
+from open_postgres_checkpointer._typing import override
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -778,6 +779,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             warnings.warn(msg, ResourceWarning, stacklevel=2, source=self)
             self._codec_state.shutdown(wait=False)
 
+    @override
     def with_allowlist(
         self, extra_allowlist: Collection[tuple[str, ...]]
     ) -> BaseCheckpointSaver[str]:
@@ -1215,6 +1217,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             async with self._connection(joins=True) as conn:
                 await _connection.require_read_committed(conn)
 
+    @override
     async def aput(
         self,
         config: RunnableConfig,
@@ -1857,6 +1860,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             rows[0]["xid"] if rows else None,
         )
 
+    @override
     async def aput_writes(
         self,
         config: RunnableConfig,
@@ -1999,6 +2003,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         self._codec_state.patching_off = True
         self._shared_cache.clear()
 
+    @override
     async def adelete_thread(self, thread_id: str) -> None:
         """Delete every checkpoint, stored value and write of ``thread_id``, and its head
         row, so a run that read the thread before is refused at its next put.
@@ -2021,6 +2026,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         """
         await self.aprune([thread_id], strategy="delete")
 
+    @override
     async def aprune(
         self,
         thread_ids: Sequence[str],
@@ -2104,6 +2110,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
         for thread_id in threads:
             await self._retain(thread_id, partial(keep_latest, keep_last=keep_last))
 
+    @override
     async def adelete_for_runs(self, run_ids: Sequence[str]) -> None:
         """Delete the checkpoints of the given runs, in every thread and namespace, with
         their writes.
@@ -2343,6 +2350,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             raise CheckpointerError(msg)
         return tuple(rest)
 
+    @override
     async def acopy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         """Copy every checkpoint, write and stored value of a thread to another thread.
 
@@ -2581,6 +2589,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
 
     # ── reads ───────────────────────────────────────────────────────────────
 
+    @override
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         """The checkpoint ``config`` names, or the latest of its thread and namespace.
 
@@ -2703,6 +2712,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             )
         return tuples[0]
 
+    @override
     async def alist(
         self,
         config: RunnableConfig | None,
@@ -3113,6 +3123,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             pending_writes=pending_writes,
         )
 
+    @override
     async def aget_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:
@@ -3223,6 +3234,7 @@ class AsyncOpenPostgresCheckpointer(SyncMethods):
             history[channel]["seed"] = seed
         return history
 
+    @override
     def get_next_version(self, current: str | None, channel: None) -> str:  # noqa: ARG002 -- the base signature
         """Return the next monotonic channel version string (zero-padded integer prefix
         with a random tie-breaker, matching `langgraph-checkpoint-postgres` so adopted

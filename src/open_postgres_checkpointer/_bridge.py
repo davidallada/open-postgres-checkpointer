@@ -11,6 +11,7 @@ what runs on it. The sync saver owns its loop, so it has a way in of its own (``
 from __future__ import annotations
 
 import asyncio
+import enum
 import os
 from concurrent.futures import CancelledError, wait
 from contextlib import suppress
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Final, ParamSpec, TypeVar, cast
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._typing import override
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -44,10 +46,15 @@ if TYPE_CHECKING:
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
-_DONE: Final = object()
 #: How often a waiting thread checks that the loop still runs. A loop that stops tells
 #: nobody, and a call left on it never returns.
 _LOOP_CHECK_S: Final = 1.0
+
+
+class _End(enum.Enum):
+    """What `anext` returns at the end. An enum, as the type checker tells it from an item."""
+
+    DONE = enum.auto()
 
 
 class Exit(Exception):
@@ -79,12 +86,12 @@ async def next_page(
     page: list[_T] = []
     for _ in range(aio._LIST_PAGE_SIZE):  # pyright: ignore[reportPrivateUsage]
         try:
-            item = await anext(agen, _DONE)
+            item = await anext(agen, _End.DONE)
         except Exception as e:
             return page, True, e
-        if item is _DONE:
+        if item is _End.DONE:
             return page, True, None
-        page.append(cast("_T", item))
+        page.append(item)
     return page, False, None
 
 
@@ -245,9 +252,11 @@ class SyncMethods(BaseCheckpointSaver[str]):
         super().__init__(serde=serde)
         self._saver_loop = SaverLoop()
 
+    @override
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return self._saver_loop.run(self.aget_tuple, config)
 
+    @override
     def list(
         self,
         config: RunnableConfig | None,
@@ -264,6 +273,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
         items = self.alist(config, filter=filter, before=before, limit=limit)
         yield from drain(lambda: self._saver_loop.run(next_page, items))
 
+    @override
     def put(
         self,
         config: RunnableConfig,
@@ -275,6 +285,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
             self.aput, config, checkpoint, metadata, new_versions
         )
 
+    @override
     def put_writes(
         self,
         config: RunnableConfig,
@@ -284,15 +295,19 @@ class SyncMethods(BaseCheckpointSaver[str]):
     ) -> None:
         self._saver_loop.run(self.aput_writes, config, writes, task_id, task_path)
 
+    @override
     def delete_thread(self, thread_id: str) -> None:
         self._saver_loop.run(self.adelete_thread, thread_id)
 
+    @override
     def delete_for_runs(self, run_ids: Sequence[str]) -> None:
         self._saver_loop.run(self.adelete_for_runs, run_ids)
 
+    @override
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         self._saver_loop.run(self.acopy_thread, source_thread_id, target_thread_id)
 
+    @override
     def prune(
         self,
         thread_ids: Sequence[str],
@@ -305,6 +320,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
             saver.aprune, thread_ids, strategy=strategy, keep_last=keep_last
         )
 
+    @override
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:

@@ -790,8 +790,8 @@ class Arm:
     #: cost): True adds it, False drops the one our ``setup()`` made, None leaves the
     #: schema as setup made it.
     root_index: bool | None = None
-    #: The saver gets langgraph's ``EncryptedSerializer`` (AES via pycryptodome, which is
-    #: not a project dependency: core_set.py skips its encrypted mode without it).
+    #: The saver gets langgraph's ``EncryptedSerializer`` (AES via pycryptodome, of the
+    #: `bench` dependency group: core_set.py skips its encrypted mode without it).
     encrypted: bool = False
 
 

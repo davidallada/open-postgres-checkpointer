@@ -160,9 +160,9 @@ def test_cli_setup_defaults_json_and_prepare_threshold(
     assert calls[-1][1]["schema"] == "tenant_a"
 
 
-def test_cli_setup_rejects_bad_prepare_threshold() -> None:
-    for bad in ("-1", "abc", ""):
-        assert exit_code(cli_module.main, ["setup", "--prepare-threshold", bad]) == 2
+@pytest.mark.parametrize("bad", ["-1", "abc", ""])
+def test_cli_setup_rejects_bad_prepare_threshold(bad: str) -> None:
+    assert exit_code(cli_module.main, ["setup", "--prepare-threshold", bad]) == 2
 
 
 def test_cli_setup_errors_warnings_and_interrupt(
@@ -370,8 +370,9 @@ def test_cli_sweep_goes_on_past_a_batch_that_deletes_nothing(
     assert passed[0] is passed[1]  # one set for the whole run
 
 
-def test_cli_sweep_validates_arguments() -> None:
-    for bad_args in (
+@pytest.mark.parametrize(
+    "bad_args",
+    [
         ["sweep"],  # missing --older-than
         ["sweep", "--older-than", "0s"],
         ["sweep", "--older-than=-5d"],
@@ -380,8 +381,10 @@ def test_cli_sweep_validates_arguments() -> None:
         ["sweep", "--older-than", "1d", "--batch-size", "-3"],
         ["sweep", "--older-than", "1d", "--max-threads", "0"],
         ["sweep", "--older-than", "1d", "--prepare-threshold", "bogus"],
-    ):
-        assert exit_code(cli_module.main, bad_args) == 2
+    ],
+)
+def test_cli_sweep_validates_arguments(bad_args: list[str]) -> None:
+    assert exit_code(cli_module.main, bad_args) == 2
 
 
 # ── opc sweep --filter, opc thin, opc delete ────────────────────────────────────────────
@@ -814,7 +817,7 @@ def _unread_stdout() -> Generator[io.TextIOWrapper]:
     unless the command took care of what is left in it."""
     reader, writer = os.pipe()
     os.close(reader)
-    with open(writer, "w") as stdout, redirect_stdout(stdout):  # noqa: PTH123 -- a file descriptor
+    with open(writer, "w", encoding="utf-8") as stdout, redirect_stdout(stdout):  # noqa: PTH123 -- a file descriptor
         yield stdout
 
 
@@ -862,7 +865,10 @@ _needs_dev_full = pytest.mark.skipif(
 
 @contextmanager
 def _full_stdout() -> Generator[io.TextIOWrapper]:
-    with Path("/dev/full").open("w") as stdout, redirect_stdout(stdout):
+    with (
+        Path("/dev/full").open("w", encoding="utf-8") as stdout,
+        redirect_stdout(stdout),
+    ):
         yield stdout
 
 
@@ -946,7 +952,7 @@ def test_output_that_a_full_disk_cuts_short_is_an_error(
     tmp_path: Path, unbuffered: str
 ) -> None:
     """The disk takes a part of the write, which is no error yet."""
-    with (tmp_path / "out").open("w") as out:
+    with (tmp_path / "out").open("w", encoding="utf-8") as out:
         done = subprocess.run(  # noqa: S603 -- fixed sys.executable + literal script
             [sys.executable, "-c", _CUT_SHORT],
             check=False,
