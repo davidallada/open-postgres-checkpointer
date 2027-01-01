@@ -59,6 +59,20 @@ repos:
       - id: zizmor
         args: [--no-progress, --min-severity=medium]
 
+  # Catches quoting and portability mistakes, which a shell script shows only when the bad
+  # path runs. Both hooks find scripts by extension or shebang; settings: .shellcheckrc.
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: 8dc88d495a00d8777322d609d3bbeb32fe16bfda  # frozen: v0.12.0.1
+    hooks:
+      - id: shellcheck
+
+  # Keeps shell formatting out of review. No formatting flags here: one would make shfmt
+  # ignore .editorconfig.
+  - repo: https://github.com/scop/pre-commit-shfmt
+    rev: f610ff2b04f2e83e576ee003a985cff981e338fe  # frozen: v3.15.0-1
+    hooks:
+      - id: shfmt
+
   # Fails when a hook applies to no file in the repo.
   - repo: meta
     hooks:
