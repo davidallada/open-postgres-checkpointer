@@ -15,10 +15,16 @@ unset CDPATH
 # high uid and `.git` is unwritable from inside. Fail here rather than after a
 # five-minute build. Silent when docker is absent — the CLI reports that itself.
 if command -v docker >/dev/null 2>&1; then
-    if docker info -f '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
-        echo "initialize: docker is rootless; dev containers require the rootful daemon (uid mapping breaks the bind mount). Unset DOCKER_HOST." >&2
-        exit 1
+    # Captured, not piped: without pipefail a failed `docker info` reads as "not rootless".
+    if ! docker_security=$(docker info -f '{{.SecurityOptions}}' 2>/dev/null); then
+        echo "initialize: WARNING 'docker info' failed — cannot check that the daemon is rootful" >&2
     fi
+    case "$docker_security" in
+        *rootless*)
+            echo "initialize: docker is rootless; dev containers require the rootful daemon (uid mapping breaks the bind mount). Unset DOCKER_HOST." >&2
+            exit 1
+            ;;
+    esac
 fi
 
 # SSH: the container gets the host's agent socket, never ~/.ssh itself (see
