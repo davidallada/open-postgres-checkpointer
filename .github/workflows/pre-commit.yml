@@ -13,6 +13,9 @@ concurrency:
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
+  # Refuses a dependency without a wheel: building one runs its code. This project is
+  # still built.
+  UV_NO_BUILD: "1"
   # uv's own interpreter on every runner, not one its image happens to have.
   UV_PYTHON_PREFERENCE: only-managed
 

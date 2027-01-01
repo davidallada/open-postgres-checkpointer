@@ -17,6 +17,10 @@ concurrency:
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
+  # Refuses a dependency without a wheel: building one runs its code. This project is
+  # still built. `uv pip` reads it only from uv 0.14 on, so those steps pass
+  # --only-binary.
+  UV_NO_BUILD: "1"
   # uv's own interpreter on every runner, not one its image happens to have.
   UV_PYTHON_PREFERENCE: only-managed
 
@@ -55,7 +59,7 @@ jobs:
       - id: upgrade
         name: Upgrade upstream to its newest releases
         run: >
-          uv pip install --exclude-newer '0 days'
+          uv pip install --exclude-newer '0 days' --only-binary :all:
           -P langgraph -P langgraph-checkpoint -P langgraph-checkpoint-postgres
           -P psycopg -P psycopg-binary -P psycopg-pool -P backports.zstd
           langgraph langgraph-checkpoint langgraph-checkpoint-postgres 'psycopg[binary]'

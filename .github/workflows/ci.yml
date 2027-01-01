@@ -19,6 +19,10 @@ concurrency:
 env:
   # Blocks packages listed as known malware (OSV) before uv installs them.
   UV_MALWARE_CHECK: "1"
+  # Refuses a dependency without a wheel: building one runs its code. This project is
+  # still built. `uv pip` reads it only from uv 0.14 on, so those steps pass
+  # --only-binary.
+  UV_NO_BUILD: "1"
   # uv's own interpreter on every runner, not one its image happens to have.
   UV_PYTHON_PREFERENCE: only-managed
 
@@ -123,11 +127,15 @@ jobs:
           python-version: "3.11"
       - name: Install at the declared dependency floors
         # Runtime dependencies at their minimums, their own dependencies at the newest
-        # versions those allow. The test group resolves as usual, held to those pins.
+        # versions those allow. The test group resolves as usual, held to those pins. The
+        # project goes in last, by itself: it is the one package built here.
+        env:
+          UV_NO_BUILD: "0"  # from uv 0.14 on, "1" would refuse `-e .` too
         run: |
-          uv pip compile pyproject.toml --resolution lowest-direct -o "$RUNNER_TEMP/lowest.txt"
+          uv pip compile pyproject.toml --resolution lowest-direct --only-binary :all: -o "$RUNNER_TEMP/lowest.txt"
           uv venv "$RUNNER_TEMP/venv-lowest"
-          uv pip install --python "$RUNNER_TEMP/venv-lowest" -e . --group test -c "$RUNNER_TEMP/lowest.txt"
+          uv pip install --python "$RUNNER_TEMP/venv-lowest" --only-binary :all: -r pyproject.toml --group test -c "$RUNNER_TEMP/lowest.txt"
+          uv pip install --python "$RUNNER_TEMP/venv-lowest" --no-deps -e .
       - run: |
           "$RUNNER_TEMP/venv-lowest/bin/python" -m pytest -m "integration or not integration" \
             -n 4 -v --durations=20
