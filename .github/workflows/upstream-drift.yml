@@ -46,7 +46,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
       - id: lock
         name: Check uv.lock is in sync with pyproject.toml
         # --frozen below does not look, and this workflow can run where ci.yml has not.

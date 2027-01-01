@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
           # Sets UV_PYTHON; without it uv follows .python-version and every leg runs that.
           python-version: ${{ matrix.python-version }}
       - name: Install just
@@ -128,7 +128,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
           # The oldest supported interpreter, with the oldest supported dependencies.
           python-version: "3.11"
       - name: Install at the declared dependency floors
@@ -161,7 +161,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
           python-version: "3.13"
       - run: uv sync --frozen
       - run: uv run --no-sync pytest -v
@@ -177,7 +177,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
           # release.yml publishes what this job builds, so nothing an earlier run cached
           # goes into it. `auto` turns the cache off only for a pushed tag, not a manual run.
           enable-cache: false
@@ -236,7 +236,7 @@ jobs:
           name: smoke-requirements
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.14.0"
           python-version: ${{ matrix.python-version }}
       # Dependencies from the lock, each checked against its hash: a package published an hour
       # ago does not run in a release. `uv pip check` then holds the file under test to the
