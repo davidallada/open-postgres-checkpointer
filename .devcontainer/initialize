@@ -15,10 +15,16 @@ unset CDPATH
 # high uid and `.git` is unwritable from inside. Fail here rather than after a
 # five-minute build. Silent when docker is absent — the CLI reports that itself.
 if command -v docker >/dev/null 2>&1; then
-    if docker info -f '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
-        echo "initialize: docker is rootless; dev containers require the rootful daemon (uid mapping breaks the bind mount). Unset DOCKER_HOST." >&2
-        exit 1
-    fi
+  # Captured, not piped: without pipefail a failed `docker info` reads as "not rootless".
+  if ! docker_security=$(docker info -f '{{.SecurityOptions}}' 2>/dev/null); then
+    echo "initialize: WARNING 'docker info' failed — cannot check that the daemon is rootful" >&2
+  fi
+  case "$docker_security" in
+    *rootless*)
+      echo "initialize: docker is rootless; dev containers require the rootful daemon (uid mapping breaks the bind mount). Unset DOCKER_HOST." >&2
+      exit 1
+      ;;
+  esac
 fi
 
 # SSH: the container gets the host's agent socket, never ~/.ssh itself (see
@@ -27,33 +33,33 @@ fi
 # shellcheck disable=SC2174  # $HOME exists, so -m lands on .ssh, the only dir created
 mkdir -p -m 700 "$HOME/.ssh"
 if [ -d "$HOME/.ssh/known_hosts" ]; then
-    echo "initialize: $HOME/.ssh/known_hosts is a directory, not a file. Docker creates" >&2
-    echo "  a missing bind source that way. Remove it and start the container again." >&2
-    exit 1
+  echo "initialize: $HOME/.ssh/known_hosts is a directory, not a file. Docker creates" >&2
+  echo "  a missing bind source that way. Remove it and start the container again." >&2
+  exit 1
 fi
-[ -f "$HOME/.ssh/known_hosts" ] || : > "$HOME/.ssh/known_hosts"
+[ -f "$HOME/.ssh/known_hosts" ] || : >"$HOME/.ssh/known_hosts"
 # devcontainer.json runArgs binds ${localEnv:SSH_AUTH_SOCK:/dev/null}: the default covers
 # only an UNSET variable. Docker rejects an empty or missing bind source with an
 # error that names neither, and a dead socket mounts fine but serves nothing.
 if [ -z "${SSH_AUTH_SOCK+set}" ]; then
-    echo "initialize: WARNING SSH_AUTH_SOCK is unset — the container gets no SSH agent (fine for CI; start one on the host for git over ssh)" >&2
+  echo "initialize: WARNING SSH_AUTH_SOCK is unset — the container gets no SSH agent (fine for CI; start one on the host for git over ssh)" >&2
 elif [ -z "$SSH_AUTH_SOCK" ]; then
-    echo "initialize: SSH_AUTH_SOCK is set but empty — docker rejects an empty bind source; unset it or start an agent" >&2
-    exit 1
+  echo "initialize: SSH_AUTH_SOCK is set but empty — docker rejects an empty bind source; unset it or start an agent" >&2
+  exit 1
 elif [ ! -S "$SSH_AUTH_SOCK" ]; then
-    echo "initialize: SSH_AUTH_SOCK=$SSH_AUTH_SOCK is not a live socket (stale agent env?) — start the agent / fix the env and retry" >&2
-    exit 1
+  echo "initialize: SSH_AUTH_SOCK=$SSH_AUTH_SOCK is not a live socket (stale agent env?) — start the agent / fix the env and retry" >&2
+  exit 1
 fi
 # The git-identity section at the end of this script reads the host's global
 # config, and git reports a fatal when that path is not a readable file. An
 # earlier revision bind-mounted ~/.gitconfig itself, so a run from before it
 # existed may have left Docker's auto-created directory behind.
 if [ -d "$HOME/.gitconfig" ]; then
-    echo "initialize: $HOME/.gitconfig is a directory, not a file. Docker created it" >&2
-    echo "  that way during an earlier run. Remove it and start the container again." >&2
-    exit 1
+  echo "initialize: $HOME/.gitconfig is a directory, not a file. Docker created it" >&2
+  echo "  that way during an earlier run. Remove it and start the container again." >&2
+  exit 1
 fi
-[ -f "$HOME/.gitconfig" ] || : > "$HOME/.gitconfig"
+[ -f "$HOME/.gitconfig" ] || : >"$HOME/.gitconfig"
 
 # ---------------------------------------------------------------------------
 # Git worktree support
@@ -62,7 +68,7 @@ fi
 # ("gitdir: /abs/parent/.git/worktrees/<name>") into the parent repository —
 # a path outside the workspace bind mount. Git inside the container therefore
 # dies during repository discovery with "fatal: not a git repository: (null)",
-# and onCreateCommand exits 128 before anything else runs.
+# and postCreateCommand exits 128 before anything else runs.
 #
 # devcontainer.json mounts are static and cannot branch on host state, so this
 # script always produces the same two paths and devcontainer.json always mounts
@@ -80,16 +86,16 @@ dc=$(cd -- "$(dirname -- "$0")" && pwd)
 ws=$(dirname -- "$dc")
 
 if ! command -v git >/dev/null 2>&1; then
-    echo "initialize: git not found on the host; cannot prepare the container's" >&2
-    echo "  git mounts. Install git, or the container will start without a" >&2
-    echo "  usable repository." >&2
-    exit 1
+  echo "initialize: git not found on the host; cannot prepare the container's" >&2
+  echo "  git mounts. Install git, or the container will start without a" >&2
+  echo "  usable repository." >&2
+  exit 1
 fi
 if ! git -C "$ws" rev-parse --git-dir >/dev/null 2>&1; then
-    echo "initialize: $ws is not a git working tree. The dev container mounts the" >&2
-    echo "  repository's git directory and cannot be built without one. Run" >&2
-    echo "  'git init' in the project first." >&2
-    exit 1
+  echo "initialize: $ws is not a git working tree. The dev container mounts the" >&2
+  echo "  repository's git directory and cannot be built without one. Run" >&2
+  echo "  'git init' in the project first." >&2
+  exit 1
 fi
 
 common=$(cd -- "$ws" && cd -- "$(git rev-parse --git-common-dir)" && pwd)
@@ -105,8 +111,8 @@ mkdir -p "$ws/.venv"
 # running container never replaces the inode of a single-file bind mount (`.gitentry`
 # in a linked worktree).
 if [ ! -L "$dc/.gitcommon" ] || [ "$(readlink "$dc/.gitcommon")" != "$common" ]; then
-    rm -rf "$dc/.gitcommon"
-    ln -s "$common" "$dc/.gitcommon"
+  rm -rf "$dc/.gitcommon"
+  ln -s "$common" "$dc/.gitcommon"
 fi
 
 # Branch on what `.git` actually IS, not on whether the git dir happens to equal
@@ -114,23 +120,23 @@ fi
 # those two are equal, and treating it as a normal checkout would make .gitentry a
 # directory symlink that Docker then refuses to mount over a file.
 if [ -d "$ws/.git" ]; then
-    if [ ! -L "$dc/.gitentry" ] || [ "$(readlink "$dc/.gitentry")" != "$gitdir" ]; then
-        rm -rf "$dc/.gitentry"
-        ln -s "$gitdir" "$dc/.gitentry"
-    fi
+  if [ ! -L "$dc/.gitentry" ] || [ "$(readlink "$dc/.gitentry")" != "$gitdir" ]; then
+    rm -rf "$dc/.gitentry"
+    ln -s "$gitdir" "$dc/.gitentry"
+  fi
 else
-    if [ -d "$dc/.gitentry" ] || [ -L "$dc/.gitentry" ]; then
-        rm -rf "$dc/.gitentry"
-    fi
-    if [ "$gitdir" = "$common" ]; then
-        gitentry_content="gitdir: /gitcommon"
-    else
-        gitentry_content="gitdir: /gitcommon/worktrees/$(basename -- "$gitdir")"
-    fi
-    # Overwrite in-place only if content differs, keeping the inode intact.
-    if [ ! -f "$dc/.gitentry" ] || [ "$(cat "$dc/.gitentry")" != "$gitentry_content" ]; then
-        printf '%s\n' "$gitentry_content" > "$dc/.gitentry"
-    fi
+  if [ -d "$dc/.gitentry" ] || [ -L "$dc/.gitentry" ]; then
+    rm -rf "$dc/.gitentry"
+  fi
+  if [ "$gitdir" = "$common" ]; then
+    gitentry_content="gitdir: /gitcommon"
+  else
+    gitentry_content="gitdir: /gitcommon/worktrees/$(basename -- "$gitdir")"
+  fi
+  # Overwrite in-place only if content differs, keeping the inode intact.
+  if [ ! -f "$dc/.gitentry" ] || [ "$(cat "$dc/.gitentry")" != "$gitentry_content" ]; then
+    printf '%s\n' "$gitentry_content" >"$dc/.gitentry"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -155,10 +161,10 @@ fi
 # inode so an already-running container's file bind never goes stale).
 known_hosts_host="$dc/.known_hosts.host"
 if [ -d "$known_hosts_host" ]; then
-    rm -rf "$known_hosts_host"
+  rm -rf "$known_hosts_host"
 fi
 if [ ! -f "$known_hosts_host" ] || ! cmp -s "$HOME/.ssh/known_hosts" "$known_hosts_host"; then
-    (umask 077 && cat "$HOME/.ssh/known_hosts" > "$known_hosts_host")
+  (umask 077 && cat "$HOME/.ssh/known_hosts" >"$known_hosts_host")
 fi
 chmod 600 "$known_hosts_host"
 
@@ -166,64 +172,70 @@ gitconfig_host="$dc/.gitconfig.host"
 # Remove only if Docker previously created a directory here; otherwise overwrite
 # in-place at the end so a running container's bind mount keeps a live inode.
 if [ -d "$gitconfig_host" ]; then
-    rm -rf "$gitconfig_host"
+  rm -rf "$gitconfig_host"
 fi
 if [ ! -f "$gitconfig_host" ]; then
-    (umask 077 && : > "$gitconfig_host")
+  (umask 077 && : >"$gitconfig_host")
 fi
 chmod 600 "$gitconfig_host"
 
 # Captured first: POSIX sh has no pipefail, so a failing git on the left of a
 # pipe would silently produce an empty copy — a container with no identity.
 if ! host_config=$(git -C "$ws" config --global --includes --list); then
-    echo "initialize: 'git config --global --includes --list' failed (see above); cannot write $gitconfig_host" >&2
-    exit 1
+  echo "initialize: 'git config --global --includes --list' failed (see above); cannot write $gitconfig_host" >&2
+  exit 1
 fi
 
 # Skip spawning one `git config` per key when neither this script (its filter
 # rules) nor the host's effective global config has changed since the last run
 # (saves ~1-2s per `devcontainer exec` on macOS).
-source_header="# source-cksum: $( { cat "$0"; printf '%s' "$host_config"; } | cksum)"
+source_header="# source-cksum: $({
+  cat "$0"
+  printf '%s' "$host_config"
+} | cksum)"
 if [ "$(head -n 1 "$gitconfig_host" 2>/dev/null || true)" != "$source_header" ]; then
-    gitconfig_tmp=$(mktemp)
-    trap 'rm -f "$gitconfig_tmp"' EXIT
-    chmod 600 "$gitconfig_tmp"
-    printf '%s\n' "$source_header" > "$gitconfig_tmp"
+  gitconfig_tmp=$(mktemp)
+  trap 'rm -f "$gitconfig_tmp"' EXIT
+  # dash skips the EXIT trap when a signal ends the script; an explicit exit runs it.
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  chmod 600 "$gitconfig_tmp"
+  printf '%s\n' "$source_header" >"$gitconfig_tmp"
 
-    printf '%s\n' "$host_config" | while IFS= read -r entry; do
-        [ -n "$entry" ] || continue
-        case "$entry" in
-            *=*) key=${entry%%=*} value=${entry#*=} ;;
-            # A valueless boolean (`[core] bare`) lists as a bare key; git reads it as true.
-            *) key=$entry value=true ;;
-        esac
-        # `--list` lowercases section and key names, so these patterns need no case folding.
-        case "$key" in
-            # Already resolved above, and their targets are not mounted.
-            include.* | includeif.*) continue ;;
-            # Credential HELPERS are host-specific: the editor forwards its own helper
-            # via /etc/gitconfig, and a copied `gh auth setup-git` block both clears
-            # that list (its blank `helper =` reset) and names a host-only binary.
-            # credential.useHttpPath and friends shape the request the forwarded
-            # helper receives, so they still come across.
-            credential.helper | credential.*.helper) continue ;;
-            # Name host binaries or host paths that do not exist inside the container.
-            core.pager | pager.* | interactive.difffilter | core.hookspath | core.excludesfile | core.sshcommand | core.askpass | gpg.program | gpg.ssh.program | commit.template) continue ;;
-            # Drivers git runs on demand. All of filter.* goes: a kept filter.lfs.required without git-lfs fails LFS checkouts.
-            filter.* | core.fsmonitor | diff.external | diff.*.textconv | diff.*.command | merge.*.driver | difftool.*.cmd | difftool.*.path | mergetool.*.cmd | mergetool.*.path | gpg.ssh.defaultkeycommand) continue ;;
-            # May hold Bearer/PAT auth tokens; never copy into the workspace tree.
-            http.extraheader | http.*.extraheader) continue ;;
-            # `--list` is line-based, so a value containing a newline arrives as
-            # further lines that are not `section.key=value`. Warn and skip rather
-            # than feed git a bogus key: a failure here means no container at all.
-            *.*) ;;
-            *)
-                echo "initialize: skipping unparsable git config entry: $entry" >&2
-                continue
-                ;;
-        esac
-        git config -f "$gitconfig_tmp" --add -- "$key" "$value" ||
-            echo "initialize: could not copy git config '$key' to $gitconfig_host" >&2
-    done
-    cat "$gitconfig_tmp" > "$gitconfig_host"
+  printf '%s\n' "$host_config" | while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+      *=*) key=${entry%%=*} value=${entry#*=} ;;
+      # A valueless boolean (`[core] bare`) lists as a bare key; git reads it as true.
+      *) key=$entry value=true ;;
+    esac
+    # `--list` lowercases section and key names, so these patterns need no case folding.
+    case "$key" in
+      # Already resolved above, and their targets are not mounted.
+      include.* | includeif.*) continue ;;
+      # Credential HELPERS are host-specific: the editor forwards its own helper
+      # via /etc/gitconfig, and a copied `gh auth setup-git` block both clears
+      # that list (its blank `helper =` reset) and names a host-only binary.
+      # credential.useHttpPath and friends shape the request the forwarded
+      # helper receives, so they still come across.
+      credential.helper | credential.*.helper) continue ;;
+      # Name host binaries or host paths that do not exist inside the container.
+      core.pager | pager.* | interactive.difffilter | core.hookspath | core.excludesfile | core.sshcommand | core.askpass | gpg.program | gpg.ssh.program | commit.template) continue ;;
+      # Drivers git runs on demand. All of filter.* goes: a kept filter.lfs.required without git-lfs fails LFS checkouts.
+      filter.* | core.fsmonitor | diff.external | diff.*.textconv | diff.*.command | merge.*.driver | difftool.*.cmd | difftool.*.path | mergetool.*.cmd | mergetool.*.path | gpg.ssh.defaultkeycommand) continue ;;
+      # May hold Bearer/PAT auth tokens; never copy into the workspace tree.
+      http.extraheader | http.*.extraheader) continue ;;
+      # `--list` is line-based, so a value containing a newline arrives as
+      # further lines that are not `section.key=value`. Warn and skip rather
+      # than feed git a bogus key: a failure here means no container at all.
+      *.*) ;;
+      *)
+        echo "initialize: skipping unparsable git config entry: $entry" >&2
+        continue
+        ;;
+    esac
+    git config -f "$gitconfig_tmp" --add -- "$key" "$value" \
+      || echo "initialize: could not copy git config '$key' to $gitconfig_host" >&2
+  done
+  cat "$gitconfig_tmp" >"$gitconfig_host"
 fi

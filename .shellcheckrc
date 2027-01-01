@@ -1,0 +1,7 @@
+# Check a script together with the repository files it sources, looked up from its own
+# directory, instead of reporting that they were not followed.
+external-sources=true
+source-path=SCRIPTDIR
+
+# Bash scripts test with [[ ]], which neither splits nor globs its operands.
+enable=require-double-brackets

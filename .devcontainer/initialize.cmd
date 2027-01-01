@@ -48,7 +48,9 @@ set "COMMON=%COMMON:/=\%"
 set "GITDIR=%GITDIR:/=\%"
 
 rem Replace rather than update: a previous run, or Docker auto-creating a missing
-rem bind source, may have left either path as the wrong type.
+rem bind source, may have left the path as the wrong type. Not so for the three FILES
+rem below: deleting one leaves a running container's mount on the old file, so they
+rem are overwritten in place and only a directory in their place is removed.
 rem
 rem Dispatch on the type, and never `del` a directory. `del <dir>` means
 rem `del <dir>\*.*`, so against a junction it would delete the CONTENTS of the real
@@ -57,7 +59,7 @@ rem metadata. `rmdir /s /q` removes a junction as a link without following it, a
 rem `if exist "path\"` (trailing backslash) is the directory test that keeps the two
 rem apart.
 call :replace "%DC%\.gitcommon" || exit /b 1
-call :replace "%DC%\.gitentry" || exit /b 1
+call :replacedir "%DC%\.gitentry" || exit /b 1
 if not exist "%WS%\.venv" mkdir "%WS%\.venv"
 
 rem Junction, not a symlink: /J needs no administrator rights or developer mode.
@@ -71,6 +73,7 @@ if errorlevel 1 (
 rem Branch on what .git actually IS, matching .devcontainer/initialize: a
 rem --separate-git-dir checkout has .git as a file while GITDIR equals COMMON.
 if exist "%WS%\.git\" (
+    call :replace "%DC%\.gitentry" || exit /b 1
     mklink /J "%DC%\.gitentry" "%GITDIR%" >nul
     if errorlevel 1 (
         echo initialize: could not link "%DC%\.gitentry" to "%GITDIR%". 1>&2
@@ -90,11 +93,10 @@ rem there with no user.email. Flatten the host's effective global config into it
 rem .devcontainer/initialize carries the full reasoning and must stay in step.
 rem Values containing `!` are mangled by delayed expansion — untested, like the
 rem rest of this file; post-create.sh warns when no identity survived the copy.
-call :replace "%DC%\.known_hosts.host" || exit /b 1
+call :replacedir "%DC%\.known_hosts.host" || exit /b 1
 copy /y "%USERPROFILE%\.ssh\known_hosts" "%DC%\.known_hosts.host" >nul
 
-call :replace "%DC%\.gitconfig.host" || exit /b 1
-type nul > "%DC%\.gitconfig.host"
+call :replacedir "%DC%\.gitconfig.host" || exit /b 1
 rem Listed to a file first: `for /f` over a command cannot see git's exit code, and
 rem a failed read must stop here rather than start a container with no identity.
 set "CFGLIST=%TEMP%\gitconfig-host-%RANDOM%.list"
@@ -104,8 +106,18 @@ if errorlevel 1 (
     echo initialize: 'git config --global --includes --list' failed; cannot write "%DC%\.gitconfig.host". 1>&2
     exit /b 1
 )
+rem Built in a temporary file: `git config -f` replaces the file it writes to.
+set "CFGOUT=%TEMP%\gitconfig-host-%RANDOM%.out"
+type nul > "%CFGOUT%"
 for /f "usebackq delims=" %%L in ("%CFGLIST%") do call :copycfg "%%L"
 del /q "%CFGLIST%"
+copy /y "%CFGOUT%" "%DC%\.gitconfig.host" >nul
+if errorlevel 1 (
+    del /q "%CFGOUT%"
+    echo initialize: could not write "%DC%\.gitconfig.host". 1>&2
+    exit /b 1
+)
+del /q "%CFGOUT%"
 exit /b 0
 
 rem Copy one `section.key=value` entry into .gitconfig.host, splitting on the
@@ -154,10 +166,13 @@ if /i "!CFGKEY:~0,10!"=="mergetool." if /i "!CFGKEY:~-5!"==".path" exit /b 0
 if /i "!CFGKEY!"=="gpg.ssh.defaultkeycommand" exit /b 0
 if /i "!CFGKEY!"=="http.extraheader" exit /b 0
 if /i "!CFGKEY:~0,5!"=="http." if /i "!CFGKEY:~-12!"==".extraheader" exit /b 0
-git config -f "%DC%\.gitconfig.host" --add -- "!CFGKEY!" "!CFGVAL!" >nul
+git config -f "%CFGOUT%" --add -- "!CFGKEY!" "!CFGVAL!" >nul
 if errorlevel 1 echo initialize: could not copy git config "!CFGKEY!" to "%DC%\.gitconfig.host". 1>&2
 exit /b 0
 
+rem Like :replace, which it runs into, but leaves a path that is already a file.
+:replacedir
+if not exist "%~1\" exit /b 0
 rem Remove one path whatever type it currently has, without ever following a
 rem junction. Returns 1 if the path survives.
 :replace

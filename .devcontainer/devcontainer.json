@@ -22,6 +22,8 @@
   "mounts": [
     // Container-owned ~/.ssh so known_hosts is writable and survives rebuilds.
     "source=open-postgres-checkpointer-ssh-${devcontainerId},target=/home/vscode/.ssh,type=volume",
+    // `gh auth login` and gh's settings survive rebuilds, without the host's own token.
+    "source=open-postgres-checkpointer-gh-${devcontainerId},target=/home/vscode/.config/gh,type=volume",
     // Hosts the host already trusts, read-only, as a second trust file.
     // Staged by .devcontainer/initialize into .known_hosts.host so Git Bash / MSYS
     // (where both HOME and USERPROFILE are set) never produces a concatenated path.
@@ -51,7 +53,7 @@
     // .devcontainer/initialize, which is where the full explanation lives.
     // In a worktree, .git is a file pointing at the parent repo's
     // .git/worktrees/<name> — outside this mount — so git inside the container
-    // cannot resolve it and onCreateCommand exits 128. These two mounts are
+    // cannot resolve it and postCreateCommand exits 128. These two mounts are
     // unconditional because mounts cannot branch on host state; in a normal
     // checkout they resolve to the repository's own .git and are a no-op.
     "source=${localWorkspaceFolder}/.devcontainer/.gitcommon,target=/gitcommon,type=bind",
@@ -96,7 +98,11 @@
     "LOCAL_WORKSPACE_FOLDER": "${localWorkspaceFolder}"
   },
 
-  "onCreateCommand": "sudo chown vscode:vscode /workspaces /home/vscode/.ssh /home/vscode/.cache /home/vscode/.cache/uv /home/vscode/.cache/pre-commit \"${containerWorkspaceFolder}/.venv\" && .devcontainer/post-create.sh",
+  "onCreateCommand": "sudo chown vscode:vscode /workspaces /home/vscode/.ssh /home/vscode/.config/gh /home/vscode/.cache /home/vscode/.cache/uv /home/vscode/.cache/pre-commit \"${containerWorkspaceFolder}/.venv\"",
+  // Not in onCreateCommand: a prebuild runs that one without the user's credentials and git
+  // identity. waitFor: the editor would otherwise attach while this still runs.
+  "postCreateCommand": ".devcontainer/post-create.sh",
+  "waitFor": "postCreateCommand",
   "postStartCommand": ".devcontainer/post-start.sh",
 
   "customizations": {

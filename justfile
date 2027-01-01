@@ -58,6 +58,13 @@ check: lock-check lint fmt-check typecheck bench-check test
 pre-commit:
     uv run pre-commit run --all-files
 
+# Check the globally installed uv tools (the dev container's `just`): newer releases, the
+# Python each runs on, and known vulnerabilities. A tool installed without a lock is skipped.
+audit-tools:
+    uv tool list --outdated
+    uv tool list --show-python
+    uv tool audit --all --preview-features audit-command,tool-install-locks
+
 # Build sdist + wheel.
 build:
     uv build --no-sources

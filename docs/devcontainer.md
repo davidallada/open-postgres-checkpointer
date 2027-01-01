@@ -31,8 +31,9 @@ Git over SSH works from both, through your host's SSH agent — see [SSH](#ssh).
    named volume (`open-postgres-checkpointer-venv-${devcontainerId}`), because a venv shared
    with the host points at an interpreter that exists on only one side: host `uv`
    deletes and rebuilds it for host Python, container `uv` then does the same in
-   reverse, and you pay a full resync on every switch. `~/.ssh` is a per-worktree
-   named volume too, and the uv cache is one `uv-cache` volume
+   reverse, and you pay a full resync on every switch. `~/.ssh` and `~/.config/gh`
+   (the GitHub CLI's login) are per-worktree
+   named volumes too, and the uv cache is one `uv-cache` volume
    shared by every worktree of every project (uv supports concurrent access), as is
    the pre-commit store, one `pre-commit-cache` volume at `~/.cache/pre-commit`
    (pre-commit locks the store while it clones repos and builds hook envs). Never run
@@ -63,7 +64,8 @@ Git over SSH works from both, through your host's SSH agent — see [SSH](#ssh).
 7. **The venv always matches `uv.lock`.** `uv sync --locked --all-groups`
    runs on create (`post-create.sh`), on every start (`post-start.sh`, warn-only)
    and after every checkout/merge (the `uv-sync` pre-commit hook). A stale lock is
-   reported, never silently re-resolved.
+   reported, never silently re-resolved. The syncs on create and on start also refuse
+   packages listed as malware (`UV_MALWARE_CHECK`), which needs a network.
 8. **`python` is the uv-managed interpreter from `.python-version`** — in VS Code and
    under `devcontainer exec`. `post-create.sh` runs `uv python install --default`,
    `remoteEnv` puts `~/.local/bin` first on PATH, and `UV_PYTHON_PREFERENCE=only-managed`
@@ -157,7 +159,7 @@ contain host secrets while the socket is present. It stays because integration t
 In a linked worktree (`git worktree add ../feature-x`), `.git` is a *file* holding an
 absolute pointer into the parent repository's `.git/worktrees/<name>` — a path outside
 the workspace bind mount. Git inside the container would die during repository
-discovery and `onCreateCommand` would exit 128 before anything else ran.
+discovery and `postCreateCommand` would exit 128 before anything else ran.
 
 `devcontainer.json` mounts cannot branch on host state, so `.devcontainer/initialize`
 runs on the host first and always produces the same two paths:
