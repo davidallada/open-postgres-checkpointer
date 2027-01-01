@@ -1059,8 +1059,37 @@ threads, and exits with 1 when a check fails:
 | `note` | patching switched off by `rehydrate`; a table with rows and no planner statistics; one of upstream's `*_thread_id_idx` indexes missing or invalid, or another invalid index | 0 |
 
 Where a repair is SQL, the finding's message gives it. Adding a foreign key back blocks writes
-while Postgres checks the rows. Restoring `checkpoint_blobs` after a `DROP TABLE ... CASCADE` does
+while Postgres checks the rows ([below](#adding-a-foreign-key-while-savers-write) is a way that does
+not). Restoring `checkpoint_blobs` after a `DROP TABLE ... CASCADE` does
 not bring these keys back, so run `opc status` again after a restore.
+
+#### Adding a foreign key while savers write
+
+The statement in a finding's message adds the key, or changes nothing if a row breaks it. On a large
+table that saves cannot wait for, add the keys in two steps, each in a transaction of its own. These are
+both keys; leave out one that `opc status` does not report, and name the schema as its message does:
+
+```sql
+ALTER TABLE opc_blob_patch
+    ADD CONSTRAINT opc_blob_patch_row_key
+        FOREIGN KEY (thread_id, checkpoint_ns, channel, version)
+        REFERENCES checkpoint_blobs ON DELETE CASCADE NOT VALID,
+    ADD CONSTRAINT opc_blob_patch_base_key
+        FOREIGN KEY (thread_id, checkpoint_ns, channel, base_version)
+        REFERENCES checkpoint_blobs (thread_id, checkpoint_ns, channel, version)
+        DEFERRABLE INITIALLY DEFERRED NOT VALID;
+```
+
+```sql
+ALTER TABLE opc_blob_patch
+    VALIDATE CONSTRAINT opc_blob_patch_row_key,
+    VALIDATE CONSTRAINT opc_blob_patch_base_key;
+```
+
+The first step blocks writes only for a moment once it has its lock, and the second, which reads the
+rows, does not block them. Add two missing keys together: with the base's alone, a delete fails. If
+Postgres refuses the second step, the keys stay, unchecked. Drop both with `DROP CONSTRAINT`, and go on
+below.
 
 #### Repairing after the foreign keys were lost
 
@@ -1633,6 +1662,29 @@ the first release.
 
 The measured numbers behind these are in the [README](https://github.com/davidallada/open-postgres-checkpointer#benchmarks)
 and the [design notes](design/README.md).
+
+## Limiting how long a call can take
+
+The saver sets no `statement_timeout` or `lock_timeout`, and Postgres has none by default, so a save
+behind a lock that somebody holds waits until it is released
+([ADR-0107](adr/0107-no-default-statement-limits.md)). Set the limits that suit your application:
+
+```python
+AsyncOpenPostgresCheckpointer.from_conn_string(
+    DB_URI, conn_kwargs={"options": "-c statement_timeout=30s -c lock_timeout=5s"}
+)
+```
+
+- A call that runs into one raises psycopg's `QueryCanceled` or `LockNotAvailable` and stores nothing
+  of that call. The saver goes on working.
+- `options` here replaces one in the connection string: put everything in one of the two.
+- **Behind PgBouncer, set them for the role** (`ALTER ROLE app SET statement_timeout = '30s'`). It
+  refuses a connection that names them in `options`.
+- `setup()` lifts them while it migrates. The other long operations do not: give an export, a sweep,
+  `opc compact` or `opc rehydrate` a connection with higher limits, or none.
+- `idle_in_transaction_session_timeout`, and `transaction_timeout` from Postgres 17 on, end the session
+  of an `ext.aexport_thread_stream` whose reader is slower than that. Postgres 16 and older refuse a
+  connection that names `transaction_timeout`.
 
 ## Behind a connection pooler
 

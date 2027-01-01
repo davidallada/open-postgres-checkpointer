@@ -18,6 +18,7 @@ import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg import Rollback
+from psycopg.errors import IdleInTransactionSessionTimeout
 
 from open_postgres_checkpointer import (
     AsyncOpenPostgresCheckpointer,
@@ -288,6 +289,24 @@ async def test_a_stopped_stream_sends_nothing_on_the_connection_it_gave_back(
             await asyncio.sleep(0.2)  # lets any close still scheduled run now
             cur = await conn.execute("SELECT 'still usable'")
             assert await cur.fetchone() == ("still usable",)
+
+
+async def test_a_reader_slower_than_the_idle_limit_loses_its_stream(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As docs/adoption.md says under "Limiting how long a call can take"."""
+    monkeypatch.setattr(portability, "_STREAM_BATCH_BYTES", 1)
+    limit = {"options": "-c idle_in_transaction_session_timeout=200"}
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(
+        db, max_size=1, conn_kwargs=limit
+    ) as saver:
+        await _big_thread(saver, "t", 4, 300_000)
+        async with aclosing(aexport_thread_stream(saver, "t")) as chunks:
+            assert await anext(chunks)
+            await asyncio.sleep(1)
+            with pytest.raises(IdleInTransactionSessionTimeout):
+                await collect(chunks)
+        assert await aexport_thread(saver, "t") is not None  # a new connection
 
 
 async def test_a_stream_reads_one_snapshot(

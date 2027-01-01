@@ -227,15 +227,35 @@ _ROWS_WITH_A_VALUE = """SELECT p.* FROM opc_blob_patch p
     ORDER BY 1, 2, 3, 4"""
 
 
-def _repair_guide() -> list[LiteralString]:
-    """The SQL of the guide's section on lost foreign keys: the count, then the delete."""
+def _guide_sql(heading: str) -> list[LiteralString]:
+    """The two SQL blocks of the guide's section under ``heading``."""
     guide = Path(__file__).parents[2] / "docs" / "adoption.md"
-    _, _, section = guide.read_text().partition(
-        "#### Repairing after the foreign keys were lost\n"
-    )
+    _, _, section = guide.read_text().partition(heading)
     statements = re.findall(r"```sql\n(.*?)```", section.partition("\n#")[0], re.DOTALL)
     assert len(statements) == 2
     return cast("list[LiteralString]", statements)
+
+
+async def test_the_guide_adds_a_key_back_while_savers_write(db: str) -> None:
+    async with AsyncOpenPostgresCheckpointer.from_conn_string(db) as saver:
+        await grow(saver, "t", 5)
+    await restore_blobs_table(db)
+    add, validate = _guide_sql("#### Adding a foreign key while savers write\n")
+
+    await execute(db, add)
+    assert len((await _status(db)).failures) == 2  # not validated is not enough
+    async with (
+        await AsyncConnection.connect(db) as conn,
+        AsyncOpenPostgresCheckpointer.from_conn_string(
+            db, conn_kwargs={"options": "-c lock_timeout=5s"}
+        ) as saver,
+    ):
+        await conn.execute(validate)  # its locks stay until this transaction ends
+        await grow(saver, "u", 5)
+        await saver.adelete_thread("u")
+        await conn.commit()
+
+    assert (await _status(db)).ok
 
 
 @skip_if_on
@@ -298,7 +318,7 @@ async def test_the_guide_repairs_a_database_pruned_after_the_keys_were_lost(
     status = await _status(uri)
     assert _found(status.failures) == [("foreign_key_missing", "opc_blob_patch")] * 2
 
-    count, delete = _repair_guide()
+    count, delete = _guide_sql("#### Repairing after the foreign keys were lost\n")
     assert await fetch(uri, count) == [(leftovers + len(with_a_value), leftovers)]
     await execute(uri, delete)
     for finding in status.failures:
