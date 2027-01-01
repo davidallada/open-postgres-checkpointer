@@ -13,6 +13,10 @@ install: sync
 sync:
     uv sync --locked --all-groups
 
+# Check that uv.lock matches pyproject.toml.
+lock-check:
+    uv lock --check
+
 # Run unit tests.
 test:
     uv run pytest
@@ -47,8 +51,8 @@ fmt-check:
 typecheck:
     uv run basedpyright
 
-# Run the fast local gate (lint, format check, types, unit tests).
-check: lint fmt-check typecheck test
+# Run the fast local gate (lock, lint, format check, types, benchmark ledger, unit tests).
+check: lock-check lint fmt-check typecheck bench-check test
 
 # Run all pre-commit hooks.
 pre-commit:

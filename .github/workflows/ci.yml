@@ -41,6 +41,9 @@ jobs:
         # requires-python is >=3.11; 3.14 takes the stdlib compression.zstd path, the
         # others backports.zstd.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      # The justfile's `uv run` uses the environment the sync step made, as --no-sync does.
+      UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -50,6 +53,9 @@ jobs:
           version: "0.13.10"
           # Sets UV_PYTHON; without it uv follows .python-version and every leg runs that.
           python-version: ${{ matrix.python-version }}
+      - name: Install just
+        # The version .devcontainer/post-create.sh installs.
+        run: uv tool install rust-just==1.55.1
       # The lock check, ruff and the ledger check give the same result on every
       # interpreter (universal lock, ruff targets py311, the ledger is JSON), so they
       # run on one leg.
@@ -57,21 +63,21 @@ jobs:
         # Clear any custom runner index so this freshness check resolves against
         # pypi.org — the index the lock records — instead of failing on an index-URL rewrite.
         if: matrix.python-version == '3.11'
-        run: uv lock --check
+        run: just lock-check
         env:
           UV_DEFAULT_INDEX: ""
       # --frozen installs the pinned versions without re-resolving, so a custom
       # mirror index never triggers a lockfile source-URL rewrite.
       - run: uv sync --frozen
       - if: matrix.python-version == '3.11'
-        run: uv run --no-sync ruff check .
+        run: just lint
       - if: matrix.python-version == '3.11'
-        run: uv run --no-sync ruff format --check .
+        run: just fmt-check
       - name: Type check
         # pyrightconfig.json pins pythonVersion 3.11, so the result is the same on every
         # leg; on 3.14 the 3.11 branch's backports.zstd is not installed and cannot resolve.
         if: matrix.python-version == '3.13'
-        run: uv run --no-sync basedpyright
+        run: just typecheck
       # The unit tier alone; 3.13 and 3.14 run it with the integration tier below.
       - if: matrix.python-version == '3.11' || matrix.python-version == '3.12'
         run: uv run --no-sync pytest -v
@@ -79,7 +85,7 @@ jobs:
         # Re-validates every committed record under benchmarks/results/ against
         # results/schema.json. Runs no benchmark and needs no database.
         if: matrix.python-version == '3.11'
-        run: uv run --no-sync python benchmarks/run_all.py --validate-ledger
+        run: just bench-check
       - name: Unit and integration tests (Python 3.14 stdlib compression.zstd)
         # 3.14 is the only matrix leg exercising stdlib compression.zstd instead of
         # backports.zstd; run the integration suite against real Postgres here too.
