@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, ParamSpec, TypeVar, cast
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from open_postgres_checkpointer._errors import CheckpointerError
+from open_postgres_checkpointer._typing import override
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -245,9 +246,11 @@ class SyncMethods(BaseCheckpointSaver[str]):
         super().__init__(serde=serde)
         self._saver_loop = SaverLoop()
 
+    @override
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         return self._saver_loop.run(self.aget_tuple, config)
 
+    @override
     def list(
         self,
         config: RunnableConfig | None,
@@ -264,6 +267,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
         items = self.alist(config, filter=filter, before=before, limit=limit)
         yield from drain(lambda: self._saver_loop.run(next_page, items))
 
+    @override
     def put(
         self,
         config: RunnableConfig,
@@ -275,6 +279,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
             self.aput, config, checkpoint, metadata, new_versions
         )
 
+    @override
     def put_writes(
         self,
         config: RunnableConfig,
@@ -284,15 +289,19 @@ class SyncMethods(BaseCheckpointSaver[str]):
     ) -> None:
         self._saver_loop.run(self.aput_writes, config, writes, task_id, task_path)
 
+    @override
     def delete_thread(self, thread_id: str) -> None:
         self._saver_loop.run(self.adelete_thread, thread_id)
 
+    @override
     def delete_for_runs(self, run_ids: Sequence[str]) -> None:
         self._saver_loop.run(self.adelete_for_runs, run_ids)
 
+    @override
     def copy_thread(self, source_thread_id: str, target_thread_id: str) -> None:
         self._saver_loop.run(self.acopy_thread, source_thread_id, target_thread_id)
 
+    @override
     def prune(
         self,
         thread_ids: Sequence[str],
@@ -305,6 +314,7 @@ class SyncMethods(BaseCheckpointSaver[str]):
             saver.aprune, thread_ids, strategy=strategy, keep_last=keep_last
         )
 
+    @override
     def get_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> Mapping[str, DeltaChannelHistory]:
