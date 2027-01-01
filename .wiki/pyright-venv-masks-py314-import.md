@@ -1,7 +1,7 @@
 ---
 type: gotcha
 title: basedpyright on 3.14 reports missing backports import
-description: "basedpyright on Python 3.14 fails with `Import backports could not be resolved`: pyrightconfig pins 3.11, so the backports.zstd branch is checked; CI type-checks on 3.13 only."
+description: "basedpyright on Python 3.14 fails with `Import backports could not be resolved`: its settings pin 3.11, so the backports.zstd branch is checked; CI type-checks on 3.13 only."
 tags: [ci, testing]
 generated: {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z}
 verified:
@@ -20,11 +20,11 @@ The CI `test (3.14)` job fails at `uv run basedpyright` with `_patch.py:28:10 - 
 
 ## What fails
 
-`pyrightconfig.json` pins `pythonVersion` 3.11, so basedpyright analyses the pre-3.14 `from backports import zstd` branch. The `backports.zstd` package is not installed on a 3.14 environment, so the import cannot resolve[^s1].
+`[tool.basedpyright]` in `pyproject.toml` pins `pythonVersion` 3.11, so basedpyright analyses the pre-3.14 `from backports import zstd` branch. The `backports.zstd` package is not installed on a 3.14 environment, so the import cannot resolve[^s1].
 
 ## What works
 
-Gating the type-check step to the 3.13 matrix leg[^s2]. Locally, `uv run --python 3.14 basedpyright` did not reproduce the error when measured earlier (not re-run for this note): `pyrightconfig.json`'s `venv` (`.venv`) points the checker at the worktree's 3.13 venv, which has `backports.zstd`. Reproduce in a fresh 3.14 venv instead.
+Gating the type-check step to the 3.13 matrix leg[^s2]. Locally, `uv run --python 3.14 basedpyright` did not reproduce the error when measured earlier (not re-run for this note): the `venv` setting (`.venv`) points the checker at the worktree's 3.13 venv, which has `backports.zstd`. Reproduce in a fresh 3.14 venv instead.
 
 ## Why
 
