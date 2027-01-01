@@ -3,10 +3,11 @@ type: gotcha
 title: basedpyright on 3.14 reports missing backports import
 description: "basedpyright on Python 3.14 fails with `Import backports could not be resolved`: its settings pin 3.11, so the backports.zstd branch is checked; CI type-checks on 3.13 only."
 tags: [ci, testing]
-generated: {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z}
+generated: {by: okf-wiki/claude-opus-5-6, at: 2027-01-01T03:26:17Z}
 verified:
   - {by: okf-wiki/unknown, at: 2026-11-15T23:29:21Z, commit: a751f908c556}
   - {by: okf-wiki/unknown, at: 2026-12-25T22:07:56Z, commit: 7f70dac94e4e}
+  - {by: okf-wiki/claude-opus-5-6, at: 2027-01-01T03:26:17Z, commit: 630a851f155f}
 sources:
   - {id: s1, resource: git show a751f90, title: Type-check on one Python leg only (gates the CI type-check step to 3.13)}
   - {id: s2, resource: .github/workflows/ci.yml, title: "Type check step, gated on matrix.python-version == 3.13"}
