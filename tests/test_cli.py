@@ -160,9 +160,9 @@ def test_cli_setup_defaults_json_and_prepare_threshold(
     assert calls[-1][1]["schema"] == "tenant_a"
 
 
-def test_cli_setup_rejects_bad_prepare_threshold() -> None:
-    for bad in ("-1", "abc", ""):
-        assert exit_code(cli_module.main, ["setup", "--prepare-threshold", bad]) == 2
+@pytest.mark.parametrize("bad", ["-1", "abc", ""])
+def test_cli_setup_rejects_bad_prepare_threshold(bad: str) -> None:
+    assert exit_code(cli_module.main, ["setup", "--prepare-threshold", bad]) == 2
 
 
 def test_cli_setup_errors_warnings_and_interrupt(
@@ -370,8 +370,9 @@ def test_cli_sweep_goes_on_past_a_batch_that_deletes_nothing(
     assert passed[0] is passed[1]  # one set for the whole run
 
 
-def test_cli_sweep_validates_arguments() -> None:
-    for bad_args in (
+@pytest.mark.parametrize(
+    "bad_args",
+    [
         ["sweep"],  # missing --older-than
         ["sweep", "--older-than", "0s"],
         ["sweep", "--older-than=-5d"],
@@ -380,8 +381,10 @@ def test_cli_sweep_validates_arguments() -> None:
         ["sweep", "--older-than", "1d", "--batch-size", "-3"],
         ["sweep", "--older-than", "1d", "--max-threads", "0"],
         ["sweep", "--older-than", "1d", "--prepare-threshold", "bogus"],
-    ):
-        assert exit_code(cli_module.main, bad_args) == 2
+    ],
+)
+def test_cli_sweep_validates_arguments(bad_args: list[str]) -> None:
+    assert exit_code(cli_module.main, bad_args) == 2
 
 
 # ── opc sweep --filter, opc thin, opc delete ────────────────────────────────────────────

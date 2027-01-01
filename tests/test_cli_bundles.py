@@ -194,13 +194,18 @@ def test_inspect_reads_stdin_and_imports_no_serializer(tmp_path: Path) -> None:
     assert json.loads(done.stdout)["thread_id"] == "t"
 
 
+@pytest.mark.parametrize(
+    "argv", [("inspect", "gone"), ("import", "--input", "gone", "dbname=x")]
+)
 def test_a_missing_input_file_is_an_error_not_a_traceback(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: tuple[str, ...],
 ) -> None:
-    gone = str(tmp_path / "gone")
-    for argv in (("inspect", gone), ("import", "--input", gone, "dbname=x")):
-        assert exit_code(cli_module.main, argv) == 1
-        assert "No such file" in capsys.readouterr().err
+    monkeypatch.chdir(tmp_path)
+    assert exit_code(cli_module.main, argv) == 1
+    assert "No such file" in capsys.readouterr().err
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals and pipes")

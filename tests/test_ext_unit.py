@@ -422,14 +422,14 @@ async def test_aimport_thread_names_a_value_too_large_for_a_statement_before_db(
             await aimport_thread(saver, big_write)
 
 
-async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db() -> None:
-    for body in ({"id": "02", "v": 4}, {"v": 4}):
-        bundle = _bundle(
-            checkpoints=(ExportedCheckpoint("", "01", None, None, body, {}),)
-        )
-        async with stub_saver() as saver:
-            with pytest.raises(ValueError, match="holds a checkpoint with id"):
-                await aimport_thread(saver, bundle)
+@pytest.mark.parametrize("body", [{"id": "02", "v": 4}, {"v": 4}])
+async def test_aimport_thread_rejects_checkpoint_id_mismatch_before_db(
+    body: dict[str, Any],
+) -> None:
+    bundle = _bundle(checkpoints=(ExportedCheckpoint("", "01", None, None, body, {}),))
+    async with stub_saver() as saver:
+        with pytest.raises(ValueError, match="holds a checkpoint with id"):
+            await aimport_thread(saver, bundle)
 
 
 def test_the_warning_of_a_failed_archive_names_the_code_that_gave_up(
