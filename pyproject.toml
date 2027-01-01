@@ -156,6 +156,24 @@ ignore = [
 [tool.ruff.lint.isort]
 known-first-party = ["open_postgres_checkpointer"]
 
+[tool.basedpyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.11"
+venvPath = "."
+venv = ".venv"
+extraPaths = ["src"]
+include = ["src/open_postgres_checkpointer", "tests"]
+exclude = ["**/__pycache__", "**/.venv"]
+reportMissingTypeStubs = "none"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportUnusedCallResult = "none"
+reportImplicitStringConcatenation = "warning"
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+reportPrivateUsage = "none"
+reportUnusedFunction = "none"
+
 [tool.pytest]
 testpaths = ["tests"]
 # strict: unknown config keys and markers, non-strict xfails and duplicate
