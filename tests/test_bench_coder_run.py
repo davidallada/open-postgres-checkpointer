@@ -186,9 +186,11 @@ def test_a_run_that_ends_while_its_state_is_read_is_over(
             run.wait()
             return stat.read()
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_text", read_text)
+        alive = _coder_run._alive(run.pid)
 
-    assert not _coder_run._alive(run.pid)
+    assert not alive
 
 
 def test_wait_treats_a_zombie_run_as_over(tmp_path: Path) -> None:
