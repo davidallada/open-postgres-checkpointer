@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Sets up a newly created container: git, SSH, the pinned Python, the project's
+# dependencies, just and the git hooks. Run once by devcontainer.json.
 set -euo pipefail
 
 # uv-tool shims and `uv python install --default` symlinks land in ~/.local/bin;

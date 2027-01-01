@@ -18,6 +18,7 @@ setup_ssh_agent() {
   # Try reattaching to a persisted agent
   if [[ -z "${SSH_AUTH_SOCK:-}" && -f "$agent_env" ]]; then
     echo "[setup-ssh-agent] Found persisted agent env, reattaching..."
+    # Written below at run time, so ShellCheck has no file to follow.
     # shellcheck source=/dev/null
     . "$agent_env" >/dev/null
     # Validate the reattached socket is still alive
@@ -43,6 +44,7 @@ setup_ssh_agent() {
     echo "[setup-ssh-agent] No agent found, starting one..."
     local agent_out
     agent_out=$(ssh-agent -s) || { echo "[setup-ssh-agent] Failed to start ssh-agent."; return 1; }
+    # Safe to eval: ssh-agent -s prints shell assignments made for exactly this.
     eval "$agent_out" >/dev/null
 
     # Persist for other terminals (0700 dir, 0600 file, single-quoted values).

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Runs on every container start: syncs the venv to uv.lock, then checks the host's
+# SSH agent and Docker socket. It warns rather than fails.
 set -euo pipefail
 
 echo "==> Syncing Python dependencies to uv.lock..."
