@@ -16,7 +16,9 @@ repos:
         exclude: ^uv\.lock$
       - id: check-merge-conflict
         args: [--assume-in-merge]
+      # A syntax error in pyproject.toml breaks every uv command.
       - id: check-toml
+      # A syntax error in a workflow stops that workflow from running at all.
       - id: check-yaml
       # AGENTS.md hard rule 1: work goes on a branch and a PR, never straight to main.
       - id: no-commit-to-branch
@@ -30,6 +32,7 @@ repos:
   - repo: https://github.com/codespell-project/codespell
     rev: 57b21406f092110c18776e39b0bda50d37c945c8  # frozen: v2.4.3
     hooks:
+      # Typos in the docs, comments and messages that users read.
       - id: codespell
         # Corpus fixtures hold base64 row bytes, not prose.
         exclude: ^tests/corpus/.*\.jsonl$
@@ -73,10 +76,11 @@ repos:
     hooks:
       - id: shfmt
 
-  # Fails when a hook applies to no file in the repo.
+  # Fails when a hook applies to no file in the repo, or an exclude matches none.
   - repo: meta
     hooks:
       - id: check-hooks-apply
+      - id: check-useless-excludes
 
   # Local hooks invoke the project's pinned ruff via uv, so the hook, CI, and
   # editor all run the exact same ruff version.
