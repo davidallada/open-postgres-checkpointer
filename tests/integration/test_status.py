@@ -230,7 +230,7 @@ _ROWS_WITH_A_VALUE = """SELECT p.* FROM opc_blob_patch p
 def _guide_sql(heading: str) -> list[LiteralString]:
     """The two SQL blocks of the guide's section under ``heading``."""
     guide = Path(__file__).parents[2] / "docs" / "adoption.md"
-    _, _, section = guide.read_text().partition(heading)
+    _, _, section = guide.read_text(encoding="utf-8").partition(heading)
     statements = re.findall(r"```sql\n(.*?)```", section.partition("\n#")[0], re.DOTALL)
     assert len(statements) == 2
     return cast("list[LiteralString]", statements)
