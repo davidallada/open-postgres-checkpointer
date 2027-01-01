@@ -11,7 +11,7 @@ from open_postgres_checkpointer._twins import iterate_twin, run_twin
 from open_postgres_checkpointer.ext.timeline import alist_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Sequence
+    from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointMetadata
@@ -209,7 +209,7 @@ async def alist_namespaces(
         first = NAMESPACES_AFTER_SQL
         params["after"] = cursor["checkpoint_ns"]
 
-    async def load(rows: list[DictRow]) -> list[NamespaceInfo]:
+    async def load(rows: Iterable[DictRow]) -> list[NamespaceInfo]:
         return [
             NamespaceInfo(
                 config=alist_config(

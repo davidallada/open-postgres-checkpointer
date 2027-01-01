@@ -13,7 +13,7 @@ from open_postgres_checkpointer._twins import iterate_twin
 from open_postgres_checkpointer.ext import _sql as _ext_sql
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterable, Iterator
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import CheckpointMetadata
@@ -146,7 +146,7 @@ async def alist_checkpoints(
         return
 
     # 2b. In one namespace, where an id is unique: keyset pages.
-    async def load(rows: list[DictRow]) -> list[CheckpointInfo]:
+    async def load(rows: Iterable[DictRow]) -> list[CheckpointInfo]:
         return [_entry(row) for row in rows]
 
     def after(info: CheckpointInfo) -> dict[str, Any]:

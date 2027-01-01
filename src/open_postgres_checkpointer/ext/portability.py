@@ -117,7 +117,7 @@ def _b64_encode(data: bytes | None) -> str | None:
     return base64.b64encode(data).decode("ascii")
 
 
-def _b64_decode(data: Any, field: str) -> bytes:
+def _b64_decode(data: object, field: str) -> bytes:
     if not isinstance(data, str):
         msg = f"export bundle field {field!r} must be a base64 string"
         raise ValueError(msg)
@@ -144,7 +144,8 @@ def _require_opt_str(d: Mapping[str, Any], field: str) -> str | None:
     raise ValueError(msg)
 
 
-def _require_dict(value: Any, field: str) -> dict[str, Any]:
+# Any: what a JSON object holds depends on the key.
+def _require_dict(value: object, field: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         msg = f"export bundle field {field!r} must be an object"
         raise ValueError(msg)

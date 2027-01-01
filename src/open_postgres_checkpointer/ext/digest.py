@@ -99,7 +99,7 @@ def _hash_batch(
     return [_row_hash(row) for row in table.decode(thread_id, batch, rows)]
 
 
-def _digest(hashes: list[bytes]) -> str | None:
+def _digest(hashes: Sequence[bytes]) -> str | None:
     """The thread's digest from its rows' hashes. Sorted: the server returns the rows in
     the order of its database's collation, which another database need not share."""
     if not hashes:
