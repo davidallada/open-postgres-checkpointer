@@ -70,8 +70,9 @@ UV_MALWARE_CHECK=1 uv sync --locked --all-groups --compile-bytecode
 
 echo "==> Installing just as a uv tool..."
 # The justfile is the documented dev loop, so `just` has to exist in the container
-# that runs it. Pinned uv tool rather than a community feature.
-uv tool install rust-just==1.55.1
+# that runs it. Pinned uv tool rather than a community feature. The lock is what
+# `uv tool audit` reads: it skips a tool without one and still exits 0.
+uv tool install --preview-features tool-install-locks rust-just==1.55.1
 
 echo "==> Installing pre-commit hooks..."
 # A hooks dir we cannot write to means the container user's uid does not match the
