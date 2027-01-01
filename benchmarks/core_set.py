@@ -927,7 +927,9 @@ async def elephant_and_mice(
                     if variant == "elephant":
                         jobs.append(run(*elephant, big_spans))
                     c0, w0 = time.process_time(), time.perf_counter()
-                    await asyncio.gather(*jobs)
+                    async with asyncio.TaskGroup() as tasks:
+                        for job in jobs:
+                            tasks.create_task(job)
                     wall_ms = (time.perf_counter() - w0) * 1e3
                     cpu_ms = (time.process_time() - c0) * 1e3
                     peak_kb = gf.proc_kb("VmHWM") - rss0
