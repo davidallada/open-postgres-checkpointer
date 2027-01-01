@@ -50,6 +50,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.13.10"
+      - name: Check uv.lock is in sync with pyproject.toml
+        # --frozen below does not look, and this workflow can run where ci.yml has not.
+        run: uv lock --check
+        env:
+          UV_DEFAULT_INDEX: ""  # pypi.org, the index the lock records (see ci.yml)
       # --frozen: keep a custom mirror index from re-resolving the lock (see ci.yml).
       # --no-default-groups: mkdocs needs only the docs group and the project, not dev.
       - run: uv run --frozen --no-default-groups --group docs mkdocs build --strict

@@ -62,6 +62,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.13.10"
+      - name: Check uv.lock is in sync with pyproject.toml
+        # --frozen below does not look, and this workflow can run where ci.yml has not.
+        run: uv lock --check
+        env:
+          UV_DEFAULT_INDEX: ""  # pypi.org, the index the lock records (see ci.yml)
       # --frozen: install from lock without re-resolving (a custom mirror index
       # would otherwise rewrite the lock's index URLs and trip a --locked check).
       # Only the test group; --no-sync below keeps `uv run` from re-adding the default `dev` group.
