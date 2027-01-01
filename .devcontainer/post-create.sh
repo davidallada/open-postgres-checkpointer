@@ -9,13 +9,13 @@ export PATH="$HOME/.local/bin:$PATH"
 
 echo "==> Configuring git defaults..."
 if [[ -f /home/vscode/.gitconfig.host ]]; then
-    git config --global include.path /home/vscode/.gitconfig.host
+  git config --global include.path /home/vscode/.gitconfig.host
 fi
 # Warn, never fail: a host with no identity configured should still get a
 # container. But say so here, because the symptom otherwise turns up much later
 # as "unable to auto-detect email address" from a commit or a test.
-git config --get user.email > /dev/null ||
-    echo "post-create: WARNING no git user.email — set it on the host (git config --global user.email) and rerun devcontainer up --remove-existing-container" >&2
+git config --get user.email >/dev/null \
+  || echo "post-create: WARNING no git user.email — set it on the host (git config --global user.email) and rerun devcontainer up --remove-existing-container" >&2
 # --includes: a --global read otherwise ignores the include.path above, so these
 # "only if unset" guards would always overwrite the host's own values.
 git config --global --includes --get core.autocrlf &>/dev/null || git config --global core.autocrlf input
@@ -24,8 +24,8 @@ git config --global --includes --get init.defaultBranch &>/dev/null || git confi
 git config --global --includes --get core.editor &>/dev/null || git config --global core.editor "vim"
 # Not a pipe: under pipefail, grep -q can end git early, and the failed pipeline
 # would add a second '*'.
-grep -Fxq '*' < <(git config --global --get-all safe.directory 2>/dev/null) ||
-    git config --global --add safe.directory '*'
+grep -Fxq '*' < <(git config --global --get-all safe.directory 2>/dev/null) \
+  || git config --global --add safe.directory '*'
 # The container mounts the git common dir but not the host paths the sibling
 # worktrees live at, so a linked worktree that is alive and well on the host still
 # reads as `prunable` in here. `git gc` prunes worktrees, and this is the only knob
@@ -40,19 +40,19 @@ chmod 700 ~/.ssh
 # github.com from the pinned /etc/ssh/ssh_known_hosts. Written once: the volume
 # persists, so later hand edits are kept.
 if [[ ! -e ~/.ssh/config ]]; then
-    printf 'UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts.host\n' > ~/.ssh/config
-    chmod 600 ~/.ssh/config
+  printf 'UserKnownHostsFile ~/.ssh/known_hosts ~/.ssh/known_hosts.host\n' >~/.ssh/config
+  chmod 600 ~/.ssh/config
 fi
 # Warn, never fail: VS Code forwards its own agent regardless of this one.
-[[ -S /ssh-agent.sock ]] ||
-    echo "post-create: WARNING no host SSH agent mounted (SSH_AUTH_SOCK unset on the host at create time) — ssh from devcontainer exec / the CLI has no key. Start one on the host (host_setup_scripts/) and rerun devcontainer up --remove-existing-container" >&2
+[[ -S /ssh-agent.sock ]] \
+  || echo "post-create: WARNING no host SSH agent mounted (SSH_AUTH_SOCK unset on the host at create time) — ssh from devcontainer exec / the CLI has no key. Start one on the host (host_setup_scripts/) and rerun devcontainer up --remove-existing-container" >&2
 
 echo "==> Verifying git works in this workspace..."
 # The point of the .gitcommon/.gitentry mounts is a container where git genuinely
 # works, not one that merely starts. `set -e` makes a broken setup fail here,
 # loudly, rather than surfacing later as a wrong answer from a gate run.
-git rev-parse --git-dir > /dev/null
-git status --porcelain > /dev/null
+git rev-parse --git-dir >/dev/null
+git status --porcelain >/dev/null
 echo "    git OK: $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '(no commits yet)')"
 
 echo "==> Installing the pinned Python (.python-version) as the default python..."
@@ -79,8 +79,8 @@ echo "==> Installing pre-commit hooks..."
 hooks_dir=$(git rev-parse --path-format=absolute --git-path hooks)
 # mkdir because a clone made with an empty git template has no hooks dir yet.
 if ! mkdir -p "$hooks_dir" || [[ ! -w "$hooks_dir" ]]; then
-    echo "post-create: $hooks_dir is not writable (uid mismatch between host and container user; see docs/devcontainer.md)" >&2
-    exit 1
+  echo "post-create: $hooks_dir is not writable (uid mismatch between host and container user; see docs/devcontainer.md)" >&2
+  exit 1
 fi
 
 # Git hooks live in the COMMON dir, which a linked worktree shares with the parent
@@ -92,14 +92,14 @@ fi
 workspace=$(git rev-parse --show-toplevel)
 common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
 case "$common_dir" in
-    "$workspace"/*)
-        uv run pre-commit install
-        ;;
-    *)
-        echo "    Skipped: this is a linked worktree, and its hooks live in"
-        echo "    $common_dir, shared with the parent repository. Commit from the"
-        echo "    host, where the installed hook's interpreter actually exists."
-        ;;
+  "$workspace"/*)
+    uv run pre-commit install
+    ;;
+  *)
+    echo "    Skipped: this is a linked worktree, and its hooks live in"
+    echo "    $common_dir, shared with the parent repository. Commit from the"
+    echo "    host, where the installed hook's interpreter actually exists."
+    ;;
 esac
 
 echo "==> Dev container setup complete!"

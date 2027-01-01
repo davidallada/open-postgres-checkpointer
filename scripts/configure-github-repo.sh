@@ -74,7 +74,7 @@ main() {
         DRY_RUN=true
         shift
         ;;
-      -h|--help)
+      -h | --help)
         usage
         exit 0
         ;;

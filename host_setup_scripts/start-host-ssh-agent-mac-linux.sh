@@ -43,7 +43,9 @@ setup_ssh_agent() {
   if [[ "$agent_status" -eq 2 ]]; then
     echo "[setup-ssh-agent] No agent found, starting one..."
     local agent_out
-    agent_out=$(ssh-agent -s) || { echo "[setup-ssh-agent] Failed to start ssh-agent."; return 1; }
+    agent_out=$(ssh-agent -s) || {
+      echo "[setup-ssh-agent] Failed to start ssh-agent."; return 1
+    }
     # Safe to eval: ssh-agent -s prints shell assignments made for exactly this.
     eval "$agent_out" >/dev/null
 
@@ -53,7 +55,7 @@ setup_ssh_agent() {
     (
       umask 077
       printf "export SSH_AUTH_SOCK='%s'\nexport SSH_AGENT_PID='%s'\n" \
-        "$SSH_AUTH_SOCK" "$SSH_AGENT_PID" > "$agent_env"
+        "$SSH_AUTH_SOCK" "$SSH_AGENT_PID" >"$agent_env"
     )
     chmod 600 "$agent_env"
   fi
@@ -61,13 +63,19 @@ setup_ssh_agent() {
   # 1 = agent running, no keys loaded (or we just started a fresh agent)
   echo "[setup-ssh-agent] Adding key(s) (lifetime=${lifetime}s)..."
   if [[ -n "$key" ]]; then
-    ssh-add -t "$lifetime" "$key" || { echo "[setup-ssh-agent] Failed to add key: $key"; return 1; }
+    ssh-add -t "$lifetime" "$key" || {
+      echo "[setup-ssh-agent] Failed to add key: $key"; return 1
+    }
   else
-    ssh-add -t "$lifetime" || { echo "[setup-ssh-agent] Failed to add key(s)."; return 1; }
+    ssh-add -t "$lifetime" || {
+      echo "[setup-ssh-agent] Failed to add key(s)."; return 1
+    }
   fi
 
   echo "[setup-ssh-agent] Done. SSH_AUTH_SOCK=${SSH_AUTH_SOCK}"
 }
 
-setup_ssh_agent "$@" || { unset -f setup_ssh_agent; return 1; }
+setup_ssh_agent "$@" || {
+  unset -f setup_ssh_agent; return 1
+}
 unset -f setup_ssh_agent

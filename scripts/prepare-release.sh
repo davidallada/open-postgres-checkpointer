@@ -26,24 +26,24 @@ current=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$version_file")
 [[ -n "$current" ]] || refuse "no __version__ line in $version_file"
 
 version=${1:-}
-version=${version#v}  # v1.2.3 is taken as 1.2.3
+version=${version#v} # v1.2.3 is taken as 1.2.3
 if [[ -z "$version" ]]; then
-  [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] ||
-    refuse "current version $current is a pre-release; give the version to release"
+  [[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] \
+    || refuse "current version $current is a pre-release; give the version to release"
   version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
 fi
 
 # The same forms release.yml accepts.
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]] ||
-  refuse "$version is not N.N.N or N.N.N followed by aN, bN or rcN"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]] \
+  || refuse "$version is not N.N.N or N.N.N followed by aN, bN or rcN"
 [[ "$version" != "$current" ]] || refuse "$version is already the current version"
 ! grep -qF "## [$version]" "$changelog" || refuse "$changelog already has a ## [$version] section"
 # release.yml refuses a release whose notes are empty.
 awk 'index($0, "## [Unreleased]") == 1 { found = 1; next }
      found && /^## \[/ { exit }
      found && NF { entries = 1; exit }
-     END { exit !entries }' "$changelog" ||
-  refuse "no ## [Unreleased] entries in $changelog to release"
+     END { exit !entries }' "$changelog" \
+  || refuse "no ## [Unreleased] entries in $changelog to release"
 
 sed -i "s/^__version__ = \".*\"$/__version__ = \"$version\"/" "$version_file"
 grep -qx "__version__ = \"$version\"" "$version_file" || refuse "could not set __version__ in $version_file"
@@ -62,8 +62,8 @@ awk -v head="$heading" -v v="$version" '
     next
   }
   { print }
-  index($0, "## [Unreleased]") == 1 { print ""; print head }' "$changelog" > "$tmp"
-cat "$tmp" > "$changelog"
+  index($0, "## [Unreleased]") == 1 { print ""; print head }' "$changelog" >"$tmp"
+cat "$tmp" >"$changelog"
 grep -qxF "$heading" "$changelog" || refuse "could not add $heading to $changelog"
 
 echo "$version"
